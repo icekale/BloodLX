@@ -21,6 +21,7 @@ app/bloodlx/             桌面应用包
   main.blood             入口：窗口、状态、消息和界面
   model/                 曲目、队列、本地曲库扫描（不依赖 ui，可单测）
 docs/SPEC.md             规格：定位、许可边界、切片计划、数据模型、界面尺寸
+tools/lx-probe/          落雪（LX）自定义源兼容探针（独立包，见其 README）
 ```
 
 ## 开发

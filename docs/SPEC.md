@@ -61,11 +61,12 @@ BloodLX 采用 Apache-2.0，所有代码自己从头写。
 - **运行方式**：内嵌 QuickJS-ng（C 库，经 Blood FFI 调用）。每个源在独立上下文或进程里运行，设置内存上限、栈上限和超时中断；`lx.request` 由宿主实现，源不能直接访问文件系统或进程。
 - **许可**：源脚本是第三方作品，不打包进仓库，由用户通过 URL 或本地文件导入。
 
-QuickJS 小验证（2026-12-28，实验在 `/tmp`，未入库）：
+QuickJS 小验证（2026-12-28，探针在 `tools/lx-probe/`，未入主工作区）：
 
 - QuickJS-ng 0.19.0 用 CMake 在本机编出 `libqjs.so`；写了一个最小 `lx` 宿主 C 垫片，经 Blood `extern service` FFI 加载真实的 `allinone/latest.js`。脚本初始化成功，收到 `inited`：平台 `wy`/`tx`/`kw`/`kg`/`mg`，音质 `128k`/`320k`/`flac`（`mg` 只有 `128k`/`320k`），并注册了 request handler。
 - Blood 包加载只接受普通文件，不跟随符号链接；`libqjs.so` 和 SONAME 文件 `libqjs.so.0` 都要按普通文件提供。
 - 未验证：真实网络请求（`lx.request` 用桩代替）、定时器驱动的异步流程、Windows/macOS 上编译 QuickJS、其他源脚本（`fish` 686 KB；`xinghai` 用到 `URL` / `btoa` / `Buffer`）。
+- 复现：`cd tools/lx-probe && ./build-quickjs.sh`，再按该目录 README 运行 `lx_probe <源脚本.js>`；`vendor/` 和二进制不入库。
 
 ## 界面
 
