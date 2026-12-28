@@ -61,12 +61,15 @@ BloodLX 采用 Apache-2.0，所有代码自己从头写。
 - **运行方式**：内嵌 QuickJS-ng（C 库，经 Blood FFI 调用）。每个源在独立上下文或进程里运行，设置内存上限、栈上限和超时中断；`lx.request` 由宿主实现，源不能直接访问文件系统或进程。
 - **许可**：源脚本是第三方作品，不打包进仓库，由用户通过 URL 或本地文件导入。
 
-QuickJS 小验证（2026-12-28，探针在 `tools/lx-probe/`，未入主工作区）：
+QuickJS 验证（2026-12-28，探针在 `tools/lx-probe/`，未入主工作区）：
 
-- QuickJS-ng 0.19.0 用 CMake 在本机编出 `libqjs.so`；写了一个最小 `lx` 宿主 C 垫片，经 Blood `extern service` FFI 加载真实的 `allinone/latest.js`。脚本初始化成功，收到 `inited`：平台 `wy`/`tx`/`kw`/`kg`/`mg`，音质 `128k`/`320k`/`flac`（`mg` 只有 `128k`/`320k`），并注册了 request handler。
-- Blood 包加载只接受普通文件，不跟随符号链接；`libqjs.so` 和 SONAME 文件 `libqjs.so.0` 都要按普通文件提供。
-- 未验证：真实网络请求（`lx.request` 用桩代替）、定时器驱动的异步流程、Windows/macOS 上编译 QuickJS、其他源脚本（`fish` 686 KB；`xinghai` 用到 `URL` / `btoa` / `Buffer`）。
-- 复现：`cd tools/lx-probe && ./build-quickjs.sh`，再按该目录 README 运行 `lx_probe <源脚本.js>`；`vendor/` 和二进制不入库。
+- QuickJS-ng 0.19.0 静态编进探针（`libqjs.a`，不需要运行时共享库）。宿主提供 `lx`、`setTimeout`（由循环真正触发）和 `lx.request`（经系统 curl 发真实 HTTP，返回状态码、响应头和响应体）。
+- 脚本初始化成功，收到 `inited`：平台 `wy`/`tx`/`kw`/`kg`/`mg`，音质 `128k`/`320k`/`flac`（`mg` 只有 `128k`/`320k`），并注册了 request handler。
+- 取链（Linux，真实网络）：`kw` 320k 经酷我手机接口得到 320 kbps mp3，脚本自己的 HEAD 校验通过，下载后由 playback 播放，超过 265 秒仍在播放。`kw` 128k 被脚本拒绝，因为酷我给的是约 5 秒的试听片段（码率远低于 128k），这是脚本的校验在正常工作。
+- 歌曲必须带平台 ID（酷我的 `songmid` 或 `rid`）。脚本本身没有搜索能力，所以只靠歌名取不到链接。
+- Blood 包加载只接受普通文件，不跟随符号链接。
+- 未验证：`utils.crypto`（宿主未实现，`wy`、`tx` 等需要 AES/RSA 的平台不可用）、`flac` 取链（酷我 flac 接口返回 410 或超时）、Windows 上编译 QuickJS、其他源脚本（`fish` 686 KB；`xinghai` 用到 `URL` / `btoa` / `Buffer`）。
+- 复现：`cd tools/lx-probe && ./build-quickjs.sh`，再按该目录 README 运行握手、取链和 `play-one.sh`；`vendor/` 和二进制不入库。
 
 ### 导入落雪收藏和配置（未排期）
 
