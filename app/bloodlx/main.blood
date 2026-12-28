@@ -58,6 +58,10 @@ pub enum Msg {
     Poll
     /// The play page opened or closed.
     ToggleNow
+    /// The play page's tab: 0 the lyrics, 1 the stage.
+    NowTab(u64)
+    /// A lyric line was clicked: seek to its start, in ms.
+    SeekLine(u64)
 }
 
 pub struct State {
@@ -101,6 +105,8 @@ pub struct State {
     pub lrc_path: str = ""
     /// The play page is shown in place of the page.
     pub now_open: bool = false
+    /// The play page's tab: 0 the lyrics, 1 the stage.
+    pub now_tab: u64 = 0
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -142,6 +148,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Pick(_) => {}
         .Poll => {}
         .ToggleNow => s.now_open = !s.now_open
+        .NowTab(t) => s.now_tab = t
+        .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
@@ -288,9 +296,13 @@ pub fn ratio_ms(s: State, r: f32) -> u64 {
 /// Moves the loaded song to the bar position the drag ended at.
 priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
     s.scrub = .None
+    seek_to_ms(mut s, ratio_ms(s, r))
+}
+
+/// Moves the loaded song to `ms`.
+priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
     match s.song.take() {
         .Some(snd) => {
-            let ms = ratio_ms(s, r)
             match try snd.seek_ms(ms) {
                 .Ok(_) => s.position_ms = ms
                 .Err(err) => report(mut s, err)
@@ -299,6 +311,11 @@ priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
         }
         .None => {}
     }
+}
+
+/// How often the window ticks: quick while the play page shows the lyric word by word, as the song plays.
+priv fn tick_ms(s: State) -> i64 {
+    if s.now_open { 33 } else { 250 }
 }
 
 /// The master volume: kept in the state, and applied to the output when there is one.
@@ -744,9 +761,9 @@ pub fn main() -> u8 {
                 provide { std.sys.Host } { refresh_lyric(mut st) }
                 if st.playing && !was {
                     st.timer += 1
-                    c.after(std.time.millis(250), .Tick(st.timer))
+                    c.after(std.time.millis(tick_ms(st)), .Tick(st.timer))
                 } else if st.playing && ticked {
-                    c.after(std.time.millis(250), .Tick(st.timer))
+                    c.after(std.time.millis(tick_ms(st)), .Tick(st.timer))
                 }
                 c
             })
