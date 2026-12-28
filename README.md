@@ -6,7 +6,11 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 
 ## 当前状态
 
-只有骨架：一个能打开的窗口和一条测试。核心功能尚未开始。
+切片 1 进行中（见 [docs/SPEC.md](docs/SPEC.md)）：曲目、队列模型，本地文件夹扫描，侧边栏、曲目列表、播放栏界面。还不能发声，音频输出在切片 2。
+
+```sh
+bloodlx ~/Music      # 列出该文件夹下的音乐
+```
 
 ## 目录
 
@@ -14,7 +18,9 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 workspace.blood          工作区，固定 Blood 工具链版本
 app/bloodlx/             桌面应用包
   package.blood          包清单（依赖 Blood 自带的 ui）
-  main.blood             入口：窗口、状态与消息（目前是占位）
+  main.blood             入口：窗口、状态、消息和界面
+  model/                 曲目、队列、本地曲库扫描（不依赖 ui，可单测）
+docs/SPEC.md             规格：定位、许可边界、切片计划、数据模型、界面尺寸
 ```
 
 ## 开发

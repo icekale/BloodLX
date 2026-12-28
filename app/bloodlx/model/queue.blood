@@ -1,0 +1,94 @@
+/// What plays, in which order, and where it stands.
+namespace bloodlx
+
+@derive(Copy, Eq)
+pub enum PlayMode {
+    /// After the last song, the first.
+    ListLoop
+    /// The same song again when it ends; next and previous still move.
+    SingleLoop
+    Random
+}
+
+pub fn PlayMode.next_mode(m: PlayMode) -> PlayMode {
+    match m {
+        .ListLoop => .SingleLoop
+        .SingleLoop => .Random
+        .Random => .ListLoop
+    }
+}
+
+pub fn PlayMode.label(m: PlayMode) -> str {
+    match m {
+        .ListLoop => "列表循环"
+        .SingleLoop => "单曲循环"
+        .Random => "随机播放"
+    }
+}
+
+pub struct Queue {
+    pub tracks: Vec<Track> = []
+    /// The place of the song playing, if any.
+    pub at: Option<u64> = .None
+    pub mode: PlayMode = .ListLoop
+    /// State of the random order; any nonzero value.
+    pub seed: u64 = 0x9e3779b97f4a7c15
+}
+
+pub fn Queue.current(q: Queue) -> Option<Track> {
+    let .Some(i) = q.at else { return .None }
+    q.tracks.get_cloned(i)
+}
+
+/// Plays the song at `i`; out of range leaves the queue as it is.
+pub fn Queue.play_at(mut q: Queue, i: u64) -> Option<u64> {
+    if i < q.tracks.len() { q.at = .Some(i) }
+    q.at
+}
+
+/// The next song. `ended` is true when the last one played to its end, false when the person asked.
+pub fn Queue.next(mut q: Queue, ended: bool) -> Option<u64> {
+    let n = q.tracks.len()
+    if n == 0 {
+        q.at = .None
+        return .None
+    }
+    let .Some(i) = q.at else {
+        q.at = .Some(0)
+        return q.at
+    }
+    let j = match q.mode {
+        .SingleLoop => if ended { i } else { (i + 1) % n }
+        .ListLoop => (i + 1) % n
+        .Random => q.random_other(i, n)
+    }
+    q.at = .Some(j)
+    q.at
+}
+
+/// The song before; random goes back in list order, as there is no history yet.
+pub fn Queue.prev(mut q: Queue) -> Option<u64> {
+    let n = q.tracks.len()
+    if n == 0 {
+        q.at = .None
+        return .None
+    }
+    let i = q.at ?? 0
+    q.at = .Some(if i == 0 { n - 1 } else { i - 1 })
+    q.at
+}
+
+/// A place other than `i` when there is one.
+priv fn Queue.random_other(mut q: Queue, i: u64, n: u64) -> u64 {
+    if n < 2 { return 0 }
+    q.seed = xorshift(q.seed)
+    let j = q.seed % (n - 1)
+    if j >= i { j + 1 } else { j }
+}
+
+@overflow(wrap)
+priv fn xorshift(x: u64) -> u64 {
+    let y = x ^ (x << 13)
+    let z = y ^ (y >> 7)
+    z ^ (z << 17)
+}

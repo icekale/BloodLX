@@ -1,0 +1,109 @@
+namespace bloodlx
+
+priv fn three() -> Queue {
+    Queue { tracks: [
+        Track { id: "a", name: "A" },
+        Track { id: "b", name: "B" },
+        Track { id: "c", name: "C" },
+    ] }
+}
+
+test "list loop wraps to the first song" {
+    let q = three()
+    assert q.next(false) == .Some(0)
+    assert q.next(false) == .Some(1)
+    assert q.next(true) == .Some(2)
+    assert q.next(true) == .Some(0)
+}
+
+test "single loop repeats only when the song ended" {
+    let q = three()
+    q.mode = .SingleLoop
+    q.play_at(1)
+    assert q.next(true) == .Some(1)
+    assert q.next(false) == .Some(2)
+}
+
+test "prev wraps to the last song" {
+    let q = three()
+    q.play_at(0)
+    assert q.prev() == .Some(2)
+    assert q.prev() == .Some(1)
+}
+
+test "random never repeats the current song" (seed: u64) {
+    let q = three()
+    q.mode = .Random
+    q.seed = seed + 1
+    q.play_at(0)
+    for _ in 0..50 {
+        let before = q.at ?? 99
+        let after = q.next(false) ?? 99
+        assert after < 3
+        assert after != before
+    }
+}
+
+test "empty queue plays nothing" {
+    let q = Queue {}
+    assert q.next(true) == .None
+    assert q.prev() == .None
+    assert q.current() == .None
+}
+
+test "play_at ignores places past the end" {
+    let q = three()
+    q.play_at(1)
+    assert q.play_at(7) == .Some(1)
+    assert q.current() == .Some(Track { id: "b", name: "B" })
+}
+
+test "mode cycles through all three" {
+    let m: PlayMode = .ListLoop
+    assert m.next_mode() == .SingleLoop
+    assert m.next_mode().next_mode() == .Random
+    assert m.next_mode().next_mode().next_mode() == .ListLoop
+}
+
+test "interval formats as m:ss" {
+    assert format_interval(0) == "--:--"
+    assert format_interval(5_000) == "0:05"
+    assert format_interval(235_000) == "3:55"
+    assert format_interval(3_600_000) == "60:00"
+}
+
+test "audio files by extension, any case" {
+    assert is_audio("a.mp3")
+    assert is_audio("B.FLAC")
+    assert is_audio("x.y.m4a")
+    assert !is_audio("cover.jpg")
+    assert !is_audio("noext")
+    assert !is_audio(".flac")
+}
+
+test "local track takes its name from the file" {
+    let t = local_track("/m/Artist - Song.flac", "Artist - Song.flac")
+    assert t.name == "Artist - Song"
+    assert t.id == "local:/m/Artist - Song.flac"
+    assert t.source == "local"
+}
+
+test "scan finds songs in folders, skips the rest, sorted by path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-scan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let m = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(m, "sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(m, ".hidden"))?
+        std.sys.write_text(std.path.join(m, "b.flac"), "")?
+        std.sys.write_text(std.path.join(m, "a.mp3"), "")?
+        std.sys.write_text(std.path.join(m, "cover.jpg"), "")?
+        std.sys.write_text(std.path.join(m, ".hidden/x.mp3"), "")?
+        std.sys.write_text(std.path.join(m, "sub/c.wav"), "")?
+        let got = scan(m)?
+        assert got.len() == 3
+        assert got[0].name == "a"
+        assert got[1].name == "b"
+        assert got[2].path == std.path.join(m, "sub/c.wav")
+    }
+}

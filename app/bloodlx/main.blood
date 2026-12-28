@@ -1,18 +1,177 @@
-/// BloodLX: LX Music, rebuilt in Blood. Unofficial.
+/// BloodLX: an extensible music player in Blood. Unofficial.
 namespace bloodlx
 
-@derive(Copy) struct State { }
+/// Sizes from docs/SPEC.md, in points.
+pub const WINDOW_W: f32 = 980.0
+pub const WINDOW_H: f32 = 640.0
+pub const SIDEBAR_W: f32 = 216.0
+pub const BAR_H: f32 = 76.0
 
-fn draw(s: State, mut v: ui.View<()>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
-        v.text("title", app_name(), ui.StyleId.none())
-        v.text("tagline", "LX Music, rebuilt in Blood", ui.StyleId.none())
+@derive(Copy, Eq)
+pub enum Page { Local, Love, Recent, Sources, Settings }
+
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .Local => "本地音乐"
+        .Love => "我喜欢"
+        .Recent => "最近播放"
+        .Sources => "音源"
+        .Settings => "设置"
     }
 }
 
-fn on(mut s: State, move msg: (), move cmds: ui.Cmds<()>) -> ui.Cmds<()> {
+@derive(Copy, Eq)
+pub enum Msg {
+    Go(Page)
+    PlayAt(u64)
+    Toggle
+    Next
+    Prev
+    Mode
+}
+
+pub struct State {
+    pub page: Page = .Local
+    pub queue: Queue = Queue {}
+    pub playing: bool = false
+}
+
+/// What a message does to the state; the window only draws the result.
+pub fn update(mut s: State, msg: Msg) {
+    match msg {
+        .Go(p) => s.page = p
+        .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { s.playing = true }
+        .Toggle => {
+            if s.queue.at is .None { s.queue.next(false) }
+            s.playing = s.queue.at is .Some(_) && !s.playing
+        }
+        .Next => if s.queue.next(false) is .Some(_) { s.playing = true }
+        .Prev => if s.queue.prev() is .Some(_) { s.playing = true }
+        .Mode => s.queue.mode = s.queue.mode.next_mode()
+    }
+}
+
+/// The songs given on the command line as a folder, or none.
+pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
+    if dir.is_empty() { return State {} }
+    let tracks = scan(dir) ?? []
+    State { queue: Queue { tracks } }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            sidebar(s, mut v, t)
+            content(s, mut v, t)
+        }
+        player_bar(s, mut v, t)
+    }
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
+    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(16.0) })
+    let brand = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let group = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.subtle), pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 4.0, specified: true } })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 4.0, style: side }) { mut v =>
+        v.text("brand", "BloodLX", brand)
+        nav(s, mut v, t, .Sources)
+        nav(s, mut v, t, .Settings)
+        v.text("my-music", "我的音乐", group)
+        nav(s, mut v, t, .Local)
+        nav(s, mut v, t, .Love)
+        nav(s, mut v, t, .Recent)
+    }
+}
+
+priv fn nav(s: State, mut v: ui.View<Msg>, t: ui.Theme, p: Page) {
+    let on = s.page == p
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0)
+        radius: 8.0
+        bg: if on { .Some(t.accent.with_alpha(0.18)) } else { .None }
+        hover_bg: .Some(t.border)
+        color: .Some(if on { t.accent } else { t.muted })
+        font: ui.Font.sized(14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    })
+    v.button_styled("nav-${p.title()}", p.title(), st, .Go(p))
+}
+
+priv fn content(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
+    let pane = v.style(ui.Style { pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let note = v.style(ui.Style { color: .Some(t.muted) })
+    v.col("content", ui.Box { h: .Fill, gap: 16.0, style: pane }) { mut v =>
+        v.text("page-title", s.page.title(), title)
+        match s.page {
+            .Local => {
+                if s.queue.tracks.is_empty() {
+                    v.text("empty", "还没有本地音乐。启动时传入一个文件夹：bloodlx <文件夹>", note)
+                } else {
+                    track_list(s, mut v, t)
+                }
+            }
+            .Sources => v.text("sources", "音源管理会在后续版本加入：导入、校验、启用和停用。", note)
+            _ => v.text("soon", "即将推出", note)
+        }
+    }
+}
+
+priv fn track_list(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
+    let head = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.subtle) })
+    let count = s.queue.tracks.len()
+    v.text("count", "共 $count 首", head)
+    v.scroll("tracks", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0..count {
+            let tr = s.queue.tracks[i].clone()
+            let on = s.queue.at == .Some(i)
+            let row = v.style(ui.Style {
+                pad: ui.Insets.xy(12.0, 8.0)
+                radius: 6.0
+                bg: if on { .Some(t.accent.with_alpha(0.14)) } else { .None }
+                hover_bg: .Some(t.surface)
+            })
+            let name = v.style(ui.Style { color: .Some(if on { t.accent } else { t.text }) })
+            let dim = v.style(ui.Style { color: .Some(t.muted) })
+            v.row("track-$i", ui.Box { gap: 16.0, align: .Center, style: row }) { mut v =>
+                v.on_click(.PlayAt(i))
+                v.text("no-$i", "${i + 1}", dim)
+                v.text("name-$i", tr.name, name)
+                v.text("time-$i", format_interval(tr.interval_ms), dim)
+            }
+        }
+    }
+}
+
+priv fn player_bar(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
+    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(16.0, 12.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let dim = v.style(ui.Style { color: .Some(t.muted) })
+    let btn = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0), radius: 999.0, hover_bg: .Some(t.border), color: .Some(t.text) })
+    let main_btn = v.style(ui.Style { pad: ui.Insets.xy(16.0, 6.0), radius: 999.0, bg: .Some(t.accent), color: .Some(t.text) })
+    let (name, singer) = match s.queue.current() {
+        .Some(tr) => (tr.name, if tr.singer.is_empty() { "本地文件" } else { tr.singer })
+        .None => ("未在播放", "")
+    }
+    v.row("bar", ui.Box { h: .Fixed { pt: BAR_H }, gap: 16.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.col("now", ui.Box { w: .Fixed { pt: 260.0 }, gap: 2.0 }) { mut v =>
+            v.text("now-name", name, title)
+            v.text("now-singer", singer, dim)
+        }
+        v.row("controls", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.button_styled("prev", "上一首", btn, .Prev)
+            v.button_styled("toggle", if s.playing { "暂停" } else { "播放" }, main_btn, .Toggle)
+            v.button_styled("next", "下一首", btn, .Next)
+        }
+        v.row("extra", ui.Box { w: .Fixed { pt: 260.0 }, justify: .End }) { mut v =>
+            v.button_styled("mode", s.queue.mode.label(), btn, .Mode)
+        }
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, msg)
     move cmds
 }
 
@@ -21,7 +180,9 @@ pub fn app_name() -> str {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.run(app_name(), 1120.0, 720.0, State {}, draw, on) }
+    let dir = provide { std.sys.Host } { (std.sys.Env.arg(0)) ?? "" }
+    let s = provide { std.sys.Host } { start_state(dir) }
+    provide { ui.WindowHost } { ui.run(app_name(), WINDOW_W, WINDOW_H, move s, draw, on) }
 }
 
 test "app name" {
