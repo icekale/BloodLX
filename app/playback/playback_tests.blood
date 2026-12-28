@@ -112,21 +112,66 @@ test "a missing file is an error, not a crash" {
     }
 }
 
-test "a file's own rate is read from its header" {
+test "a song at another rate keeps its length" {
     provide { playback.Native } {
-        assert file_rate(fixture("tone.wav"))? == 44100
-        assert file_rate(fixture("tone.flac"))? == 44100
-        assert file_rate(fixture("tone.mp3"))? == 44100
+        let e = Engine.offline(48000)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        assert s.length_ms() == 1000
+        assert e.rate() == 48000
+        s.close()
+        e.close()
     }
 }
 
-test "for_song moves an engine to the song's rate, and keeps it when it already matches" {
+test "a resampled song plays on without gaps" {
     provide { playback.Native } {
         let e = Engine.offline(48000)?
-        let e2 = e.for_song(fixture("tone.wav"))?
-        assert e2.rate == 44100
-        let e3 = e2.for_song(fixture("tone.wav"))?
-        assert e3.rate == 44100
-        e3.close()
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.play()?
+        let buf: Vec<f32> = Vec.filled(512 * 2, 0.0)
+        let frames: u64 = 0
+        let silent: u64 = 0
+        let rounds: u64 = 0
+        while !s.at_end() && rounds < 1000 {
+            let got = e.read(mut buf)?
+            frames += got
+            let loud = false
+            for i in 0..(got * 2) {
+                if buf[i] != 0.0 { loud = true }
+            }
+            if !loud { silent += 1 }
+            rounds += 1
+        }
+        assert silent == 0
+        assert frames >= 48000 && frames <= 48000 + 512
+        s.close()
+        e.close()
+    }
+}
+
+test "a song at its own rate is the file, sample for sample" {
+    provide { playback.Native } {
+        let d = Decoder.open(fixture("tone.wav"))?
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.play()?
+        let want: Vec<f32> = Vec.filled(512 * 2, 0.0)
+        let have: Vec<f32> = Vec.filled(512 * 2, 0.0)
+        let same = true
+        let n: u64 = 1
+        let rounds: u64 = 0
+        while n > 0 && rounds < 1000 {
+            n = d.read(mut want)?
+            let got = e.read(mut have)?
+            assert got >= n
+            for i in 0..(n * 2) {
+                if want[i] != have[i] { same = false }
+            }
+            rounds += 1
+        }
+        assert same
+        s.close()
+        d.close()
+        e.close()
     }
 }

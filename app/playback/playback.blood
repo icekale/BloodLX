@@ -15,42 +15,27 @@ priv fn check(code: i32) fails { Error } {
 // shortcut: the handles are plain structs, not `linear`, so a forgotten `close` leaks; `linear` would force
 // every `?` path to close first, which the callers can't do yet. Upgrade once the UI owns them in one place.
 
-/// The output that sounds play through. `open` is the computer's speaker; `offline` makes no sound and renders
-/// only when `read` is asked, which is how tests and measurements run it. Both run at `rate`. A song plays with
-/// no resampling only at its own rate, so `for_song` picks that rate.
-pub struct Engine { h: u64, rate: u32, device: bool }
+/// The output that sounds play through. `open` is the computer's speaker, at the rate the device runs at; `offline`
+/// makes no sound and renders only when `read` is asked, at the rate it is given. Every song is resampled to the
+/// engine's rate as it is read, so the engine never converts a rate itself.
+pub struct Engine { h: u64, out_rate: u32 }
 
-/// The computer's sound output at `rate`.
-pub fn Engine.open(rate: u32) -> Engine needs { Native } fails { Error } {
+/// The computer's sound output, at the rate the device runs at.
+pub fn Engine.open() -> Engine needs { Native } fails { Error } {
     let h: u64 = 0
-    check(Native.engine_open(1, rate, mut h))?
-    Engine { h, rate, device: true }
+    check(Native.engine_open(1, 0, mut h))?
+    Engine { h, out_rate: Native.engine_rate(h) }
 }
 
 /// No output: `read` makes the frames, at `rate`.
 pub fn Engine.offline(rate: u32) -> Engine needs { Native } fails { Error } {
     let h: u64 = 0
     check(Native.engine_open(0, rate, mut h))?
-    Engine { h, rate, device: false }
+    Engine { h, out_rate: rate }
 }
 
-/// The sample rate a file plays at, read from its header.
-pub fn file_rate(path: str) -> u32 needs { Native } fails { Error } {
-    let r: u32 = 0
-    let name: Vec<u8> = std.bytes.of_str(path)
-    check(Native.file_rate(name, mut r))?
-    r
-}
-
-/// An engine at the rate of the song at `path`. Keeps `e` when it already runs at that rate; otherwise closes it
-/// and opens one at the song's rate. Close the sounds that play through `e` first: they go with it.
-pub fn Engine.for_song(move e: Engine, path: str) -> Engine needs { Native } fails { Error } {
-    let rate = file_rate(path)?
-    if e.rate == rate { return e }
-    let device = e.device
-    e.close()
-    if device { Engine.open(rate)? } else { Engine.offline(rate)? }
-}
+/// The rate the engine runs at, which every song is resampled to.
+pub fn Engine.rate(e: Engine) -> u32 { e.out_rate }
 
 pub fn Engine.close(move e: Engine) needs { Native } {
     let Engine { h } = e

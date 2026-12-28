@@ -15,8 +15,9 @@ BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.2
 
     blood test app/playback
 
-7 个测试，用的是真实的 miniaudio 和 `testdata/` 里的文件，覆盖播放、暂停、渲染到结束、跳转、音量为零时静音、
-FLAC 和 MP3 的解码，以及不存在的文件返回错误。
+10 个测试，用的是真实的 miniaudio 和 `testdata/` 里的文件：播放、暂停、渲染到结束、跳转、音量为零时静音、
+FLAC 和 MP3 的解码、不存在的文件返回错误；另外三个专门防止这次发现的问题回归：
+48 kHz 下的歌长度正确、重采样后没有断音、同采样率时逐样本等于文件。
 
 ## 基准
 
@@ -33,6 +34,8 @@ FLAC 和 MP3 的解码，以及不存在的文件返回错误。
 | FLAC | 3000 倍实时 | 2903 倍实时 |
 | MP3（192 kbps） | 1956 倍实时 | 1978 倍实时 |
 
+上表是 44.1 kHz 直通（不重采样）。48 kHz 重采样后，3 分钟的 MP3 渲染约 134 倍实时，约占一个核心的 0.75%。
+
 真实输出（PulseAudio，WSLg）播放 3 秒：播放位置与墙钟同步（2990 ms），进程 CPU 约 13 ms，约 0.4% 的一个核心。
 
 ## 质量
@@ -43,24 +46,46 @@ FLAC 和 MP3 的解码，以及不存在的文件返回错误。
 - WAV、FLAC：与原始样本逐样本一致（bit exact），FFmpeg 也一致。
 - MP3（LAME 192 kbps）：与 FFmpeg 对齐后，最大误差 4.6e-5（约 1.5 个 16 位台阶），SNR 91.8 dB，没有延迟偏移。
   不是逐位一致，两个解码器实现不同，但误差在 16 位量化噪声的量级。
-- 引擎在 44.1 kHz 下渲染 WAV，与原始样本的 SNR 为 350 dB（作为测量方法的对照）。
+- 引擎在 44.1 kHz 下渲染 WAV，与原始样本逐样本一致（最大误差 0.0）。
 
 ### 重采样
 
-曾经的问题：文件采样率与设备不一致（例如 44.1 kHz 的歌在 48 kHz 设备上）时，miniaudio 默认的线性插值重采样会让
-8 kHz 附近增益下降约 2 dB，并产生混叠；与 FFmpeg 对比，12 kHz 以下 SNR 只有 13.8 dB。开低通滤波没有改善。
+歌曲的采样率与引擎不同时（例如 44.1 kHz 的歌在 48 kHz 设备上），`bl_pb_source` 逐块重采样：48 个抽头的
+Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值。引擎始终按设备的原生采样率运行，不做任何转换。
+同采样率时直接复制，逐样本等于文件。
 
-现在的做法：引擎按歌曲自己的采样率打开（`Engine.for_song`，采样率变化时重开），miniaudio 不再重采样。
-设备层的转换交给操作系统（Windows 的 WASAPI、macOS 的 CoreAudio）。这一层在 Linux 上无法客观测量，
-Mac 上已经由人听过确认。在 44.1 kHz 下渲染 WAV，与原始样本的 SNR 为 350 dB。
+之前有三个错误，都已修正：
+
+1. **“交给操作系统转换”不成立。** 在 macOS 上，CoreAudio 的采样率固定为设备当前值（48 kHz），miniaudio 的设备层
+   仍然用线性插值重采样：8 kHz 处增益下降约 2 dB，并产生混叠。改设备采样率（`coreaudio.allowNominalSampleRateChange`）
+   会改变整台 Mac 的输出采样率，miniaudio 文档说它有侵入性，所以没有用。
+2. **流式路径加重采样会断音。** 离线渲染时，`MA_SOUND_FLAG_STREAM` 加重采样会每隔约 0.5 秒出现一段静音，总长被拉长到
+   约 2 倍。原因还没有完全查清，但它依赖后台线程补数据。现在不再用这条路径。
+3. **音调阶段多了一帧延迟。** 自定义数据源的声音会经过 miniaudio 的音调重采样器，即使音调是 1.0，它的线性插值也会
+   延迟一帧。加上 `MA_SOUND_FLAG_NO_PITCH` 后消失。
+
+测量（离线，与 FFmpeg 的 44.1 → 48 kHz 重采样比较，测试信号为扫频加白噪声）：
+
+| 频段 | 信号与误差之比 |
+|---|---|
+| 0–16 kHz | 100 dB |
+| 16–20 kHz | 75 dB |
+| 20–21 kHz | 25 dB |
+| 21–22 kHz | 11 dB |
+
+20 kHz 以上，我们的过渡带比 FFmpeg 宽，所以这一段与 FFmpeg 有差异。输入在这一段只占 0.2% 的能量。
+要更陡，就要增加抽头（每边 24 → 64，按抽头数估计 CPU 约增加 2.7 倍，未测）。
+
+以上是在 Linux 上测的。macOS 上的音质和听感还需要有人听过确认。
 
 ## 还没做的
 
 - Windows（WASAPI）的真实出声还没有验证；CI 只证明它能编译、链接和通过测试。
+- macOS 上重采样后的听感还没有确认。
 - AAC、ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。
-- 标签、封面、音量以外的 EQ 节点还没有接到 Blood 里。
+- 标签、封面、EQ 还没有接到 Blood 里。
 - `pause`、`seek_ms`、`set_volume` 还没有被界面调用，lint 会提示 `unwired_export`，接入界面后消失。
-- 设备层转换的音质（操作系统的重采样器）没有客观测量，只有 Mac 上的听感。
+- 只测了 1 秒和 10 秒的素材，长歌的跳转精度和首尾边界没有专门测。
 
 ## 复现质量对照
 
@@ -68,4 +93,10 @@ Mac 上已经由人听过确认。在 44.1 kHz 下渲染 WAV，与原始样本�
     /tmp/refvenv/bin/python tools/quality/gen.py /tmp/q 10
     /tmp/refvenv/bin/python tools/quality/compare.py /tmp/q /tmp/bl-dump
 
-`/tmp/refvenv` 是装了 `av` 和 `numpy` 的虚拟环境。`tools/quality/render.c` 用来测引擎的重采样。
+重采样的测量：
+
+    clang -std=c17 -O2 -I app/playback/vendor tools/quality/render_playback.c -o /tmp/bl-render-pb -lm -lpthread -ldl
+    /tmp/bl-render-pb /tmp/q/tone.wav /tmp/pb48.f32 48000
+    /tmp/refvenv/bin/python tools/quality/resample_check.py /tmp/q/tone.wav 48000 /tmp/pb48.f32
+
+`tools/quality/render.c` 是 miniaudio 自带的资源管理器路径（线性重采样），留作对照。
