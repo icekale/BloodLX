@@ -687,12 +687,18 @@ int32_t bl_pb_output_info(uint8_t *out, size_t cap, uint32_t *len) {
             n = (size_t)snprintf(text, sizeof text, "no default output\n");
         } else {
             n = (size_t)snprintf(text, sizeof text, "default output: %s\n", d->name);
-            for (ma_uint32 k = 0; k < d->nativeDataFormatCount && n + 96 < sizeof text; k++) {
+            /* Some backends only list formats when the device is asked for by id, so ask again for the default. */
+            ma_device_info full;
+            const ma_device_info *f = d;
+            if (d->nativeDataFormatCount == 0 && ma_context_get_device_info(&ctx, ma_device_type_playback, &d->id, &full) == MA_SUCCESS) {
+                f = &full;
+            }
+            for (ma_uint32 k = 0; k < f->nativeDataFormatCount && n + 96 < sizeof text; k++) {
                 n += (size_t)snprintf(text + n, sizeof text - n, "  format %u, rate %u, channels %u, %s\n",
-                                      (unsigned)bl_pb_code_of(d->nativeDataFormats[k].format),
-                                      (unsigned)d->nativeDataFormats[k].sampleRate,
-                                      (unsigned)d->nativeDataFormats[k].channels,
-                                      (d->nativeDataFormats[k].flags & MA_DATA_FORMAT_FLAG_EXCLUSIVE_MODE) ? "exclusive" : "shared");
+                                      (unsigned)bl_pb_code_of(f->nativeDataFormats[k].format),
+                                      (unsigned)f->nativeDataFormats[k].sampleRate,
+                                      (unsigned)f->nativeDataFormats[k].channels,
+                                      (f->nativeDataFormats[k].flags & MA_DATA_FORMAT_FLAG_EXCLUSIVE_MODE) ? "exclusive" : "shared");
             }
         }
         if (n > cap) n = cap;
