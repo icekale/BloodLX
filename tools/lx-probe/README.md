@@ -14,14 +14,14 @@ cd tools/lx-probe
 blood build lx_probe.main -o lx_probe
 
 ./lx_probe path/to/latest.js           # 握手：脚本声明的平台和音质，request handler 是否注册
-./lx_probe path/to/latest.js '{"source":"kw","quality":"320k","musicInfo":{"songmid":"155838074","name":"晴天","singer":"周杰伦"}}'
-LX_TRACE=1 ./lx_probe ...              # 同时打印每次 HTTP 请求、状态码和响应头
+./lx_probe path/to/latest.js '{"source":"kw","quality":"320k","musicInfo":{"songmid":"155838074","name":"晴天","singer":"周杰伦","interval":"04:29"}}'
+LX_TRACE=1 ./lx_probe ...              # 同时打印每次 HTTP 请求、状态码、响应头和响应体长度
 
 # 端到端：取链、下载、播放到结束（BENCH 是 `blood build --release playback.bench.main -o ...` 的产物）
-./play-one.sh path/to/latest.js request.json BENCH
+./play-one.sh path/to/latest.js '{"source":"kw",...}' BENCH     # 第二个参数是 JSON，或者是保存 JSON 的文件路径
 ```
 
-`musicInfo` 必须带平台 ID（酷我用 `songmid` 或 `rid`），脚本没有搜索能力。
+`musicInfo` 必须带平台 ID（酷我用 `songmid` 或 `rid`）和 `interval`（歌长，格式 `mm:ss`）。没有 `interval` 时脚本跳过时长校验，会接受 5 秒的试听片段。脚本本身没有搜索能力。
 
 ## 已验证（Linux，2026-12-28）
 

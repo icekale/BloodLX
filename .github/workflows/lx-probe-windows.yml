@@ -1,0 +1,43 @@
+name: lx probe windows
+
+# Builds the LX source probe for Windows: QuickJS-ng 0.19.0 as a static library, then lx_probe.exe, uploaded as an
+# artifact. Start it by hand: gh workflow run lx-probe-windows.yml
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.25
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\blood"
+          iwr https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          pwsh -NoProfile -File "$env:RUNNER_TEMP\install-blood.ps1" -Version 0.0.25 -InstallRoot $root -NoPathUpdate
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Build QuickJS-ng 0.19.0 (static)
+        shell: pwsh
+        run: |
+          $qjs = "$env:RUNNER_TEMP\quickjs"
+          git clone --depth 1 --branch v0.19.0 https://github.com/quickjs-ng/quickjs.git $qjs
+          cmake -S $qjs -B "$qjs\build" -DBUILD_SHARED_LIBS=OFF
+          cmake --build "$qjs\build" --config Release --target qjs
+          $dst = "tools\lx-probe\vendor"
+          New-Item -ItemType Directory -Force "$dst\include", "$dst\lib" | Out-Null
+          Copy-Item "$qjs\quickjs.h" "$dst\include\"
+          $lib = Get-ChildItem "$qjs\build" -Recurse -Filter qjs.lib | Select-Object -First 1
+          if (-not $lib) { throw "qjs.lib not found" }
+          Copy-Item $lib.FullName "$dst\lib\qjs.lib"
+      - name: Build lx_probe.exe
+        shell: pwsh
+        working-directory: tools/lx-probe
+        run: |
+          blood check
+          blood build lx_probe.main -o lx_probe.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lx-probe-windows
+          path: tools/lx-probe/lx_probe.exe

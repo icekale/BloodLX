@@ -1,18 +1,25 @@
-#define _GNU_SOURCE /* mkstemp, strdup, nanosleep, environ on Linux; macOS has them by default */
+#define _GNU_SOURCE /* mkstemp, strdup, nanosleep and environ on Linux; harmless elsewhere */
 #include "quickjs.h"
+#include "lx_crypto.h"
 
 #include <ctype.h>
-#include <fcntl.h>
-#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <time.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#define strdup _strdup
+#else
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
+#endif
 
 /* shortcut: lx.request runs the system curl and blocks the loop while it waits, and it has no cookies or proxy;
  * upgrade to libcurl or WinHTTP before any platform needs them. */
@@ -63,12 +70,16 @@ static const char *SHIM =
 "    return function () {};"
 "  },"
 "  utils: {"
-"    buffer: { from: function (x) { return x; }, bufToString: function (b) { return String(b); } },"
+"    buffer: {"
+"      from: function (x, enc) { return typeof x === 'string' ? __decode(x, enc || 'utf8') : x; },"
+"      bufToString: function (b, enc) { return __encode(b, enc || 'utf8'); }"
+"    },"
 "    crypto: {"
-"      aesEncrypt: function () { throw new Error('crypto not implemented'); },"
-"      md5: function () { throw new Error('crypto not implemented'); },"
-"      randomBytes: function () { throw new Error('crypto not implemented'); },"
-"      rsaEncrypt: function () { throw new Error('crypto not implemented'); }"
+"      md5: function (s) { return __md5(s); },"
+"      aesEncrypt: function (d, mode, key, iv) { return __aes(true, d, mode, key, iv === undefined ? '' : iv); },"
+"      aesDecrypt: function (d, mode, key, iv) { return __aes(false, d, mode, key, iv === undefined ? '' : iv); },"
+"      randomBytes: function (n) { return __random(n); },"
+"      rsaEncrypt: function () { throw new Error('rsaEncrypt not implemented'); }"
 "    },"
 "    zlib: { inflate: function (b) { return Promise.resolve(b); }, deflate: function (b) { return Promise.resolve(b); } }"
 "  }"
@@ -85,9 +96,45 @@ static char g_out[65536];
 static char g_err[2048];
 
 static long long mono_ms(void) {
+#if defined(_WIN32)
+    return (long long)GetTickCount64();
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
+}
+
+static void sleep_ms(long long ms) {
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+#endif
+}
+
+/* An empty temporary file; its path goes into path. Returns 0 on success. */
+static int make_temp(char *path, size_t cap) {
+#if defined(_WIN32)
+    char dir[MAX_PATH];
+    if (!GetTempPathA(MAX_PATH, dir)) return -1;
+    return GetTempFileNameA(dir, "lxp", 0, path) ? 0 : -1;
+#else
+    snprintf(path, cap, "/tmp/lx-probe-XXXXXX");
+    int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+#endif
+}
+
+static void remove_temp(const char *path) {
+#if defined(_WIN32)
+    DeleteFileA(path);
+#else
+    unlink(path);
+#endif
 }
 
 /* Keeps the exception text of a failed script in g_err. */
@@ -188,6 +235,87 @@ static char *read_file(const char *path, size_t *len) {
     return buf;
 }
 
+#if defined(_WIN32)
+/* Writes one argument quoted for the Windows command line (backslashes before a quote are doubled). Writes nothing when w
+ * is NULL; returns the length. */
+static size_t quote_arg(char *w, const char *arg) {
+    size_t n = 0;
+#define PUT(c) do { if (w) w[n] = (c); n++; } while (0)
+    PUT('"');
+    int bs = 0;
+    for (const char *q = arg;; q++) {
+        if (*q == '\\') {
+            bs++;
+            continue;
+        }
+        if (*q == '"') {
+            for (int k = 0; k < 2 * bs + 1; k++) PUT('\\');
+            PUT('"');
+            bs = 0;
+            continue;
+        }
+        if (*q == '\0') {
+            for (int k = 0; k < 2 * bs; k++) PUT('\\');
+            break;
+        }
+        for (int k = 0; k < bs; k++) PUT('\\');
+        bs = 0;
+        PUT(*q);
+    }
+    PUT('"');
+#undef PUT
+    return n;
+}
+
+/* Runs curl.exe with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. */
+static int run_curl(char **argv, char *out, size_t cap) {
+    size_t len = 0;
+    for (char **p = argv; *p; p++) len += quote_arg(NULL, *p) + 1;
+    char *cmd = malloc(len + 1);
+    if (!cmd) return -1;
+    size_t at = 0;
+    for (char **p = argv; *p; p++) {
+        at += quote_arg(cmd + at, *p);
+        cmd[at++] = ' ';
+    }
+    cmd[at ? at - 1 : 0] = 0;
+
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        free(cmd);
+        return -1;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = wr;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    free(cmd);
+    if (!ok) {
+        CloseHandle(rd);
+        return -1;
+    }
+    size_t n = 0;
+    DWORD got = 0;
+    while (n + 1 < cap && ReadFile(rd, out + n, (DWORD)(cap - 1 - n), &got, NULL) && got > 0) n += got;
+    out[n] = 0;
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)code;
+}
+#else
 /* Runs `curl` with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. */
 static int run_curl(char **argv, char *out, size_t cap) {
     int fds[2];
@@ -214,6 +342,8 @@ static int run_curl(char **argv, char *out, size_t cap) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+#endif
+
 /* Reads the header lines curl dumped (all redirect hops; the last value of a name wins) into a JS object, names in lower case. */
 static void add_headers(JSContext *ctx, JSValue obj, const char *path) {
     FILE *f = fopen(path, "rb");
@@ -233,6 +363,200 @@ static void add_headers(JSContext *ctx, JSValue obj, const char *path) {
     fclose(f);
 }
 
+/* The bytes of a JS string (UTF-8), an ArrayBuffer or a typed array, as a malloc'd copy; NULL when it is none of these. */
+static uint8_t *js_bytes(JSContext *ctx, JSValueConst v, size_t *n) {
+    if (JS_IsString(v)) {
+        size_t len = 0;
+        const char *str = JS_ToCStringLen(ctx, &len, v);
+        if (!str) return NULL;
+        uint8_t *c = malloc(len + 1);
+        if (c) memcpy(c, str, len);
+        JS_FreeCString(ctx, str);
+        *n = len;
+        return c;
+    }
+    size_t size = 0, off = 0, blen = 0;
+    uint8_t *p = NULL;
+    if (JS_IsArrayBuffer(v)) {
+        p = JS_GetArrayBuffer(ctx, &size, v);
+        off = 0;
+        blen = size;
+    } else {
+        JSValue ab = JS_GetTypedArrayBuffer(ctx, v, &off, &blen, NULL);
+        if (JS_IsException(ab)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return NULL;
+        }
+        p = JS_GetArrayBuffer(ctx, &size, ab);
+        JS_FreeValue(ctx, ab);
+        if (!p || off + blen > size) return NULL;
+    }
+    if (!p) return NULL;
+    uint8_t *c = malloc(blen + 1);
+    if (c) memcpy(c, p + off, blen);
+    *n = blen;
+    return c;
+}
+
+static JSValue js_md5(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_ThrowTypeError(ctx, "md5 needs data");
+    size_t n = 0;
+    uint8_t *b = js_bytes(ctx, argv[0], &n);
+    if (!b) return JS_ThrowTypeError(ctx, "md5 needs a string or bytes");
+    char hex[33];
+    lx_md5_hex(b, n, hex);
+    free(b);
+    return JS_NewString(ctx, hex);
+}
+
+/* __aes(encrypt, data, mode, key, iv): mode is "aes-128-ecb", "aes-192-cbc", ... as in Node's crypto. */
+static JSValue js_aes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 5) return JS_ThrowTypeError(ctx, "aes needs encrypt, data, mode, key, iv");
+    int enc = JS_ToBool(ctx, argv[0]);
+    const char *mode = JS_ToCString(ctx, argv[2]);
+    if (!mode) return JS_EXCEPTION;
+    int keylen = 0, cbc = 0;
+    if (!strcmp(mode, "aes-128-ecb")) keylen = 16;
+    else if (!strcmp(mode, "aes-128-cbc")) keylen = 16, cbc = 1;
+    else if (!strcmp(mode, "aes-192-ecb")) keylen = 24;
+    else if (!strcmp(mode, "aes-192-cbc")) keylen = 24, cbc = 1;
+    else if (!strcmp(mode, "aes-256-ecb")) keylen = 32;
+    else if (!strcmp(mode, "aes-256-cbc")) keylen = 32, cbc = 1;
+    JS_FreeCString(ctx, mode);
+    if (!keylen) return JS_ThrowTypeError(ctx, "unsupported cipher mode");
+
+    size_t n = 0, kn = 0, ivn = 0;
+    uint8_t *data = js_bytes(ctx, argv[1], &n);
+    uint8_t *key = js_bytes(ctx, argv[3], &kn);
+    uint8_t *iv = js_bytes(ctx, argv[4], &ivn);
+    JSValue result = JS_UNDEFINED;
+    if (!data || !key || !iv) {
+        result = JS_ThrowTypeError(ctx, "aes needs string or bytes for data, key and iv");
+    } else if ((int)kn != keylen) {
+        result = JS_ThrowRangeError(ctx, "Invalid key length");
+    } else if (cbc && ivn != 16) {
+        result = JS_ThrowRangeError(ctx, "Invalid IV length");
+    } else {
+        uint8_t *out = NULL;
+        size_t outn = 0;
+        int rc = enc ? lx_aes_encrypt(data, n, cbc, key, kn, iv, ivn, &out, &outn)
+                     : lx_aes_decrypt(data, n, cbc, key, kn, iv, ivn, &out, &outn);
+        if (rc != 0) {
+            result = JS_ThrowInternalError(ctx, enc ? "AES encryption failed" : "bad decrypt");
+        } else {
+            result = JS_NewUint8ArrayCopy(ctx, out, outn);
+            free(out);
+        }
+    }
+    free(data);
+    free(key);
+    free(iv);
+    return result;
+}
+
+static JSValue js_random(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    int64_t n = 0;
+    if (argc < 1 || JS_ToInt64(ctx, &n, argv[0]) || n < 0 || n > (1 << 20)) return JS_ThrowRangeError(ctx, "randomBytes size");
+    uint8_t *b = malloc(n ? (size_t)n : 1);
+    if (!b) return JS_ThrowInternalError(ctx, "out of memory");
+    if (lx_random(b, (size_t)n) != 0) {
+        free(b);
+        return JS_ThrowInternalError(ctx, "no random source");
+    }
+    JSValue v = JS_NewUint8ArrayCopy(ctx, b, (size_t)n);
+    free(b);
+    return v;
+}
+
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* __encode(bytes, enc): "hex", "base64", or else UTF-8 text. */
+static JSValue js_encode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_ThrowTypeError(ctx, "encode needs bytes and an encoding");
+    size_t n = 0;
+    uint8_t *b = js_bytes(ctx, argv[0], &n);
+    if (!b) return JS_ThrowTypeError(ctx, "encode needs bytes");
+    const char *enc = JS_ToCString(ctx, argv[1]);
+    JSValue out;
+    if (enc && !strcmp(enc, "hex")) {
+        char *h = malloc(2 * n + 1);
+        for (size_t i = 0; h && i < n; i++) {
+            static const char d[] = "0123456789abcdef";
+            h[2 * i] = d[b[i] >> 4];
+            h[2 * i + 1] = d[b[i] & 15];
+        }
+        if (h) h[2 * n] = 0;
+        out = h ? JS_NewStringLen(ctx, h, 2 * n) : JS_ThrowInternalError(ctx, "out of memory");
+        free(h);
+    } else if (enc && !strcmp(enc, "base64")) {
+        size_t cap = 4 * ((n + 2) / 3) + 1;
+        char *o = malloc(cap);
+        size_t k = 0;
+        for (size_t i = 0; o && i < n; i += 3) {
+            uint32_t v = (uint32_t)b[i] << 16;
+            if (i + 1 < n) v |= (uint32_t)b[i + 1] << 8;
+            if (i + 2 < n) v |= b[i + 2];
+            o[k++] = B64[(v >> 18) & 63];
+            o[k++] = B64[(v >> 12) & 63];
+            o[k++] = i + 1 < n ? B64[(v >> 6) & 63] : '=';
+            o[k++] = i + 2 < n ? B64[v & 63] : '=';
+        }
+        if (o) o[k] = 0;
+        out = o ? JS_NewStringLen(ctx, o, k) : JS_ThrowInternalError(ctx, "out of memory");
+        free(o);
+    } else {
+        out = JS_NewStringLen(ctx, (const char *)b, n);
+    }
+    if (enc) JS_FreeCString(ctx, enc);
+    free(b);
+    return out;
+}
+
+/* __decode(text, enc): "hex", "base64", or else the UTF-8 bytes of the text. Returns a Uint8Array. */
+static JSValue js_decode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_ThrowTypeError(ctx, "decode needs text and an encoding");
+    size_t n = 0;
+    const char *t = JS_ToCStringLen(ctx, &n, argv[0]);
+    if (!t) return JS_EXCEPTION;
+    const char *enc = JS_ToCString(ctx, argv[1]);
+    uint8_t *o = malloc(n + 1);
+    size_t k = 0;
+    JSValue out;
+    if (o && enc && !strcmp(enc, "hex")) {
+        for (size_t i = 0; i + 1 < n; i += 2) {
+            unsigned v;
+            if (sscanf(t + i, "%2x", &v) != 1) break;
+            o[k++] = (uint8_t)v;
+        }
+    } else if (o && enc && !strcmp(enc, "base64")) {
+        uint32_t acc = 0;
+        int bits = 0;
+        for (size_t i = 0; i < n; i++) {
+            const char *p = strchr(B64, t[i]);
+            if (!p || !t[i]) continue; /* skips padding, spaces and line breaks */
+            acc = (acc << 6) | (uint32_t)(p - B64);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                o[k++] = (uint8_t)((acc >> bits) & 0xFF);
+            }
+        }
+    } else if (o) {
+        memcpy(o, t, n);
+        k = n;
+    }
+    out = o ? JS_NewUint8ArrayCopy(ctx, o, k) : JS_ThrowInternalError(ctx, "out of memory");
+    free(o);
+    if (enc) JS_FreeCString(ctx, enc);
+    JS_FreeCString(ctx, t);
+    return out;
+}
+
 /* __http(url, method, headersText, body, timeoutMs) -> {status, body} or {error}. headersText is "Name: value" lines. */
 static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
@@ -247,12 +571,8 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     char secs[32];
     snprintf(secs, sizeof secs, "%lld", (long long)((ms + 999) / 1000));
 
-    char tmpl[] = "/tmp/lx-probe-XXXXXX";
-    int tfd = mkstemp(tmpl);
-    if (tfd >= 0) close(tfd);
-    char hdr[] = "/tmp/lx-probe-hdr-XXXXXX";
-    int hfd = mkstemp(hdr);
-    if (hfd >= 0) close(hfd);
+    char tmpl[512], hdr[512];
+    int made = make_temp(tmpl, sizeof tmpl) == 0 && make_temp(hdr, sizeof hdr) == 0;
     char *hcopy = strdup(headers ? headers : "");
     char *argvc[64];
     int n = 0;
@@ -291,12 +611,16 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     argvc[n] = NULL;
 
     char code[64] = "";
-    int rc = (tfd < 0) ? -1 : run_curl(argvc, code, sizeof code);
+    char *data_for_trace = NULL;
+    size_t body_len_trace = 0;
+    int rc = !made ? -1 : run_curl(argvc, code, sizeof code);
     if (rc == 0) {
         size_t len = 0;
         /* With -I, curl writes the headers into the output file too; a HEAD has no body, so it is not read. */
         int is_head = method && strcmp(method, "HEAD") == 0;
         char *data = is_head ? NULL : read_file(tmpl, &len);
+        data_for_trace = data;
+        body_len_trace = len;
         JSValue headers = JS_NewObject(ctx);
         add_headers(ctx, headers, hdr);
         JS_SetPropertyStr(ctx, res, "status", JS_NewInt32(ctx, atoi(code)));
@@ -316,11 +640,16 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
             char hl[512];
             while (hf && fgets(hl, sizeof hl, hf)) fprintf(stderr, "[http]   %s", hl);
             if (hf) fclose(hf);
+            if (data_for_trace) {
+                fprintf(stderr, "[http]   body: %zu bytes, first:", body_len_trace);
+                for (size_t i = 0; i < 8 && i < body_len_trace; i++) fprintf(stderr, " %02x", (unsigned char)data_for_trace[i]);
+                fprintf(stderr, "\n");
+            }
         }
         else fprintf(stderr, "[http] %s %s -> curl exit %d\n", method ? method : "GET", url ? url : "", rc);
     }
-    unlink(tmpl);
-    unlink(hdr);
+    remove_temp(tmpl);
+    remove_temp(hdr);
     free(hcopy);
     if (url) JS_FreeCString(ctx, url);
     if (method) JS_FreeCString(ctx, method);
@@ -334,6 +663,11 @@ static JSContext *new_host(JSRuntime **rt_out) {
     JSContext *ctx = JS_NewContext(rt);
     JSValue g = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, g, "__http", JS_NewCFunction(ctx, js_http, "__http", 5));
+    JS_SetPropertyStr(ctx, g, "__md5", JS_NewCFunction(ctx, js_md5, "__md5", 1));
+    JS_SetPropertyStr(ctx, g, "__aes", JS_NewCFunction(ctx, js_aes, "__aes", 5));
+    JS_SetPropertyStr(ctx, g, "__random", JS_NewCFunction(ctx, js_random, "__random", 1));
+    JS_SetPropertyStr(ctx, g, "__encode", JS_NewCFunction(ctx, js_encode, "__encode", 2));
+    JS_SetPropertyStr(ctx, g, "__decode", JS_NewCFunction(ctx, js_decode, "__decode", 2));
     JS_FreeValue(ctx, g);
     *rt_out = rt;
     return ctx;
@@ -408,8 +742,7 @@ const char *lx_resolve(const char *script_path, const char *request_json) {
         int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
         if (wait < 0) break;
         if (mono_ms() - t0 > DEADLINE_MS) break;
-        struct timespec ts = {0, (wait < 20 ? wait : 20) * 1000000L};
-        nanosleep(&ts, NULL);
+        sleep_ms(wait < 20 ? wait : 20);
     }
     if (!js_bool(ctx, "globalThis.__result !== null")) {
         out_error(ctx, "no answer from the script before the deadline");
