@@ -1,0 +1,144 @@
+/// What playback can do on this computer, in Blood. Positions and lengths are milliseconds; samples are
+/// interleaved stereo float32 from the engine, and decoded float32 from a decoder.
+namespace playback
+
+/// What miniaudio could not do, with its own result code (0 is success, and never an error here).
+@derive(Copy, std.Eq)
+pub enum Error {
+    Code { code: i32 }
+}
+
+priv fn check(code: i32) fails { Error } {
+    if code != 0 { fail Error.Code { code } }
+}
+
+// shortcut: the handles are plain structs, not `linear`, so a forgotten `close` leaks; `linear` would force
+// every `?` path to close first, which the callers can't do yet. Upgrade once the UI owns them in one place.
+
+/// The output that sounds play through. Opened with `open` it is the computer's speaker; with `offline`
+/// it makes no sound and renders only when `read` is asked, which is how tests and measurements run it.
+pub struct Engine { h: u64 }
+
+/// The computer's sound output, at the rate it prefers.
+pub fn Engine.open() -> Engine needs { Native } fails { Error } {
+    let h: u64 = 0
+    check(Native.engine_open(1, 0, mut h))?
+    Engine { h }
+}
+
+/// No output: `read` makes the frames, at `rate`.
+pub fn Engine.offline(rate: u32) -> Engine needs { Native } fails { Error } {
+    let h: u64 = 0
+    check(Native.engine_open(0, rate, mut h))?
+    Engine { h }
+}
+
+pub fn Engine.close(move e: Engine) needs { Native } {
+    let Engine { h } = e
+    Native.engine_close(h)
+}
+
+/// The master volume, 0 to 1.
+pub fn Engine.set_volume(e: Engine, v: f32) needs { Native } fails { Error } {
+    check(Native.engine_volume(e.h, v))?
+}
+
+/// Renders stereo into `out` (its length in floats, a multiple of 2) and returns the frames made.
+/// On an offline engine this is how time passes; on a device the speaker does it.
+pub fn Engine.read(e: Engine, mut out: [f32]) -> u64 needs { Native } fails { Error } {
+    let got: u64 = 0
+    check(Native.engine_read(e.h, mut out, mut got))?
+    got
+}
+
+/// One song, streamed from its file through an engine. It is paused until `play`.
+pub struct Sound { h: u64 }
+
+pub fn Sound.open(e: Engine, path: str) -> Sound needs { Native } fails { Error } {
+    let h: u64 = 0
+    let name: Vec<u8> = std.bytes.of_str(path)
+    check(Native.sound_open(e.h, name, mut h))?
+    Sound { h }
+}
+
+pub fn Sound.close(move s: Sound) needs { Native } {
+    let Sound { h } = s
+    Native.sound_close(h)
+}
+
+pub fn Sound.play(s: Sound) needs { Native } fails { Error } {
+    check(Native.sound_play(s.h))?
+}
+
+pub fn Sound.pause(s: Sound) needs { Native } fails { Error } {
+    check(Native.sound_pause(s.h))?
+}
+
+/// Moves to `ms`, from the start of the song. Exact for WAV and FLAC; MP3 can be off by a few frames.
+pub fn Sound.seek_ms(s: Sound, ms: u64) needs { Native } fails { Error } {
+    check(Native.sound_seek(s.h, ms))?
+}
+
+/// Where the song is now, in milliseconds from its start.
+pub fn Sound.position_ms(s: Sound) -> u64 needs { Native } {
+    Native.sound_pos(s.h)
+}
+
+/// How long the song is, in milliseconds; 0 when it isn't known.
+pub fn Sound.length_ms(s: Sound) -> u64 needs { Native } {
+    Native.sound_len(s.h)
+}
+
+pub fn Sound.playing(s: Sound) -> bool needs { Native } {
+    Native.sound_playing(s.h) != 0
+}
+
+/// True once the song has played to its end (and not been moved back since).
+pub fn Sound.at_end(s: Sound) -> bool needs { Native } {
+    Native.sound_at_end(s.h) != 0
+}
+
+/// The song's own volume, 0 to 1, on top of the engine's.
+pub fn Sound.set_volume(s: Sound, v: f32) needs { Native } fails { Error } {
+    check(Native.sound_volume(s.h, v))?
+}
+
+/// A file decoded to float32 a block at a time, without an engine: for measurements and checks.
+pub struct Decoder { h: u64 }
+
+pub fn Decoder.open(path: str) -> Decoder needs { Native } fails { Error } {
+    let h: u64 = 0
+    let name: Vec<u8> = std.bytes.of_str(path)
+    check(Native.dec_open(name, mut h))?
+    Decoder { h }
+}
+
+pub fn Decoder.close(move d: Decoder) needs { Native } {
+    let Decoder { h } = d
+    Native.dec_close(h)
+}
+
+pub fn Decoder.rate(d: Decoder) -> u32 needs { Native } {
+    Native.dec_rate(d.h)
+}
+
+pub fn Decoder.channels(d: Decoder) -> u32 needs { Native } {
+    Native.dec_channels(d.h)
+}
+
+/// Frames in the file, 0 when not known.
+pub fn Decoder.length(d: Decoder) -> u64 needs { Native } {
+    Native.dec_length(d.h)
+}
+
+/// Decodes into `out` (a multiple of the channel count) and returns the frames made; 0 at the end.
+pub fn Decoder.read(d: Decoder, mut out: [f32]) -> u64 needs { Native } fails { Error } {
+    let got: u64 = 0
+    check(Native.dec_read(d.h, mut out, mut got))?
+    got
+}
+
+/// Waits about `ms` milliseconds.
+pub fn sleep_ms(ms: u64) needs { Native } {
+    Native.sleep_ms(ms)
+}

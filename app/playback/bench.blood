@@ -1,0 +1,81 @@
+/// Measures playback on this computer, and plays a file on the real output:
+///
+///   playback decode FILE            how fast a file decodes, against its own length
+///   playback render FILE            how fast the engine renders a song, against its length
+///   playback device FILE [SECONDS]  plays on the speaker and reports where it has got to
+namespace playback
+
+priv fn report(label: str, audio_ms: u64, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let took_ms = ns / 1000000
+    let speed = if took_ms == 0 { 0 } else { audio_ms / took_ms }
+    std.sys.Stdio.write_out("$label: ${audio_ms} ms of sound in ${took_ms} ms, ${speed}x real time\n")?
+}
+
+priv fn decode_speed(path: str) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let d = Decoder.open(path)?
+    let rate = d.rate()
+    let buf: Vec<f32> = Vec.filled(4096 * 2, 0.0)
+    let frames: u64 = 0
+    let t0 = std.perf.now_ns()
+    let n: u64 = 1
+    while n > 0 {
+        n = d.read(mut buf)?
+        frames += n
+    }
+    let ns = std.perf.now_ns() - t0
+    report("decode", frames * 1000 / rate.to_u64(), ns)?
+    d.close()
+}
+
+priv fn render_speed(path: str) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let e = Engine.offline(44100)?
+    let s = Sound.open(e, path)?
+    let audio_ms = s.length_ms()
+    s.play()?
+    let buf: Vec<f32> = Vec.filled(512 * 2, 0.0)
+    let t0 = std.perf.now_ns()
+    while !s.at_end() {
+        e.read(mut buf)?
+    }
+    let ns = std.perf.now_ns() - t0
+    report("render", audio_ms, ns)?
+    s.close()
+    e.close()
+}
+
+priv fn device_play(path: str, seconds: u64) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let e = Engine.open()?
+    let s = Sound.open(e, path)?
+    std.sys.Stdio.write_out("song ${s.length_ms()} ms, playing on the default output\n")?
+    s.play()?
+    let waited: u64 = 0
+    while waited < seconds * 1000 {
+        sleep_ms(500)
+        waited += 500
+        std.sys.Stdio.write_out("after ${waited} ms: at ${s.position_ms()} ms, playing ${s.playing()}\n")?
+    }
+    s.close()
+    e.close()
+}
+
+pub fn main() fails { Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            let args = std.os.args()
+            if args.len() < 2 {
+                std.sys.Stdio.write_out("usage: playback decode|render FILE, or device FILE [SECONDS]\n")?
+                return
+            }
+            let path = args[1].clone()
+            match args[0].clone() {
+                "decode" => decode_speed(path)?
+                "render" => render_speed(path)?
+                "device" => {
+                    let seconds = if args.len() > 2 { (try std.num.parse_u64(args[2].clone())).ok() ?? 3 } else { 3 }
+                    device_play(path, seconds)?
+                }
+                _ => std.sys.Stdio.write_out("unknown command\n")?
+            }
+        }
+    }
+}

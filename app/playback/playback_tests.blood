@@ -1,0 +1,113 @@
+/// Tests of the Blood side over the real miniaudio: an offline engine, real files in `testdata/`.
+namespace playback
+
+priv fn fixture(name: str) -> str { "app/playback/testdata/$name" }
+
+test "a wav knows its length, plays and pauses" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        let len = s.length_ms()
+        assert len >= 990 && len <= 1010
+        assert !s.playing()
+        s.play()?
+        assert s.playing()
+        s.pause()?
+        assert !s.playing()
+        s.close()
+        e.close()
+    }
+}
+
+test "the engine renders the song, then the song ends" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.play()?
+        let buf: Vec<f32> = Vec.filled(512 * 2, 0.0)
+        let frames: u64 = 0
+        let rounds: u64 = 0
+        while !s.at_end() && rounds < 1000 {
+            frames += e.read(mut buf)?
+            rounds += 1
+        }
+        // The last block is rendered whole, so the silence after the song can add up to one block.
+        assert frames >= 44100 && frames <= 44100 + 512
+        assert s.at_end()
+        s.close()
+        e.close()
+    }
+}
+
+test "seeking moves the position exactly for wav" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.seek_ms(500)?
+        let p = s.position_ms()
+        assert p >= 499 && p <= 501
+        s.close()
+        e.close()
+    }
+}
+
+test "volume zero makes the engine silent" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.set_volume(0.0)?
+        s.play()?
+        let buf: Vec<f32> = Vec.filled(4096 * 2, 1.0)
+        let got = e.read(mut buf)?
+        assert got > 0
+        let loud = false
+        for i in 0..(got * 2) {
+            if buf[i] != 0.0 { loud = true }
+        }
+        assert !loud
+        s.close()
+        e.close()
+    }
+}
+
+test "flac decodes to the same length as the wav" {
+    provide { playback.Native } {
+        let d = Decoder.open(fixture("tone.flac"))?
+        assert d.rate() == 44100
+        assert d.channels() == 2
+        assert d.length() == 44100
+        let buf: Vec<f32> = Vec.filled(4096 * 2, 0.0)
+        let total: u64 = 0
+        let n: u64 = 1
+        while n > 0 {
+            n = d.read(mut buf)?
+            total += n
+        }
+        assert total == 44100
+        d.close()
+    }
+}
+
+test "mp3 decodes to about one second" {
+    provide { playback.Native } {
+        let d = Decoder.open(fixture("tone.mp3"))?
+        assert d.rate() == 44100
+        assert d.channels() == 2
+        let buf: Vec<f32> = Vec.filled(4096 * 2, 0.0)
+        let total: u64 = 0
+        let n: u64 = 1
+        while n > 0 {
+            n = d.read(mut buf)?
+            total += n
+        }
+        assert total >= 44000 && total <= 45200
+        d.close()
+    }
+}
+
+test "a missing file is an error, not a crash" {
+    provide { playback.Native } {
+        let r = try Decoder.open("app/playback/testdata/no-such-file.wav")
+        assert r.is_err()
+    }
+}
