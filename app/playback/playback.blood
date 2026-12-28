@@ -15,27 +15,47 @@ priv fn check(code: i32) fails { Error } {
 // shortcut: the handles are plain structs, not `linear`, so a forgotten `close` leaks; `linear` would force
 // every `?` path to close first, which the callers can't do yet. Upgrade once the UI owns them in one place.
 
-/// The output that sounds play through. `open` is the computer's speaker, at the rate the device runs at; `offline`
-/// makes no sound and renders only when `read` is asked, at the rate it is given. Every song is resampled to the
-/// engine's rate as it is read, so the engine never converts a rate itself.
-pub struct Engine { h: u64, out_rate: u32 }
+/// The output that sounds play through. `open` is the computer's sound output, exclusive when asked for. `offline`
+/// makes no sound and renders only when `read` is asked. A song is resampled to its engine's rate, except on an
+/// exclusive device: there `for_song` reopens the device at the song's own rate and format, and the song plays unchanged.
+pub struct Engine { h: u64, out_rate: u32, dev: bool, ex: bool, back: bool, fmt: u32 }
 
-/// The computer's sound output, at the rate the device runs at.
-pub fn Engine.open() -> Engine needs { Native } fails { Error } {
+/// Sample formats, coded as the native layer has them: 1 is 16-bit, 2 is 24-bit, 3 is 32-bit integer, 4 is 32-bit
+/// float; 0 is not known.
+priv fn engine_from(h: u64, flags: u32, dev: bool) -> Engine needs { Native } {
+    Engine { h, out_rate: Native.engine_rate(h), dev, ex: flags % 2 == 1, back: (flags / 2) % 2 == 1, fmt: Native.engine_format(h) }
+}
+
+/// The computer's sound output. `exclusive` asks for exclusive mode (Windows only) at `rate` and `format`; when the
+/// device refuses, the output is shared at the device's own rate and `fell_back` is true. Shared, `rate` and `format`
+/// are ignored.
+pub fn Engine.open(exclusive: bool, rate: u32, format: u32) -> Engine needs { Native } fails { Error } {
     let h: u64 = 0
-    check(Native.engine_open(1, 0, mut h))?
-    Engine { h, out_rate: Native.engine_rate(h) }
+    let flags: u32 = 0
+    let want: u32 = if exclusive { 1 } else { 0 }
+    check(Native.engine_open(1, rate, want, format, mut h, mut flags))?
+    engine_from(h, flags, true)
 }
 
 /// No output: `read` makes the frames, at `rate`.
 pub fn Engine.offline(rate: u32) -> Engine needs { Native } fails { Error } {
     let h: u64 = 0
-    check(Native.engine_open(0, rate, mut h))?
-    Engine { h, out_rate: rate }
+    let flags: u32 = 0
+    check(Native.engine_open(0, rate, 0, 0, mut h, mut flags))?
+    engine_from(h, flags, false)
 }
 
-/// The rate the engine runs at, which every song is resampled to.
+/// The rate the engine runs at.
 pub fn Engine.rate(e: Engine) -> u32 { e.out_rate }
+
+/// True when the device runs in exclusive mode, so a song plays at its own rate and format.
+pub fn Engine.is_exclusive(e: Engine) -> bool { e.ex }
+
+/// True when exclusive mode was asked for and not given: the output is shared.
+pub fn Engine.fell_back(e: Engine) -> bool { e.back }
+
+/// The device's sample format code, 0 when the engine has no device.
+pub fn Engine.output_format(e: Engine) -> u32 { e.fmt }
 
 pub fn Engine.close(move e: Engine) needs { Native } {
     let Engine { h } = e
@@ -47,12 +67,34 @@ pub fn Engine.set_volume(e: Engine, v: f32) needs { Native } fails { Error } {
     check(Native.engine_volume(e.h, v))?
 }
 
-/// Renders stereo into `out` (its length in floats, a multiple of 2) and returns the frames made.
-/// On an offline engine this is how time passes; on a device the speaker does it.
+/// Renders stereo into `out` (its length in floats, a multiple of 2) and returns the frames made. Only an offline
+/// engine renders on request; on a device the speaker does it.
 pub fn Engine.read(e: Engine, mut out: [f32]) -> u64 needs { Native } fails { Error } {
     let got: u64 = 0
     check(Native.engine_read(e.h, mut out, mut got))?
     got
+}
+
+/// The engine for this song. On an exclusive device the device is reopened at the song's own rate and format when they
+/// differ, so the song plays bit for bit. Any other engine is kept, and the song is resampled to it as it is read.
+/// Close the sounds on `e` first: a reopened device takes them with it.
+pub fn Engine.for_song(move e: Engine, path: str) -> Engine needs { Native } fails { Error } {
+    let info = file_info(path)?
+    if !e.dev || !e.ex || (e.out_rate == info.rate && e.fmt == info.format) { return e }
+    e.close()
+    Engine.open(true, info.rate, info.format)?
+}
+
+/// A file's sample rate and sample format from its header, coded as `Engine.output_format` codes them.
+@derive(Copy)
+pub struct FileInfo { rate: u32, format: u32 }
+
+pub fn file_info(path: str) -> FileInfo needs { Native } fails { Error } {
+    let rate: u32 = 0
+    let format: u32 = 0
+    let name: Vec<u8> = std.bytes.of_str(path)
+    check(Native.file_info(name, mut rate, mut format))?
+    FileInfo { rate, format }
 }
 
 /// One song, streamed from its file through an engine. It is paused until `play`.

@@ -1,14 +1,19 @@
-/// Measures playback on this computer, and plays a file on the real output:
+/// Measures playback on this computer, and plays files on the real output:
 ///
-///   playback decode FILE            how fast a file decodes, against its own length
-///   playback render FILE            how fast the engine renders a song, against its length
-///   playback device FILE [SECONDS]  plays on the speaker and reports where it has got to
+///   playback decode FILE                         how fast a file decodes, against its own length
+///   playback render FILE                         how fast the engine renders a song, through its resampler
+///   playback device FILE [SECONDS] [exclusive]   plays on the output, and reports where it has got to
+///   playback switch A B [exclusive]              plays A, then B at its own rate, on one output
 namespace playback
 
 priv fn report(label: str, audio_ms: u64, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let took_ms = ns / 1000000
     let speed = if took_ms == 0 { 0 } else { audio_ms / took_ms }
     std.sys.Stdio.write_out("$label: ${audio_ms} ms of sound in ${took_ms} ms, ${speed}x real time\n")?
+}
+
+priv fn describe(e: Engine) -> str {
+    "rate ${e.rate()} Hz, format ${e.output_format()}, exclusive ${e.is_exclusive()}, fell back ${e.fell_back()}"
 }
 
 priv fn decode_speed(path: str) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
@@ -43,10 +48,12 @@ priv fn render_speed(path: str) needs { Native, std.sys.Stdio } fails { Error, s
     e.close()
 }
 
-priv fn device_play(path: str, seconds: u64) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
-    let e = Engine.open()?
+priv fn device_play(path: str, seconds: u64, exclusive: bool) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let info = file_info(path)?
+    let e = Engine.open(exclusive, info.rate, info.format)?
+    std.sys.Stdio.write_out("output: ${describe(e)}\n")?
     let s = Sound.open(e, path)?
-    std.sys.Stdio.write_out("song ${s.length_ms()} ms, playing on the default output\n")?
+    std.sys.Stdio.write_out("song ${s.length_ms()} ms\n")?
     s.play()?
     let waited: u64 = 0
     while waited < seconds * 1000 {
@@ -58,21 +65,50 @@ priv fn device_play(path: str, seconds: u64) needs { Native, std.sys.Stdio } fai
     e.close()
 }
 
+priv fn switch_play(a: str, b: str, exclusive: bool) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let ia = file_info(a)?
+    let e = Engine.open(exclusive, ia.rate, ia.format)?
+    std.sys.Stdio.write_out("output for A: ${describe(e)}\n")?
+    let sa = Sound.open(e, a)?
+    sa.play()?
+    sleep_ms(2000)
+    std.sys.Stdio.write_out("A at ${sa.position_ms()} ms of ${sa.length_ms()}\n")?
+    sa.close()
+    let e2 = e.for_song(b)?
+    std.sys.Stdio.write_out("output for B: ${describe(e2)}\n")?
+    let sb = Sound.open(e2, b)?
+    sb.play()?
+    sleep_ms(2000)
+    std.sys.Stdio.write_out("B at ${sb.position_ms()} ms of ${sb.length_ms()}\n")?
+    sb.close()
+    e2.close()
+}
+
 pub fn main() fails { Error, std.sys.IoError } {
     provide { std.sys.Host } {
         provide { playback.Native } {
             let args = std.os.args()
             if args.len() < 2 {
-                std.sys.Stdio.write_out("usage: playback decode|render FILE, or device FILE [SECONDS]\n")?
+                std.sys.Stdio.write_out("usage: playback decode|render FILE, device FILE [SECONDS] [exclusive], switch A B [exclusive]\n")?
                 return
             }
+            let cmd = args[0].clone()
             let path = args[1].clone()
-            match args[0].clone() {
+            match cmd {
                 "decode" => decode_speed(path)?
                 "render" => render_speed(path)?
                 "device" => {
                     let seconds = if args.len() > 2 { (try std.num.parse_u64(args[2].clone())).ok() ?? 3 } else { 3 }
-                    device_play(path, seconds)?
+                    let exclusive = args.len() > 3 && args[3].clone() == "exclusive"
+                    device_play(path, seconds, exclusive)?
+                }
+                "switch" => {
+                    if args.len() < 3 {
+                        std.sys.Stdio.write_out("switch needs two files\n")?
+                        return
+                    }
+                    let exclusive = args.len() > 3 && args[3].clone() == "exclusive"
+                    switch_play(path, args[2].clone(), exclusive)?
                 }
                 _ => std.sys.Stdio.write_out("unknown command\n")?
             }

@@ -242,7 +242,6 @@ typedef struct {
     ma_decoder decoder;
 } bl_pb_decoder;
 
-static ma_engine *bl_pb_engine_of(uint64_t h) { return (ma_engine *)(uintptr_t)h; }
 static bl_pb_sound *bl_pb_sound_of(uint64_t h) { return (bl_pb_sound *)(uintptr_t)h; }
 static bl_pb_decoder *bl_pb_decoder_of(uint64_t h) { return (bl_pb_decoder *)(uintptr_t)h; }
 
@@ -255,42 +254,260 @@ static char *bl_pb_cpath(const uint8_t *path, size_t len) {
     return p;
 }
 
+/* ---- formats: the codes Blood uses, and how samples go out ---------------- */
+
+/* 1 = 16-bit integer, 2 = 24-bit integer, 3 = 32-bit integer, 4 = 32-bit float. 0 = not known. */
+static ma_format bl_pb_format_of(uint32_t code) {
+    switch (code) {
+    case 1: return ma_format_s16;
+    case 2: return ma_format_s24;
+    case 3: return ma_format_s32;
+    default: return ma_format_f32;
+    }
+}
+
+static uint32_t bl_pb_code_of(ma_format f) {
+    switch (f) {
+    case ma_format_s16: return 1;
+    case ma_format_s24: return 2;
+    case ma_format_s32: return 3;
+    case ma_format_f32: return 4;
+    default: return 0;
+    }
+}
+
+static size_t bl_pb_frame_bytes(ma_format f) {
+    switch (f) {
+    case ma_format_s16: return 2 * BL_PB_CHANNELS;
+    case ma_format_s24: return 3 * BL_PB_CHANNELS;
+    case ma_format_s32: return 4 * BL_PB_CHANNELS;
+    default: return sizeof(float) * BL_PB_CHANNELS;
+    }
+}
+
+/* Writes `frames` stereo frames from `in` (float32, the engine's own format) into `out` in `fmt`.
+ * The scale is a power of two, so a sample that came from an n-bit integer goes back to exactly that integer.
+ * Nothing is rounded to a near scale or dithered; only values beyond the integer range are clipped. */
+static void bl_pb_write_out(void *out, const float *in, ma_uint32 frames, ma_format fmt) {
+    ma_uint32 n = frames * BL_PB_CHANNELS;
+    switch (fmt) {
+    case ma_format_s16: {
+        int16_t *o = (int16_t *)out;
+        for (ma_uint32 i = 0; i < n; i++) {
+            long v = lrintf(in[i] * 32768.0f);
+            if (v < -32768) v = -32768;
+            if (v > 32767) v = 32767;
+            o[i] = (int16_t)v;
+        }
+        break;
+    }
+    case ma_format_s24: {
+        uint8_t *o = (uint8_t *)out;
+        for (ma_uint32 i = 0; i < n; i++) {
+            long v = lrint((double)in[i] * 8388608.0);
+            if (v < -8388608) v = -8388608;
+            if (v > 8388607) v = 8388607;
+            o[3 * i] = (uint8_t)(v & 0xFF);
+            o[3 * i + 1] = (uint8_t)((v >> 8) & 0xFF);
+            o[3 * i + 2] = (uint8_t)((v >> 16) & 0xFF);
+        }
+        break;
+    }
+    case ma_format_s32: {
+        int32_t *o = (int32_t *)out;
+        for (ma_uint32 i = 0; i < n; i++) {
+            long long v = llrint((double)in[i] * 2147483648.0);
+            if (v < -2147483648LL) v = -2147483648LL;
+            if (v > 2147483647LL) v = 2147483647LL;
+            o[i] = (int32_t)v;
+        }
+        break;
+    }
+    default:
+        memcpy(out, in, sizeof(float) * n);
+        break;
+    }
+}
+
 /* ---- engine: the output ---------------------------------------------------- */
 
-/* device = 1 opens the computer's sound output, at `rate` or at the device's own rate when rate = 0.
- * device = 0 renders only when asked (`engine_read`), and needs a rate. */
-int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint64_t *out) {
-    if (!device && rate == 0) return MA_INVALID_ARGS;
-    ma_engine *e = (ma_engine *)malloc(sizeof *e);
+#define BL_PB_SCRATCH 1024 /* frames rendered per step inside the device callback */
+
+typedef struct {
+    ma_engine engine;
+    ma_device device;
+    int has_device;     /* 1 when `device` is open and this engine renders into it */
+    int exclusive;      /* 1 when the device runs in exclusive mode */
+    ma_format format;   /* the device's sample format */
+    float *scratch;     /* BL_PB_SCRATCH stereo frames, for the device callback */
+} bl_pb_engine;
+
+static bl_pb_engine *bl_pb_engine_of(uint64_t h) { return (bl_pb_engine *)(uintptr_t)h; }
+
+/* The device calls this on its own thread. It renders the engine's float output, then writes it in the device format. */
+static void bl_pb_device_cb(ma_device *dev, void *out, const void *in, ma_uint32 frames) {
+    (void)in;
+    bl_pb_engine *e = (bl_pb_engine *)dev->pUserData;
+    size_t fb = bl_pb_frame_bytes(dev->playback.format);
+    uint8_t *o = (uint8_t *)out;
+    ma_uint32 done = 0;
+    while (done < frames) {
+        ma_uint32 n = frames - done;
+        if (n > BL_PB_SCRATCH) n = BL_PB_SCRATCH;
+        ma_uint64 got = 0;
+        ma_engine_read_pcm_frames(&e->engine, e->scratch, n, &got);
+        for (ma_uint64 k = got; k < n; k++) {
+            e->scratch[2 * k] = 0.0f;
+            e->scratch[2 * k + 1] = 0.0f;
+        }
+        bl_pb_write_out(o + (size_t)done * fb, e->scratch, n, dev->playback.format);
+        done += n;
+    }
+}
+
+/* Opens the device in `fmt` at `rate` (0 = the device's own rate). It succeeds only when the device runs exactly so. */
+static ma_result bl_pb_device_open(bl_pb_engine *e, uint32_t rate, ma_format fmt, int exclusive) {
+    ma_device_config dc = ma_device_config_init(ma_device_type_playback);
+    dc.playback.format = fmt;
+    dc.playback.channels = BL_PB_CHANNELS;
+    dc.playback.shareMode = exclusive ? ma_share_mode_exclusive : ma_share_mode_shared;
+    dc.sampleRate = rate;
+    dc.dataCallback = bl_pb_device_cb;
+    dc.pUserData = e;
+    ma_result r = ma_device_init(NULL, &dc, &e->device);
+    if (r != MA_SUCCESS) return r;
+    if (e->device.playback.format != fmt || e->device.playback.channels != BL_PB_CHANNELS ||
+        (rate != 0 && e->device.sampleRate != rate)) {
+        ma_device_uninit(&e->device);
+        return MA_INVALID_OPERATION;
+    }
+    return MA_SUCCESS;
+}
+
+/* device = 1 opens the computer's sound output. exclusive = 1 asks for exclusive mode at `rate` in `format`; the
+ * device may refuse, and then the output is shared at the device's own rate and flags bit 1 is set.
+ * flags bit 0 = exclusive in use. device = 0 renders only when asked (`engine_read`), at `rate`. */
+int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, uint32_t format, uint64_t *out, uint32_t *flags) {
+    *flags = 0;
+    bl_pb_engine *e = (bl_pb_engine *)calloc(1, sizeof *e);
     if (e == NULL) return MA_OUT_OF_MEMORY;
+    if (!device) {
+        if (rate == 0) {
+            free(e);
+            return MA_INVALID_ARGS;
+        }
+        ma_engine_config cfg = ma_engine_config_init();
+        cfg.channels = BL_PB_CHANNELS;
+        cfg.sampleRate = rate;
+        cfg.noDevice = MA_TRUE;
+        ma_result r = ma_engine_init(&cfg, &e->engine);
+        if (r != MA_SUCCESS) {
+            free(e);
+            return r;
+        }
+        *out = (uint64_t)(uintptr_t)e;
+        return MA_SUCCESS;
+    }
+
+    e->scratch = (float *)malloc(sizeof(float) * BL_PB_SCRATCH * BL_PB_CHANNELS);
+    if (e->scratch == NULL) {
+        free(e);
+        return MA_OUT_OF_MEMORY;
+    }
+    ma_result r = MA_ERROR;
+    if (exclusive) {
+#if defined(_WIN32)
+        /* miniaudio implements exclusive mode for WASAPI only. Try the song's format, then the wider integers. */
+        if (rate != 0) {
+            ma_format cands[4];
+            int n = 0;
+            cands[n++] = bl_pb_format_of(format);
+            ma_format rest[3] = {ma_format_s32, ma_format_s24, ma_format_s16};
+            for (int i = 0; i < 3; i++) {
+                int dup = 0;
+                for (int j = 0; j < n; j++) dup |= (cands[j] == rest[i]);
+                if (!dup) cands[n++] = rest[i];
+            }
+            for (int i = 0; i < n && !e->exclusive; i++) {
+                if (bl_pb_device_open(e, rate, cands[i], 1) == MA_SUCCESS) {
+                    e->exclusive = 1;
+                    e->format = cands[i];
+                    r = MA_SUCCESS;
+                }
+            }
+        }
+#endif
+        if (!e->exclusive) *flags |= 2; /* asked for exclusive, not given it */
+    }
+    if (!e->exclusive) {
+        r = bl_pb_device_open(e, 0, ma_format_f32, 0);
+        if (r != MA_SUCCESS) {
+            free(e->scratch);
+            free(e);
+            return r;
+        }
+        e->format = ma_format_f32;
+    }
+    if (e->exclusive) *flags |= 1;
+
     ma_engine_config cfg = ma_engine_config_init();
     cfg.channels = BL_PB_CHANNELS;
-    cfg.sampleRate = rate;
-    cfg.noDevice = device ? MA_FALSE : MA_TRUE;
-    ma_result r = ma_engine_init(&cfg, e);
+    cfg.sampleRate = e->device.sampleRate;
+    cfg.pDevice = &e->device; /* the device callback renders the engine; see bl_pb_device_cb */
+    r = ma_engine_init(&cfg, &e->engine);
     if (r != MA_SUCCESS) {
+        ma_device_uninit(&e->device);
+        free(e->scratch);
         free(e);
         return r;
     }
+    r = ma_device_start(&e->device);
+    if (r != MA_SUCCESS) {
+        ma_engine_uninit(&e->engine);
+        ma_device_uninit(&e->device);
+        free(e->scratch);
+        free(e);
+        return r;
+    }
+    e->has_device = 1;
     *out = (uint64_t)(uintptr_t)e;
     return MA_SUCCESS;
 }
 
 void bl_pb_engine_close(uint64_t h) {
-    ma_engine *e = bl_pb_engine_of(h);
+    bl_pb_engine *e = bl_pb_engine_of(h);
     if (e == NULL) return;
-    ma_engine_uninit(e);
+    if (e->has_device) {
+        ma_device_stop(&e->device);
+        ma_engine_uninit(&e->engine);
+        ma_device_uninit(&e->device);
+    } else {
+        ma_engine_uninit(&e->engine);
+    }
+    free(e->scratch);
     free(e);
 }
 
-uint32_t bl_pb_engine_rate(uint64_t h) { return ma_engine_get_sample_rate(bl_pb_engine_of(h)); }
+uint32_t bl_pb_engine_rate(uint64_t h) { return ma_engine_get_sample_rate(&bl_pb_engine_of(h)->engine); }
 
-int32_t bl_pb_engine_volume(uint64_t h, float v) { return ma_engine_set_volume(bl_pb_engine_of(h), v); }
+uint32_t bl_pb_engine_exclusive(uint64_t h) { return bl_pb_engine_of(h)->exclusive ? 1 : 0; }
 
-/* Renders into `out` (n floats, interleaved stereo) and reports the frames made in `got`. */
+/* The device's format code, or 0 for an engine that renders on request. */
+uint32_t bl_pb_engine_format(uint64_t h) {
+    bl_pb_engine *e = bl_pb_engine_of(h);
+    return e->has_device ? bl_pb_code_of(e->format) : 0;
+}
+
+int32_t bl_pb_engine_volume(uint64_t h, float v) { return ma_engine_set_volume(&bl_pb_engine_of(h)->engine, v); }
+
+/* Renders into `out` (n floats, interleaved stereo) and reports the frames made in `got`. Only for an engine without
+ * a device: with one, the device does the rendering. */
 int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
+    bl_pb_engine *e = bl_pb_engine_of(h);
+    *got = 0;
+    if (e->has_device) return MA_INVALID_OPERATION;
     ma_uint64 frames = 0;
-    ma_result r = ma_engine_read_pcm_frames(bl_pb_engine_of(h), out, n / BL_PB_CHANNELS, &frames);
+    ma_result r = ma_engine_read_pcm_frames(&e->engine, out, n / BL_PB_CHANNELS, &frames);
     *got = (uint64_t)frames;
     return r == MA_AT_END ? MA_SUCCESS : r;
 }
@@ -299,7 +516,7 @@ int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
 
 int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, uint64_t *out) {
     if (path_len == 0) return MA_INVALID_ARGS;
-    ma_engine *e = bl_pb_engine_of(engine);
+    ma_engine *e = &bl_pb_engine_of(engine)->engine;
     char *p = bl_pb_cpath(path, path_len);
     if (p == NULL) return MA_OUT_OF_MEMORY;
     bl_pb_sound *s = (bl_pb_sound *)calloc(1, sizeof *s);
@@ -418,6 +635,24 @@ int32_t bl_pb_dec_read(uint64_t h, float *out, size_t n, uint64_t *got) {
     ma_result r = ma_decoder_read_pcm_frames(&d->decoder, out, n / channels, &frames);
     *got = (uint64_t)frames;
     return r == MA_AT_END ? MA_SUCCESS : r;
+}
+
+/* ---- files: what a song needs before it plays ----------------------------- */
+
+/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_format_of. */
+int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, uint32_t *format) {
+    if (path_len == 0) return MA_INVALID_ARGS;
+    char *p = bl_pb_cpath(path, path_len);
+    if (p == NULL) return MA_OUT_OF_MEMORY;
+    ma_decoder d;
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_unknown, 0, 0);
+    ma_result r = ma_decoder_init_file(p, &cfg, &d);
+    free(p);
+    if (r != MA_SUCCESS) return r;
+    *rate = d.outputSampleRate;
+    *format = bl_pb_code_of(d.outputFormat);
+    ma_decoder_uninit(&d);
+    return MA_SUCCESS;
 }
 
 /* ---- time ------------------------------------------------------------------ */
