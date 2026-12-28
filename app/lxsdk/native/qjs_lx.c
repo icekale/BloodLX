@@ -860,10 +860,10 @@ done:
  * The window thread starts a request, polls it on a timer and takes the answer. The request runs on its own thread, and
  * only one runs at a time because lx_sdk keeps its output in shared buffers. */
 #if defined(_WIN32)
-static CRITICAL_SECTION job_lock;
-static int job_lock_ready;
-#define JOB_LOCK() EnterCriticalSection(&job_lock)
-#define JOB_UNLOCK() LeaveCriticalSection(&job_lock)
+/* An SRWLOCK has a static initialiser; a CRITICAL_SECTION needs InitializeCriticalSection before its first use. */
+static SRWLOCK job_lock = SRWLOCK_INIT;
+#define JOB_LOCK() AcquireSRWLockExclusive(&job_lock)
+#define JOB_UNLOCK() ReleaseSRWLockExclusive(&job_lock)
 #else
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 #define JOB_LOCK() pthread_mutex_lock(&job_lock)
@@ -915,10 +915,6 @@ int32_t lx_sdk_start(const char *call) {
     job_answer = NULL;
     JOB_UNLOCK();
 #if defined(_WIN32)
-    if (!job_lock_ready) {
-        InitializeCriticalSection(&job_lock);
-        job_lock_ready = 1;
-    }
     HANDLE t = CreateThread(NULL, 0, job_main, copy, 0, NULL);
     if (!t) {
         JOB_LOCK();
