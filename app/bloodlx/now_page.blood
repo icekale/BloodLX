@@ -1,23 +1,32 @@
 /// The play page, after mygo-music's Now Playing view: the cover and the song on the left; on the right
-/// the lyric, or the stage where each word comes up as it is sung. Ported from mygo-music (AGPL-3.0),
-/// internal/app/ui_nowplaying.go and ui_stage.go; the maths is in model/lyric_stage.blood. See NOTICE.
+/// the lyric, the stage where each word comes up as it is sung, or the songs to play next. Ported from
+/// mygo-music (AGPL-3.0), internal/app/ui_nowplaying.go and ui_stage.go; the maths is in model/lyric_stage.blood. See NOTICE.
 namespace bloodlx
 
 pub const NOW_COVER: f32 = 300.0
-/// Width of the lyric pane, and of the stage pane, which is wider.
+/// Width of the lyric pane and of the songs to play next; the stage is wider.
 pub const LYRIC_W: f32 = 420.0
 pub const STAGE_W: f32 = 520.0
-/// Height of the stage pane; the words centre in it.
-/// shortcut: fixed height, so the stage does not grow with the window; upgrade when ui gives the pane's size before its children.
-pub const STAGE_H: f32 = 460.0
-/// Size of the lyric and the stage words, in points.
+/// Size of the lyric, the translation and the stage words, in points.
 pub const LYRIC_SIZE: f32 = 30.0
+pub const TR_SIZE: f32 = 17.0
 pub const STAGE_SIZE: f32 = 36.0
 /// A line of text is this many times its font size tall.
 pub const LINE_H: f32 = 1.25
+/// Space between a lyric line and its translation.
+pub const TR_GAP: f32 = 6.0
 /// Lyric lines shown above and below the line sung.
 pub const LYRIC_ABOVE: u64 = 2
 pub const LYRIC_BELOW: u64 = 6
+/// Songs to play next that are built per frame.
+pub const QUEUE_ROWS: u64 = 100
+
+/// The stage's height in a window `vp_h` points tall: the window less the player bar, the title bar,
+/// the page's top row with its gap, and the tabs with their gap, which now_page lays out.
+pub fn stage_height(vp_h: f32) -> f32 {
+    let chrome = BAR_H + 1.0 + PAGE_TOP + title_bar_inset() + 24.0 + 24.0 + 28.0 + 14.0
+    fmax(240.0, vp_h - chrome)
+}
 
 priv fn now_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let pane = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP + title_bar_inset(), right: PAGE_PAD, bottom: 0.0, specified: true }, fade_enter: true, enter_dy: 24.0 })
@@ -48,17 +57,23 @@ priv fn now_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
             v.col("now-right", ui.Box { w: .Fixed { pt: pane_w }, h: .Fill, gap: 14.0 }) { mut v =>
                 now_tabs(s, mut v, c)
-                if s.now_tab == 1 { stage_pane(s, mut v, c) } else { lyric_pane(s, mut v, c) }
+                if s.now_tab == 1 {
+                    stage_pane(s, mut v, c)
+                } else if s.now_tab == 2 {
+                    queue_pane(s, mut v, c)
+                } else {
+                    lyric_pane(s, mut v, c)
+                }
             }
         }
     }
 }
 
-/// The tabs over the pane: the lyrics and the stage. The one shown is lit.
+/// The tabs over the pane: the lyrics, the stage and the songs to play next. The one shown is lit.
 priv fn now_tabs(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let names = ["歌词", "舞台"]
+    let names = ["歌词", "舞台", "待播放"]
     v.row("now-tabs", ui.Box { h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center }) { mut v =>
-        for k in 0u64..2u64 {
+        for k in 0u64..3u64 {
             let on = s.now_tab == k
             let bg: Option<ui.Color> = if on { .Some(c.text.with_alpha(0.14)) } else { .None }
             let ink: ui.Color = if on { c.text } else { c.text.with_alpha(0.55) }
@@ -96,38 +111,78 @@ priv fn lyric_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-/// One lyric line: its words wrap within the pane; each lights as it is sung. `sung` says it is the line on screen.
+/// One lyric line, its words wrapped within the pane, each lit as it is sung, with its translation under it.
+/// `sung` says it is the line on screen.
 priv fn lyric_line(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, pos: u64, sung: bool) {
     let f = font(LYRIC_SIZE, ui.FACE_BOLD)
     let start = s.lrc[i].start
     let words = spread_words(s.lrc[i].text, start, line_end(s.lrc, i))
-    let gw = measure_words(mut v, words, f)
-    let space = v.measure_text(" ", f)
-    let cw: Vec<f32> = Vec.new()
-    for k in 0..words.len() {
-        let extra: f32 = if words[k].space { space } else { 0.0 }
-        cw.push(gw[k] + extra)
-    }
+    let cw = cell_widths(mut v, words, f)
     let row_h = LYRIC_SIZE * LINE_H
     let h = flow_rows(cw, LYRIC_W).len().to_f32() * row_h
     let places = place_words(cw, 0.0, LYRIC_W, h, row_h, 0.0, 0.0)
+    let tr = spread_words(s.lrc[i].translation, start, start)
+    let tf = font(TR_SIZE, ui.FACE_REGULAR)
+    let tcw = cell_widths(mut v, tr, tf)
+    let tr_row_h = TR_SIZE * LINE_H
+    let tr_h = flow_rows(tcw, LYRIC_W).len().to_f32() * tr_row_h
+    let tr_places = place_words(tcw, 0.0, LYRIC_W, tr_h, tr_row_h, 0.0, 0.0)
+    let tr_top = h + TR_GAP
+    let total = if tr.is_empty() { h } else { tr_top + tr_h }
     let st = v.style(ui.Style { animate: true })
-    v.col("now-lyric-$i", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: st }) { mut v =>
+    v.col("now-lyric-$i", ui.Box { w: .Fill, h: .Fixed { pt: total }, style: st }) { mut v =>
         v.on_click(.SeekLine(start))
         let t = v.spring("lyric-line-$i", if sung { 1.0 } else { 0.0 }, motion.SETTLE)
         for k in 0..words.len() {
             let span = fmax(50.0, words[k].end.to_f32() - words[k].start.to_f32())
             let lit = clamp01((pos.to_f32() - words[k].start.to_f32()) / span)
             let ink = lerp(0.28, 0.38 + 0.62 * lit, t)
-            let _ = v.paint_text(words[k].text, ui.PaintText { at: ui.Rect.new(places[k].x, places[k].y, gw[k], row_h), color: c.text.with_alpha(ink), font: f })
+            let _ = v.paint_text(words[k].text, ui.PaintText { at: ui.Rect.new(places[k].x, places[k].y, cw[k], row_h), color: c.text.with_alpha(ink), font: f })
+        }
+        for k in 0..tr.len() {
+            let ink = lerp(0.2, 0.7, t)
+            let _ = v.paint_text(tr[k].text, ui.PaintText { at: ui.Rect.new(tr_places[k].x, tr_places[k].y + tr_top, tcw[k], tr_row_h), color: c.text.with_alpha(ink), font: tf })
         }
     }
 }
 
-/// The stage: each word rises as it is sung and settles; the line before fades out; a break shows three dots breathing; the next line waits at the foot.
+/// The songs to play next, from the one playing on. The one playing is lit; a click plays a song.
+/// shortcut: at most QUEUE_ROWS rows are built, so a longer queue is cut short; upgrade when the list is windowed by the scroll offset.
+priv fn queue_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let n = s.queue.tracks.len()
+    if n == 0 {
+        let st = v.style(ui.Style { font: font(15.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+        v.text("now-queue-none", "还没有待播放的歌曲。", st)
+    } else {
+        let from = match s.queue.at {
+            .Some(i) => i
+            .None => 0
+        }
+        let to = if from + QUEUE_ROWS < n { from + QUEUE_ROWS } else { n }
+        v.scroll("now-queue", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in from..to {
+                let t = s.queue.tracks[i].clone()
+                let on = s.queue.at == .Some(i)
+                let ink: ui.Color = if on { c.accent } else { c.text }
+                let bg: Option<ui.Color> = if on { .Some(c.selected) } else { .None }
+                let name_st = v.style(ui.Style { font: font(15.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+                let sub_st = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+                let row = v.style(ui.Style { bg: bg, hover_bg: .Some(c.hover), radius: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true } })
+                v.col("now-queue-$i", ui.Box { w: .Fill, gap: 2.0, style: row }) { mut v =>
+                    v.on_click(.PlayAt(i))
+                    v.text("now-queue-name-$i", t.name.clone(), name_st)
+                    v.text("now-queue-singer-$i", t.singer.clone(), sub_st)
+                }
+            }
+        }
+    }
+}
+
+/// The stage: each word rises as it is sung and settles; the line before fades out; a break shows three dots breathing; the translation and the next line wait at the foot.
 priv fn stage_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
     let n = s.lrc.len()
-    v.col("now-stage", ui.Box { w: .Fixed { pt: STAGE_W }, h: .Fixed { pt: STAGE_H } }) { mut v =>
+    let h = stage_height(v.vp().h)
+    v.col("now-stage", ui.Box { w: .Fixed { pt: STAGE_W }, h: .Fixed { pt: h }, gap: 8.0 }) { mut v =>
         if n == 0 {
             let st = v.style(ui.Style { font: font(28.0, ui.FACE_BOLD), color: .Some(c.text.with_alpha(0.4)) })
             v.spacer("now-stage-top", .Fill, .Fill)
@@ -138,51 +193,45 @@ priv fn stage_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
             match lyric_index(s.lrc, pos) {
                 .None => {
                     stage_break(mut v, c, pos, 0, s.lrc[0].start)
-                    stage_footer(mut v, c, s, 0)
+                    stage_footer(mut v, c, s, 0, "")
                 }
                 .Some(i) => {
                     let start = s.lrc[i].start
                     if i > 0 && pos < start + 400 {
                         let gone = (pos - start).to_f32() / 400.0
-                        stage_line(mut v, c, s, i - 1, pos, 1.0 - ease_out_cubic(gone))
+                        stage_line(mut v, c, s, i - 1, pos, 1.0 - ease_out_cubic(gone), h)
                     }
                     let end = line_end(s.lrc, i)
                     if i + 1 < n && pos > end + 1000 && s.lrc[i + 1].start > end + 4000 {
                         stage_break(mut v, c, pos, end, s.lrc[i + 1].start)
                     } else {
-                        stage_line(mut v, c, s, i, pos, 1.0)
+                        stage_line(mut v, c, s, i, pos, 1.0, h)
                         v.spacer("now-stage-gap", .Fill, .Fill)
                     }
-                    stage_footer(mut v, c, s, i + 1)
+                    stage_footer(mut v, c, s, i + 1, s.lrc[i].translation)
                 }
             }
         }
     }
 }
 
-/// The words of line `i` as they are at `pos`. Each is placed by the flow, then moved by its shape and look.
-priv fn stage_line(mut v: ui.View<Msg>, c: Palette, s: State, i: u64, pos: u64, fade: f32) {
+/// The words of line `i` as they are at `pos`, in a stage `h` points tall. Each is placed by the flow, then moved by its shape and look.
+priv fn stage_line(mut v: ui.View<Msg>, c: Palette, s: State, i: u64, pos: u64, fade: f32, h: f32) {
     let start = s.lrc[i].start
     let words = spread_words(s.lrc[i].text, start, line_end(s.lrc, i))
     let f = font(STAGE_SIZE, ui.FACE_BOLD)
-    let gw = measure_words(mut v, words, f)
-    let space = v.measure_text(" ", f)
-    let cw: Vec<f32> = Vec.new()
-    for k in 0..words.len() {
-        let extra: f32 = if words[k].space { space } else { 0.0 }
-        cw.push(gw[k] + extra)
-    }
+    let cw = cell_widths(mut v, words, f)
     let shapes = word_shapes(start, cw, STAGE_SIZE)
     let cells: Vec<f32> = Vec.new()
     for k in 0..words.len() { cells.push(cw[k] + shapes[k].margin) }
     let row_h = STAGE_SIZE * LINE_H
-    let places = place_words(cells, STAGE_W * 0.1, STAGE_W * 0.8, STAGE_H, row_h, stage_share(start), stage_lift(start))
+    let places = place_words(cells, STAGE_W * 0.1, STAGE_W * 0.8, h, row_h, stage_share(start), stage_lift(start))
     for k in 0..words.len() {
         let look = word_look(words[k], shapes[k], pos)
         let op = look.opacity * fade
         let x = places[k].x + look.x
         let y = places[k].y + look.y
-        let place_rect = ui.Rect.new(x, y, gw[k], row_h)
+        let place_rect = ui.Rect.new(x, y, cw[k], row_h)
         if look.glow > 0.01 {
             let _ = v.paint_text(words[k].text, ui.PaintText { at: place_rect, color: c.accent.with_alpha(0.35 * look.glow * op), font: f, scale: look.scale * 1.08 })
         }
@@ -190,10 +239,14 @@ priv fn stage_line(mut v: ui.View<Msg>, c: Palette, s: State, i: u64, pos: u64, 
     }
 }
 
-/// The widths of the words, as the glyphs take them.
-priv fn measure_words(mut v: ui.View<Msg>, words: [StageWord], f: ui.Font) -> Vec<f32> {
+/// The width of each word in a line: its glyphs, and a space when one follows, as mygo-music's widths are.
+priv fn cell_widths(mut v: ui.View<Msg>, words: [StageWord], f: ui.Font) -> Vec<f32> {
+    let space = v.measure_text(" ", f)
     let out: Vec<f32> = Vec.new()
-    for k in 0..words.len() { out.push(v.measure_text(words[k].text, f)) }
+    for k in 0..words.len() {
+        let extra: f32 = if words[k].space { space } else { 0.0 }
+        out.push(v.measure_text(words[k].text, f) + extra)
+    }
     out
 }
 
@@ -207,8 +260,12 @@ priv fn stage_break(mut v: ui.View<Msg>, c: Palette, pos: u64, from: u64, to: u6
     }
 }
 
-/// The line that comes next, dim, at the foot of the stage.
-priv fn stage_footer(mut v: ui.View<Msg>, c: Palette, s: State, next: u64) {
+/// The foot of the stage: the translation of the line sung (`tr`, empty when none), then the line that comes next, dim.
+priv fn stage_footer(mut v: ui.View<Msg>, c: Palette, s: State, next: u64, tr: str) {
+    if !tr.is_empty() {
+        let st = v.style(ui.Style { font: font(TR_SIZE, ui.FACE_SEMIBOLD), color: .Some(c.text.with_alpha(0.72)) })
+        v.text_box("now-stage-tr", tr, .Fill, .Hug, st)
+    }
     if next < s.lrc.len() {
         let st = v.style(ui.Style { font: font(14.0, ui.FACE_REGULAR), color: .Some(c.text.with_alpha(0.32)) })
         v.text("now-stage-next", s.lrc[next].text.clone(), st)
