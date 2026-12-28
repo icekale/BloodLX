@@ -31,6 +31,7 @@ const modules = {
   tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js') },
   kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js') },
   mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js') },
+  wy: { musicSearch: path.join(here, 'wy-search.js') },
 };
 
 const entryLines = [];
@@ -82,6 +83,7 @@ const plugin = {
       if (!args.importer.startsWith(sdkRoot)) return undefined;
       return { path: shim('request.js') };
     });
+    build.onResolve({ filter: /^lx-wy-crypto$/ }, () => ({ path: path.join(sdkRoot, 'wy/utils/crypto.js') }));
     build.onResolve({ filter: /^@common\/(.*)$/ }, (args) =>
       build.resolve(path.join(lx, 'src/common', args.path.slice('@common/'.length)), { kind: args.kind, resolveDir: args.resolveDir })
     );

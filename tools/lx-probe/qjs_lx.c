@@ -640,7 +640,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
         JS_SetPropertyStr(ctx, res, "headers", headers);
         JS_SetPropertyStr(ctx, res, "bytes", JS_NewInt32(ctx, (int)(data ? len : 0)));
         JS_SetPropertyStr(ctx, res, "body", JS_NewStringLen(ctx, data ? data : "", data ? len : 0));
-        free(data);
+        /* Kept until the trace has read it; freeing here made the trace read freed memory. */
     } else {
         char msg[96];
         snprintf(msg, sizeof msg, "curl exit %d", rc);
@@ -668,6 +668,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
         }
         else fprintf(stderr, "[http] %s %s -> curl exit %d\n", method ? method : "GET", url ? url : "", rc);
     }
+    free(data_for_trace);
     remove_temp(tmpl);
     remove_temp(hdr);
     free(hcopy);
