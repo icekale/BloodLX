@@ -55,4 +55,4 @@ Linux 上窗口依赖 Clang 16+、Vulkan 驱动和 wgpu-native v29；没有渲�
 
 ## 许可
 
-Apache License 2.0，见 [LICENSE](LICENSE)；第三方许可见 [licenses/](licenses/)。
+GPL-3.0，见 [LICENSE](LICENSE)；第三方许可见 [licenses/](licenses/)，其中 LX Music 的 Apache-2.0 文本在 [licenses/Apache-2.0-LICENSE.txt](licenses/Apache-2.0-LICENSE.txt)。

@@ -12,9 +12,11 @@ BloodLX 是用 Blood 写的跨平台（Windows x64、macOS arm64）可扩展音�
 
 ## 许可边界
 
-BloodLX 采用 Apache-2.0，所有代码自己从头写。
+BloodLX 采用 GPL-3.0。
 
-- any-listen（AGPL-3.0 加禁止商用条款）和 SodaM（AGPL-3.0-or-later）只能参考公开的功能、交互和尺寸，不复制、不改写它们的代码、文档原文和素材。
+- NonsPlayer（GPL-3.0）的代码可以复制进 BloodLX。复制时保留原文件的版权声明，并在 NOTICE 中写明来源。
+- LX Music（Apache-2.0）的平台搜索代码保留其 Apache-2.0 许可文本，见 `licenses/Apache-2.0-LICENSE.txt`。
+- any-listen（AGPL-3.0 加禁止商用条款）和 SodaM（AGPL-3.0-or-later）只能参考公开的功能、交互和尺寸，不复制、不改写它们的代码、文档原文和素材。AGPL 代码并入 GPL-3.0 项目后，组合作品须按 AGPL 发布，any-listen 的禁止商用条款又与 GPL-3.0 冲突，所以这一条仍然有效。
 - 汽水音乐的 logo、图标、文案和图片都不使用。
 - 如果以后要兼容 any-listen 的扩展包，扩展跑在独立进程或独立运行时里，BloodLX 只实现它的公开协议。
 
