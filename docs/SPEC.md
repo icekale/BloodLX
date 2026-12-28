@@ -26,7 +26,7 @@ BloodLX 采用 Apache-2.0，所有代码自己从头写。
 | 2 | 音频输出：macOS 用 CoreAudio，Windows 用 WASAPI；FLAC/WAV 解码（Blood `flac` 包），MP3/AAC 走系统解码器；进度、拖动、音量 | 未开始 |
 | 3 | 列表持久化（默认、我喜欢、最近播放、自建列表）；配置文件；浅色/深色主题 | 未开始 |
 | 4 | 播放页：封面取色、歌词滚动、歌词与队列视图切换 | 未开始 |
-| 5 | 音源系统：音源清单格式、导入向导、启用和停用、试听校验（见下文） | 未开始 |
+| 5 | 音源系统：音源清单格式、导入向导、启用和停用、试听校验；落雪（LX）自定义源兼容（内嵌 QuickJS，见下文） | 未开始 |
 | 6 | 远程列表（WebDAV）；搜索；歌单和排行榜 | 未开始 |
 | 7 | 10 段均衡器、系统托盘、媒体键、中英文界面 | 未开始 |
 
@@ -48,6 +48,24 @@ BloodLX 采用 Apache-2.0，所有代码自己从头写。
 4. 每个音源都能单独启用、停用、删除，并显示最近一次出错的原因。
 
 运行方式待定，切片 5 开始前再决定：一种是声明式音源（HTTP 请求加 JSON 字段映射，由 Blood 直接执行），另一种是在独立进程里跑 JS 扩展。
+
+### 落雪（LX）自定义源兼容
+
+目标：兼容 lx-music 自定义源脚本，例如 [lx-ms.pages.dev](https://lx-ms.pages.dev) 和 [pdone/lx-music-source](https://github.com/pdone/lx-music-source) 上的 `latest.js`。
+
+- 源是单个 UTF-8 JS 文件（ES6+），头部注释给出 `@name`、`@description`、`@version`、`@author`、`@homepage`。
+- 宿主提供 `globalThis.lx`：`version`、`env`（`desktop`）、`currentScriptInfo`、`EVENT_NAMES`（`request` / `inited` / `updateAlert`）、`on`、`send`、`request`（不受跨域限制的 HTTP），以及 `utils.buffer`、`utils.crypto`（AES、RSA、MD5、randomBytes）、`utils.zlib`（inflate / deflate）。
+- 握手：脚本 `send('inited', {sources})` 声明平台（`kw`/`kg`/`tx`/`wy`/`mg`/`local`）、actions 和音质（`128k`/`320k`/`flac`/`flac24bit`）；应用通过 `on('request', handler)` 回调取 `musicUrl` / `lyric` / `pic`，回调必须返回 Promise。取链结果要求是 http(s) URL 且不超过 2048 字节。
+- **兼容边界**：自定义源只提供 `musicUrl`（`local` 还提供 `lyric` / `pic`）。搜索、曲目/歌手/专辑信息和非 local 的歌词、封面来自 LX 内置平台接口，源脚本本身不提供。BloodLX 需要另做歌曲信息来源（平台接口，或导入 LX 歌单/备份数据提供 `musicInfo`），否则导入了源也没有歌可播。
+- **宿主全局对象不能只有 `lx`**：实测 `allinone`、`xinghai` 用到 `setTimeout` / `clearTimeout`，`xinghai` 还用到 `URL`、`btoa`、`Buffer`。宿主需补齐这些对象，并为定时器实现事件循环。
+- **运行方式**：内嵌 QuickJS-ng（C 库，经 Blood FFI 调用）。每个源在独立上下文或进程里运行，设置内存上限、栈上限和超时中断；`lx.request` 由宿主实现，源不能直接访问文件系统或进程。
+- **许可**：源脚本是第三方作品，不打包进仓库，由用户通过 URL 或本地文件导入。
+
+QuickJS 小验证（2026-12-28，实验在 `/tmp`，未入库）：
+
+- QuickJS-ng 0.19.0 用 CMake 在本机编出 `libqjs.so`；写了一个最小 `lx` 宿主 C 垫片，经 Blood `extern service` FFI 加载真实的 `allinone/latest.js`。脚本初始化成功，收到 `inited`：平台 `wy`/`tx`/`kw`/`kg`/`mg`，音质 `128k`/`320k`/`flac`（`mg` 只有 `128k`/`320k`），并注册了 request handler。
+- Blood 包加载只接受普通文件，不跟随符号链接；`libqjs.so` 和 SONAME 文件 `libqjs.so.0` 都要按普通文件提供。
+- 未验证：真实网络请求（`lx.request` 用桩代替）、定时器驱动的异步流程、Windows/macOS 上编译 QuickJS、其他源脚本（`fish` 686 KB；`xinghai` 用到 `URL` / `btoa` / `Buffer`）。
 
 ## 界面
 
