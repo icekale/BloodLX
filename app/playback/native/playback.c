@@ -662,6 +662,47 @@ int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, ui
     return MA_SUCCESS;
 }
 
+/* ---- outputs: what the default output device reports ----------------------- */
+
+/* Names the default playback device and lists the formats it reports; the exclusive ones are marked. */
+int32_t bl_pb_output_info(uint8_t *out, size_t cap, uint32_t *len) {
+    *len = 0;
+    ma_context ctx;
+    ma_result r = ma_context_init(NULL, 0, NULL, &ctx);
+    if (r != MA_SUCCESS) return r;
+    ma_device_info *play = NULL;
+    ma_uint32 nplay = 0;
+    r = ma_context_get_devices(&ctx, &play, &nplay, NULL, NULL);
+    if (r == MA_SUCCESS) {
+        char text[4096];
+        size_t n = 0;
+        const ma_device_info *d = NULL;
+        for (ma_uint32 i = 0; i < nplay; i++) {
+            if (play[i].isDefault) {
+                d = &play[i];
+                break;
+            }
+        }
+        if (d == NULL) {
+            n = (size_t)snprintf(text, sizeof text, "no default output\n");
+        } else {
+            n = (size_t)snprintf(text, sizeof text, "default output: %s\n", d->name);
+            for (ma_uint32 k = 0; k < d->nativeDataFormatCount && n + 96 < sizeof text; k++) {
+                n += (size_t)snprintf(text + n, sizeof text - n, "  format %u, rate %u, channels %u, %s\n",
+                                      (unsigned)bl_pb_code_of(d->nativeDataFormats[k].format),
+                                      (unsigned)d->nativeDataFormats[k].sampleRate,
+                                      (unsigned)d->nativeDataFormats[k].channels,
+                                      (d->nativeDataFormats[k].flags & MA_DATA_FORMAT_FLAG_EXCLUSIVE_MODE) ? "exclusive" : "shared");
+            }
+        }
+        if (n > cap) n = cap;
+        memcpy(out, text, n);
+        *len = (uint32_t)n;
+    }
+    ma_context_uninit(&ctx);
+    return r;
+}
+
 /* ---- time ------------------------------------------------------------------ */
 
 void bl_pb_sleep_ms(uint64_t ms) { ma_sleep((ma_uint32)ms); }
