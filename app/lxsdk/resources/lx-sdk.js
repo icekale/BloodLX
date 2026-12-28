@@ -86,8 +86,9 @@
       return -1;
     }
     toString(enc, start, end) {
-      const from = start || 0;
-      const to = end === undefined ? this.length : end;
+      // Node clamps both ends to the buffer; a view past its end would throw "invalid length".
+      const from = Math.min(Math.max(start || 0, 0), this.length);
+      const to = Math.min(end === undefined ? this.length : end, this.length);
       return __encode(new Uint8Array(this.buffer, this.byteOffset + from, to - from), enc || 'utf8');
     }
   }
