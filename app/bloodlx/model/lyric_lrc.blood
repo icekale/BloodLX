@@ -1,0 +1,119 @@
+/// LRC timelines: `[mm:ss.xx]text`, one line with several stamps, and `[offset:±ms]`.
+/// A line with no leading time stamp (metadata, free text) is dropped. A timed line with empty
+/// text is kept, since a blank line marks an instrumental gap. The result is in start order, and
+/// lines that start together keep their file order.
+namespace bloodlx
+
+/// Stamps past this many on one line are dropped, so one hostile line cannot copy its text
+/// into an unbounded list.
+pub const LRC_MAX_STAMPS: u64 = 32
+
+/// One timed line: when it starts, in milliseconds, and its text.
+pub struct LrcLine {
+    pub start: u64
+    pub text: str
+}
+
+/// A stamp before the file's offset is applied. `order` is its place in the file.
+priv struct LrcStamp {
+    at: i64
+    order: u64
+    text: str
+}
+
+/// Parses LRC text. Bad tags are skipped, never trapped on.
+pub fn parse_lrc(content: str) -> Vec<LrcLine> {
+    // A UTF-8 file saved with a byte order mark starts with EF BB BF.
+    let skip: u64 = if content.len() >= 3 && content.byte(0) == 239u8 && content.byte(1) == 187u8 && content.byte(2) == 191u8 { 3 } else { 0 }
+    let body = content[skip..content.len()]
+    let stamps: Vec<LrcStamp> = []
+    let offset: i64 = 0
+    let next_order: u64 = 0
+    for raw in body.lines() {
+        let t = raw.trim()
+        let pos: u64 = 0
+        let at_line: Vec<i64> = []
+        while pos < t.len() && t.byte(pos) == 91u8 {
+            let .Some(end) = lrc_index_of(t, pos + 1, 93u8) else { break }
+            let tag = t[pos + 1..end]
+            if lrc_stamp(tag) is .Some(ms) {
+                if at_line.len() < LRC_MAX_STAMPS { at_line.push(ms) }
+                pos = end + 1
+            } else {
+                if at_line.len() == 0 {
+                    if lrc_offset(tag) is .Some(v) { offset = v }
+                }
+                break
+            }
+        }
+        if at_line.len() == 0 { continue }
+        let text = t[pos..t.len()].trim()
+        for ms in at_line {
+            stamps.push(LrcStamp { at: ms, order: next_order, text: text.clone() })
+            next_order = next_order + 1
+        }
+    }
+    // The offset tag may come after the lines it moves, so it is applied only now.
+    stamps.sort_by { a, b => lrc_adjusted(a.at, offset).cmp(lrc_adjusted(b.at, offset)).then(a.order.cmp(b.order)) }
+    let out: Vec<LrcLine> = []
+    for s in move stamps {
+        out.push(LrcLine { start: lrc_adjusted(s.at, offset).to_u64(), text: s.text })
+    }
+    out
+}
+
+/// Milliseconds for a stamp tag body: `mm:ss`, `mm:ss.x`, `mm:ss.xx` or `mm:ss.xxx`.
+priv fn lrc_stamp(tag: str) -> Option<i64> {
+    let .Some(colon) = lrc_index_of(tag, 0, 58u8) else { return .None }
+    let .Some(minutes) = lrc_digits(tag[0..colon], 5) else { return .None }
+    let rest = tag[colon + 1..tag.len()]
+    let dot = lrc_index_of(rest, 0, 46u8)
+    let seconds_text = if dot is .Some(d) { rest[0..d] } else { rest }
+    let .Some(seconds) = lrc_digits(seconds_text, 2) else { return .None }
+    if seconds > 59 { return .None }
+    let fraction_ms: u64 = 0
+    if dot is .Some(d) {
+        let fraction_text = rest[d + 1..rest.len()]
+        let .Some(f) = lrc_digits(fraction_text, 3) else { return .None }
+        let scale: u64 = if fraction_text.len() == 1 { 100 } else if fraction_text.len() == 2 { 10 } else { 1 }
+        fraction_ms = f * scale
+    }
+    .Some((minutes * 60000 + seconds * 1000 + fraction_ms).to_i64())
+}
+
+/// The value of an `offset:` tag, a signed whole number of milliseconds. Any other tag is `.None`.
+priv fn lrc_offset(tag: str) -> Option<i64> {
+    let .Some(colon) = lrc_index_of(tag, 0, 58u8) else { return .None }
+    if tag[0..colon] != "offset" { return .None }
+    let value = tag[colon + 1..tag.len()]
+    let negative = value.len() > 0 && value.byte(0) == 45u8
+    let signed = value.len() > 0 && (value.byte(0) == 45u8 || value.byte(0) == 43u8)
+    let number_text = if signed { value[1..value.len()] } else { value }
+    let .Some(n) = lrc_digits(number_text, 9) else { return .None }
+    if negative { .Some(0i64 - n.to_i64()) } else { .Some(n.to_i64()) }
+}
+
+/// The number in a run of `1..=max_len` ASCII digits, or `.None` for anything else.
+priv fn lrc_digits(s: str, max_len: u64) -> Option<u64> {
+    if s.len() == 0 || s.len() > max_len { return .None }
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10 + (b - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+/// The index of the first byte `b` at or after `from`.
+priv fn lrc_index_of(s: str, from: u64, b: u8) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+/// `at` moved earlier by the file's offset, never before the start of the song.
+priv fn lrc_adjusted(at: i64, offset: i64) -> i64 {
+    std.num.max(at - offset, 0i64)
+}

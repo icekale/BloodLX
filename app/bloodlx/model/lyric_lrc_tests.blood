@@ -1,0 +1,119 @@
+namespace bloodlx
+
+priv fn lrc_expect(got: Vec<LrcLine>, starts: [u64], texts: [str]) {
+    assert got.len() == starts.len()
+    assert texts.len() == starts.len()
+    for i in 0..starts.len() {
+        assert got[i].start == starts[i]
+        assert got[i].text == texts[i]
+    }
+}
+
+test "plain stamps give start times in milliseconds" {
+    lrc_expect(parse_lrc("[00:01.00]one\n[00:02.50]two"), [1000, 2500], ["one", "two"])
+}
+
+test "fraction digits scale to milliseconds" {
+    lrc_expect(parse_lrc("[00:01.5]a\n[00:02.05]b\n[00:03.123]c"), [1500, 2050, 3123], ["a", "b", "c"])
+}
+
+test "a stamp without a fraction is whole seconds" {
+    lrc_expect(parse_lrc("[01:02]x"), [62000], ["x"])
+}
+
+test "one line with several stamps repeats its text" {
+    lrc_expect(parse_lrc("[00:10.00][00:20.00]chorus\n[00:05.00]verse"), [5000, 10000, 20000], ["verse", "chorus", "chorus"])
+}
+
+test "metadata tags are not lines" {
+    lrc_expect(parse_lrc("[ti:Song]\n[ar:Artist]\n[by:me]\n[00:01.00]line"), [1000], ["line"])
+}
+
+test "untimed text is dropped" {
+    lrc_expect(parse_lrc("hello\n[00:01.00]x\n\n"), [1000], ["x"])
+}
+
+test "an empty timed line stays as a gap" {
+    lrc_expect(parse_lrc("[00:01.00]\n[00:02.00]x"), [1000, 2000], ["", "x"])
+}
+
+test "lines are sorted by time, equal times keep file order" {
+    lrc_expect(parse_lrc("[00:05.00]late\n[00:01.00]b\n[00:01.00]a"), [1000, 1000, 5000], ["b", "a", "late"])
+}
+
+test "a positive offset makes lyrics earlier, a negative one later" {
+    lrc_expect(parse_lrc("[offset:+500]\n[00:01.00]x"), [500], ["x"])
+    lrc_expect(parse_lrc("[offset:-500]\n[00:01.00]x"), [1500], ["x"])
+}
+
+test "an offset can come after the lines it moves" {
+    lrc_expect(parse_lrc("[00:01.00]x\n[offset:200]"), [800], ["x"])
+}
+
+test "an offset past the start of the song clamps to zero" {
+    lrc_expect(parse_lrc("[offset:5000]\n[00:01.00]x"), [0], ["x"])
+}
+
+test "an offset with too many digits is ignored" {
+    lrc_expect(parse_lrc("[offset:99999999999]\n[00:01.00]x"), [1000], ["x"])
+}
+
+test "invalid stamps are not times" {
+    let text = "[aa:bb]x\n[00:61.00]y\n[00:01.0000]z\n[100000:00.00]w\n[00:01.]v\n[00:01.00]ok"
+    lrc_expect(parse_lrc(text), [1000], ["ok"])
+}
+
+test "brackets after a stamp are text" {
+    lrc_expect(parse_lrc("[00:01.00][Intro] here"), [1000], ["[Intro] here"])
+}
+
+test "CRLF line ends and surrounding spaces are trimmed" {
+    lrc_expect(parse_lrc("  [00:01.00] a \r\n[00:02.00]b\r\n"), [1000, 2000], ["a", "b"])
+}
+
+test "unicode text is kept whole" {
+    lrc_expect(parse_lrc("[00:01.00]你好 world"), [1000], ["你好 world"])
+}
+
+test "a byte order mark at the start does not hide the first line" {
+    lrc_expect(parse_lrc("\u{feff}[00:01.00]a"), [1000], ["a"])
+}
+
+test "empty and blank input give no lines" {
+    assert parse_lrc("").len() == 0
+    assert parse_lrc("\n\n").len() == 0
+}
+
+test "a line keeps at most LRC_MAX_STAMPS stamps" {
+    let line = ""
+    for _k in 0..40 { line.push("[00:01.00]") }
+    line.push("x")
+    let out = parse_lrc(line)
+    assert out.len() == LRC_MAX_STAMPS
+    assert out[0].text == "x"
+}
+
+priv struct LrcFuzz { seed: u64 }
+
+priv fn LrcFuzz.next(mut g: LrcFuzz) -> u64 {
+    g.seed = (g.seed * 1664525 + 1013904223) % 4294967296
+    g.seed
+}
+
+test "random input never traps and always comes out in start order" {
+    let g = LrcFuzz { seed: 777 }
+    let alphabet: [str] = ["[", "]", ":", ".", "0", "7", "9", "a", "-", "+", " ", "\n", "你", "offset", "ti:"]
+    for _sample in 0..300 {
+        let content = ""
+        let n = g.next() % 80
+        for _k in 0..n {
+            content.push(alphabet[g.next() % alphabet.len()].clone())
+        }
+        let out = parse_lrc(content)
+        if out.len() > 1 {
+            for i in 1..out.len() {
+                assert out[i - 1].start <= out[i].start
+            }
+        }
+    }
+}
