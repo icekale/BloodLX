@@ -56,6 +56,8 @@ pub enum Msg {
     Pick(u64)
     /// Every 50 ms while a search or a lyric is on its way: is the answer here yet.
     Poll
+    /// The play page opened or closed.
+    ToggleNow
 }
 
 pub struct State {
@@ -93,12 +95,21 @@ pub struct State {
     /// What the background request is for: 0 none, 1 a search, 2 a lyric; and the platform it was started on.
     pub job: u64 = 0
     pub job_platform: str = "kw"
+    /// The lyric of the song that plays, from its .lrc file; empty when there is none.
+    pub lrc: Vec<LrcLine> = Vec.new()
+    /// The file that lrc was read from; "" when none.
+    pub lrc_path: str = ""
+    /// The play page is shown in place of the page.
+    pub now_open: bool = false
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
 pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
     match msg {
-        .Go(p) => s.page = p
+        .Go(p) => {
+            s.page = p
+            s.now_open = false
+        }
         .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
         .PlayAll => {
             s.queue.mode = if s.queue.mode == .Random { .ListLoop } else { s.queue.mode }
@@ -130,6 +141,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Submit => {}
         .Pick(_) => {}
         .Poll => {}
+        .ToggleNow => s.now_open = !s.now_open
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
@@ -374,7 +386,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 v.spacer("side-line-gap", .Fixed { pt: 1.0 }, .Fixed { pt: title_bar_inset() })
                 v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
             }
-            page(s, mut v, c)
+            if s.now_open { now_page(s, mut v, c) } else { page(s, mut v, c) }
         }
         v.rect("bar-line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
         player_bar(s, mut v, c)
@@ -599,6 +611,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.row("bar", ui.Box { h: .Fixed { pt: BAR_H }, gap: 16.0, align: .Center, style: bar }) { mut v =>
         // Left: cover, title, heart, singer and badge.
         v.row("now", ui.Box { w: .Fixed { pt: 300.0 }, gap: 12.0, align: .Center }) { mut v =>
+            v.on_click(.ToggleNow)
             v.row("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: cover }) { mut v =>
                 draw_icon(mut v, "now-cover-icon", .Note, 20.0, c.faint)
             }
@@ -728,6 +741,7 @@ pub fn main() -> u8 {
                     }
                     _ => update(mut st, msg)
                 }
+                provide { std.sys.Host } { refresh_lyric(mut st) }
                 if st.playing && !was {
                     st.timer += 1
                     c.after(std.time.millis(250), .Tick(st.timer))
