@@ -87,6 +87,68 @@ void lx_md5_hex(const uint8_t *data, size_t len, char hex[33]) {
     hex[32] = 0;
 }
 
+/* ---- SHA-1 ----------------------------------------------------------------- */
+
+static uint32_t be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void sha1_block(uint32_t h[5], const uint8_t *p) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) w[i] = be32(p + 4 * i);
+    for (int i = 16; i < 80; i++) w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20) {
+            f = (b & c) | (~b & d);
+            k = 0x5A827999u;
+        } else if (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1u;
+        } else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDCu;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6u;
+        }
+        uint32_t t = rotl32(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = rotl32(b, 30);
+        b = a;
+        a = t;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+}
+
+void lx_sha1_hex(const uint8_t *data, size_t len, char hex[41]) {
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    size_t full = len / 64;
+    for (size_t i = 0; i < full; i++) sha1_block(h, data + 64 * i);
+    uint8_t tail[128];
+    memset(tail, 0, sizeof tail);
+    size_t rest = len - 64 * full;
+    memcpy(tail, data + 64 * full, rest);
+    tail[rest] = 0x80;
+    size_t tlen = (rest + 1 + 8 <= 64) ? 64 : 128;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) tail[tlen - 1 - i] = (uint8_t)(bits >> (8 * i));
+    for (size_t off = 0; off < tlen; off += 64) sha1_block(h, tail + off);
+    static const char digits[] = "0123456789abcdef";
+    for (int i = 0; i < 20; i++) {
+        uint8_t b = (uint8_t)(h[i / 4] >> (24 - 8 * (i % 4)));
+        hex[2 * i] = digits[b >> 4];
+        hex[2 * i + 1] = digits[b & 15];
+    }
+    hex[40] = 0;
+}
+
 /* ---- AES ------------------------------------------------------------------ */
 
 static uint8_t SBOX[256], INVSBOX[256];

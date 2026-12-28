@@ -410,6 +410,18 @@ static JSValue js_md5(JSContext *ctx, JSValueConst this_val, int argc, JSValueCo
     return JS_NewString(ctx, hex);
 }
 
+static JSValue js_sha1(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_ThrowTypeError(ctx, "sha1 needs data");
+    size_t n = 0;
+    uint8_t *b = js_bytes(ctx, argv[0], &n);
+    if (!b) return JS_ThrowTypeError(ctx, "sha1 needs a string or bytes");
+    char hex[41];
+    lx_sha1_hex(b, n, hex);
+    free(b);
+    return JS_NewString(ctx, hex);
+}
+
 /* __aes(encrypt, data, mode, key, iv): mode is "aes-128-ecb", "aes-192-cbc", ... as in Node's crypto. */
 static JSValue js_aes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
@@ -640,6 +652,13 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
             char hl[512];
             while (hf && fgets(hl, sizeof hl, hf)) fprintf(stderr, "[http]   %s", hl);
             if (hf) fclose(hf);
+            if (data_for_trace && getenv("LX_TRACE_BODY")) {
+                FILE *bf = fopen(getenv("LX_TRACE_BODY"), "wb");
+                if (bf) {
+                    fwrite(data_for_trace, 1, body_len_trace, bf);
+                    fclose(bf);
+                }
+            }
             if (data_for_trace) {
                 fprintf(stderr, "[http]   body: %zu bytes, first:", body_len_trace);
                 for (size_t i = 0; i < 8 && i < body_len_trace; i++) fprintf(stderr, " %02x", (unsigned char)data_for_trace[i]);
@@ -664,6 +683,7 @@ static JSContext *new_host(JSRuntime **rt_out) {
     JSValue g = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, g, "__http", JS_NewCFunction(ctx, js_http, "__http", 5));
     JS_SetPropertyStr(ctx, g, "__md5", JS_NewCFunction(ctx, js_md5, "__md5", 1));
+    JS_SetPropertyStr(ctx, g, "__sha1", JS_NewCFunction(ctx, js_sha1, "__sha1", 1));
     JS_SetPropertyStr(ctx, g, "__aes", JS_NewCFunction(ctx, js_aes, "__aes", 5));
     JS_SetPropertyStr(ctx, g, "__random", JS_NewCFunction(ctx, js_random, "__random", 1));
     JS_SetPropertyStr(ctx, g, "__encode", JS_NewCFunction(ctx, js_encode, "__encode", 2));
@@ -748,6 +768,55 @@ const char *lx_resolve(const char *script_path, const char *request_json) {
         out_error(ctx, "no answer from the script before the deadline");
     } else {
         out_js(ctx, "JSON.stringify(globalThis.__result)");
+    }
+done:
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return g_out;
+}
+
+/* Runs the event loop until `done` is true or the deadline passes. Timers run as they come due. Returns 1 when done. */
+static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
+    long long t0 = mono_ms();
+    for (;;) {
+        pump(rt, ctx);
+        if (js_bool(ctx, done)) return 1;
+        js_bool(ctx, "(globalThis.__runDue(), true)");
+        pump(rt, ctx);
+        if (js_bool(ctx, done)) return 1;
+        int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
+        if (wait < 0 || mono_ms() - t0 > DEADLINE_MS) return 0;
+        sleep_ms(wait < 20 ? wait : 20);
+    }
+}
+
+/* Loads a bundle of the LX platform SDK (sdk/build) and calls one function of it. call_json is
+ * {"module":"kw.musicSearch","method":"search","args":[...]}. Prints {"ok":true,"value":...} or {"ok":false,"error":...}. */
+const char *lx_sdk(const char *bundle_path, const char *call_json) {
+    g_out[0] = 0;
+    g_err[0] = 0;
+    JSRuntime *rt = NULL;
+    JSContext *ctx = new_host(&rt);
+    if (load_script(rt, ctx, bundle_path) != 0) {
+        out_error(ctx, g_err);
+        goto done;
+    }
+    char *call = malloc(strlen(call_json) + 128);
+    if (!call) {
+        out_error(ctx, "out of memory");
+        goto done;
+    }
+    sprintf(call, "globalThis.__sdkCall(%s); 0", call_json);
+    if (run_js(ctx, call, strlen(call), "<call>") != 0) {
+        free(call);
+        out_error(ctx, g_err);
+        goto done;
+    }
+    free(call);
+    if (!wait_for(rt, ctx, "globalThis.__sdkResult !== null")) {
+        out_error(ctx, "no answer from the SDK before the deadline");
+    } else {
+        out_js(ctx, "JSON.stringify(globalThis.__sdkResult)");
     }
 done:
     JS_FreeContext(ctx);

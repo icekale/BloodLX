@@ -1,0 +1,37 @@
+// LX's httpFetch on top of the host's lx.request. The promise resolves with {statusCode, headers, body}, where body is
+// parsed when it is JSON and kept as text otherwise, as the SDK expects.
+export const httpFetch = (url, options = { method: 'get' }) => {
+  const o = options || {};
+  // An object body is sent as JSON, with its content type, as the desktop's request layer does.
+  const headers = { ...(o.headers || {}) };
+  let body = o.body;
+  if (body && typeof body === 'object' && !ArrayBuffer.isView(body) && !(body instanceof ArrayBuffer)) {
+    body = JSON.stringify(body);
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/json';
+  }
+  let cancel = () => {};
+  const promise = new Promise((resolve, reject) => {
+    const stop = lx.request(
+      url,
+      { method: String(o.method || 'GET').toUpperCase(), headers, body, form: o.form, timeout: o.timeout || 15000 },
+      (err, resp, body) => {
+        if (err) return reject(err);
+        let parsed = body;
+        if (typeof body === 'string' && /^\s*[[{]/.test(body)) {
+          try {
+            parsed = JSON.parse(body);
+          } catch (e) {
+            parsed = body;
+          }
+        }
+        resolve({ statusCode: resp ? resp.statusCode : 0, headers: resp ? resp.headers : {}, body: parsed, raw: body });
+      }
+    );
+    if (typeof stop === 'function') cancel = stop;
+  });
+  return { promise, cancelHttp: () => cancel() };
+};
+
+export const cancelHttp = (req) => {
+  if (req && typeof req.cancelHttp === 'function') req.cancelHttp();
+};

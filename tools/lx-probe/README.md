@@ -1,7 +1,11 @@
 # lx-probe
 
-落雪（LX）自定义源兼容的运行时验证：用 QuickJS-ng 加载一个源脚本，执行 `qjs_lx.c` 里的宿主（`lx` 全局对象、定时器、
-`lx.request` 经系统 curl 发真实 HTTP），调用脚本的 `musicUrl` 取一首歌的链接，再用 `play-one.sh` 把链接下载并在默认输出上播放。
+落雪（LX）兼容的运行时验证，用 QuickJS-ng 执行：
+
+- **音源脚本**（取链，`musicUrl`）：加载 pdone/lx-music-source 的脚本，宿主提供 `lx` 全局对象、定时器和 `lx.request`（经系统 curl 发真实 HTTP）。
+- **平台搜索**（`sdk/`）：把 LX Music 的 `musicSdk` 搜索模块（Apache-2.0）打包成一个 JS 文件，在宿主里运行，Node 的 `crypto`、
+  `zlib`、`Buffer` 和桌面请求层由 `sdk/shims/` 里的垫片提供。已移植：酷我、QQ 音乐、酷狗、咪咕的搜索。
+
 用于切片 5 前的验证，不是播放器的一部分，未入主工作区。
 
 源脚本是第三方作品，不随仓库分发；自备脚本（例如 [pdone/lx-music-source](https://github.com/pdone/lx-music-source) 的
@@ -21,6 +25,28 @@ LX_TRACE=1 ./lx_probe ...              # 同时打印每次 HTTP 请求、状态
 ./play-one.sh path/to/latest.js '{"source":"kw",...}' BENCH     # 第二个参数是 JSON，或者是保存 JSON 的文件路径
 ```
 
+## 平台搜索（移植 LX Music 的 SDK）
+
+```sh
+LX_SRC=/path/to/lx-music-desktop ./sdk/build.sh        # 生成 sdk/build/lx-sdk.js（esbuild 装到 /tmp/lx-sdk-tools）
+./lx_probe sdk sdk/build/lx-sdk.js '{"module":"kw.musicSearch","method":"search","args":["晴天 周杰伦",1,3]}'
+```
+
+`LX_SRC` 指向 lyswhut/lx-music-desktop 的一个检出（已在 `84b4638` 上验证）。bundle 不入库。
+
+| 平台 | 搜索 | 说明 |
+|---|---|---|
+| 酷我 kw | 通过 | 结果带 `types`，flac 按搜索的 `N_MINFO` 判断 |
+| QQ 音乐 tx | 通过，偶发失败 | 6 次里 1 次失败（LX 自己重试 5 次后仍失败）；原因未查明 |
+| 酷狗 kg | 通过 | |
+| 咪咕 mg | 通过 | |
+| 网易云 wy | 未做 | weapi 需要 RSA 原始加密，宿主还没有 |
+
+垫片的范围（`sdk/shims/`）：`crypto`（md5、sha1、AES ECB/CBC，RSA 未实现）、`zlib`（未实现，所以酷我歌词等需要解压的路径会失败）、
+`request`（LX 的 httpFetch，JSON 请求体按 JSON 发送）、`Buffer`、`DOMParser`（只做 HTML 实体解码）、`dns` 和 Electron 相关的桩（只抛错，不在搜索路径上）。
+
+调试：`LX_TRACE=1` 打印 HTTP 请求、状态码和响应头；`LX_TRACE_BODY=文件` 把最后一次响应体存到文件。
+
 `musicInfo` 必须带平台 ID（酷我用 `songmid` 或 `rid`）和 `interval`（歌长，格式 `mm:ss`）。没有 `interval` 时脚本跳过时长校验，会接受 5 秒的试听片段。脚本本身没有搜索能力。
 
 ## 已验证（Linux，2026-12-28）
@@ -28,6 +54,12 @@ LX_TRACE=1 ./lx_probe ...              # 同时打印每次 HTTP 请求、状态
 - 握手：`inited` 声明 wy、tx、kw、kg、mg 五个平台，request handler 已注册。
 - `kw` 320k：酷我手机接口给出 320 kbps mp3，脚本的 HEAD 校验通过，下载后由 playback 播放，超过 265 秒仍在播放。
 - `kw` 128k 被拒绝：酷我手机接口给的是约 5 秒的试听片段，码率远低于 128k，脚本的校验正确地拒绝了它。
+
+## 取链的结果（音源脚本）
+
+- 酷我 flac：脚本的 flac 路由（oiapi）返回 410。酷我官方接口 `br=2000kflac` 能给出完整的 flac（audio/x-flac，约 53 MB，24 位，44.1 kHz），
+  我们的 FLAC 解码器能解码它（约 1983 倍实时）。所以 flac 存在，失败在脚本的路由。
+- QQ flac：yuafeng 给的是试听片段，脚本的码率校验拒绝；vkeys 无链接；hyw 返回 502。
 
 ## 捷径和限制
 

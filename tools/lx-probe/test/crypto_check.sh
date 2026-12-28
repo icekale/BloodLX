@@ -18,6 +18,13 @@ for n in $(seq 0 130); do
   check "$("$tool" md5 "$d")" "$want" "md5 len=$n"
 done
 
+# SHA-1 over the same lengths, against openssl.
+for n in $(seq 0 130); do
+  d=$(hexof "$n")
+  want=$(printf '%s' "$d" | xxd -r -p | openssl dgst -sha1 | awk '{print $NF}')
+  check "$("$tool" sha1 "$d")" "$want" "sha1 len=$n"
+done
+
 # AES encrypt and decrypt against openssl, for 128, 192 and 256 bit keys, ECB and CBC, several lengths.
 for bits in 128 192 256; do
   kl=$((bits / 8))
