@@ -1,5 +1,6 @@
 /// LX Music's platform search and lyrics, run by the QuickJS host (`native/`) on the SDK bundle compiled into it.
-/// Calls block until the platform answers (about a second); the caller decides where to wait.
+/// `search` and `lyric` block until the platform answers. `begin_search`, `begin_lyric` and `poll` run the same
+/// request on a thread of the host, so a window can keep drawing while it waits; one request runs at a time.
 namespace lxsdk
 
 /// Why a search or a lyric did not come back: the SDK's own message, or what the host could not do.
@@ -38,6 +39,14 @@ pub struct Lyric {
     pub translated: str
 }
 
+/// What a background request has come to: still running, the songs of a search, a lyric, or the reason it failed.
+pub enum Reply {
+    Pending
+    Songs { list: Vec<Song> }
+    Lyrics { lyric: Lyric }
+    Failed { message: str }
+}
+
 /// `s` as a JSON string literal: quotes, backslashes and control characters are escaped.
 pub fn json_string(s: str) -> str {
     let bytes: Vec<u8> = Vec.new()
@@ -54,6 +63,19 @@ pub fn json_string(s: str) -> str {
     std.text.from_utf8_lossy(bytes)
 }
 
+/// `s` as a JSON number when it is all digits (Tencent's song id must be a number), else null.
+priv fn json_number(s: str) -> str {
+    if s.is_empty() {
+        return "null"
+    }
+    for b in std.bytes.of_str(s) {
+        if b < 48 || b > 57 {
+            return "null"
+        }
+    }
+    s.clone()
+}
+
 /// Runs one request on the SDK bundle and returns the host's answer, as text.
 priv fn host_call(request: str) -> str needs { Native } fails { Error } {
     provide { std.mem.Arena } {
@@ -62,6 +84,16 @@ priv fn host_call(request: str) -> str needs { Native } fails { Error } {
             .Err(_) => fail Error.Failed { message: "the request is not text" }
         }
         Native.sdk_call(call).to_str() ?? ""
+    }
+}
+
+/// Starts a request on the host's thread. False when another request is still running.
+priv fn host_start(request: str) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(request) {
+            .Ok(c) => Native.sdk_start(c) == 0
+            .Err(_) => false
+        }
     }
 }
 
@@ -146,17 +178,9 @@ priv fn song_of(platform: str, v: std.json.Value) -> Song {
     }
 }
 
-/// Searches a platform for `keyword`, and returns the songs it finds (up to what the platform gives on the first page).
-pub fn search(platform: str, keyword: str) -> Vec<Song> needs { Native } fails { Error } {
-    let module = json_string("${platform}.musicSearch")
-    let args = "[${json_string(keyword)},1,30]"
-    let request = "{\"module\":${module},\"method\":\"search\",\"args\":${args}}"
-    let value = value_of(host_call(request)?)?
+/// The songs in the `list` of a search answer.
+priv fn songs_from(platform: str, list: std.json.Value) -> Vec<Song> {
     let songs: Vec<Song> = Vec.new()
-    let list = match try value.get("list") {
-        .Ok(l) => l
-        .Err(_) => return songs
-    }
     let more = true
     let i: u64 = 0
     while more {
@@ -171,32 +195,73 @@ pub fn search(platform: str, keyword: str) -> Vec<Song> needs { Native } fails {
     songs
 }
 
-/// `s` as a JSON number when it is all digits (Tencent's song id must be a number), else null.
-priv fn json_number(s: str) -> str {
-    if s.is_empty() {
-        return "null"
+/// The request for a platform's search.
+priv fn search_request(platform: str, keyword: str) -> str {
+    let module = json_string("${platform}.musicSearch")
+    let args = "[${json_string(keyword)},1,30]"
+    "{\"module\":${module},\"method\":\"search\",\"args\":${args}}"
+}
+
+/// The request for a song's lyric. Migu asks for the song info by copyright id when there is no mrc address; LX passes
+/// that id in the songmid field. Empty addresses are "" rather than null: LX tests null, and an empty mrc address then
+/// falls back to the lrc one.
+priv fn lyric_request(song: Song) -> str fails { Error } {
+    let platform = song.platform.clone()
+    let songmid = if platform == "mg" { song.copyright_id.clone() } else { song.songmid.clone() }
+    let info = "{\"songmid\":${json_string(songmid)},\"songId\":${json_number(song.song_id)},\"copyrightId\":${json_string(song.copyright_id)},\"lrcUrl\":${json_string(song.lrc_url)},\"mrcUrl\":${json_string(song.mrc_url)},\"trcUrl\":${json_string(song.trc_url)},\"hash\":${json_string(song.hash)},\"name\":${json_string(song.name)},\"interval\":${json_string(song.interval)}}"
+    let module = json_string("${platform}.lyric")
+    let args = if platform == "kw" { "[${info},true]" } else if platform == "tx" || platform == "kg" || platform == "mg" { "[${info}]" } else { fail Error.Failed { message: "这个平台暂时没有歌词。" } }
+    "{\"module\":${module},\"method\":\"getLyric\",\"args\":${args}}"
+}
+
+/// The lyric text of a lyric answer.
+priv fn lyric_of(value: std.json.Value) -> Lyric {
+    Lyric {
+        text: text_of(value, "lyric"),
+        translated: text_of(value, "tlyric"),
     }
-    for b in std.bytes.of_str(s) {
-        if b < 48 || b > 57 {
-            return "null"
-        }
+}
+
+/// Searches a platform for `keyword`, and returns the songs it finds (up to what the platform gives on the first page).
+pub fn search(platform: str, keyword: str) -> Vec<Song> needs { Native } fails { Error } {
+    let value = value_of(host_call(search_request(platform, keyword))?)?
+    match try value.get("list") {
+        .Ok(list) => songs_from(platform, list)
+        .Err(_) => Vec.new()
     }
-    s.clone()
 }
 
 /// The lyric of a song, from the platform it was found on. kw, tx, kg and mg have lyric modules in the bundle.
 pub fn lyric(song: Song) -> Lyric needs { Native } fails { Error } {
-    let platform = song.platform.clone()
-    let module = "${platform}.lyric"
-    // Migu asks for the song info by copyright id when there is no mrc address; LX passes that id in the songmid field.
-    // Empty addresses are "" rather than null: LX tests null, and an empty mrc address then falls back to the lrc one.
-    let songmid = if platform == "mg" { song.copyright_id.clone() } else { song.songmid.clone() }
-    let info = "{\"songmid\":${json_string(songmid)},\"songId\":${json_number(song.song_id)},\"copyrightId\":${json_string(song.copyright_id)},\"lrcUrl\":${json_string(song.lrc_url)},\"mrcUrl\":${json_string(song.mrc_url)},\"trcUrl\":${json_string(song.trc_url)},\"hash\":${json_string(song.hash)},\"name\":${json_string(song.name)},\"interval\":${json_string(song.interval)}}"
-    let args = if platform == "kw" { "[${info},true]" } else if platform == "tx" || platform == "kg" || platform == "mg" { "[${info}]" } else { fail Error.Failed { message: "这个平台暂时没有歌词。" } }
-    let request = "{\"module\":${json_string(module)},\"method\":\"getLyric\",\"args\":${args}}"
-    let value = value_of(host_call(request)?)?
-    Lyric {
-        text: text_of(value, "lyric"),
-        translated: text_of(value, "tlyric"),
+    let request = lyric_request(song)?
+    lyric_of(value_of(host_call(request)?)?)
+}
+
+/// Starts a search in the background. False when another request is still running, or the request cannot be made.
+pub fn begin_search(platform: str, keyword: str) -> bool needs { Native } {
+    host_start(search_request(platform, keyword))
+}
+
+/// Starts a song's lyric in the background. False when another request is still running, or the song has no lyric.
+pub fn begin_lyric(song: Song) -> bool needs { Native } {
+    match try lyric_request(song) {
+        .Ok(request) => host_start(request)
+        .Err(_) => false
+    }
+}
+
+/// What the background request has come to. `platform` is the platform the search was started on.
+pub fn poll(platform: str) -> Reply needs { Native } {
+    if Native.sdk_poll() != 1 {
+        return Reply.Pending
+    }
+    match try value_of(Native.sdk_take().to_str() ?? "") {
+        .Ok(value) => match try value.get("list") {
+            .Ok(list) => Reply.Songs { list: songs_from(platform, list) }
+            .Err(_) => Reply.Lyrics { lyric: lyric_of(value) }
+        }
+        .Err(err) => match err {
+            Error.Failed { message } => Reply.Failed { message }
+        }
     }
 }

@@ -3,6 +3,8 @@
 #include "lx_crypto.h"
 #include "lx_inflate.h"
 
+#include <stdint.h>
+
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@
 #define strdup _strdup
 #else
 #include <fcntl.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -851,4 +854,107 @@ done:
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     return g_out;
+}
+
+/* ---- one background request at a time ----------------------------------------
+ * The window thread starts a request, polls it on a timer and takes the answer. The request runs on its own thread, and
+ * only one runs at a time because lx_sdk keeps its output in shared buffers. */
+#if defined(_WIN32)
+static CRITICAL_SECTION job_lock;
+static int job_lock_ready;
+#define JOB_LOCK() EnterCriticalSection(&job_lock)
+#define JOB_UNLOCK() LeaveCriticalSection(&job_lock)
+#else
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+#define JOB_LOCK() pthread_mutex_lock(&job_lock)
+#define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
+#endif
+
+static int job_busy;     /* a thread is running or its answer has not been taken */
+static int job_done;     /* the answer is ready */
+static char *job_answer; /* the answer, until the next start */
+
+static void job_finish(char *answer) {
+    JOB_LOCK();
+    job_answer = answer;
+    job_done = 1;
+    JOB_UNLOCK();
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI job_main(LPVOID arg) {
+    char *call = (char *)arg;
+    const char *answer = lx_sdk(call);
+    job_finish(strdup(answer));
+    free(call);
+    return 0;
+}
+#else
+static void *job_main(void *arg) {
+    char *call = (char *)arg;
+    const char *answer = lx_sdk(call);
+    job_finish(strdup(answer));
+    free(call);
+    return NULL;
+}
+#endif
+
+/* Starts `call` on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
+int32_t lx_sdk_start(const char *call) {
+    char *copy = strdup(call);
+    if (!copy) return -1;
+    JOB_LOCK();
+    if (job_busy) {
+        JOB_UNLOCK();
+        free(copy);
+        return -1;
+    }
+    job_busy = 1;
+    job_done = 0;
+    free(job_answer);
+    job_answer = NULL;
+    JOB_UNLOCK();
+#if defined(_WIN32)
+    if (!job_lock_ready) {
+        InitializeCriticalSection(&job_lock);
+        job_lock_ready = 1;
+    }
+    HANDLE t = CreateThread(NULL, 0, job_main, copy, 0, NULL);
+    if (!t) {
+        JOB_LOCK();
+        job_busy = 0;
+        JOB_UNLOCK();
+        free(copy);
+        return -1;
+    }
+    CloseHandle(t);
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, job_main, copy) != 0) {
+        JOB_LOCK();
+        job_busy = 0;
+        JOB_UNLOCK();
+        free(copy);
+        return -1;
+    }
+    pthread_detach(t);
+#endif
+    return 0;
+}
+
+/* 1 when the answer is ready, else 0. */
+int32_t lx_sdk_poll(void) {
+    JOB_LOCK();
+    int32_t done = job_done;
+    JOB_UNLOCK();
+    return done;
+}
+
+/* The answer of the finished request, and the job is free to start again. Valid until the next start. */
+const char *lx_sdk_take(void) {
+    JOB_LOCK();
+    const char *answer = job_answer ? job_answer : "";
+    job_busy = 0;
+    JOB_UNLOCK();
+    return answer;
 }

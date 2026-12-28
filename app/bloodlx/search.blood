@@ -58,48 +58,74 @@ pub fn split_lyric(text: str) -> Vec<str> {
     out
 }
 
-/// Searches the chosen platform for the typed words, and keeps what it finds.
-pub fn do_search(mut s: State) needs { lxsdk.Native } {
+/// Starts the search for the typed words on the chosen platform, in the background. False when it did not start.
+pub fn begin_search(mut s: State) -> bool needs { lxsdk.Native } {
     if s.query.is_empty() {
         s.search_note = "先输入歌名或歌手。"
-        return
+        return false
     }
-    match try lxsdk.search(s.platform_id.clone(), s.query.clone()) {
-        .Ok(list) => {
-            s.search_note = if list.is_empty() { "没有找到。" } else { "找到 ${list.len()} 首。" }
-            s.hits = list
-            s.picked = .None
-            s.lyric_title = ""
-            s.lyric_lines = Vec.new()
-        }
-        .Err(err) => {
-            s.hits = Vec.new()
-            s.lyric_title = ""
-            s.lyric_lines = Vec.new()
-            match err {
-                lxsdk.Error.Failed { message } => s.search_note = "搜索失败：${message}"
-            }
-        }
+    if !lxsdk.begin_search(s.platform_id, s.query) {
+        s.search_note = "上一个请求还没有结束，请稍候。"
+        return false
     }
+    s.job = 1
+    s.job_platform = s.platform_id.clone()
+    s.search_note = "正在搜索…"
+    s.hits = Vec.new()
+    s.picked = .None
+    s.lyric_title = ""
+    s.lyric_lines = Vec.new()
+    true
 }
 
-/// Loads the lyric of the song at `i` of the results, and shows it in the panel.
-pub fn do_lyric(mut s: State, i: u64) needs { lxsdk.Native } {
+/// Starts the lyric of the song at `i` of the results, in the background. False when it did not start.
+pub fn begin_lyric(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
     if i >= s.hits.len() {
-        return
+        return false
     }
     let h = s.hits[i].clone()
-    s.lyric_title = "${h.name} · ${h.singer}"
+    if h.platform == "wy" {
+        s.search_note = "这个平台暂时没有歌词。"
+        return false
+    }
+    if !lxsdk.begin_lyric(h) {
+        s.search_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    s.job = 2
+    s.job_platform = h.platform.clone()
     s.picked = .Some(i)
-    match try lxsdk.lyric(h) {
-        .Ok(l) => s.lyric_lines = split_lyric(l.text)
-        .Err(err) => {
-            s.lyric_lines = Vec.new()
-            match err {
-                lxsdk.Error.Failed { message } => s.lyric_title = "${h.name}：${message}"
+    s.lyric_title = "${h.name} · ${h.singer}"
+    s.lyric_lines = Vec.new()
+    s.search_note = "正在取歌词…"
+    true
+}
+
+/// Shows the reply of the background request once it has come. True when there is nothing left to wait for.
+pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native } {
+    if s.job == 0 {
+        return true
+    }
+    match lxsdk.poll(s.job_platform) {
+        .Pending => return false
+        .Songs { list } => {
+            s.search_note = if list.is_empty() { "没有找到。" } else { "找到 ${list.len()} 首。" }
+            s.hits = list
+        }
+        .Lyrics { lyric } => {
+            s.lyric_lines = split_lyric(lyric.text)
+            if s.lyric_lines.is_empty() {
+                s.search_note = "这首歌暂时没有歌词。"
+            } else {
+                s.search_note = ""
             }
         }
+        .Failed { message } => {
+            s.search_note = if s.job == 1 { "搜索失败：${message}" } else { "歌词：${message}" }
+        }
     }
+    s.job = 0
+    true
 }
 
 /// The search page: the field and the button, the platform chips, the songs found, and the lyric panel.

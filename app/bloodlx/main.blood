@@ -54,6 +54,8 @@ pub enum Msg {
     PlatformAt(u64)
     Submit
     Pick(u64)
+    /// Every 50 ms while a search or a lyric is on its way: is the answer here yet.
+    Poll
 }
 
 pub struct State {
@@ -88,6 +90,9 @@ pub struct State {
     pub lyric_lines: Vec<str> = Vec.new()
     /// The row of the song whose lyric is shown.
     pub picked: Option<u64> = .None
+    /// What the background request is for: 0 none, 1 a search, 2 a lyric; and the platform it was started on.
+    pub job: u64 = 0
+    pub job_platform: str = "kw"
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -124,6 +129,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .PlatformAt(i) => s.platform_id = platform_id_at(i)
         .Submit => {}
         .Pick(_) => {}
+        .Poll => {}
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
@@ -703,12 +709,25 @@ pub fn main() -> u8 {
                     _ => false
                 }
                 if stale { return cmds }
+                let c = cmds
                 match msg.clone() {
-                    .Submit => do_search(mut st)
-                    .Pick(i) => do_lyric(mut st, i)
+                    .Submit => {
+                        if begin_search(mut st) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .Pick(i) => {
+                        if begin_lyric(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .Poll => {
+                        if !poll_reply(mut st) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
                     _ => update(mut st, msg)
                 }
-                let c = cmds
                 if st.playing && !was {
                     st.timer += 1
                     c.after(std.time.millis(250), .Tick(st.timer))
