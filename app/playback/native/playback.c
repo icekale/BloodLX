@@ -384,6 +384,11 @@ static ma_result bl_pb_device_open(bl_pb_engine *e, uint32_t rate, ma_format fmt
     return MA_SUCCESS;
 }
 
+/* The result of the last exclusive attempt: 0 when it worked, else why the device refused. Diagnostics only. */
+static int32_t bl_pb_exclusive_last = 0;
+
+int32_t bl_pb_exclusive_error(void) { return bl_pb_exclusive_last; }
+
 /* device = 1 opens the computer's sound output. exclusive = 1 asks for exclusive mode at `rate` in `format`; the
  * device may refuse, and then the output is shared at the device's own rate and flags bit 1 is set.
  * flags bit 0 = exclusive in use. device = 0 renders only when asked (`engine_read`), at `rate`. */
@@ -429,7 +434,9 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
                 if (!dup) cands[n++] = rest[i];
             }
             for (int i = 0; i < n && !e->exclusive; i++) {
-                if (bl_pb_device_open(e, rate, cands[i], 1) == MA_SUCCESS) {
+                ma_result tried = bl_pb_device_open(e, rate, cands[i], 1);
+                bl_pb_exclusive_last = (int32_t)tried;
+                if (tried == MA_SUCCESS) {
                     e->exclusive = 1;
                     e->format = cands[i];
                     r = MA_SUCCESS;
