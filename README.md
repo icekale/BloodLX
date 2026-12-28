@@ -6,10 +6,15 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 
 ## 当前状态
 
-切片 1 进行中（见 [docs/SPEC.md](docs/SPEC.md)）：曲目、队列模型，本地文件夹扫描，侧边栏、曲目列表、播放栏界面。还不能发声，音频输出在切片 2。
+切片 2a 进行中（见 [docs/SPEC.md](docs/SPEC.md)）。
+
+- 已接上播放层（`app/playback`）：播放、暂停、上一首、下一首、点选、播放全部、随机、播完自动下一首，时间和进度条随播放更新。
+- 设置页有“独占输出”开关（仅 Windows）。开启后每首歌按自己的采样率和位深独占输出；被占用或不支持时回退到共享模式。
+- 还没有做：进度条拖动、音量拖动、音源和在线曲库。
+- Windows 独占模式只在远程桌面的虚拟输出上测过，没有在真实声卡上测过。
 
 ```sh
-bloodlx ~/Music      # 列出该文件夹下的音乐
+bloodlx ~/Music      # 扫描该文件夹下的音乐并打开窗口
 ```
 
 ## 目录

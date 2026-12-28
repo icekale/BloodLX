@@ -39,6 +39,10 @@ pub enum Msg {
     Prev
     Mode
     Love(u64)
+    /// Every quarter second while a song plays.
+    Tick
+    /// Windows: the output is exclusive, or shared.
+    ToggleExclusive
 }
 
 pub struct State {
@@ -47,37 +51,185 @@ pub struct State {
     pub playing: bool = false
     /// Ids of loved songs.
     pub loved: Set<str> = Set.new()
-    /// 0 to 1.
+    /// 0 to 1. Shown; dragging it is not wired yet.
     pub volume: f32 = 0.8
+    /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
+    pub out: Option<playback.Engine> = .None
+    /// The song that is loaded, playing or paused.
+    pub song: Option<playback.Sound> = .None
+    /// Where the loaded song is, and how long it is, in milliseconds.
+    pub position_ms: u64 = 0
+    pub length_ms: u64 = 0
+    /// Windows only: the output is exclusive, and each song plays at its own rate and format.
+    pub exclusive: bool = false
+    /// What went wrong last, for the status line; "" when nothing has.
+    pub problem: str = ""
 }
 
-/// What a message does to the state; the window only draws the result.
-pub fn update(mut s: State, msg: Msg) {
+/// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
+pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
     match msg {
         .Go(p) => s.page = p
-        .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { s.playing = true }
+        .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
         .PlayAll => {
             s.queue.mode = if s.queue.mode == .Random { .ListLoop } else { s.queue.mode }
-            if s.queue.play_at(0) is .Some(_) { s.playing = true }
+            if s.queue.play_at(0) is .Some(_) { start_current(mut s) }
         }
         .Shuffle => {
             s.queue.mode = .Random
             s.queue.at = .None
-            if s.queue.next(false) is .Some(_) { s.playing = true }
+            if s.queue.next(false) is .Some(_) { start_current(mut s) }
         }
         .Toggle => {
-            if s.queue.at is .None { s.queue.next(false) }
-            s.playing = s.queue.at is .Some(_) && !s.playing
+            if loaded(s) {
+                toggle_playing(mut s)
+            } else {
+                if s.queue.at is .None { s.queue.next(false) }
+                start_current(mut s)
+            }
         }
-        .Next => if s.queue.next(false) is .Some(_) { s.playing = true }
-        .Prev => if s.queue.prev() is .Some(_) { s.playing = true }
+        .Next => if s.queue.next(false) is .Some(_) { start_current(mut s) }
+        .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
         .Mode => s.queue.mode = s.queue.mode.next_mode()
         .Love(i) => {
             if s.queue.tracks.get_cloned(i) is .Some(t) {
                 if !s.loved.remove(t.id.clone()) { let _ = s.loved.insert(t.id) }
             }
         }
+        .Tick => tick(mut s)
+        .ToggleExclusive => toggle_exclusive(mut s)
     }
+}
+
+priv fn loaded(s: State) -> bool { s.song is .Some(_) }
+
+/// Shows a playback failure on the status line; the song stops.
+priv fn report(mut s: State, err: playback.Error) {
+    s.playing = false
+    s.problem = "这首歌无法播放，或者输出设备打不开。"
+}
+
+/// The output for a song: the open one, moved to the song's rate when exclusive; or a new one.
+priv fn output_for(move out: Option<playback.Engine>, exclusive: bool, path: str) -> playback.Engine needs { playback.Native } fails { playback.Error } {
+    match out {
+        .Some(e) => if exclusive { e.for_song(path)? } else { e }
+        .None => {
+            if exclusive {
+                let info = playback.file_info(path)?
+                playback.Engine.open(true, info.rate, info.format)?
+            } else {
+                playback.Engine.open(false, 0, 0)?
+            }
+        }
+    }
+}
+
+/// Opens the song on the output and plays it. The output is kept in the state either way.
+priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) needs { playback.Native } {
+    let opened = try playback.Sound.open(engine, path)
+    s.out = .Some(engine)
+    match opened {
+        .Ok(snd) => {
+            match try snd.play() {
+                .Ok(_) => {
+                    s.length_ms = snd.length_ms()
+                    s.position_ms = 0
+                    s.song = .Some(snd)
+                    s.playing = true
+                    s.problem = ""
+                }
+                .Err(err) => {
+                    snd.close()
+                    report(mut s, err)
+                }
+            }
+        }
+        .Err(err) => report(mut s, err)
+    }
+}
+
+/// Closes the loaded song, if any.
+priv fn unload(mut s: State) needs { playback.Native } {
+    match s.song.take() {
+        .Some(snd) => snd.close()
+        .None => {}
+    }
+    s.position_ms = 0
+    s.length_ms = 0
+}
+
+/// Plays the song at the queue's place, after closing the one before it.
+priv fn start_current(mut s: State) needs { playback.Native } {
+    unload(mut s)
+    match s.queue.current() {
+        .Some(track) => {
+            let out = s.out.take()
+            match try output_for(out, s.exclusive, track.path) {
+                .Ok(engine) => load_and_play(mut s, move engine, track.path)
+                .Err(err) => report(mut s, err)
+            }
+        }
+        .None => s.playing = false
+    }
+}
+
+/// Pauses or resumes the loaded song.
+priv fn toggle_playing(mut s: State) needs { playback.Native } {
+    match s.song.take() {
+        .Some(snd) => {
+            match try set_playing(snd, !s.playing) {
+                .Ok(_) => {
+                    s.playing = !s.playing
+                    s.song = .Some(snd)
+                }
+                .Err(err) => {
+                    s.song = .Some(snd)
+                    report(mut s, err)
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn set_playing(snd: playback.Sound, playing: bool) needs { playback.Native } fails { playback.Error } {
+    if playing { snd.play()? } else { snd.pause()? }
+}
+
+/// Every quarter second while a song plays: where it is, and on to the next one when it has ended.
+priv fn tick(mut s: State) needs { playback.Native } {
+    match s.song.take() {
+        .Some(snd) => {
+            s.position_ms = snd.position_ms()
+            s.length_ms = snd.length_ms()
+            let done = snd.at_end()
+            s.song = .Some(snd)
+            if done { advance(mut s) }
+        }
+        .None => {}
+    }
+}
+
+/// After a song ends: the next one by the play mode, or stop when there is none.
+priv fn advance(mut s: State) needs { playback.Native } {
+    if s.queue.next(true) is .Some(_) {
+        start_current(mut s)
+    } else {
+        unload(mut s)
+        s.playing = false
+    }
+}
+
+/// Changes the output mode. The song stops, and the output is closed so the next song opens it in the new mode.
+priv fn toggle_exclusive(mut s: State) needs { playback.Native } {
+    s.exclusive = !s.exclusive
+    unload(mut s)
+    s.playing = false
+    match s.out.take() {
+        .Some(e) => e.close()
+        .None => {}
+    }
+    s.problem = "输出模式已更改，请重新播放。"
 }
 
 pub fn State.loves(s: State, t: Track) -> bool { s.loved.contains(t.id) }
@@ -179,10 +331,34 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text("page-sub", "导入、校验、启用和停用音源", sub)
                 placeholder(mut v, c, "音源管理在后续版本加入。")
             }
+            .Settings => {
+                v.text("page-sub", "", sub)
+                settings(s, mut v, c)
+            }
             _ => {
                 v.text("page-sub", "", sub)
                 placeholder(mut v, c, "即将推出")
             }
+        }
+    }
+}
+
+priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let pill = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    v.col("settings", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        if std.os.target() is .Windows {
+            v.row("exclusive-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text("exclusive-label", "独占输出", row)
+                v.row("exclusive-toggle", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+                    v.on_click(.ToggleExclusive)
+                    v.text("exclusive-state", if s.exclusive { "开" } else { "关" }, row)
+                }
+            }
+            v.text("exclusive-note", "开启后，每首歌按自己的采样率和位深独占输出，切歌时有短暂间隔。", note)
+        } else {
+            v.text("exclusive-note", "独占输出目前只在 Windows 上可用。", note)
         }
     }
 }
@@ -301,10 +477,13 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
     let knob = v.style(ui.Style { bg: .Some(c.text), radius: 999.0 })
     let cur = s.queue.current()
     let playing_any = cur is .Some(_)
-    let (name, singer) = match cur {
+    let (name, singer0) = match cur {
         .Some(tr) => (tr.name.clone(), if tr.singer.is_empty() { "本地文件" } else { tr.singer.clone() })
         .None => ("未在播放", "选择一首歌开始")
     }
+    let singer = if s.problem.is_empty() { singer0 } else { s.problem.clone() }
+    let ratio = if s.length_ms == 0 { 0.0 } else { s.position_ms.to_f32() / s.length_ms.to_f32() }
+    let filled = PROGRESS_W * (if ratio > 1.0 { 1.0 } else { ratio })
     v.row("bar", ui.Box { h: .Fixed { pt: BAR_H }, gap: 16.0, align: .Center, style: bar }) { mut v =>
         // Left: cover, title, heart, singer and badge.
         v.row("now", ui.Box { w: .Fixed { pt: 300.0 }, gap: 12.0, align: .Center }) { mut v =>
@@ -347,12 +526,12 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
             // Time, 9 pt, the line with its dot, 9 pt, time: the same on both sides.
             v.row("progress", ui.Box { w: .Fixed { pt: 2.0 * TIME_W + 2.0 * PROGRESS_GAP + PROGRESS_W }, gap: PROGRESS_GAP, align: .Center }) { mut v =>
-                v.text_box("pos", "00:00", .Fixed { pt: TIME_W }, .Hug, time_r)
+                v.text_box("pos", clock(s.position_ms), .Fixed { pt: TIME_W }, .Hug, time_r)
                 v.row("progress-track", ui.Box { w: .Fixed { pt: PROGRESS_W }, h: .Fixed { pt: 3.0 }, align: .Center }) { mut v =>
-                    v.rect("progress-knob", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 3.0 }, style: knob })
+                    v.rect("progress-fill", ui.Box { w: .Fixed { pt: filled }, h: .Fixed { pt: 3.0 }, style: fill })
                     v.rect("progress-rest", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track })
                 }
-                v.text_box("dur", match cur { .Some(tr) => format_interval(tr.interval_ms), .None => "00:00" }, .Fixed { pt: TIME_W }, .Hug, time)
+                v.text_box("dur", clock(s.length_ms), .Fixed { pt: TIME_W }, .Hug, time)
             }
         }
         // Right: mode, volume, queue; the queue's centre sits 32 pt from the window's edge.
@@ -373,9 +552,12 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    update(mut s, msg)
-    move cmds
+/// `m:ss` for a time in milliseconds.
+pub fn clock(ms: u64) -> str {
+    let total = ms / 1000
+    let sec = total % 60
+    let pad = if sec < 10 { "0" } else { "" }
+    "${total / 60}:$pad$sec"
 }
 
 pub fn app_name() -> str {
@@ -385,7 +567,19 @@ pub fn app_name() -> str {
 pub fn main() -> u8 {
     let dir = provide { std.sys.Host } { (std.sys.Env.arg(0)) ?? "" }
     let s = provide { std.sys.Host } { start_state(dir) }
-    provide { ui.WindowHost } { ui.run(app_name(), WINDOW_W, WINDOW_H, move s, draw, on) }
+    provide { ui.WindowHost } {
+        provide { playback.Native } {
+            ui.run(app_name(), WINDOW_W, WINDOW_H, move s, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                let was = st.playing
+                let is_tick = msg == .Tick
+                update(mut st, msg)
+                let c = cmds
+                // One timer chain per start of playback: each tick schedules the next while the song plays.
+                if st.playing && (!was || is_tick) { c.after(std.time.millis(250), .Tick) }
+                c
+            })
+        }
+    }
 }
 
 test "app name" {

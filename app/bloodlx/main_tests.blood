@@ -1,82 +1,140 @@
 namespace bloodlx
 
-priv fn with_two() -> State {
-    State { queue: Queue { tracks: [Track { id: "a", name: "A" }, Track { id: "b", name: "B" }] } }
+priv fn song() -> str { "app/playback/testdata/tone.wav" }
+
+/// Two songs with real files, on an offline output (no device needed).
+priv fn with_two() -> State needs { playback.Native } fails { playback.Error } {
+    let s = State { queue: Queue { tracks: [Track { id: "a", name: "A", path: song() }, Track { id: "b", name: "B", path: song() }] } }
+    s.out = .Some(playback.Engine.offline(48000)?)
+    s
 }
 
-test "play button starts the first song when nothing is chosen" {
-    let s = with_two()
-    update(mut s, .Toggle)
-    assert s.playing
-    assert s.queue.at == .Some(0)
-    update(mut s, .Toggle)
-    assert !s.playing
+/// Closes what a test opened.
+priv fn finish(mut s: State) needs { playback.Native } {
+    unload(mut s)
+    match s.out.take() {
+        .Some(e) => e.close()
+        .None => {}
+    }
+}
+
+test "play button starts the song, and presses after that pause and resume it" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .Toggle)
+        assert s.playing
+        assert s.queue.at == .Some(0)
+        update(mut s, .Toggle)
+        assert !s.playing
+        update(mut s, .Toggle)
+        assert s.playing
+        finish(mut s)
+    }
 }
 
 test "play button does nothing without songs" {
-    let s = State {}
-    update(mut s, .Toggle)
-    assert !s.playing
-    assert s.queue.at == .None
+    provide { playback.Native } {
+        let s = State {}
+        update(mut s, .Toggle)
+        assert !s.playing
+        assert s.queue.at == .None
+    }
 }
 
 test "clicking a row plays it" {
-    let s = with_two()
-    update(mut s, .PlayAt(1))
-    assert s.playing
-    assert s.queue.at == .Some(1)
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(1))
+        assert s.playing
+        assert s.queue.at == .Some(1)
+        assert s.length_ms == 1000
+        finish(mut s)
+    }
 }
 
 test "next and prev move and keep playing" {
-    let s = with_two()
-    update(mut s, .Next)
-    assert s.queue.at == .Some(0)
-    update(mut s, .Next)
-    assert s.queue.at == .Some(1)
-    update(mut s, .Prev)
-    assert s.queue.at == .Some(0)
-    assert s.playing
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .Next)
+        assert s.queue.at == .Some(0)
+        update(mut s, .Next)
+        assert s.queue.at == .Some(1)
+        update(mut s, .Prev)
+        assert s.queue.at == .Some(0)
+        assert s.playing
+        finish(mut s)
+    }
+}
+
+test "a song without a file reports a problem and stops" {
+    provide { playback.Native } {
+        let s = State { queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }] } }
+        s.out = .Some(playback.Engine.offline(48000)?)
+        update(mut s, .PlayAt(0))
+        assert !s.playing
+        assert !s.problem.is_empty()
+        finish(mut s)
+    }
 }
 
 test "mode button cycles play modes" {
-    let s = with_two()
-    update(mut s, .Mode)
-    assert s.queue.mode == .SingleLoop
+    provide { playback.Native } {
+        let s = State {}
+        update(mut s, .Mode)
+        assert s.queue.mode == .SingleLoop
+    }
 }
 
 test "pages switch" {
-    let s = State {}
-    update(mut s, .Go(.Sources))
-    assert s.page == .Sources
-    assert s.page.title() == "音源"
+    provide { playback.Native } {
+        let s = State {}
+        update(mut s, .Go(.Sources))
+        assert s.page == .Sources
+        assert s.page.title() == "音源"
+    }
 }
 
 test "play all starts at the first song in list order" {
-    let s = with_two()
-    s.queue.mode = .Random
-    update(mut s, .PlayAll)
-    assert s.playing
-    assert s.queue.at == .Some(0)
-    assert s.queue.mode == .ListLoop
+    provide { playback.Native } {
+        let s = with_two()?
+        s.queue.mode = .Random
+        update(mut s, .PlayAll)
+        assert s.playing
+        assert s.queue.at == .Some(0)
+        assert s.queue.mode == .ListLoop
+        finish(mut s)
+    }
 }
 
 test "shuffle switches to random and starts playing" {
-    let s = with_two()
-    update(mut s, .Shuffle)
-    assert s.playing
-    assert s.queue.mode == .Random
-    assert s.queue.at is .Some(_)
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .Shuffle)
+        assert s.playing
+        assert s.queue.mode == .Random
+        assert s.queue.at is .Some(_)
+        finish(mut s)
+    }
 }
 
 test "heart toggles a song in and out of the loved set" {
-    let s = with_two()
-    update(mut s, .Love(1))
-    assert s.loves(s.queue.tracks[1])
-    assert !s.loves(s.queue.tracks[0])
-    update(mut s, .Love(1))
-    assert !s.loves(s.queue.tracks[1])
-    update(mut s, .Love(9))
-    assert s.loved.len() == 0
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .Love(1))
+        assert s.loves(s.queue.tracks[1])
+        assert !s.loves(s.queue.tracks[0])
+        update(mut s, .Love(1))
+        assert !s.loves(s.queue.tracks[1])
+        update(mut s, .Love(9))
+        assert s.loved.len() == 0
+        finish(mut s)
+    }
+}
+
+test "the clock reads m:ss" {
+    assert clock(0) == "0:00"
+    assert clock(5_000) == "0:05"
+    assert clock(235_000) == "3:55"
 }
 
 test "total length reads as m:ss or h:mm:ss" {
