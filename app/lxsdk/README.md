@@ -1,0 +1,43 @@
+# lxsdk
+
+LX Music's platform search and lyrics, for BloodLX. Two parts:
+
+- `native/`: a C host (QuickJS-ng 0.19.0) that runs the SDK bundle. It provides the `lx` global object, timers, HTTP through
+  the system curl (`lx.request`), crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and one background request
+  at a time (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`).
+- `sdk/`: the build of the SDK bundle from LX Music's `musicSdk` modules (Apache-2.0), with shims for the Node and desktop
+  modules they import. Output: `resources/lx-sdk.js` and `native/lx_sdk_bundle.c` (the same bundle as a C array, compiled
+  into the host, so nothing is read from disk at run time).
+
+`lxsdk.blood` is the Blood API: `search`, `lyric` (blocking), and `begin_search`, `begin_lyric`, `poll` (background).
+
+## Build
+
+```sh
+app/lxsdk/build-quickjs.sh                          # QuickJS into vendor/ (cmake and a C compiler)
+LX_SRC=/path/to/lx-music-desktop app/lxsdk/sdk/build.sh   # regenerates resources/ and native/lx_sdk_bundle.c
+blood test app/lxsdk
+```
+
+`LX_SRC` is a checkout of https://github.com/lyswhut/lx-music-desktop at commit 84b4638 (the one this bundle is built from).
+esbuild is installed into `LX_SDK_TOOLS` (default `/tmp/lx-sdk-tools`).
+
+## What works
+
+| Platform | Search | Lyric | Checked |
+|---|---|---|---|
+| 酷我 kw | yes | yes | Linux, probe; app on Mac |
+| QQ音乐 tx | yes (intermittent failure, about 1 in 6 runs) | yes | Linux, probe |
+| 酷狗 kg | yes | yes | Linux, probe |
+| 咪咕 mg | yes | yes | Linux, probe |
+| 网易云 wy | yes (cloudsearch over eapi) | no lyric module | Linux; Mac once |
+
+The test song is 晴天 周杰伦.
+
+## Known limits
+
+- Search and lyric endpoints are unofficial, and can change at any time. Lyric and search may need the user's network.
+- Playing a song from a search result is not wired: that needs a source for playable links (slice 5).
+- `deflate` (zlib) is not implemented; LX uses it only for some Netease request headers.
+- RSA is not implemented; the Netease weapi path throws.
+- Only one background request runs at a time; a second one is refused until the first has been taken.
