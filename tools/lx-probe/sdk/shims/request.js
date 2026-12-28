@@ -9,11 +9,16 @@ export const httpFetch = (url, options = { method: 'get' }) => {
     body = JSON.stringify(body);
     if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/json';
   }
+  // A form object is sent url-encoded, as the desktop's request layer does (the host itself only knows string bodies).
+  if (o.form && typeof o.form === 'object' && body === undefined) {
+    body = Object.keys(o.form).map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(o.form[k])}`).join('&');
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+  }
   let cancel = () => {};
   const promise = new Promise((resolve, reject) => {
     const stop = lx.request(
       url,
-      { method: String(o.method || 'GET').toUpperCase(), headers, body, form: o.form, timeout: o.timeout || 15000 },
+      { method: String(o.method || 'GET').toUpperCase(), headers, body, timeout: o.timeout || 15000 },
       (err, resp, body) => {
         if (err) return reject(err);
         let parsed = body;

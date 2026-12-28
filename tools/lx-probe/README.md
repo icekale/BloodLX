@@ -40,7 +40,7 @@ LX_SRC=/path/to/lx-music-desktop ./sdk/build.sh        # 生成 sdk/build/lx-sdk
 | QQ 音乐 tx | 通过，偶发失败 | 6 次里 1 次失败（LX 自己重试 5 次后仍失败）；原因未查明 |
 | 酷狗 kg | 通过 | |
 | 咪咕 mg | 通过 | |
-| 网易云 wy | 未做 | weapi 需要 RSA 原始加密，宿主还没有 |
+| 网易云 wy | 未通过 | LX 当前用 eapi（AES-ECB 加 MD5，不需要 RSA）。服务器对我们的请求回复“搜索结果空，请稍后重试”，原因未查明。不加密的 `api/search/get/web` 能返回歌曲，但没有音质信息。`kxzjoker/163music_search` 没有许可证，是一个 PHP 服务，用的是需要 RSA 的 weapi，没有采用。 |
 
 垫片的范围（`sdk/shims/`）：`crypto`（md5、sha1、AES ECB/CBC，RSA 未实现）、`zlib`（未实现，所以酷我歌词等需要解压的路径会失败）、
 `request`（LX 的 httpFetch，JSON 请求体按 JSON 发送）、`Buffer`、`DOMParser`（只做 HTML 实体解码）、`dns` 和 Electron 相关的桩（只抛错，不在搜索路径上）。
