@@ -33,6 +33,7 @@ extern char **environ;
 /* The host: `lx` as a source script expects it, timers the loop runs, and `lx.request` through `__http`. */
 static const char *SHIM =
 "globalThis.__inited = null;"
+"globalThis.console = { log: function () {}, info: function () {}, warn: function () {}, error: function () {}, debug: function () {} };"
 "globalThis.__handler = null;"
 "globalThis.__result = null;"
 "globalThis.__timers = []; globalThis.__tid = 0;"

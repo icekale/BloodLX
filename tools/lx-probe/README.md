@@ -55,11 +55,20 @@ LX_SRC=/path/to/lx-music-desktop ./sdk/build.sh        # 生成 sdk/build/lx-sdk
 - `kw` 320k：酷我手机接口给出 320 kbps mp3，脚本的 HEAD 校验通过，下载后由 playback 播放，超过 265 秒仍在播放。
 - `kw` 128k 被拒绝：酷我手机接口给的是约 5 秒的试听片段，码率远低于 128k，脚本的校验正确地拒绝了它。
 
-## 取链的结果（音源脚本）
+## 取链的结果（音源脚本，kw 晴天 228908，flac）
 
-- 酷我 flac：脚本的 flac 路由（oiapi）返回 410。酷我官方接口 `br=2000kflac` 能给出完整的 flac（audio/x-flac，约 53 MB，24 位，44.1 kHz），
-  我们的 FLAC 解码器能解码它（约 1983 倍实时）。所以 flac 存在，失败在脚本的路由。
-- QQ flac：yuafeng 给的是试听片段，脚本的码率校验拒绝；vkeys 无链接；hyw 返回 502。
+| 脚本 | 返回的 flac 链接 | HEAD 检查 |
+|---|---|---|
+| fish、helloworld、hyw、qingliang | 酷我 `car-er.kuwo.cn`，`bitrate$2000&format$flac` | 200，audio/x-flac |
+| allinone、feichangdao、suyin | oiapi 中转的缓存链接，同一个地址反复返回 | 410 |
+| doubao、qdy、changqing、xinglan、jiexiang | 实际是 mp3 或 JSON 跳转 | 不是 flac |
+| huanyin、xinghai、yuningxi、huibq | 超时或解析失败 | |
+
+酷我官方接口 `br=2000kflac` 也直接返回完整 flac（audio/x-flac，约 53 MB，24 位，44.1 kHz），
+播放层解码正常（约 1983 倍实时）。
+
+LX Music 能播 flac，是因为它用的音源返回的是有效的 flac 链接。LX 应用本身不生成链接，它只检查返回的是不是 http(s) 地址、
+长度是否不超过 2048 字符，不检查文件内容。取链失败时，它还会去找同一首歌在其他平台的版本（`getOtherSource`）。
 
 ## 捷径和限制
 
