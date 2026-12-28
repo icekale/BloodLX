@@ -15,6 +15,17 @@
   function textOf(html) {
     return decode(String(html).replace(/<[^>]*>/g, ''));
   }
+  // Legacy RegExp.$1..$9 and RegExp.lastMatch, which the SDK's lyric parser reads after exec/test. QuickJS has none.
+  // shortcut: set on each exec, so it follows the last match made through exec (test and match go through it too).
+  const nativeExec = RegExp.prototype.exec;
+  RegExp.prototype.exec = function (str) {
+    const r = nativeExec.call(this, str);
+    if (r) {
+      for (let i = 1; i <= 9; i++) RegExp['$' + i] = r[i] === undefined ? '' : r[i];
+      RegExp.lastMatch = r[0];
+    }
+    return r;
+  };
   globalThis.window = globalThis;
   globalThis.DOMParser = class DOMParser {
     parseFromString(html) {

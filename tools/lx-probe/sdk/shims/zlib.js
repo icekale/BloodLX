@@ -1,7 +1,25 @@
-// shortcut: inflate and deflate are not implemented; the lyric decoder needs inflate, so kw lyrics fail until it is.
+// inflate is the host's (lx_inflate.c). deflate is not implemented: LX uses it only to sign some Netease headers.
 export const constants = {};
+export function inflateSync(data) {
+  return Buffer.from(__inflate(data, true));
+}
 export function inflate(data, cb) {
-  cb(new Error('inflate is not implemented yet'));
+  let out;
+  try {
+    out = inflateSync(data);
+  } catch (e) {
+    return cb(e, null);
+  }
+  cb(null, out);
+}
+export function inflateRaw(data, cb) {
+  let out;
+  try {
+    out = Buffer.from(__inflate(data, false));
+  } catch (e) {
+    return cb(e, null);
+  }
+  cb(null, out);
 }
 export function deflateRaw(data, cb) {
   cb(new Error('deflate is not implemented yet'));

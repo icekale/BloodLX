@@ -27,7 +27,7 @@ const replaced = {
 
 // The SDK modules that the probe runs, by name. Each one is reached as lxSdk.<platform>.<module>.
 const modules = {
-  kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js') },
+  kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js') },
   tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js') },
   kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js') },
   mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js') },
@@ -57,7 +57,10 @@ globalThis.__sdkCall = function (req) {
   const target = req.module.split('.').reduce(function (o, k) { return o[k]; }, globalThis.lxSdk);
   let p;
   try {
-    p = Promise.resolve(target[req.method].apply(target, req.args || []));
+    // LX's methods return a request object ({ promise, cancelHttp }) or a promise; the caller wants the promise.
+    let r = target[req.method].apply(target, req.args || []);
+    if (r && typeof r.then !== 'function' && r.promise) r = r.promise;
+    p = Promise.resolve(r);
   } catch (e) {
     p = Promise.reject(e);
   }

@@ -29,7 +29,8 @@ export const httpFetch = (url, options = { method: 'get' }) => {
             parsed = body;
           }
         }
-        resolve({ statusCode: resp ? resp.statusCode : 0, headers: resp ? resp.headers : {}, body: parsed, raw: body });
+        // raw is the bytes when the host has them (binary responses such as lyrics), else the text.
+        resolve({ statusCode: resp ? resp.statusCode : 0, headers: resp ? resp.headers : {}, body: parsed, raw: resp && resp.raw ? resp.raw : body });
       }
     );
     if (typeof stop === 'function') cancel = stop;

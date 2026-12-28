@@ -32,6 +32,18 @@
     static byteLength(s, enc) {
       return typeof s === 'string' ? __decode(s, enc || 'utf8').length : s.byteLength;
     }
+    // Node's indexOf also takes a string (in the given encoding); Uint8Array's only takes numbers.
+    indexOf(value, from, enc) {
+      if (typeof value !== 'string') return super.indexOf(value, from);
+      const needle = Buffer.from(value, typeof enc === 'string' ? enc : 'utf8');
+      outer: for (let i = from || 0; i <= this.length - needle.length; i++) {
+        for (let j = 0; j < needle.length; j++) {
+          if (this[i + j] !== needle[j]) continue outer;
+        }
+        return i;
+      }
+      return -1;
+    }
     toString(enc, start, end) {
       const from = start || 0;
       const to = end === undefined ? this.length : end;

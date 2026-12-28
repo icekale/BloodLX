@@ -45,6 +45,9 @@ LX_SRC=/path/to/lx-music-desktop ./sdk/build.sh        # 生成 sdk/build/lx-sdk
 垫片的范围（`sdk/shims/`）：`crypto`（md5、sha1、AES ECB/CBC，RSA 未实现）、`zlib`（未实现，所以酷我歌词等需要解压的路径会失败）、
 `request`（LX 的 httpFetch，JSON 请求体按 JSON 发送）、`Buffer`、`DOMParser`（只做 HTML 实体解码）、`dns` 和 Electron 相关的桩（只抛错，不在搜索路径上）。
 
+歌词：酷我歌词（`kw.lyric.getLyric`）通过，Linux 验证：逐行与逐字歌词共 69 行。解压用 `lx_inflate.c`（RFC 1951、zlib 包装，
+`test/inflate_check.py` 与 Python 的 zlib 对照 233 项）。宿主补了 `RegExp.$1..$9`（歌词解析需要，QuickJS 没有）和 Buffer 的字符串 `indexOf`。
+
 调试：`LX_TRACE=1` 打印 HTTP 请求、状态码和响应头；`LX_TRACE_BODY=文件` 把最后一次响应体存到文件。
 
 `musicInfo` 必须带平台 ID（酷我用 `songmid` 或 `rid`）和 `interval`（歌长，格式 `mm:ss`）。没有 `interval` 时脚本跳过时长校验，会接受 5 秒的试听片段。脚本本身没有搜索能力。

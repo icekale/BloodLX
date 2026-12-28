@@ -1,6 +1,7 @@
 #define _GNU_SOURCE /* mkstemp, strdup, nanosleep and environ on Linux; harmless elsewhere */
 #include "quickjs.h"
 #include "lx_crypto.h"
+#include "lx_inflate.h"
 
 #include <ctype.h>
 #include <stdint.h>
@@ -66,7 +67,7 @@ static const char *SHIM =
 "    var r = globalThis.__http(String(url), String(o.method || 'GET'), headers, body, Number(o.timeout) || 30000);"
 "    setTimeout(function () {"
 "      if (r.error) cb(new Error(r.error), null, null);"
-"      else cb(null, { statusCode: r.status, headers: r.headers, bytes: r.bytes, body: r.body, raw: r.body }, r.body);"
+"      else cb(null, { statusCode: r.status, headers: r.headers, bytes: r.bytes, body: r.body, raw: r.raw }, r.body);"
 "    }, 0);"
 "    return function () {};"
 "  },"
@@ -484,6 +485,24 @@ static JSValue js_random(JSContext *ctx, JSValueConst this_val, int argc, JSValu
     return v;
 }
 
+/* __inflate(bytes, zlib): the decompressed bytes, as a Uint8Array. zlib false = raw DEFLATE. */
+static JSValue js_inflate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_ThrowTypeError(ctx, "inflate needs data and a format");
+    size_t n = 0;
+    uint8_t *b = js_bytes(ctx, argv[0], &n);
+    if (!b) return JS_ThrowTypeError(ctx, "inflate needs bytes");
+    int zlib = JS_ToBool(ctx, argv[1]);
+    uint8_t *out = NULL;
+    size_t outn = 0;
+    int rc = lx_inflate(b, n, zlib, &out, &outn);
+    free(b);
+    if (rc != 0) return JS_ThrowInternalError(ctx, "invalid compressed data");
+    JSValue v = JS_NewUint8ArrayCopy(ctx, out, outn);
+    free(out);
+    return v;
+}
+
 static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /* __encode(bytes, enc): "hex", "base64", or else UTF-8 text. */
@@ -640,6 +659,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
         JS_SetPropertyStr(ctx, res, "headers", headers);
         JS_SetPropertyStr(ctx, res, "bytes", JS_NewInt32(ctx, (int)(data ? len : 0)));
         JS_SetPropertyStr(ctx, res, "body", JS_NewStringLen(ctx, data ? data : "", data ? len : 0));
+        JS_SetPropertyStr(ctx, res, "raw", JS_NewUint8ArrayCopy(ctx, (const uint8_t *)(data ? data : ""), data ? len : 0));
         /* Kept until the trace has read it; freeing here made the trace read freed memory. */
     } else {
         char msg[96];
@@ -686,6 +706,7 @@ static JSContext *new_host(JSRuntime **rt_out) {
     JS_SetPropertyStr(ctx, g, "__http", JS_NewCFunction(ctx, js_http, "__http", 5));
     JS_SetPropertyStr(ctx, g, "__md5", JS_NewCFunction(ctx, js_md5, "__md5", 1));
     JS_SetPropertyStr(ctx, g, "__sha1", JS_NewCFunction(ctx, js_sha1, "__sha1", 1));
+    JS_SetPropertyStr(ctx, g, "__inflate", JS_NewCFunction(ctx, js_inflate, "__inflate", 2));
     JS_SetPropertyStr(ctx, g, "__aes", JS_NewCFunction(ctx, js_aes, "__aes", 5));
     JS_SetPropertyStr(ctx, g, "__random", JS_NewCFunction(ctx, js_random, "__random", 1));
     JS_SetPropertyStr(ctx, g, "__encode", JS_NewCFunction(ctx, js_encode, "__encode", 2));
