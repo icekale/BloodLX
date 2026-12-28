@@ -198,6 +198,23 @@ int32_t bl_pb_dec_read(uint64_t h, float *out, size_t n, uint64_t *got) {
     return r == MA_AT_END ? MA_SUCCESS : r;
 }
 
+/* ---- files: what a song needs before it plays ----------------------------- */
+
+/* The sample rate a file plays at, read from its header. */
+int32_t bl_pb_file_rate(const uint8_t *path, size_t path_len, uint32_t *rate) {
+    if (path_len == 0) return MA_INVALID_ARGS;
+    char *p = bl_pb_cpath(path, path_len);
+    if (p == NULL) return MA_OUT_OF_MEMORY;
+    ma_decoder d;
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_result r = ma_decoder_init_file(p, &cfg, &d);
+    free(p);
+    if (r != MA_SUCCESS) return r;
+    *rate = d.outputSampleRate;
+    ma_decoder_uninit(&d);
+    return MA_SUCCESS;
+}
+
 /* ---- time ------------------------------------------------------------------ */
 
 void bl_pb_sleep_ms(uint64_t ms) { ma_sleep((ma_uint32)ms); }

@@ -45,25 +45,22 @@ FLAC 和 MP3 的解码，以及不存在的文件返回错误。
   不是逐位一致，两个解码器实现不同，但误差在 16 位量化噪声的量级。
 - 引擎在 44.1 kHz 下渲染 WAV，与原始样本的 SNR 为 350 dB（作为测量方法的对照）。
 
-### 已知问题：重采样
+### 重采样
 
-文件采样率与输出不一致时（例如 44.1 kHz 的歌在 48 kHz 设备上播放，这在 Mac 和 Windows 上很常见），
-miniaudio 默认用线性插值重采样（`ma_resample_algorithm_linear`）。与 FFmpeg 的重采样结果比较，
-低于 8 kHz 的 SNR 只有 17 dB，12 kHz 以下 13.8 dB，线性插值会让 8 kHz 附近的增益下降约 2 dB。
-打开 `lpfOrder` 的最大值没有改善。
+曾经的问题：文件采样率与设备不一致（例如 44.1 kHz 的歌在 48 kHz 设备上）时，miniaudio 默认的线性插值重采样会让
+8 kHz 附近增益下降约 2 dB，并产生混叠；与 FFmpeg 对比，12 kHz 以下 SNR 只有 13.8 dB。开低通滤波没有改善。
 
-这是默认的 `playback` 路径，必须修。候选办法：
-
-1. 引擎按歌曲的采样率打开（换采样率时重开引擎），让 miniaudio 不做重采样，由操作系统做设备层的转换。
-   要在 Mac 和 Windows 上验证操作系统的转换质量。
-2. 在 C 里写一个加窗 sinc 重采样器，接到 miniaudio 的自定义重采样后端。能在这台机器上对照 FFmpeg 验证。
+现在的做法：引擎按歌曲自己的采样率打开（`Engine.for_song`，采样率变化时重开），miniaudio 不再重采样。
+设备层的转换交给操作系统（Windows 的 WASAPI、macOS 的 CoreAudio）。这一层在 Linux 上无法客观测量，
+Mac 上已经由人听过确认。在 44.1 kHz 下渲染 WAV，与原始样本的 SNR 为 350 dB。
 
 ## 还没做的
 
-- macOS（CoreAudio）和 Windows（WASAPI）的真实出声，只在 Linux 上验证过。
+- Windows（WASAPI）的真实出声还没有验证；CI 只证明它能编译、链接和通过测试。
 - AAC、ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。
 - 标签、封面、音量以外的 EQ 节点还没有接到 Blood 里。
 - `pause`、`seek_ms`、`set_volume` 还没有被界面调用，lint 会提示 `unwired_export`，接入界面后消失。
+- 设备层转换的音质（操作系统的重采样器）没有客观测量，只有 Mac 上的听感。
 
 ## 复现质量对照
 
