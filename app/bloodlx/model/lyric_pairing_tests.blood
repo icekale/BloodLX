@@ -1,0 +1,104 @@
+namespace bloodlx
+
+priv fn aux(start: u64, move text: str) -> AuxLine {
+    AuxLine { start: start, text: text }
+}
+
+priv fn expect_pairs(got: Vec<Option<u64>>, want: Vec<Option<u64>>) {
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "a line takes the auxiliary line that starts with it" {
+    let got = match_auxiliary([1000, 2000], [aux(1000, "x"), aux(2000, "y")], PAIR_TOLERANCE_MS)
+    expect_pairs(got, [.Some(0), .Some(1)])
+}
+
+test "lines that start together pair in their original order" {
+    let got = match_auxiliary([1000, 1000, 1000], [aux(1000, "a"), aux(1000, "b")], PAIR_TOLERANCE_MS)
+    expect_pairs(got, [.Some(0), .Some(1), .None])
+}
+
+test "the nearest auxiliary line wins" {
+    let got = match_auxiliary([1000], [aux(600, "far"), aux(1100, "near")], PAIR_TOLERANCE_MS)
+    expect_pairs(got, [.Some(1)])
+}
+
+test "the tolerance is inclusive" {
+    expect_pairs(match_auxiliary([1000], [aux(1500, "edge")], PAIR_TOLERANCE_MS), [.Some(0)])
+    expect_pairs(match_auxiliary([1000], [aux(1501, "past")], PAIR_TOLERANCE_MS), [.None])
+}
+
+test "each auxiliary line is used once, nearest pairs first" {
+    // Both lines are 100 ms from "a"; line 0 is earlier and takes it. Line 1 then takes "b".
+    let got = match_auxiliary([1000, 1200], [aux(1100, "a"), aux(1300, "b")], PAIR_TOLERANCE_MS)
+    expect_pairs(got, [.Some(0), .Some(1)])
+}
+
+test "a tie goes to the earlier main line" {
+    let got = match_auxiliary([1000, 1100], [aux(1050, "mid")], PAIR_TOLERANCE_MS)
+    expect_pairs(got, [.Some(0), .None])
+}
+
+test "empty inputs pair nothing" {
+    expect_pairs(match_auxiliary([], [], PAIR_TOLERANCE_MS), [])
+    expect_pairs(match_auxiliary([1000], [], PAIR_TOLERANCE_MS), [.None])
+}
+
+test "a large equal-time group keeps its order" {
+    let entries: Vec<AuxLine> = []
+    for i in 0..20000 { entries.push(aux(1000, "e")) }
+    let starts: Vec<u64> = Vec.filled(20001, 1000)
+    let got = match_auxiliary(starts, entries, PAIR_TOLERANCE_MS)
+    assert got[0] == .Some(0)
+    assert got[19999] == .Some(19999)
+    assert got[20000] == .None
+}
+
+@derive(Eq, std.Ord)
+priv struct OraclePair {
+    gap: u64
+    line: u64
+    entry: u64
+}
+
+/// The same deterministic generator the NonsPlayer tests use, so the same cases are drawn.
+priv struct Lcg { seed: u64 }
+
+priv fn Lcg.next(mut g: Lcg) -> u64 {
+    g.seed = (g.seed * 1664525 + 1013904223) % 4294967296
+    g.seed
+}
+
+test "bounded matching agrees with exhaustive nearest-pair ordering" {
+    let g = Lcg { seed: 12345 }
+    for _sample in 0..500 {
+        let n_lines = g.next() % 15
+        let starts: Vec<u64> = []
+        for _l in 0..n_lines { starts.push((g.next() % 20) * 100) }
+        let n_entries = g.next() % 15
+        let entries: Vec<AuxLine> = []
+        for e in 0..n_entries { entries.push(aux((g.next() % 20) * 100, "t")) }
+
+        // Oracle: every pair within tolerance, nearest first, ties by line then entry.
+        let pairs: Vec<OraclePair> = []
+        for l in 0..starts.len() {
+            for e in 0..entries.len() {
+                let gap = if starts[l] > entries[e].start { starts[l] - entries[e].start } else { entries[e].start - starts[l] }
+                if gap <= PAIR_TOLERANCE_MS { pairs.push(OraclePair { gap: gap, line: l, entry: e }) }
+            }
+        }
+        pairs.sort()
+        let want: Vec<Option<u64>> = Vec.filled(starts.len(), .None)
+        let used: Vec<bool> = Vec.filled(entries.len(), false)
+        for p in pairs {
+            let l = p.line
+            let e = p.entry
+            if want[l] == .None && !used[e] {
+                want[l] = .Some(e)
+                used[e] = true
+            }
+        }
+        expect_pairs(match_auxiliary(starts, entries, PAIR_TOLERANCE_MS), want)
+    }
+}
