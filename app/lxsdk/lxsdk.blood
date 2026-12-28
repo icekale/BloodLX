@@ -1,9 +1,6 @@
-/// LX Music's platform search and lyrics, run by the QuickJS host (`native/`) on the SDK bundle (`resources/`).
+/// LX Music's platform search and lyrics, run by the QuickJS host (`native/`) on the SDK bundle compiled into it.
 /// Calls block until the platform answers (about a second); the caller decides where to wait.
 namespace lxsdk
-
-/// The bundle, relative to the directory the program runs in.
-priv fn bundle_path() -> str { "app/lxsdk/resources/lx-sdk.js" }
 
 /// Why a search or a lyric did not come back: the SDK's own message, or what the host could not do.
 pub enum Error {
@@ -24,6 +21,15 @@ pub struct Song {
     pub album: str
     pub interval: str
     pub tiers: str
+    /// Kugou's file hash, which its lyric needs; "" on other platforms.
+    pub hash: str
+    /// Tencent's numeric song id and Migu's copyright id, which their lyrics need; "" on other platforms.
+    pub song_id: str
+    pub copyright_id: str
+    /// Migu's lyric addresses, which its search gives; "" when there are none.
+    pub lrc_url: str
+    pub mrc_url: str
+    pub trc_url: str
 }
 
 /// A song's lyric as LX gives it: the text with its time tags, and the translation when there is one.
@@ -51,15 +57,11 @@ pub fn json_string(s: str) -> str {
 /// Runs one request on the SDK bundle and returns the host's answer, as text.
 priv fn host_call(request: str) -> str needs { Native } fails { Error } {
     provide { std.mem.Arena } {
-        let bundle = match try std.ffi.CStr.from_str(bundle_path()) {
-            .Ok(c) => c
-            .Err(_) => fail Error.Failed { message: "the bundle path is not text" }
-        }
         let call = match try std.ffi.CStr.from_str(request) {
             .Ok(c) => c
             .Err(_) => fail Error.Failed { message: "the request is not text" }
         }
-        Native.sdk_call(bundle, call).to_str() ?? ""
+        Native.sdk_call(call).to_str() ?? ""
     }
 }
 
@@ -86,10 +88,16 @@ priv fn value_of(answer: str) -> std.json.Value fails { Error } {
     }
 }
 
-/// The text of a field of an object, or "".
+/// The text of a field of an object: a string as it is, a number in decimal, anything else as "".
 priv fn text_of(v: std.json.Value, key: str) -> str {
     match try v.get(key) {
-        .Ok(x) => match x.as_str() { .Some(s) => s, .None => "" }
+        .Ok(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => match x.as_i64() {
+                .Some(n) => "${n}",
+                .None => ""
+            }
+        }
         .Err(_) => ""
     }
 }
@@ -129,6 +137,12 @@ priv fn song_of(platform: str, v: std.json.Value) -> Song {
         album: text_of(v, "albumName"),
         interval: text_of(v, "interval"),
         tiers: tiers_of(v),
+        hash: text_of(v, "hash"),
+        song_id: text_of(v, "songId"),
+        copyright_id: text_of(v, "copyrightId"),
+        lrc_url: text_of(v, "lrcUrl"),
+        mrc_url: text_of(v, "mrcUrl"),
+        trc_url: text_of(v, "trcUrl"),
     }
 }
 
@@ -157,14 +171,29 @@ pub fn search(platform: str, keyword: str) -> Vec<Song> needs { Native } fails {
     songs
 }
 
-/// The lyric of a song on a platform. Only platforms whose lyric module is in the bundle have one.
-pub fn lyric(platform: str, songmid: str) -> Lyric needs { Native } fails { Error } {
-    if platform != "kw" {
-        fail Error.Failed { message: "这个平台暂时没有歌词。" }
+/// `s` as a JSON number when it is all digits (Tencent's song id must be a number), else null.
+priv fn json_number(s: str) -> str {
+    if s.is_empty() {
+        return "null"
     }
-    let module = json_string("${platform}.lyric")
-    let args = "[{\"songmid\":${json_string(songmid)}},true]"
-    let request = "{\"module\":${module},\"method\":\"getLyric\",\"args\":${args}}"
+    for b in std.bytes.of_str(s) {
+        if b < 48 || b > 57 {
+            return "null"
+        }
+    }
+    s.clone()
+}
+
+/// The lyric of a song, from the platform it was found on. kw, tx, kg and mg have lyric modules in the bundle.
+pub fn lyric(song: Song) -> Lyric needs { Native } fails { Error } {
+    let platform = song.platform.clone()
+    let module = "${platform}.lyric"
+    // Migu asks for the song info by copyright id when there is no mrc address; LX passes that id in the songmid field.
+    // Empty addresses are "" rather than null: LX tests null, and an empty mrc address then falls back to the lrc one.
+    let songmid = if platform == "mg" { song.copyright_id.clone() } else { song.songmid.clone() }
+    let info = "{\"songmid\":${json_string(songmid)},\"songId\":${json_number(song.song_id)},\"copyrightId\":${json_string(song.copyright_id)},\"lrcUrl\":${json_string(song.lrc_url)},\"mrcUrl\":${json_string(song.mrc_url)},\"trcUrl\":${json_string(song.trc_url)},\"hash\":${json_string(song.hash)},\"name\":${json_string(song.name)},\"interval\":${json_string(song.interval)}}"
+    let args = if platform == "kw" { "[${info},true]" } else if platform == "tx" || platform == "kg" || platform == "mg" { "[${info}]" } else { fail Error.Failed { message: "这个平台暂时没有歌词。" } }
+    let request = "{\"module\":${json_string(module)},\"method\":\"getLyric\",\"args\":${args}}"
     let value = value_of(host_call(request)?)?
     Lyric {
         text: text_of(value, "lyric"),

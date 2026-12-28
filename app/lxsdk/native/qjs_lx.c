@@ -731,6 +731,10 @@ static int load_script(JSRuntime *rt, JSContext *ctx, const char *path) {
     return rc;
 }
 
+/* The SDK bundle, compiled in from resources/lx-sdk.js by sdk/build.mjs (native/lx_sdk_bundle.c). */
+extern const unsigned char lx_sdk_bundle[];
+extern const size_t lx_sdk_bundle_len;
+
 /* Handshake only: what the script sent on `inited`, and whether its request handler is registered. */
 const char *lx_probe(const char *script_path) {
     g_out[0] = 0;
@@ -813,17 +817,19 @@ static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
     }
 }
 
-/* Loads a bundle of the LX platform SDK (sdk/build) and calls one function of it. call_json is
+/* Calls one function of the compiled-in LX platform SDK. call_json is
  * {"module":"kw.musicSearch","method":"search","args":[...]}. Prints {"ok":true,"value":...} or {"ok":false,"error":...}. */
-const char *lx_sdk(const char *bundle_path, const char *call_json) {
+const char *lx_sdk(const char *call_json) {
     g_out[0] = 0;
     g_err[0] = 0;
     JSRuntime *rt = NULL;
     JSContext *ctx = new_host(&rt);
-    if (load_script(rt, ctx, bundle_path) != 0) {
+    if (run_js(ctx, SHIM, strlen(SHIM), "<shim>") != 0 ||
+        run_js(ctx, (const char *)lx_sdk_bundle, (size_t)lx_sdk_bundle_len, "<lx-sdk>") != 0) {
         out_error(ctx, g_err);
         goto done;
     }
+    pump(rt, ctx);
     char *call = malloc(strlen(call_json) + 128);
     if (!call) {
         out_error(ctx, "out of memory");

@@ -217,17 +217,20 @@
   var crypto_default = { createHash, createCipheriv, createDecipheriv, randomBytes, publicEncrypt, constants };
 
   // shims/zlib.js
+  var constants2 = { Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4 };
+  var callbackOf = (opts, cb) => typeof opts === "function" ? opts : cb;
   function inflateSync(data) {
     return Buffer.from(__inflate(data, true));
   }
-  function inflate(data, cb) {
+  function inflate(data, opts, cb) {
+    const done = callbackOf(opts, cb);
     let out;
     try {
       out = inflateSync(data);
     } catch (e) {
-      return cb(e, null);
+      return done(e, null);
     }
-    cb(null, out);
+    done(null, out);
   }
 
   // ../../../../../../tmp/lx-music/src/common/utils/index.ts
@@ -851,6 +854,1105 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/musicInfo.js
+  var getSinger = (singers) => {
+    let arr = [];
+    singers.forEach((singer) => {
+      arr.push(singer.name);
+    });
+    return arr.join("\u3001");
+  };
+  var musicInfo_default = (songmid) => {
+    const requestObj = httpFetch("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+      method: "post",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)"
+      },
+      body: {
+        comm: {
+          ct: "19",
+          cv: "1859",
+          uin: "0"
+        },
+        req: {
+          module: "music.pf_song_detail_svr",
+          method: "get_song_detail_yqq",
+          param: {
+            song_type: 0,
+            song_mid: songmid
+          }
+        }
+      }
+    });
+    return requestObj.promise.then(({ body }) => {
+      if (body.code != 0 || body.req.code != 0) return Promise.reject(new Error("\u83B7\u53D6\u6B4C\u66F2\u4FE1\u606F\u5931\u8D25"));
+      const item = body.req.data.track_info;
+      if (!item.file?.media_mid) return null;
+      let types = [];
+      let _types = {};
+      const file = item.file;
+      if (file.size_128mp3 != 0) {
+        let size = sizeFormate(file.size_128mp3);
+        types.push({ type: "128k", size });
+        _types["128k"] = {
+          size
+        };
+      }
+      if (file.size_320mp3 !== 0) {
+        let size = sizeFormate(file.size_320mp3);
+        types.push({ type: "320k", size });
+        _types["320k"] = {
+          size
+        };
+      }
+      if (file.size_flac !== 0) {
+        let size = sizeFormate(file.size_flac);
+        types.push({ type: "flac", size });
+        _types.flac = {
+          size
+        };
+      }
+      if (file.size_hires !== 0) {
+        let size = sizeFormate(file.size_hires);
+        types.push({ type: "flac24bit", size });
+        _types.flac24bit = {
+          size
+        };
+      }
+      let albumId = "";
+      let albumName = "";
+      if (item.album) {
+        albumName = item.album.name;
+        albumId = item.album.mid;
+      }
+      return {
+        singer: getSinger(item.singer),
+        name: item.title,
+        albumName,
+        albumId,
+        source: "tx",
+        interval: formatPlayTime(item.interval),
+        songId: item.id,
+        albumMid: item.album?.mid ?? "",
+        strMediaMid: item.file.media_mid,
+        songmid: item.mid,
+        img: albumId === "" || albumId === "\u7A7A" ? item.singer?.length ? `https://y.gtimg.cn/music/photo_new/T001R500x500M000${item.singer[0].mid}.jpg` : "" : `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albumId}.jpg`,
+        types,
+        _types,
+        typeUrl: {}
+      };
+    });
+  };
+
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/qrcDecode.js
+  var DES_ENCRYPT = 1;
+  var DES_DECRYPT = 0;
+  var sbox = [
+    [
+      14,
+      4,
+      13,
+      1,
+      2,
+      15,
+      11,
+      8,
+      3,
+      10,
+      6,
+      12,
+      5,
+      9,
+      0,
+      7,
+      0,
+      15,
+      7,
+      4,
+      14,
+      2,
+      13,
+      1,
+      10,
+      6,
+      12,
+      11,
+      9,
+      5,
+      3,
+      8,
+      4,
+      1,
+      14,
+      8,
+      13,
+      6,
+      2,
+      11,
+      15,
+      12,
+      9,
+      7,
+      3,
+      10,
+      5,
+      0,
+      15,
+      12,
+      8,
+      2,
+      4,
+      9,
+      1,
+      7,
+      5,
+      11,
+      3,
+      14,
+      10,
+      0,
+      6,
+      13
+    ],
+    [
+      15,
+      1,
+      8,
+      14,
+      6,
+      11,
+      3,
+      4,
+      9,
+      7,
+      2,
+      13,
+      12,
+      0,
+      5,
+      10,
+      3,
+      13,
+      4,
+      7,
+      15,
+      2,
+      8,
+      15,
+      12,
+      0,
+      1,
+      10,
+      6,
+      9,
+      11,
+      5,
+      0,
+      14,
+      7,
+      11,
+      10,
+      4,
+      13,
+      1,
+      5,
+      8,
+      12,
+      6,
+      9,
+      3,
+      2,
+      15,
+      13,
+      8,
+      10,
+      1,
+      3,
+      15,
+      4,
+      2,
+      11,
+      6,
+      7,
+      12,
+      0,
+      5,
+      14,
+      9
+    ],
+    [
+      10,
+      0,
+      9,
+      14,
+      6,
+      3,
+      15,
+      5,
+      1,
+      13,
+      12,
+      7,
+      11,
+      4,
+      2,
+      8,
+      13,
+      7,
+      0,
+      9,
+      3,
+      4,
+      6,
+      10,
+      2,
+      8,
+      5,
+      14,
+      12,
+      11,
+      15,
+      1,
+      13,
+      6,
+      4,
+      9,
+      8,
+      15,
+      3,
+      0,
+      11,
+      1,
+      2,
+      12,
+      5,
+      10,
+      14,
+      7,
+      1,
+      10,
+      13,
+      0,
+      6,
+      9,
+      8,
+      7,
+      4,
+      15,
+      14,
+      3,
+      11,
+      5,
+      2,
+      12
+    ],
+    [
+      7,
+      13,
+      14,
+      3,
+      0,
+      6,
+      9,
+      10,
+      1,
+      2,
+      8,
+      5,
+      11,
+      12,
+      4,
+      15,
+      13,
+      8,
+      11,
+      5,
+      6,
+      15,
+      0,
+      3,
+      4,
+      7,
+      2,
+      12,
+      1,
+      10,
+      14,
+      9,
+      10,
+      6,
+      9,
+      0,
+      12,
+      11,
+      7,
+      13,
+      15,
+      1,
+      3,
+      14,
+      5,
+      2,
+      8,
+      4,
+      3,
+      15,
+      0,
+      6,
+      10,
+      10,
+      13,
+      8,
+      9,
+      4,
+      5,
+      11,
+      12,
+      7,
+      2,
+      14
+    ],
+    [
+      2,
+      12,
+      4,
+      1,
+      7,
+      10,
+      11,
+      6,
+      8,
+      5,
+      3,
+      15,
+      13,
+      0,
+      14,
+      9,
+      14,
+      11,
+      2,
+      12,
+      4,
+      7,
+      13,
+      1,
+      5,
+      0,
+      15,
+      10,
+      3,
+      9,
+      8,
+      6,
+      4,
+      2,
+      1,
+      11,
+      10,
+      13,
+      7,
+      8,
+      15,
+      9,
+      12,
+      5,
+      6,
+      3,
+      0,
+      14,
+      11,
+      8,
+      12,
+      7,
+      1,
+      14,
+      2,
+      13,
+      6,
+      15,
+      0,
+      9,
+      10,
+      4,
+      5,
+      3
+    ],
+    [
+      12,
+      1,
+      10,
+      15,
+      9,
+      2,
+      6,
+      8,
+      0,
+      13,
+      3,
+      4,
+      14,
+      7,
+      5,
+      11,
+      10,
+      15,
+      4,
+      2,
+      7,
+      12,
+      9,
+      5,
+      6,
+      1,
+      13,
+      14,
+      0,
+      11,
+      3,
+      8,
+      9,
+      14,
+      15,
+      5,
+      2,
+      8,
+      12,
+      3,
+      7,
+      0,
+      4,
+      10,
+      1,
+      13,
+      11,
+      6,
+      4,
+      3,
+      2,
+      12,
+      9,
+      5,
+      15,
+      10,
+      11,
+      14,
+      1,
+      7,
+      6,
+      0,
+      8,
+      13
+    ],
+    [
+      4,
+      11,
+      2,
+      14,
+      15,
+      0,
+      8,
+      13,
+      3,
+      12,
+      9,
+      7,
+      5,
+      10,
+      6,
+      1,
+      13,
+      0,
+      11,
+      7,
+      4,
+      9,
+      1,
+      10,
+      14,
+      3,
+      5,
+      12,
+      2,
+      15,
+      8,
+      6,
+      1,
+      4,
+      11,
+      13,
+      12,
+      3,
+      7,
+      14,
+      10,
+      15,
+      6,
+      8,
+      0,
+      5,
+      9,
+      2,
+      6,
+      11,
+      13,
+      8,
+      1,
+      4,
+      10,
+      7,
+      9,
+      5,
+      0,
+      15,
+      14,
+      2,
+      3,
+      12
+    ],
+    [
+      13,
+      2,
+      8,
+      4,
+      6,
+      15,
+      11,
+      1,
+      10,
+      9,
+      3,
+      14,
+      5,
+      0,
+      12,
+      7,
+      1,
+      15,
+      13,
+      8,
+      10,
+      3,
+      7,
+      4,
+      12,
+      5,
+      6,
+      11,
+      0,
+      14,
+      9,
+      2,
+      7,
+      11,
+      4,
+      1,
+      9,
+      12,
+      14,
+      2,
+      0,
+      6,
+      10,
+      13,
+      15,
+      3,
+      5,
+      8,
+      2,
+      1,
+      14,
+      7,
+      4,
+      10,
+      8,
+      13,
+      15,
+      12,
+      9,
+      0,
+      3,
+      5,
+      6,
+      11
+    ]
+  ];
+  var key_rnd_shift = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+  var key_perm_c = [
+    56,
+    48,
+    40,
+    32,
+    24,
+    16,
+    8,
+    0,
+    57,
+    49,
+    41,
+    33,
+    25,
+    17,
+    9,
+    1,
+    58,
+    50,
+    42,
+    34,
+    26,
+    18,
+    10,
+    2,
+    59,
+    51,
+    43,
+    35
+  ];
+  var key_perm_d = [
+    62,
+    54,
+    46,
+    38,
+    30,
+    22,
+    14,
+    6,
+    61,
+    53,
+    45,
+    37,
+    29,
+    21,
+    13,
+    5,
+    60,
+    52,
+    44,
+    36,
+    28,
+    20,
+    12,
+    4,
+    27,
+    19,
+    11,
+    3
+  ];
+  var key_compression = [
+    13,
+    16,
+    10,
+    23,
+    0,
+    4,
+    2,
+    27,
+    14,
+    5,
+    20,
+    9,
+    22,
+    18,
+    11,
+    3,
+    25,
+    7,
+    15,
+    6,
+    26,
+    19,
+    12,
+    1,
+    40,
+    51,
+    30,
+    36,
+    46,
+    54,
+    29,
+    39,
+    50,
+    44,
+    32,
+    47,
+    43,
+    48,
+    38,
+    55,
+    33,
+    52,
+    45,
+    41,
+    49,
+    35,
+    28,
+    31
+  ];
+  var bitnum = (a, b, c) => (a[(b / 32 | 0) * 4 + 3 - (b % 32 / 8 | 0)] >>> 7 - b % 8 & 1) << c >>> 0;
+  var bitnum_intr = (a, b, c) => (a >>> 31 - b & 1) << c >>> 0;
+  var bitnum_intl = (a, b, c) => (a << b >>> 0 & 2147483648) >>> 0 >>> c >>> 0;
+  var sbox_bit = (a) => a & 32 | (a & 31) >>> 1 | (a & 1) << 4;
+  var initial_permutation = (input) => {
+    const s0 = (bitnum(input, 57, 31) | bitnum(input, 49, 30) | bitnum(input, 41, 29) | bitnum(input, 33, 28) | bitnum(input, 25, 27) | bitnum(input, 17, 26) | bitnum(input, 9, 25) | bitnum(input, 1, 24) | bitnum(input, 59, 23) | bitnum(input, 51, 22) | bitnum(input, 43, 21) | bitnum(input, 35, 20) | bitnum(input, 27, 19) | bitnum(input, 19, 18) | bitnum(input, 11, 17) | bitnum(input, 3, 16) | bitnum(input, 61, 15) | bitnum(input, 53, 14) | bitnum(input, 45, 13) | bitnum(input, 37, 12) | bitnum(input, 29, 11) | bitnum(input, 21, 10) | bitnum(input, 13, 9) | bitnum(input, 5, 8) | bitnum(input, 63, 7) | bitnum(input, 55, 6) | bitnum(input, 47, 5) | bitnum(input, 39, 4) | bitnum(input, 31, 3) | bitnum(input, 23, 2) | bitnum(input, 15, 1) | bitnum(input, 7, 0)) >>> 0;
+    const s1 = (bitnum(input, 56, 31) | bitnum(input, 48, 30) | bitnum(input, 40, 29) | bitnum(input, 32, 28) | bitnum(input, 24, 27) | bitnum(input, 16, 26) | bitnum(input, 8, 25) | bitnum(input, 0, 24) | bitnum(input, 58, 23) | bitnum(input, 50, 22) | bitnum(input, 42, 21) | bitnum(input, 34, 20) | bitnum(input, 26, 19) | bitnum(input, 18, 18) | bitnum(input, 10, 17) | bitnum(input, 2, 16) | bitnum(input, 60, 15) | bitnum(input, 52, 14) | bitnum(input, 44, 13) | bitnum(input, 36, 12) | bitnum(input, 28, 11) | bitnum(input, 20, 10) | bitnum(input, 12, 9) | bitnum(input, 4, 8) | bitnum(input, 62, 7) | bitnum(input, 54, 6) | bitnum(input, 46, 5) | bitnum(input, 38, 4) | bitnum(input, 30, 3) | bitnum(input, 22, 2) | bitnum(input, 14, 1) | bitnum(input, 6, 0)) >>> 0;
+    return [s0, s1];
+  };
+  var inverse_permutation = (s0, s1, out) => {
+    out[3] = (bitnum_intr(s1, 7, 7) | bitnum_intr(s0, 7, 6) | bitnum_intr(s1, 15, 5) | bitnum_intr(s0, 15, 4) | bitnum_intr(s1, 23, 3) | bitnum_intr(s0, 23, 2) | bitnum_intr(s1, 31, 1) | bitnum_intr(s0, 31, 0)) & 255;
+    out[2] = (bitnum_intr(s1, 6, 7) | bitnum_intr(s0, 6, 6) | bitnum_intr(s1, 14, 5) | bitnum_intr(s0, 14, 4) | bitnum_intr(s1, 22, 3) | bitnum_intr(s0, 22, 2) | bitnum_intr(s1, 30, 1) | bitnum_intr(s0, 30, 0)) & 255;
+    out[1] = (bitnum_intr(s1, 5, 7) | bitnum_intr(s0, 5, 6) | bitnum_intr(s1, 13, 5) | bitnum_intr(s0, 13, 4) | bitnum_intr(s1, 21, 3) | bitnum_intr(s0, 21, 2) | bitnum_intr(s1, 29, 1) | bitnum_intr(s0, 29, 0)) & 255;
+    out[0] = (bitnum_intr(s1, 4, 7) | bitnum_intr(s0, 4, 6) | bitnum_intr(s1, 12, 5) | bitnum_intr(s0, 12, 4) | bitnum_intr(s1, 20, 3) | bitnum_intr(s0, 20, 2) | bitnum_intr(s1, 28, 1) | bitnum_intr(s0, 28, 0)) & 255;
+    out[7] = (bitnum_intr(s1, 3, 7) | bitnum_intr(s0, 3, 6) | bitnum_intr(s1, 11, 5) | bitnum_intr(s0, 11, 4) | bitnum_intr(s1, 19, 3) | bitnum_intr(s0, 19, 2) | bitnum_intr(s1, 27, 1) | bitnum_intr(s0, 27, 0)) & 255;
+    out[6] = (bitnum_intr(s1, 2, 7) | bitnum_intr(s0, 2, 6) | bitnum_intr(s1, 10, 5) | bitnum_intr(s0, 10, 4) | bitnum_intr(s1, 18, 3) | bitnum_intr(s0, 18, 2) | bitnum_intr(s1, 26, 1) | bitnum_intr(s0, 26, 0)) & 255;
+    out[5] = (bitnum_intr(s1, 1, 7) | bitnum_intr(s0, 1, 6) | bitnum_intr(s1, 9, 5) | bitnum_intr(s0, 9, 4) | bitnum_intr(s1, 17, 3) | bitnum_intr(s0, 17, 2) | bitnum_intr(s1, 25, 1) | bitnum_intr(s0, 25, 0)) & 255;
+    out[4] = (bitnum_intr(s1, 0, 7) | bitnum_intr(s0, 0, 6) | bitnum_intr(s1, 8, 5) | bitnum_intr(s0, 8, 4) | bitnum_intr(s1, 16, 3) | bitnum_intr(s0, 16, 2) | bitnum_intr(s1, 24, 1) | bitnum_intr(s0, 24, 0)) & 255;
+  };
+  var des_f = (state, key) => {
+    const t1 = (bitnum_intl(state, 31, 0) | (state & 4026531840) >>> 0 >>> 1 | bitnum_intl(state, 4, 5) | bitnum_intl(state, 3, 6) | (state & 251658240) >>> 0 >>> 3 | bitnum_intl(state, 8, 11) | bitnum_intl(state, 7, 12) | (state & 15728640) >>> 0 >>> 5 | bitnum_intl(state, 12, 17) | bitnum_intl(state, 11, 18) | (state & 983040) >>> 0 >>> 7 | bitnum_intl(state, 16, 23)) >>> 0;
+    const t2 = (bitnum_intl(state, 15, 0) | (state & 61440) << 15 >>> 0 | bitnum_intl(state, 20, 5) | bitnum_intl(state, 19, 6) | (state & 3840) << 13 >>> 0 | bitnum_intl(state, 24, 11) | bitnum_intl(state, 23, 12) | (state & 240) << 11 >>> 0 | bitnum_intl(state, 28, 17) | bitnum_intl(state, 27, 18) | (state & 15) << 9 >>> 0 | bitnum_intl(state, 0, 23)) >>> 0;
+    const lrgstate = [
+      t1 >>> 24 & 255,
+      t1 >>> 16 & 255,
+      t1 >>> 8 & 255,
+      t2 >>> 24 & 255,
+      t2 >>> 16 & 255,
+      t2 >>> 8 & 255
+    ];
+    for (let i = 0; i < 6; i++) lrgstate[i] ^= key[i];
+    let s = (sbox[0][sbox_bit(lrgstate[0] >>> 2)] << 28 | sbox[1][sbox_bit((lrgstate[0] & 3) << 4 | lrgstate[1] >>> 4)] << 24 | sbox[2][sbox_bit((lrgstate[1] & 15) << 2 | lrgstate[2] >>> 6)] << 20 | sbox[3][sbox_bit(lrgstate[2] & 63)] << 16 | sbox[4][sbox_bit(lrgstate[3] >>> 2)] << 12 | sbox[5][sbox_bit((lrgstate[3] & 3) << 4 | lrgstate[4] >>> 4)] << 8 | sbox[6][sbox_bit((lrgstate[4] & 15) << 2 | lrgstate[5] >>> 6)] << 4 | sbox[7][sbox_bit(lrgstate[5] & 63)]) >>> 0;
+    return (bitnum_intl(s, 15, 0) | bitnum_intl(s, 6, 1) | bitnum_intl(s, 19, 2) | bitnum_intl(s, 20, 3) | bitnum_intl(s, 28, 4) | bitnum_intl(s, 11, 5) | bitnum_intl(s, 27, 6) | bitnum_intl(s, 16, 7) | bitnum_intl(s, 0, 8) | bitnum_intl(s, 14, 9) | bitnum_intl(s, 22, 10) | bitnum_intl(s, 25, 11) | bitnum_intl(s, 4, 12) | bitnum_intl(s, 17, 13) | bitnum_intl(s, 30, 14) | bitnum_intl(s, 9, 15) | bitnum_intl(s, 1, 16) | bitnum_intl(s, 7, 17) | bitnum_intl(s, 23, 18) | bitnum_intl(s, 13, 19) | bitnum_intl(s, 31, 20) | bitnum_intl(s, 26, 21) | bitnum_intl(s, 2, 22) | bitnum_intl(s, 8, 23) | bitnum_intl(s, 18, 24) | bitnum_intl(s, 12, 25) | bitnum_intl(s, 29, 26) | bitnum_intl(s, 5, 27) | bitnum_intl(s, 21, 28) | bitnum_intl(s, 10, 29) | bitnum_intl(s, 3, 30) | bitnum_intl(s, 24, 31)) >>> 0;
+  };
+  var des_crypt = (input, schedule, output) => {
+    let [s0, s1] = initial_permutation(input);
+    for (let i = 0; i < 15; i++) {
+      const prev = s1;
+      s1 = (des_f(s1, schedule[i]) ^ s0) >>> 0;
+      s0 = prev;
+    }
+    s0 = (des_f(s1, schedule[15]) ^ s0) >>> 0;
+    inverse_permutation(s0, s1, output);
+  };
+  var key_schedule = (key, mode) => {
+    const schedule = Array.from({ length: 16 }, () => new Uint8Array(6));
+    let c = 0;
+    let d = 0;
+    for (let i = 0; i < 28; i++) {
+      c = (c | bitnum(key, key_perm_c[i], 31 - i)) >>> 0;
+      d = (d | bitnum(key, key_perm_d[i], 31 - i)) >>> 0;
+    }
+    for (let i = 0; i < 16; i++) {
+      c = ((c << key_rnd_shift[i] >>> 0 | c >>> 28 - key_rnd_shift[i]) & 4294967280) >>> 0;
+      d = ((d << key_rnd_shift[i] >>> 0 | d >>> 28 - key_rnd_shift[i]) & 4294967280) >>> 0;
+      const togen = mode === DES_DECRYPT ? 15 - i : i;
+      for (let j = 0; j < 24; j++) {
+        schedule[togen][j / 8 | 0] |= bitnum_intr(c, key_compression[j], 7 - j % 8);
+      }
+      for (let j = 24; j < 48; j++) {
+        schedule[togen][j / 8 | 0] |= bitnum_intr(d, key_compression[j] - 27, 7 - j % 8);
+      }
+    }
+    return schedule;
+  };
+  var tripledes_key_setup = (key, mode) => {
+    if (mode === DES_ENCRYPT) {
+      return [
+        key_schedule(key.subarray(0, 8), DES_ENCRYPT),
+        key_schedule(key.subarray(8, 16), DES_DECRYPT),
+        key_schedule(key.subarray(16, 24), DES_ENCRYPT)
+      ];
+    }
+    return [
+      key_schedule(key.subarray(16, 24), DES_DECRYPT),
+      key_schedule(key.subarray(8, 16), DES_ENCRYPT),
+      key_schedule(key.subarray(0, 8), DES_DECRYPT)
+    ];
+  };
+  var tripledes_crypt = (input, schedule, output) => {
+    const buf = new Uint8Array(8);
+    des_crypt(input, schedule[0], buf);
+    des_crypt(buf, schedule[1], output);
+    des_crypt(output, schedule[2], buf);
+    output.set(buf);
+  };
+  var QRC_KEY = Buffer.from([
+    33,
+    64,
+    35,
+    41,
+    40,
+    42,
+    36,
+    37,
+    49,
+    50,
+    51,
+    90,
+    88,
+    67,
+    33,
+    64,
+    33,
+    64,
+    35,
+    41,
+    40,
+    78,
+    72,
+    76
+  ]);
+  var handleInflate2 = (data) => new Promise((resolve2, reject) => {
+    inflate(data, { finishFlush: constants2.Z_SYNC_FLUSH }, (err, result) => {
+      if (err) reject(err);
+      else resolve2(result);
+    });
+  });
+  var decodeQrc = async (hexData) => {
+    if (!hexData || hexData.length % 2 !== 0) return "";
+    const encrypted = Buffer.from(hexData, "hex");
+    if (encrypted.length === 0) return "";
+    const schedule = tripledes_key_setup(QRC_KEY, DES_DECRYPT);
+    const block = new Uint8Array(8);
+    for (let i = 0; i + 8 <= encrypted.length; i += 8) {
+      tripledes_crypt(encrypted.subarray(i, i + 8), schedule, block);
+      encrypted.set(block, i);
+    }
+    try {
+      const result = await handleInflate2(encrypted);
+      return result.toString("utf8");
+    } catch {
+      return "";
+    }
+  };
+
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/lyric.js
+  var songIdMap = /* @__PURE__ */ new Map();
+  var promises = /* @__PURE__ */ new Map();
+  var decodeLyric2 = async (lrc, tlrc, rlrc) => ({
+    lyric: await decodeQrc(lrc),
+    tlyric: await decodeQrc(tlrc),
+    rlyric: await decodeQrc(rlrc)
+  });
+  var parseTools = {
+    rxps: {
+      info: /^{"/,
+      lineTime: /^\[(\d+),\d+\]/,
+      lineTime2: /^\[([\d:.]+)\]/,
+      wordTime: /\(\d+,\d+\)/,
+      wordTimeAll: /(\(\d+,\d+\))/g,
+      timeLabelFixRxp: /(?:\.0+|0+)$/
+    },
+    msFormat(timeMs) {
+      if (Number.isNaN(timeMs)) return "";
+      let ms = (timeMs % 1e3).toString().padStart(3, "0");
+      timeMs /= 1e3;
+      let m = parseInt(timeMs / 60).toString().padStart(2, "0");
+      timeMs %= 60;
+      let s = parseInt(timeMs).toString().padStart(2, "0");
+      return `[${m}:${s}.${ms}]`;
+    },
+    parseLyric(lrc) {
+      lrc = lrc.trim();
+      lrc = lrc.replace(/\r/g, "");
+      if (!lrc) return { lyric: "", lxlyric: "" };
+      const lines = lrc.split("\n");
+      const lxlrcLines = [];
+      const lrcLines = [];
+      for (let line of lines) {
+        line = line.trim();
+        let result = this.rxps.lineTime.exec(line);
+        if (!result) {
+          if (line.startsWith("[offset")) {
+            lxlrcLines.push(line);
+            lrcLines.push(line);
+          }
+          if (this.rxps.lineTime2.test(line)) {
+            lrcLines.push(line);
+          }
+          continue;
+        }
+        const startMsTime = parseInt(result[1]);
+        const startTimeStr = this.msFormat(startMsTime);
+        if (!startTimeStr) continue;
+        let words = line.replace(this.rxps.lineTime, "");
+        lrcLines.push(`${startTimeStr}${words.replace(this.rxps.wordTimeAll, "")}`);
+        let times = words.match(this.rxps.wordTimeAll);
+        if (!times) continue;
+        times = times.map((time) => {
+          const result2 = /\((\d+),(\d+)\)/.exec(time);
+          return `<${Math.trunc(Math.max(parseInt(result2[1]) - startMsTime, 0))},${result2[2]}>`;
+        });
+        const wordArr = words.split(this.rxps.wordTime);
+        const newWords = times.map((time, index) => `${time}${wordArr[index]}`).join("");
+        lxlrcLines.push(`${startTimeStr}${newWords}`);
+      }
+      return {
+        lyric: lrcLines.join("\n"),
+        lxlyric: lxlrcLines.join("\n")
+      };
+    },
+    parseRlyric(lrc) {
+      lrc = lrc.trim();
+      lrc = lrc.replace(/\r/g, "");
+      if (!lrc) return { lyric: "", lxlyric: "" };
+      const lines = lrc.split("\n");
+      const lrcLines = [];
+      for (let line of lines) {
+        line = line.trim();
+        let result = this.rxps.lineTime.exec(line);
+        if (!result) continue;
+        const startMsTime = parseInt(result[1]);
+        const startTimeStr = this.msFormat(startMsTime);
+        if (!startTimeStr) continue;
+        let words = line.replace(this.rxps.lineTime, "");
+        lrcLines.push(`${startTimeStr}${words.replace(this.rxps.wordTimeAll, "")}`);
+      }
+      return lrcLines.join("\n");
+    },
+    removeTag(str) {
+      return str.replace(/^[\S\s]*?LyricContent="/, "").replace(/"\/>[\S\s]*?$/, "");
+    },
+    getIntv(interval) {
+      if (!interval) return 0;
+      if (!interval.includes(".")) interval += ".0";
+      let arr = interval.split(/:|\./);
+      while (arr.length < 3) arr.unshift("0");
+      const [m, s, ms] = arr;
+      return parseInt(m) * 36e5 + parseInt(s) * 1e3 + parseInt(ms);
+    },
+    fixRlrcTimeTag(rlrc, lrc) {
+      const rlrcLines = rlrc.split("\n");
+      let lrcLines = lrc.split("\n");
+      let newLrc = [];
+      rlrcLines.forEach((line) => {
+        const result = this.rxps.lineTime2.exec(line);
+        if (!result) return;
+        const words = line.replace(this.rxps.lineTime2, "");
+        if (!words.trim()) return;
+        const t1 = this.getIntv(result[1]);
+        while (lrcLines.length) {
+          const lrcLine = lrcLines.shift();
+          const lrcLineResult = this.rxps.lineTime2.exec(lrcLine);
+          if (!lrcLineResult) continue;
+          const t2 = this.getIntv(lrcLineResult[1]);
+          if (Math.abs(t1 - t2) < 100) {
+            newLrc.push(line.replace(this.rxps.lineTime2, lrcLineResult[0]));
+            break;
+          }
+        }
+      });
+      return newLrc.join("\n");
+    },
+    fixTlrcTimeTag(tlrc, lrc) {
+      const tlrcLines = tlrc.split("\n");
+      let lrcLines = lrc.split("\n");
+      let newLrc = [];
+      tlrcLines.forEach((line) => {
+        const result = this.rxps.lineTime2.exec(line);
+        if (!result) return;
+        const words = line.replace(this.rxps.lineTime2, "");
+        if (!words.trim()) return;
+        let time = result[1];
+        if (time.includes(".")) {
+          time += "".padStart(3 - time.split(".")[1].length, "0");
+        }
+        const t1 = this.getIntv(time);
+        while (lrcLines.length) {
+          const lrcLine = lrcLines.shift();
+          const lrcLineResult = this.rxps.lineTime2.exec(lrcLine);
+          if (!lrcLineResult) continue;
+          const t2 = this.getIntv(lrcLineResult[1]);
+          if (Math.abs(t1 - t2) < 100) {
+            newLrc.push(line.replace(this.rxps.lineTime2, lrcLineResult[0]));
+            break;
+          }
+        }
+      });
+      return newLrc.join("\n");
+    },
+    parse(lrc, tlrc, rlrc) {
+      const info = {
+        lyric: "",
+        tlyric: "",
+        rlyric: "",
+        lxlyric: ""
+      };
+      if (lrc) {
+        let { lyric, lxlyric } = this.parseLyric(this.removeTag(lrc));
+        info.lyric = lyric;
+        info.lxlyric = lxlyric;
+      }
+      if (rlrc) info.rlyric = this.fixRlrcTimeTag(this.parseRlyric(this.removeTag(rlrc)), info.lyric);
+      if (tlrc) info.tlyric = this.fixTlrcTimeTag(tlrc, info.lyric);
+      return info;
+    }
+  };
+  var lyric_default2 = {
+    successCode: 0,
+    async getSongId({ songId, songmid }) {
+      if (songId) return songId;
+      if (songIdMap.has(songmid)) return songIdMap.get(songmid);
+      if (promises.has(songmid)) return (await promises.get(songmid)).songId;
+      const promise = musicInfo_default(songmid);
+      promises.set(promise);
+      const info = await promise;
+      songIdMap.set(songmid, info.songId);
+      promises.delete(songmid);
+      return info.songId;
+    },
+    async parseLyric(lrc, tlrc, rlrc) {
+      const { lyric, tlyric, rlyric } = await decodeLyric2(lrc, tlrc, rlrc);
+      return parseTools.parse(lyric, tlyric, rlyric);
+    },
+    getLyric(mInfo, retryNum = 0) {
+      if (retryNum > 3) return Promise.reject(new Error("Get lyric failed"));
+      return {
+        cancelHttp() {
+        },
+        promise: this.getSongId(mInfo).then((songId) => {
+          const requestObj = httpFetch("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+            method: "post",
+            headers: {
+              referer: "https://y.qq.com",
+              "user-agent": "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.198 Safari/537.36"
+            },
+            body: {
+              comm: {
+                ct: "19",
+                cv: "1859",
+                uin: "0"
+              },
+              req: {
+                method: "GetPlayLyricInfo",
+                module: "music.musichallSong.PlayLyricInfo",
+                param: {
+                  format: "json",
+                  crypt: 1,
+                  ct: 19,
+                  cv: 1873,
+                  interval: 0,
+                  lrc_t: 0,
+                  qrc: 1,
+                  qrc_t: 0,
+                  roma: 1,
+                  roma_t: 0,
+                  songID: songId,
+                  trans: 1,
+                  trans_t: 0,
+                  type: -1
+                }
+              }
+            }
+          });
+          return requestObj.promise.then(({ body }) => {
+            if (body.code != this.successCode || body.req.code != this.successCode) return this.getLyric(songId, ++retryNum);
+            const data = body.req.data;
+            return this.parseLyric(data.lyric, data.trans, data.roma);
+          });
+        })
+      };
+    }
+  };
+
   // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/musicSearch.js
   var musicSearch_default3 = {
     limit: 30,
@@ -950,6 +2052,189 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
           source: "kg"
         });
       });
+    }
+  };
+
+  // ../../../../../../tmp/lx-music/src/common/utils/lyricUtils/util.ts
+  var encodeNames = {
+    "&nbsp;": " ",
+    "&amp;": "&",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&quot;": '"',
+    "&apos;": "'",
+    "&#039;": "'"
+  };
+  var decodeName2 = (str = "") => {
+    return str?.replace(/(?:&amp;|&lt;|&gt;|&quot;|&apos;|&#039;|&nbsp;)/gm, (s) => encodeNames[s]) ?? "";
+  };
+
+  // ../../../../../../tmp/lx-music/src/common/utils/lyricUtils/kg.js
+  var enc_key = Buffer.from([64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105], "binary");
+  var decodeLyric3 = (str) => new Promise((resolve2, reject) => {
+    if (!str.length) return;
+    const buf_str = Buffer.from(str, "base64").subarray(4);
+    for (let i = 0, len = buf_str.length; i < len; i++) {
+      buf_str[i] = buf_str[i] ^ enc_key[i % 16];
+    }
+    inflate(buf_str, (err, result) => {
+      if (err) return reject(err);
+      resolve2(result.toString());
+    });
+  });
+  var headExp = /^.*\[id:\$\w+\]\n/;
+  var parseLyric = (str) => {
+    str = str.replace(/\r/g, "");
+    if (headExp.test(str)) str = str.replace(headExp, "");
+    let trans = str.match(/\[language:([\w=\\/+]+)\]/);
+    let lyric;
+    let rlyric;
+    let tlyric;
+    if (trans) {
+      str = str.replace(/\[language:[\w=\\/+]+\]\n/, "");
+      let json = JSON.parse(Buffer.from(trans[1], "base64").toString());
+      for (const item of json.content) {
+        switch (item.type) {
+          case 0:
+            rlyric = item.lyricContent;
+            break;
+          case 1:
+            tlyric = item.lyricContent;
+            break;
+        }
+      }
+    }
+    let i = 0;
+    let lxlyric = str.replace(/\[((\d+),\d+)\].*/g, (str2) => {
+      let result = str2.match(/\[((\d+),\d+)\].*/);
+      let time = parseInt(result[2]);
+      let ms = (time % 1e3).toString().padStart(3, "0");
+      time /= 1e3;
+      let m = parseInt(time / 60).toString().padStart(2, "0");
+      time %= 60;
+      let s = parseInt(time).toString().padStart(2, "0");
+      time = `${m}:${s}.${ms}`;
+      if (rlyric) rlyric[i] = `[${time}]${rlyric[i]?.join("") ?? ""}`;
+      if (tlyric) tlyric[i] = `[${time}]${tlyric[i]?.join("") ?? ""}`;
+      i++;
+      return str2.replace(result[1], time);
+    });
+    rlyric = rlyric ? rlyric.join("\n") : "";
+    tlyric = tlyric ? tlyric.join("\n") : "";
+    lxlyric = lxlyric.replace(/<(\d+,\d+),\d+>/g, "<$1>");
+    lxlyric = decodeName2(lxlyric);
+    lyric = lxlyric.replace(/<\d+,\d+>/g, "");
+    rlyric = decodeName2(rlyric);
+    tlyric = decodeName2(tlyric);
+    return {
+      lyric,
+      tlyric,
+      rlyric,
+      lxlyric
+    };
+  };
+  var decodeKrc = async (data) => {
+    return decodeLyric3(data).then(parseLyric);
+  };
+
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/lyric.js
+  var lyric_default3 = {
+    getIntv(interval) {
+      if (!interval) return 0;
+      let intvArr = interval.split(":");
+      let intv = 0;
+      let unit = 1;
+      while (intvArr.length) {
+        intv += intvArr.pop() * unit;
+        unit *= 60;
+      }
+      return parseInt(intv);
+    },
+    // getLyric(songInfo, tryNum = 0) {
+    //   let requestObj = httpFetch(`http://m.kugou.com/app/i/krc.php?cmd=100&keyword=${encodeURIComponent(songInfo.name)}&hash=${songInfo.hash}&timelength=${songInfo._interval || this.getIntv(songInfo.interval)}&d=0.38664927426725626`, {
+    //     headers: {
+    //       'KG-RC': 1,
+    //       'KG-THash': 'expand_search_manager.cpp:852736169:451',
+    //       'User-Agent': 'KuGou2012-9020-ExpandSearchManager',
+    //     },
+    //   })
+    //   requestObj.promise = requestObj.promise.then(({ body, statusCode }) => {
+    //     if (statusCode !== 200) {
+    //       if (tryNum > 5) return Promise.reject(new Error('歌词获取失败'))
+    //       let tryRequestObj = this.getLyric(songInfo, ++tryNum)
+    //       requestObj.cancelHttp = tryRequestObj.cancelHttp.bind(tryRequestObj)
+    //       return tryRequestObj.promise
+    //     }
+    //     return {
+    //       lyric: body,
+    //       tlyric: '',
+    //     }
+    //   })
+    //   return requestObj
+    // },
+    searchLyric(name, hash, time, tryNum = 0) {
+      let requestObj = httpFetch(`http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(name)}&hash=${hash}&timelength=${time}&lrctxt=1`, {
+        headers: {
+          "KG-RC": 1,
+          "KG-THash": "expand_search_manager.cpp:852736169:451",
+          "User-Agent": "KuGou2012-9020-ExpandSearchManager"
+        }
+      });
+      requestObj.promise = requestObj.promise.then(({ body, statusCode }) => {
+        if (statusCode !== 200) {
+          if (tryNum > 5) return Promise.reject(new Error("\u6B4C\u8BCD\u83B7\u53D6\u5931\u8D25"));
+          let tryRequestObj = this.searchLyric(name, hash, time, ++tryNum);
+          requestObj.cancelHttp = tryRequestObj.cancelHttp.bind(tryRequestObj);
+          return tryRequestObj.promise;
+        }
+        if (body.candidates.length) {
+          let info = body.candidates[0];
+          return { id: info.id, accessKey: info.accesskey, fmt: info.krctype == 1 && info.contenttype != 1 ? "krc" : "lrc" };
+        }
+        return null;
+      });
+      return requestObj;
+    },
+    getLyricDownload(id, accessKey, fmt, tryNum = 0) {
+      let requestObj = httpFetch(`http://lyrics.kugou.com/download?ver=1&client=pc&id=${id}&accesskey=${accessKey}&fmt=${fmt}&charset=utf8`, {
+        headers: {
+          "KG-RC": 1,
+          "KG-THash": "expand_search_manager.cpp:852736169:451",
+          "User-Agent": "KuGou2012-9020-ExpandSearchManager"
+        }
+      });
+      requestObj.promise = requestObj.promise.then(({ body, statusCode }) => {
+        if (statusCode !== 200) {
+          if (tryNum > 5) return Promise.reject(new Error("\u6B4C\u8BCD\u83B7\u53D6\u5931\u8D25"));
+          let tryRequestObj = this.getLyric(id, accessKey, fmt, ++tryNum);
+          requestObj.cancelHttp = tryRequestObj.cancelHttp.bind(tryRequestObj);
+          return tryRequestObj.promise;
+        }
+        switch (body.fmt) {
+          case "krc":
+            return decodeKrc(body.content);
+          case "lrc":
+            return {
+              lyric: Buffer.from(body.content, "base64").toString("utf-8"),
+              tlyric: "",
+              rlyric: "",
+              lxlyric: ""
+            };
+          default:
+            return Promise.reject(new Error(`\u672A\u77E5\u6B4C\u8BCD\u683C\u5F0F: ${body.fmt}`));
+        }
+      });
+      return requestObj;
+    },
+    getLyric(songInfo, tryNum = 0) {
+      let requestObj = this.searchLyric(songInfo.name, songInfo.hash, songInfo._interval || this.getIntv(songInfo.interval));
+      requestObj.promise = requestObj.promise.then((result) => {
+        if (!result) return Promise.reject(new Error("Get lyric failed"));
+        let requestObj2 = this.getLyricDownload(result.id, result.accessKey, result.fmt);
+        requestObj.cancelHttp = requestObj2.cancelHttp.bind(requestObj2);
+        return requestObj2.promise;
+      });
+      return requestObj;
     }
   };
 
@@ -1159,6 +2444,278 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/utils/index.js
+  var createHttpFetch = async (url, options, retryNum = 0) => {
+    if (retryNum > 2) throw new Error("try max num");
+    let result;
+    try {
+      result = await httpFetch(url, options).promise;
+    } catch (err) {
+      console.log(err);
+      return createHttpFetch(url, options, ++retryNum);
+    }
+    if (result.statusCode !== 200 || (result.body.code !== void 0 ? result.body.code : result.body.returnCode !== void 0 ? result.body.returnCode : result.body.code) !== "000000") return createHttpFetch(url, options, ++retryNum);
+    if (result.body.data) return result.body.data;
+    return result.body;
+  };
+
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/musicInfo.js
+  var createGetMusicInfosTask = (ids) => {
+    let list = ids;
+    let tasks = [];
+    while (list.length) {
+      tasks.push(list.slice(0, 100));
+      if (list.length < 100) break;
+      list = list.slice(100);
+    }
+    let url = "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceType=2";
+    return Promise.all(tasks.map((task) => createHttpFetch(url, {
+      method: "POST",
+      form: {
+        resourceId: task.join("|")
+      }
+    }).then((data) => data.resource)));
+  };
+  var filterMusicInfoList = (rawList) => {
+    let ids = /* @__PURE__ */ new Set();
+    const list = [];
+    rawList.forEach((item) => {
+      if (!item.songId || ids.has(item.songId)) return;
+      ids.add(item.songId);
+      const types = [];
+      const _types = {};
+      item.newRateFormats?.forEach((type) => {
+        let size;
+        switch (type.formatType) {
+          case "PQ":
+            size = sizeFormate(type.size ?? type.androidSize);
+            types.push({ type: "128k", size });
+            _types["128k"] = {
+              size
+            };
+            break;
+          case "HQ":
+            size = sizeFormate(type.size ?? type.androidSize);
+            types.push({ type: "320k", size });
+            _types["320k"] = {
+              size
+            };
+            break;
+          case "SQ":
+            size = sizeFormate(type.size ?? type.androidSize);
+            types.push({ type: "flac", size });
+            _types.flac = {
+              size
+            };
+            break;
+          case "ZQ":
+            size = sizeFormate(type.size ?? type.androidSize);
+            types.push({ type: "flac24bit", size });
+            _types.flac24bit = {
+              size
+            };
+            break;
+        }
+      });
+      const intervalTest = /(\d\d:\d\d)$/.test(item.length);
+      list.push({
+        singer: formatSingerName(item.artists, "name"),
+        name: item.songName,
+        albumName: item.album,
+        albumId: item.albumId,
+        songmid: item.songId,
+        copyrightId: item.copyrightId,
+        source: "mg",
+        interval: intervalTest ? RegExp.$1 : null,
+        img: item.albumImgs?.length ? item.albumImgs[0].img : null,
+        lrc: null,
+        lrcUrl: item.lrcUrl,
+        mrcUrl: item.mrcUrl,
+        trcUrl: item.trcUrl,
+        otherSource: null,
+        types,
+        _types,
+        typeUrl: {}
+      });
+    });
+    return list;
+  };
+  var getMusicInfo = async (copyrightId) => {
+    return getMusicInfos([copyrightId]).then((data) => data[0]);
+  };
+  var getMusicInfos = async (copyrightIds) => {
+    return filterMusicInfoList(await Promise.all(createGetMusicInfosTask(copyrightIds)).then((data) => data.flat()));
+  };
+
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/utils/mrc.js
+  var DELTA = 2654435769n;
+  var MIN_LENGTH = 32;
+  var keyArr = [
+    27303562373562475n,
+    18014862372307051n,
+    22799692160172081n,
+    34058940340699235n,
+    30962724186095721n,
+    27303523720101991n,
+    27303523720101998n,
+    31244139033526382n,
+    28992395054481524n
+  ];
+  var teaDecrypt = (data, key) => {
+    const length = data.length;
+    const lengthBitint = BigInt(length);
+    if (length >= 1) {
+      let j2 = data[0];
+      let j3 = toLong((6n + 52n / lengthBitint) * DELTA);
+      while (true) {
+        let j4 = j3;
+        if (j4 == 0n) break;
+        let j5 = toLong(3n & toLong(j4 >> 2n));
+        let j6 = lengthBitint;
+        while (true) {
+          j6--;
+          if (j6 > 0n) {
+            let j7 = data[j6 - 1n];
+            let i = j6;
+            j2 = toLong(data[i] - (toLong(toLong(j2 ^ j4) + toLong(j7 ^ key[toLong(toLong(3n & j6) ^ j5)])) ^ toLong(toLong(toLong(j7 >> 5n) ^ toLong(j2 << 2n)) + toLong(toLong(j2 >> 3n) ^ toLong(j7 << 4n)))));
+            data[i] = j2;
+          } else break;
+        }
+        let j8 = data[lengthBitint - 1n];
+        j2 = toLong(data[0n] - toLong(toLong(toLong(key[toLong(toLong(j6 & 3n) ^ j5)] ^ j8) + toLong(j2 ^ j4)) ^ toLong(toLong(toLong(j8 >> 5n) ^ toLong(j2 << 2n)) + toLong(toLong(j2 >> 3n) ^ toLong(j8 << 4n)))));
+        data[0] = j2;
+        j3 = toLong(j4 - DELTA);
+      }
+    }
+    return data;
+  };
+  var longArrToString = (data) => {
+    const arrayList = [];
+    for (const j of data) arrayList.push(longToBytes(j).toString("utf16le"));
+    return arrayList.join("");
+  };
+  var longToBytes = (l) => {
+    const result = Buffer.alloc(8);
+    for (let i = 0; i < 8; i++) {
+      result[i] = parseInt(l & 0xFFn);
+      l >>= 8n;
+    }
+    return result;
+  };
+  var toBigintArray = (data) => {
+    const length = Math.floor(data.length / 16);
+    const jArr = Array(length);
+    for (let i = 0; i < length; i++) {
+      jArr[i] = toLong(data.substring(i * 16, i * 16 + 16));
+    }
+    return jArr;
+  };
+  var MAX = 9223372036854775807n;
+  var MIN = -9223372036854775808n;
+  var toLong = (str) => {
+    const num = typeof str == "string" ? BigInt("0x" + str) : str;
+    if (num > MAX) return toLong(num - (1n << 64n));
+    else if (num < MIN) return toLong(num + (1n << 64n));
+    return num;
+  };
+  var decrypt = (data) => {
+    return data == null || data.length < MIN_LENGTH ? data : longArrToString(teaDecrypt(toBigintArray(data), keyArr));
+  };
+
+  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/lyric.js
+  var mrcTools = {
+    rxps: {
+      lineTime: /^\s*\[(\d+),\d+\]/,
+      wordTime: /\(\d+,\d+\)/,
+      wordTimeAll: /(\(\d+,\d+\))/g
+    },
+    parseLyric(str) {
+      str = str.replace(/\r/g, "");
+      const lines = str.split("\n");
+      const lxlrcLines = [];
+      const lrcLines = [];
+      for (const line of lines) {
+        if (line.length < 6) continue;
+        let result = this.rxps.lineTime.exec(line);
+        if (!result) continue;
+        const startTime = parseInt(result[1]);
+        let time = startTime;
+        let ms = (time % 1e3).toString().padStart(3, "0");
+        time /= 1e3;
+        let m = parseInt(time / 60).toString().padStart(2, "0");
+        time %= 60;
+        let s = parseInt(time).toString().padStart(2, "0");
+        time = `${m}:${s}.${ms}`;
+        let words = line.replace(this.rxps.lineTime, "");
+        lrcLines.push(`[${time}]${words.replace(this.rxps.wordTimeAll, "")}`);
+        let times = words.match(this.rxps.wordTimeAll);
+        if (!times) continue;
+        times = times.map((time2) => {
+          const result2 = /\((\d+),(\d+)\)/.exec(time2);
+          return `<${Math.trunc(parseInt(result2[1]) - startTime)},${result2[2]}>`;
+        });
+        const wordArr = words.split(this.rxps.wordTime);
+        const newWords = times.map((time2, index) => `${time2}${wordArr[index]}`).join("");
+        lxlrcLines.push(`[${time}]${newWords}`);
+      }
+      return {
+        lyric: lrcLines.join("\n"),
+        lxlyric: lxlrcLines.join("\n")
+      };
+    },
+    getText(url, tryNum = 0) {
+      const requestObj = httpFetch(url, {
+        headers: {
+          Referer: "https://app.c.nf.migu.cn/",
+          "User-Agent": "Mozilla/5.0 (Linux; Android 5.1.1; Nexus 6 Build/LYZ28E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/59.0.3071.115 Mobile Safari/537.36",
+          channel: "0146921"
+        }
+      });
+      return requestObj.promise.then(({ statusCode, body }) => {
+        if (statusCode == 200) return body;
+        if (tryNum > 5 || statusCode == 404) return Promise.reject(new Error("\u6B4C\u8BCD\u83B7\u53D6\u5931\u8D25"));
+        return this.getText(url, ++tryNum);
+      });
+    },
+    getMrc(url) {
+      return this.getText(url).then((text) => {
+        return this.parseLyric(decrypt(text));
+      });
+    },
+    getLrc(url) {
+      return this.getText(url).then((text) => ({ lxlyric: "", lyric: text }));
+    },
+    getTrc(url) {
+      if (!url) return Promise.resolve("");
+      return this.getText(url);
+    },
+    async getMusicInfo(songInfo) {
+      return songInfo.mrcUrl == null ? getMusicInfo(songInfo.songmid) : songInfo;
+    },
+    getLyric(songInfo) {
+      return {
+        promise: this.getMusicInfo(songInfo).then((info) => {
+          let p;
+          if (info.mrcUrl) p = this.getMrc(info.mrcUrl);
+          else if (info.lrcUrl) p = this.getLrc(info.lrcUrl);
+          if (p == null) return Promise.reject(new Error("\u83B7\u53D6\u6B4C\u8BCD\u5931\u8D25"));
+          return Promise.all([p, this.getTrc(info.trcUrl)]).then(([lrcInfo, tlyric]) => {
+            lrcInfo.tlyric = tlyric;
+            return lrcInfo;
+          });
+        }),
+        cancelHttp() {
+        }
+      };
+    }
+  };
+  var lyric_default4 = {
+    getLyric(songInfo) {
+      let requestObj = mrcTools.getLyric(songInfo);
+      return requestObj;
+    }
+  };
+
   // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/wy/utils/crypto.js
   var iv = Buffer.from("0102030405060708");
   var presetKey = Buffer.from("0CoJUm6Qyw8W8jud");
@@ -1240,9 +2797,9 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   // build/entry.js
   globalThis.lxSdk = {
     kw: { musicSearch: musicSearch_default, lyric: lyric_default },
-    tx: { musicSearch: musicSearch_default2 },
-    kg: { musicSearch: musicSearch_default3 },
-    mg: { musicSearch: musicSearch_default4 },
+    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2 },
+    kg: { musicSearch: musicSearch_default3, lyric: lyric_default3 },
+    mg: { musicSearch: musicSearch_default4, lyric: lyric_default4 },
     wy: { musicSearch: wy_search_default }
   };
   globalThis.__sdkResult = null;
