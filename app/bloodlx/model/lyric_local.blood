@@ -1,0 +1,171 @@
+/// Local LRC files that carry their own translation. Rules follow NonsPlayer's local-lrc:
+/// `原文 / 译文` or `原文//译文` on one line first, when the file shows it on enough lines.
+/// Otherwise lines that share a time stamp are one original line plus its translations.
+namespace bloodlx
+
+/// A local lyric line and its translation. `translation` is "" when the file has none.
+pub struct LocalLine {
+    pub start: u64
+    pub text: str
+    pub translation: str
+}
+
+priv struct LocalSplit {
+    original: str
+    translation: str
+}
+
+pub fn parse_local_lrc(content: str) -> Vec<LocalLine> {
+    let lines = parse_lrc(content)
+    let n = lines.len()
+    let out: Vec<LocalLine> = []
+    if n == 0 { return out }
+
+    let splits: Vec<Option<LocalSplit>> = []
+    let count: u64 = 0
+    for line in lines {
+        let split = local_split_inline(line.text)
+        if split.is_some() { count = count + 1 }
+        splits.push(split)
+    }
+    // A short file needs every line to split; a long one needs a quarter of them, or six.
+    let inline_found = if n <= 2 { count == n } else { count >= 2 && (count * 4 >= n || count >= 6) }
+    if inline_found {
+        for i in 0..n {
+            if splits[i] is .Some(sp) {
+                out.push(LocalLine { start: lines[i].start, text: sp.original.clone(), translation: sp.translation.clone() })
+            } else {
+                out.push(LocalLine { start: lines[i].start, text: lines[i].text.clone(), translation: "" })
+            }
+        }
+        return out
+    }
+
+    let found = false
+    let i: u64 = 0
+    while i < n {
+        let j = local_group_end(lines, i)
+        if j - i > 1 {
+            for k in i + 1..j {
+                if lines[k].text != lines[i].text { found = true }
+            }
+        }
+        i = j
+    }
+    if !found {
+        for line in lines {
+            out.push(LocalLine { start: line.start, text: line.text.clone(), translation: "" })
+        }
+        return out
+    }
+
+    i = 0
+    while i < n {
+        let j = local_group_end(lines, i)
+        let original = lines[i].text.clone()
+        let parts: Vec<str> = []
+        for k in i + 1..j {
+            let t = lines[k].text.clone()
+            if t.len() > 0 && t != original { parts.push(t) }
+        }
+        out.push(LocalLine { start: lines[i].start, text: original, translation: std.text.join(parts, " / ") })
+        i = j
+    }
+    out
+}
+
+/// The index just past the run of lines that start at the same time as line `i`.
+priv fn local_group_end(lines: Vec<LrcLine>, i: u64) -> u64 {
+    let j = i + 1
+    while j < lines.len() && lines[j].start == lines[i].start { j = j + 1 }
+    j
+}
+
+/// The first delimiter with text on both sides: ` / `, `//` (with or without spaces).
+/// NonsPlayer's rule: if that first delimiter leaves a side empty, the slash rule is tried instead.
+priv fn local_split_inline(s: str) -> Option<LocalSplit> {
+    let found = false
+    let cut_start: u64 = 0
+    let cut_end: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && !found {
+        let w = local_slash_width(s, i)
+        if w > 0 {
+            let before = local_ws_back(s, i)
+            let after = i + w
+            let ahead = local_ws_forward(s, after)
+            if w == 1 && after < s.len() && s.byte(after) == 47u8 {
+                found = true
+                cut_start = before
+                cut_end = local_ws_forward(s, after + 1)
+            } else if before < i && ahead > after {
+                found = true
+                cut_start = before
+                cut_end = ahead
+            }
+        }
+        i = i + 1
+    }
+    if found {
+        let original = s[0..cut_start].trim()
+        let translation = s[cut_end..s.len()].trim()
+        if original.len() > 0 && translation.len() > 0 {
+            return .Some(LocalSplit { original: original, translation: translation })
+        }
+    }
+    local_split_slash(s)
+}
+
+/// The first slash, split only if Chinese, Japanese or Korean text is on either side.
+priv fn local_split_slash(s: str) -> Option<LocalSplit> {
+    let i: u64 = 0
+    while i < s.len() {
+        let w = local_slash_width(s, i)
+        if w > 0 {
+            let original = s[0..i].trim()
+            let translation = s[i + w..s.len()].trim()
+            if original.len() == 0 || translation.len() == 0 { return .None }
+            if local_has_cjk(original) || local_has_cjk(translation) {
+                return .Some(LocalSplit { original: original, translation: translation })
+            }
+            return .None
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Bytes of the slash at `i`: 1 for `/`, 3 for the fullwidth `／`, 0 for anything else.
+priv fn local_slash_width(s: str, i: u64) -> u64 {
+    if s.byte(i) == 47u8 { return 1 }
+    if i + 3 <= s.len() && s.byte(i) == 239u8 && s.byte(i + 1) == 188u8 && s.byte(i + 2) == 143u8 { return 3 }
+    0
+}
+
+/// Where the run of spaces and tabs ending just before `i` begins.
+priv fn local_ws_back(s: str, i: u64) -> u64 {
+    let k = i
+    while k > 0 && local_is_space(s.byte(k - 1)) { k = k - 1 }
+    k
+}
+
+/// Where the run of spaces and tabs starting at `from` ends.
+priv fn local_ws_forward(s: str, from: u64) -> u64 {
+    let k = from
+    while k < s.len() && local_is_space(s.byte(k)) { k = k + 1 }
+    k
+}
+
+priv fn local_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// True when any code point is Hangul Jamo, Hiragana/Katakana, CJK ideograph, or Hangul syllable.
+priv fn local_has_cjk(s: str) -> bool {
+    for c in s.chars() {
+        if (c >= 0x1100u32 && c <= 0x11ffu32) || (c >= 0x3040u32 && c <= 0x31ffu32) || (c >= 0x3400u32 && c <= 0x4dbfu32) || (c >= 0x4e00u32 && c <= 0x9fffu32) || (c >= 0xac00u32 && c <= 0xd7afu32) {
+            return true
+        }
+    }
+    false
+}
