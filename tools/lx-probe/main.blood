@@ -1,43 +1,22 @@
-/// Runs one LX source script through the shim in `qjs_lx.c`.
-/// `lx_probe <source.js>` prints what the script sent on `inited`; `lx_probe <source.js> <request.json>` calls its
-/// `musicUrl` for one song, where the request is {"source": "kw", "quality": "128k", "musicInfo": {...}}.
-/// `lx_probe sdk <bundle.js> <call.json>` calls one function of the LX platform SDK bundle built by sdk/build.sh.
+/// Command-line checks for the LX host, through the `lxsdk` package:
+///   lx_probe search PLATFORM KEYWORD     the first songs a platform finds for a keyword (kw, tx, kg, mg, wy)
+///   lx_probe lyric PLATFORM SONGMID      a song's lyric (kw only for now)
 namespace lx_probe
 
-extern service Lx {
-    fn lx_probe(path: std.ffi.CStr) -> std.ffi.CStr = "lx_probe";
-    fn lx_resolve(path: std.ffi.CStr, request: std.ffi.CStr) -> std.ffi.CStr = "lx_resolve";
-    fn lx_sdk(bundle: std.ffi.CStr, call: std.ffi.CStr) -> std.ffi.CStr = "lx_sdk";
-}
-
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+pub fn main() needs { std.sys.Stdio, std.sys.Host } fails { lxsdk.Error, std.sys.IoError } {
     let args = std.os.args()
-    if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: lx_probe <source.js> [request.json]")
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: lx_probe search PLATFORM KEYWORD | lyric PLATFORM SONGMID")
         return
     }
-    provide { std.mem.Arena } {
-        if args[0].clone() == "sdk" && args.len() > 2 {
-            // lx_probe sdk BUNDLE.js CALL.json: one call into the platform SDK bundle.
-            let bundle = std.ffi.CStr.from_str(args[1])?
-            let call = std.ffi.CStr.from_str(args[2])?
-            provide { Lx } {
-                let out = Lx.lx_sdk(bundle, call).to_str() ?? ""
-                std.sys.Stdio.write_out(out)?
-                std.sys.Stdio.write_out("\n")?
+    provide { lxsdk.Native } {
+        if args[0].clone() == "search" {
+            for s in lxsdk.search(args[1].clone(), args[2].clone())? {
+                std.sys.Stdio.write_out("${s.songmid}\t${s.name}\t${s.singer}\t${s.interval}\t${s.tiers}\n")?
             }
-            return
-        }
-        let path = std.ffi.CStr.from_str(args[0])?
-        provide { Lx } {
-            let out = if args.len() > 1 {
-                let req = std.ffi.CStr.from_str(args[1])?
-                Lx.lx_resolve(path, req).to_str() ?? ""
-            } else {
-                Lx.lx_probe(path).to_str() ?? ""
-            }
-            std.sys.Stdio.write_out(out)?
-            std.sys.Stdio.write_out("\n")?
+        } else if args[0].clone() == "lyric" {
+            let l = lxsdk.lyric(args[1].clone(), args[2].clone())?
+            std.sys.Stdio.write_out(l.text)?
         }
     }
 }

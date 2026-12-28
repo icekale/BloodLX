@@ -1,0 +1,155 @@
+/// The search page: what to search for, the platform, the songs it finds, and the lyric of the song picked.
+/// Searches and lyrics block until the platform answers (about a second), so they run from the window's callback.
+namespace bloodlx
+
+/// The platform of the chip at `i`, in the order the chips are drawn.
+pub fn platform_id_at(i: u64) -> str {
+    if i == 0 { "kw" } else if i == 1 { "tx" } else if i == 2 { "kg" } else if i == 3 { "mg" } else { "wy" }
+}
+
+/// One lyric line without its time tag ([00:12.34]), without its word tags (<1120,-1120>), and "" for metadata
+/// lines like [ti:...].
+priv fn plain_line(line: [u8]) -> str {
+    let out: Vec<u8> = Vec.new()
+    let n = line.len()
+    let i: u64 = 0
+    if n > 1 && line[0] == 91 {
+        let j: u64 = 1
+        while j < n && line[j] != 93 {
+            j += 1
+        }
+        if line[1] >= 48 && line[1] <= 57 {
+            i = j + 1
+        } else {
+            return ""
+        }
+    }
+    while i < n {
+        if line[i] == 60 {
+            while i < n && line[i] != 62 {
+                i += 1
+            }
+        } else {
+            out.push(line[i])
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out).clone()
+}
+
+/// The lines of a lyric for the panel, in order, without the tags and without the empty ones.
+pub fn split_lyric(text: str) -> Vec<str> {
+    let all = std.bytes.of_str(text)
+    let out: Vec<str> = Vec.new()
+    let n = all.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || all[i] == 10 {
+            let stop = if i > start && all[i - 1] == 13 { i - 1 } else { i }
+            let s = plain_line(all[start..stop])
+            if !s.is_empty() {
+                out.push(s)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Searches the chosen platform for the typed words, and keeps what it finds.
+pub fn do_search(mut s: State) needs { lxsdk.Native } {
+    if s.query.is_empty() {
+        s.search_note = "先输入歌名或歌手。"
+        return
+    }
+    match try lxsdk.search(s.platform_id.clone(), s.query.clone()) {
+        .Ok(list) => {
+            s.search_note = if list.is_empty() { "没有找到。" } else { "找到 ${list.len()} 首。" }
+            s.hits = list
+            s.lyric_title = ""
+            s.lyric_lines = Vec.new()
+        }
+        .Err(err) => {
+            s.hits = Vec.new()
+            s.lyric_title = ""
+            s.lyric_lines = Vec.new()
+            match err {
+                lxsdk.Error.Failed { message } => s.search_note = "搜索失败：${message}"
+            }
+        }
+    }
+}
+
+/// Loads the lyric of the song at `i` of the results, and shows it in the panel.
+pub fn do_lyric(mut s: State, i: u64) needs { lxsdk.Native } {
+    if i >= s.hits.len() {
+        return
+    }
+    let h = s.hits[i].clone()
+    s.lyric_title = "${h.name} · ${h.singer}"
+    match try lxsdk.lyric(h.platform, h.songmid) {
+        .Ok(l) => s.lyric_lines = split_lyric(l.text)
+        .Err(err) => {
+            s.lyric_lines = Vec.new()
+            match err {
+                lxsdk.Error.Failed { message } => s.lyric_title = "${h.name}：${message}"
+            }
+        }
+    }
+}
+
+/// The search page: the field and the button, the platform chips, the songs found, and the lyric panel.
+pub fn search_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let chip_on = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let row_style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } })
+    let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let lyric_st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    v.row("search-bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.field("search-field", "", s.query.clone(), ui.FieldSpec {}, |move q: str| -> Msg { .Query(q) })
+        v.row("search-go", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: chip_on }) { mut v =>
+            v.on_click(.Submit)
+            v.text("search-go-text", "搜索", on_label)
+        }
+    }
+    v.row("platform-chips", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
+        for i in 0..5 {
+            let id = platform_id_at(i)
+            let on = s.platform_id == id
+            v.row("platform-$i", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: if on { chip_on } else { chip } }) { mut v =>
+                v.on_click(.PlatformAt(i))
+                v.text("platform-text-$i", lxsdk.platform_name(id), if on { on_label } else { label })
+            }
+        }
+    }
+    v.text("search-note", s.search_note.clone(), note)
+    v.row("search-body", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
+        v.scroll("hits", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..s.hits.len() {
+                let h = s.hits[i].clone()
+                v.row("hit-$i", ui.Box { h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: row_style }) { mut v =>
+                    v.on_click(.Pick(i))
+                    v.col("hit-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.text("hit-name-$i", h.name.clone(), name_st)
+                        v.text("hit-meta-$i", "${h.singer} · ${h.album} · ${h.interval}", dim)
+                    }
+                    v.text("hit-tiers-$i", "${lxsdk.platform_name(h.platform.clone())} · ${h.tiers}", dim)
+                }
+            }
+        }
+        v.col("lyric-panel", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+            v.text("lyric-title", s.lyric_title.clone(), name_st)
+            v.scroll("lyric", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..s.lyric_lines.len() {
+                    v.text("lyric-$i", s.lyric_lines[i].clone(), lyric_st)
+                }
+            }
+        }
+    }
+}

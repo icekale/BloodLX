@@ -28,7 +28,7 @@ priv fn Page.icon(p: Page) -> Icon {
     }
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum Msg {
     Go(Page)
     PlayAt(u64)
@@ -49,6 +49,11 @@ pub enum Msg {
     SetVolume(f32)
     /// Windows: the output is exclusive, or shared.
     ToggleExclusive
+    /// Search: the text typed, the platform chip picked, the search started, and a song picked from the results.
+    Query(str)
+    PlatformAt(u64)
+    Submit
+    Pick(u64)
 }
 
 pub struct State {
@@ -74,6 +79,13 @@ pub struct State {
     pub timer: u64 = 0
     /// Where a drag on the progress bar points, in milliseconds; None when not dragging.
     pub scrub: Option<u64> = .None
+    /// The search: what is typed, the platform, the songs found, and the lyric of the song picked.
+    pub query: str = ""
+    pub platform_id: str = "kw"
+    pub hits: Vec<lxsdk.Song> = Vec.new()
+    pub search_note: str = ""
+    pub lyric_title: str = ""
+    pub lyric_lines: Vec<str> = Vec.new()
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -106,6 +118,10 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
                 if !s.loved.remove(t.id.clone()) { let _ = s.loved.insert(t.id) }
             }
         }
+        .Query(q) => s.query = q.clone()
+        .PlatformAt(i) => s.platform_id = platform_id_at(i)
+        .Submit => {}
+        .Pick(_) => {}
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
@@ -415,6 +431,10 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text("page-sub", "导入、校验、启用和停用音源", sub)
                 placeholder(mut v, c, "音源管理在后续版本加入。")
             }
+            .Search => {
+                v.text("page-sub", "", sub)
+                search_page(s, mut v, c)
+            }
             .Settings => {
                 v.text("page-sub", "", sub)
                 settings(s, mut v, c)
@@ -669,18 +689,23 @@ pub fn main() -> u8 {
     let s = provide { std.sys.Host } { start_state(dir) }
     provide { ui.WindowHost } {
         provide { playback.Native } {
+        provide { lxsdk.Native } {
             ui.run(app_name(), WINDOW_W, WINDOW_H, move s, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                 let was = st.playing
-                let ticked = match msg {
+                let ticked = match msg.clone() {
                     .Tick(_) => true
                     _ => false
                 }
-                let stale = match msg {
+                let stale = match msg.clone() {
                     .Tick(g) => g != st.timer
                     _ => false
                 }
                 if stale { return cmds }
-                update(mut st, msg)
+                match msg.clone() {
+                    .Submit => do_search(mut st)
+                    .Pick(i) => do_lyric(mut st, i)
+                    _ => update(mut st, msg)
+                }
                 let c = cmds
                 if st.playing && !was {
                     st.timer += 1
@@ -690,6 +715,7 @@ pub fn main() -> u8 {
                 }
                 c
             })
+        }
         }
     }
 }

@@ -13,6 +13,8 @@ const lx = path.resolve(process.env.LX_SRC || '/tmp/lx-music');
 const sdkRoot = path.join(lx, 'src/renderer/utils/musicSdk');
 const shim = (name) => path.join(here, 'shims', name);
 const out = path.join(here, 'build');
+const resources = path.join(here, '..', 'resources');
+fs.mkdirSync(resources, { recursive: true });
 fs.mkdirSync(out, { recursive: true });
 
 // Modules the SDK takes from the desktop app or from Node, replaced by the shims in shims/.
@@ -100,10 +102,10 @@ await esbuild.build({
   format: 'iife',
   platform: 'neutral',
   target: 'es2020',
-  outfile: path.join(out, 'lx-sdk.js'),
+  outfile: path.join(resources, 'lx-sdk.js'),
   banner: { js: buffer },
   plugins: [plugin],
   tsconfigRaw: {},
   logLevel: 'warning',
 });
-console.log(`built ${path.join(out, 'lx-sdk.js')} (${names.join(', ')})`);
+console.log(`built ${path.join(resources, 'lx-sdk.js')} (${names.join(', ')})`);

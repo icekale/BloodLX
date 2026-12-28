@@ -1,0 +1,173 @@
+/// LX Music's platform search and lyrics, run by the QuickJS host (`native/`) on the SDK bundle (`resources/`).
+/// Calls block until the platform answers (about a second); the caller decides where to wait.
+namespace lxsdk
+
+/// The bundle, relative to the directory the program runs in.
+priv fn bundle_path() -> str { "app/lxsdk/resources/lx-sdk.js" }
+
+/// Why a search or a lyric did not come back: the SDK's own message, or what the host could not do.
+pub enum Error {
+    Failed { message: str }
+}
+
+/// A platform's name in the UI, from the id LX uses (kw, tx, kg, mg, wy).
+pub fn platform_name(id: str) -> str {
+    if id == "kw" { "酷我" } else if id == "tx" { "QQ音乐" } else if id == "kg" { "酷狗" } else if id == "mg" { "咪咕" } else if id == "wy" { "网易云" } else { id.clone() }
+}
+
+/// One song from a platform's search. `tiers` lists the qualities the platform has, lowest first, e.g. "128k 320k flac".
+pub struct Song {
+    pub platform: str
+    pub songmid: str
+    pub name: str
+    pub singer: str
+    pub album: str
+    pub interval: str
+    pub tiers: str
+}
+
+/// A song's lyric as LX gives it: the text with its time tags, and the translation when there is one.
+pub struct Lyric {
+    pub text: str
+    pub translated: str
+}
+
+/// `s` as a JSON string literal: quotes, backslashes and control characters are escaped.
+pub fn json_string(s: str) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push(34)
+    for b in std.bytes.of_str(s) {
+        if b == 34 || b == 92 {
+            bytes.push(92)
+            bytes.push(b)
+        } else if b >= 32 {
+            bytes.push(b)
+        }
+    }
+    bytes.push(34)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Runs one request on the SDK bundle and returns the host's answer, as text.
+priv fn host_call(request: str) -> str needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let bundle = match try std.ffi.CStr.from_str(bundle_path()) {
+            .Ok(c) => c
+            .Err(_) => fail Error.Failed { message: "the bundle path is not text" }
+        }
+        let call = match try std.ffi.CStr.from_str(request) {
+            .Ok(c) => c
+            .Err(_) => fail Error.Failed { message: "the request is not text" }
+        }
+        Native.sdk_call(bundle, call).to_str() ?? ""
+    }
+}
+
+/// The value field of a successful answer, or the SDK's own error message as Error.
+priv fn value_of(answer: str) -> std.json.Value fails { Error } {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(answer), 64) {
+        .Ok(d) => d
+        .Err(_) => fail Error.Failed { message: "the SDK's answer is not JSON" }
+    }
+    let ok = match try doc.get("ok") {
+        .Ok(v) => match v.as_bool() { .Some(b) => b, .None => false }
+        .Err(_) => false
+    }
+    if !ok {
+        let message = match try doc.get("error") {
+            .Ok(v) => match v.as_str() { .Some(s) => s, .None => "the SDK failed" }
+            .Err(_) => "the SDK failed"
+        }
+        fail Error.Failed { message }
+    }
+    match try doc.get("value") {
+        .Ok(v) => v
+        .Err(_) => fail Error.Failed { message: "the SDK's answer has no value" }
+    }
+}
+
+/// The text of a field of an object, or "".
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match try v.get(key) {
+        .Ok(x) => match x.as_str() { .Some(s) => s, .None => "" }
+        .Err(_) => ""
+    }
+}
+
+/// The qualities of a song, from its types field, joined with spaces.
+priv fn tiers_of(v: std.json.Value) -> str {
+    let names: Vec<str> = Vec.new()
+    let types = match try v.get("types") {
+        .Ok(t) => t
+        .Err(_) => return ""
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try types.at(i) {
+            .Ok(t) => {
+                names.push(text_of(t, "type"))
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    let out = ""
+    for n in names {
+        out = if out.is_empty() { n.clone() } else { "${out} ${n}" }
+    }
+    out
+}
+
+/// One song of a search answer, as the UI shows it.
+priv fn song_of(platform: str, v: std.json.Value) -> Song {
+    Song {
+        platform: platform.clone(),
+        songmid: text_of(v, "songmid"),
+        name: text_of(v, "name"),
+        singer: text_of(v, "singer"),
+        album: text_of(v, "albumName"),
+        interval: text_of(v, "interval"),
+        tiers: tiers_of(v),
+    }
+}
+
+/// Searches a platform for `keyword`, and returns the songs it finds (up to what the platform gives on the first page).
+pub fn search(platform: str, keyword: str) -> Vec<Song> needs { Native } fails { Error } {
+    let module = json_string("${platform}.musicSearch")
+    let args = "[${json_string(keyword)},1,30]"
+    let request = "{\"module\":${module},\"method\":\"search\",\"args\":${args}}"
+    let value = value_of(host_call(request)?)?
+    let songs: Vec<Song> = Vec.new()
+    let list = match try value.get("list") {
+        .Ok(l) => l
+        .Err(_) => return songs
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try list.at(i) {
+            .Ok(item) => {
+                songs.push(song_of(platform, item))
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    songs
+}
+
+/// The lyric of a song on a platform. Only platforms whose lyric module is in the bundle have one.
+pub fn lyric(platform: str, songmid: str) -> Lyric needs { Native } fails { Error } {
+    if platform != "kw" {
+        fail Error.Failed { message: "这个平台暂时没有歌词。" }
+    }
+    let module = json_string("${platform}.lyric")
+    let args = "[{\"songmid\":${json_string(songmid)}},true]"
+    let request = "{\"module\":${module},\"method\":\"getLyric\",\"args\":${args}}"
+    let value = value_of(host_call(request)?)?
+    Lyric {
+        text: text_of(value, "lyric"),
+        translated: text_of(value, "tlyric"),
+    }
+}

@@ -1,6 +1,6 @@
 """Checks lx_inflate.c against Python's zlib: raw DEFLATE and zlib streams, every block type, and corrupt input.
 
-usage: python3 test/inflate_check.py /path/to/inflate_tool   (build it with: clang -std=c17 -O2 -o inflate_tool test/inflate_tool.c lx_inflate.c)
+usage: python3 test/inflate_check.py /path/to/inflate_tool   (build it with: clang -std=c17 -O2 -o inflate_tool test/inflate_tool.c native/lx_inflate.c)
 """
 import os
 import random

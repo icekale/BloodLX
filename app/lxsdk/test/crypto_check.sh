@@ -1,6 +1,6 @@
 #!/bin/bash
 # Differential test of lx_crypto.c against openssl (AES) and md5sum (MD5). Prints one line per check, then a summary.
-# usage: test/crypto_check.sh   (run from tools/lx-probe, after: clang -std=c17 -O2 -o /tmp/crypto_tool test/crypto_tool.c lx_crypto.c -lm)
+# usage: test/crypto_check.sh   (run from app/lxsdk, after: clang -std=c17 -O2 -o /tmp/crypto_tool test/crypto_tool.c native/lx_crypto.c -lm)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tool=${CRYPTO_TOOL:-/tmp/crypto_tool}

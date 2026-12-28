@@ -1,5 +1,8 @@
 # lx-probe
 
+> 源码已经移到 `app/lxsdk`（C 宿主、SDK 打包、测试）。这里只剩命令行检查 `lx_probe`，通过 `lxsdk` 包运行。
+> `lx_probe search 平台 关键词`、`lx_probe lyric kw 歌曲ID`。下面旧的命令里的路径请按 `app/lxsdk` 理解。
+
 落雪（LX）兼容的运行时验证，用 QuickJS-ng 执行：
 
 - **音源脚本**（取链，`musicUrl`）：加载 pdone/lx-music-source 的脚本，宿主提供 `lx` 全局对象、定时器和 `lx.request`（经系统 curl 发真实 HTTP）。

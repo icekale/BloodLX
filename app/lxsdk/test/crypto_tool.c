@@ -2,7 +2,7 @@
  *   crypto_tool md5|sha1 HEX                  MD5 or SHA-1 of the bytes, as hex
  *   crypto_tool enc ecb|cbc KEYHEX IVHEX HEX  AES encryption, hex out (IVHEX "-" for ecb)
  *   crypto_tool dec ecb|cbc KEYHEX IVHEX HEX  AES decryption, hex out; prints ERR on bad padding */
-#include "../lx_crypto.h"
+#include "../native/lx_crypto.h"
 
 #include <stdio.h>
 #include <stdlib.h>

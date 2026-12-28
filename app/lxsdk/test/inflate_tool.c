@@ -1,5 +1,5 @@
 /* inflate_tool: stdin to stdout through lx_inflate. usage: inflate_tool raw|zlib < in > out. Exit 1 on corrupt input. */
-#include "../lx_inflate.h"
+#include "../native/lx_inflate.h"
 
 #include <stdio.h>
 #include <stdlib.h>
