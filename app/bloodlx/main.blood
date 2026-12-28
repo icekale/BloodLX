@@ -39,8 +39,14 @@ pub enum Msg {
     Prev
     Mode
     Love(u64)
-    /// Every quarter second while a song plays.
-    Tick
+    /// Every quarter second while a song plays, tagged with the timer chain it belongs to.
+    Tick(u64)
+    /// Dragging the progress bar: where it points while dragging, and the seek when the drag ends.
+    Scrub(f32)
+    SeekTo(f32)
+    ScrubCancel
+    /// Dragging the volume bar, 0 to 1.
+    SetVolume(f32)
     /// Windows: the output is exclusive, or shared.
     ToggleExclusive
 }
@@ -64,6 +70,10 @@ pub struct State {
     pub exclusive: bool = false
     /// What went wrong last, for the status line; "" when nothing has.
     pub problem: str = ""
+    /// Which timer chain is current; ticks from older chains stop.
+    pub timer: u64 = 0
+    /// Where a drag on the progress bar points, in milliseconds; None when not dragging.
+    pub scrub: Option<u64> = .None
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -96,8 +106,12 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
                 if !s.loved.remove(t.id.clone()) { let _ = s.loved.insert(t.id) }
             }
         }
-        .Tick => tick(mut s)
+        .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
+        .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
+        .ScrubCancel => s.scrub = .None
+        .SeekTo(r) => seek_to(mut s, r)
+        .SetVolume(v) => set_volume(mut s, v)
     }
 }
 
@@ -126,6 +140,10 @@ priv fn output_for(move out: Option<playback.Engine>, exclusive: bool, path: str
 
 /// Opens the song on the output and plays it. The output is kept in the state either way.
 priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) needs { playback.Native } {
+    match try engine.set_volume(s.volume) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
     let opened = try playback.Sound.open(engine, path)
     s.out = .Some(engine)
     match opened {
@@ -196,11 +214,62 @@ priv fn set_playing(snd: playback.Sound, playing: bool) needs { playback.Native 
     if playing { snd.play()? } else { snd.pause()? }
 }
 
+/// The place the progress bar shows: where a drag points, or where the song is.
+pub fn shown_ms(s: State) -> u64 {
+    match s.scrub {
+        .Some(ms) => ms
+        .None => s.position_ms
+    }
+}
+
+/// Where a pointer is along a bar, 0 to 1.
+pub fn drag_ratio(e: ui.DragEvent) -> f32 {
+    if e.rect.w <= 0.0 { return 0.0 }
+    let r = (e.x - e.rect.x) / e.rect.w
+    if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
+}
+
+/// The time a bar position points at, in milliseconds of the loaded song.
+pub fn ratio_ms(s: State, r: f32) -> u64 {
+    (r * s.length_ms.to_f32()).to_u64()
+}
+
+/// Moves the loaded song to the bar position the drag ended at.
+priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
+    s.scrub = .None
+    match s.song.take() {
+        .Some(snd) => {
+            let ms = ratio_ms(s, r)
+            match try snd.seek_ms(ms) {
+                .Ok(_) => s.position_ms = ms
+                .Err(err) => report(mut s, err)
+            }
+            s.song = .Some(snd)
+        }
+        .None => {}
+    }
+}
+
+/// The master volume: kept in the state, and applied to the output when there is one.
+priv fn set_volume(mut s: State, v: f32) needs { playback.Native } {
+    s.volume = v
+    match s.out.take() {
+        .Some(e) => {
+            match try e.set_volume(v) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            s.out = .Some(e)
+        }
+        .None => {}
+    }
+}
+
 /// Every quarter second while a song plays: where it is, and on to the next one when it has ended.
 priv fn tick(mut s: State) needs { playback.Native } {
     match s.song.take() {
         .Some(snd) => {
-            s.position_ms = snd.position_ms()
+            if s.scrub.is_none() { s.position_ms = snd.position_ms() }
             s.length_ms = snd.length_ms()
             let done = snd.at_end()
             s.song = .Some(snd)
@@ -482,7 +551,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
         .None => ("未在播放", "选择一首歌开始")
     }
     let singer = if s.problem.is_empty() { singer0 } else { s.problem.clone() }
-    let ratio = if s.length_ms == 0 { 0.0 } else { s.position_ms.to_f32() / s.length_ms.to_f32() }
+    let ratio = if s.length_ms == 0 { 0.0 } else { shown_ms(s).to_f32() / s.length_ms.to_f32() }
     let filled = PROGRESS_W * (if ratio > 1.0 { 1.0 } else { ratio })
     v.row("bar", ui.Box { h: .Fixed { pt: BAR_H }, gap: 16.0, align: .Center, style: bar }) { mut v =>
         // Left: cover, title, heart, singer and badge.
@@ -526,8 +595,16 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
             // Time, 9 pt, the line with its dot, 9 pt, time: the same on both sides.
             v.row("progress", ui.Box { w: .Fixed { pt: 2.0 * TIME_W + 2.0 * PROGRESS_GAP + PROGRESS_W }, gap: PROGRESS_GAP, align: .Center }) { mut v =>
-                v.text_box("pos", clock(s.position_ms), .Fixed { pt: TIME_W }, .Hug, time_r)
+                v.text_box("pos", clock(shown_ms(s)), .Fixed { pt: TIME_W }, .Hug, time_r)
                 v.row("progress-track", ui.Box { w: .Fixed { pt: PROGRESS_W }, h: .Fixed { pt: 3.0 }, align: .Center }) { mut v =>
+                    v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                        match e.kind {
+                            .Start => .Some(.Scrub(drag_ratio(e)))
+                            .Move => .Some(.Scrub(drag_ratio(e)))
+                            .End => .Some(.SeekTo(drag_ratio(e)))
+                            .Cancel => .Some(.ScrubCancel)
+                        }
+                    })
                     v.rect("progress-fill", ui.Box { w: .Fixed { pt: filled }, h: .Fixed { pt: 3.0 }, style: fill })
                     v.rect("progress-rest", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track })
                 }
@@ -543,6 +620,14 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
             draw_icon(mut v, "volume-icon", .Volume, 18.0, c.muted)
             v.row("volume", ui.Box { w: .Fixed { pt: VOLUME_W }, h: .Fixed { pt: 14.0 }, align: .Center }) { mut v =>
+                v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                    match e.kind {
+                        .Start => .Some(.SetVolume(drag_ratio(e)))
+                        .Move => .Some(.SetVolume(drag_ratio(e)))
+                        .End => .Some(.SetVolume(drag_ratio(e)))
+                        .Cancel => .None
+                    }
+                })
                 v.row("volume-fill", ui.Box { w: .Fixed { pt: VOLUME_W * s.volume - 6.0 }, h: .Fixed { pt: 3.0 }, style: fill }) { mut _v => }
                 v.rect("volume-knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob })
                 v.row("volume-rest", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track }) { mut _v => }
@@ -571,11 +656,23 @@ pub fn main() -> u8 {
         provide { playback.Native } {
             ui.run(app_name(), WINDOW_W, WINDOW_H, move s, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                 let was = st.playing
-                let is_tick = msg == .Tick
+                let ticked = match msg {
+                    .Tick(_) => true
+                    _ => false
+                }
+                let stale = match msg {
+                    .Tick(g) => g != st.timer
+                    _ => false
+                }
+                if stale { return cmds }
                 update(mut st, msg)
                 let c = cmds
-                // One timer chain per start of playback: each tick schedules the next while the song plays.
-                if st.playing && (!was || is_tick) { c.after(std.time.millis(250), .Tick) }
+                if st.playing && !was {
+                    st.timer += 1
+                    c.after(std.time.millis(250), .Tick(st.timer))
+                } else if st.playing && ticked {
+                    c.after(std.time.millis(250), .Tick(st.timer))
+                }
                 c
             })
         }

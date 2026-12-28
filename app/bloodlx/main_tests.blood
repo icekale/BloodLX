@@ -149,3 +149,78 @@ test "no folder starts empty" {
         assert s.queue.tracks.is_empty()
     }
 }
+
+/// Whether the loaded song has played to its end (true when no song is loaded).
+priv fn song_done(mut s: State) -> bool needs { playback.Native } {
+    match s.song.take() {
+        .Some(snd) => {
+            let d = snd.at_end()
+            s.song = .Some(snd)
+            d
+        }
+        .None => true
+    }
+}
+
+/// Renders the offline output until the loaded song has played to its end.
+priv fn drain(mut s: State) needs { playback.Native } fails { playback.Error } {
+    match s.out.take() {
+        .Some(e) => {
+            let buf: Vec<f32> = Vec.filled(4096 * 2, 0.0)
+            let rounds: u64 = 0
+            while !song_done(mut s) && rounds < 5000 {
+                e.read(mut buf)?
+                rounds += 1
+            }
+            s.out = .Some(e)
+        }
+        .None => {}
+    }
+}
+
+test "a song that has ended hands over to the next one" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(0))
+        drain(mut s)?
+        assert song_done(mut s)
+        update(mut s, .Tick(s.timer))
+        assert s.queue.at == .Some(1)
+        assert s.playing
+        finish(mut s)
+    }
+}
+
+test "letting go of the progress bar seeks to where it was pressed" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(0))
+        update(mut s, .Scrub(0.25))
+        assert s.scrub == .Some(250)
+        update(mut s, .SeekTo(0.5))
+        assert s.scrub.is_none()
+        assert s.position_ms >= 495 && s.position_ms <= 505
+        finish(mut s)
+    }
+}
+
+test "a cancelled drag leaves the progress where the song is" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(0))
+        update(mut s, .Scrub(0.9))
+        update(mut s, .ScrubCancel)
+        assert s.scrub.is_none()
+        assert s.position_ms == 0
+        finish(mut s)
+    }
+}
+
+test "the volume bar sets the volume, kept in the state" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .SetVolume(0.5))
+        assert s.volume == 0.5
+        finish(mut s)
+    }
+}
