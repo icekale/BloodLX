@@ -46,11 +46,22 @@ test "a handshake's platforms make a candidate that waits for install" {
     }
 }
 
-test "the quality asked is flac when offered, else 320k, else 128k" {
-    assert quality_for(["128k", "320k", "flac", "flac24bit"]) == "flac"
-    assert quality_for(["128k", "320k"]) == "320k"
-    assert quality_for(["flac24bit", "128k"]) == "128k"
-    assert quality_for([]) == "128k"
+test "the quality asked is the best one checked that the source offers; a source with none of them plays nothing" {
+    assert quality_for(["128k", "320k", "flac", "flac24bit"], ["128k", "320k", "flac", "flac24bit"]) == "flac24bit"
+    assert quality_for(["128k", "320k", "flac"], ["flac", "320k"]) == "flac"
+    assert quality_for(["128k", "320k"], ["flac", "320k"]) == "320k"
+    assert quality_for(["128k"], ["flac", "320k"]) == ""
+    assert quality_for(["flac"], ["128k"]) == ""
+}
+
+test "a quality is checked or unchecked in the settings, and the last one checked stays checked" {
+    let s = State {}
+    toggle_quality(mut s, 1)
+    assert s.play_qualitys.len() == 1 && s.play_qualitys[0] == "flac"
+    toggle_quality(mut s, 2)
+    assert s.play_qualitys.len() == 1 && s.problem == "至少要选一种音质。"
+    toggle_quality(mut s, 3)
+    assert s.play_qualitys.len() == 2 && s.play_qualitys[1] == "flac24bit" && s.problem.is_empty()
 }
 
 test "a link is http or https, and at most 2048 bytes" {
@@ -67,11 +78,13 @@ test "a link is http or https, and at most 2048 bytes" {
 
 test "the first source that is on and offers the platform is the one asked" {
     let off = Source { path: "off.js", name: "off", enabled: false, offers: [lxsdk.Offer { platform: "kw", qualitys: ["flac"] }] }
-    let on = Source { path: "on.js", name: "on", offers: [lxsdk.Offer { platform: "wy", qualitys: [] }, lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+    let on = Source { path: "on.js", name: "on", offers: [lxsdk.Offer { platform: "wy", qualitys: ["320k"] }, lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
     let list = [off, on]
-    assert source_offering(list, "kw") == .Some(1)
-    assert source_offering(list, "wy") == .Some(1)
-    assert source_offering(list, "tx").is_none()
+    assert source_offering(list, "kw", ["flac", "320k"]) == .Some(1)
+    assert source_offering(list, "wy", ["flac", "320k"]) == .Some(1)
+    assert source_offering(list, "tx", ["flac", "320k"]).is_none()
+    let low = Source { path: "low.js", name: "low", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }
+    assert source_offering([low], "kw", ["flac", "320k"]).is_none()
 }
 
 test "an import with no path starts nothing and says so" {
@@ -90,7 +103,7 @@ test "a play with no source for its platform starts nothing and says which platf
         let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
         let s = State { hits: [song] }
         assert !begin_play(mut s, 0)
-        assert s.note == "没有启用的音源提供酷我，请先在音源页导入。"
+        assert s.note == "没有启用的音源提供酷我的所选音质，请先在音源页导入或启用，或在设置中调整音质。"
         assert s.job == 0
     }
 }
@@ -213,7 +226,7 @@ test "a self-test's file must decode: one that does not fails at decode, and the
             std.sys.write_text(bad.clone(), "not audio")?
             let s = State { sources: [Source { path: "a.js", name: "甲" }], checking: true, play_from: "a.js", job: 10 }
             assert check_decoded(mut s, bad)
-            assert s.source_note == "自检失败（解码）：下载的文件不能解码。" && s.sources[0].last_error == s.source_note && !s.checking
+            assert s.source_note == "自检失败（解码）：下载的文件不能解码（M4A、AAC 暂不支持）。" && s.sources[0].last_error == s.source_note && !s.checking
             s.checking = true
             s.play_from = "a.js"
             assert check_decoded(mut s, "app/playback/testdata/tone.wav")
@@ -297,6 +310,24 @@ test "a script name a saved source uses is skipped, even when that source's file
             let dir = std.path.join(config_dir(), "sources")
             let taken = [Source { path: std.path.join(dir.clone(), "url-1.js"), name: "旧", offers: [] }]
             assert free_script_path(taken) == std.path.join(dir, "url-2.js")
+        }
+    }
+}
+
+test "a downloaded file the decoder cannot read is not queued: it fails at decode, and the source keeps why" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-m4a")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                let file = std.path.join(t.path(), "song.m4a")
+                std.sys.write_text(file.clone(), "not audio")?
+                let song = lxsdk.Song { platform: "tx", songmid: "0023kJ2p0xKlZt", name: "慢性病", singer: "周深", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                let s = State { sources: [Source { path: "a.js", name: "甲" }], play_from: "a.js", play_hit: .Some(song), job: 10 }
+                assert add_and_play(mut s, file)
+                assert s.queue.tracks.is_empty() && s.play_hit.is_none()
+                assert s.sources[0].last_error == "播放失败（解码）：下载的文件不能解码（M4A、AAC 暂不支持）。"
+            }
         }
     }
 }
