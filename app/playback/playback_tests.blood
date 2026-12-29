@@ -196,3 +196,56 @@ test "an offline engine keeps its engine for a song, and is never exclusive" {
         e2.close()
     }
 }
+
+/// How much 62 Hz the first `blocks` 512-frame blocks of the tone hold as the engine renders them, with band `band` set to `db` first (`band` 10 sets none).
+/// The tone is a sweep, so only the 62 Hz component shows the 62 Hz band; the other frequencies dilute the total energy.
+priv fn tone_energy(band: u64, db: f32, blocks: u64) -> f64 needs { playback.Native } fails { playback.Error } {
+    let e = Engine.offline(44100)?
+    if band < 10 { e.set_eq(band, db)? }
+    let s = Sound.open(e, fixture("tone.wav"))?
+    s.play()?
+    let buf: Vec<f32> = Vec.filled(512 * 2, 0.0)
+    let k: f64 = 2.0 * 3.141592653589793 * 62.0 / 44100.0
+    let c = 2.0 * k.cos()
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let rounds: u64 = 0
+    while !s.at_end() && rounds < blocks {
+        let got = e.read(mut buf)?
+        for i in 0..got {
+            let s0 = buf[i * 2].to_f64() + c * s1 - s2
+            s2 = s1
+            s1 = s0
+        }
+        rounds += 1
+    }
+    s.close()
+    e.close()
+    s1 * s1 + s2 * s2 - c * s1 * s2
+}
+
+test "a flat equalizer leaves the song as it was, a boost at 62 Hz is louder, a cut is quieter" {
+    provide { playback.Native } {
+        let flat = tone_energy(10, 0.0, 1000)?
+        assert flat == tone_energy(0, 0.0, 1000)?
+        let low = tone_energy(10, 0.0, 40)?
+        assert tone_energy(1, 12.0, 40)? > low * 8.0
+        assert tone_energy(1, -12.0, 40)? < low * 0.2
+    }
+}
+
+test "the equalizer refuses a band that does not exist, or a gain past 12 dB" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let bad_band = match try e.set_eq(10, 0.0) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        let too_loud = match try e.set_eq(0, 13.0) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert bad_band && too_loud
+        e.close()
+    }
+}
