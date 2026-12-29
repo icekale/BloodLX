@@ -7,6 +7,8 @@ namespace bloodlx
 pub struct Source {
     pub path: str
     pub name: str
+    /// The version its header gives; "" when it gives none, as in a file saved before versions were kept.
+    pub version: str = ""
     pub enabled: bool = true
     pub offers: Vec<lxsdk.Offer> = []
     /// The reason the last play that asked this source failed; "" once one of its plays went through.
@@ -170,7 +172,7 @@ pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
             offers = if offers.is_empty() { o } else { "$offers,$o" }
         }
         let on = if sources[i].enabled { "true" } else { "false" }
-        let one = "{\"name\":${lxsdk.json_string(sources[i].name.clone())},\"path\":${lxsdk.json_string(sources[i].path.clone())},\"enabled\":$on,\"offers\":[$offers],\"last_error\":${lxsdk.json_string(sources[i].last_error.clone())}}"
+        let one = "{\"name\":${lxsdk.json_string(sources[i].name.clone())},\"version\":${lxsdk.json_string(sources[i].version.clone())},\"path\":${lxsdk.json_string(sources[i].path.clone())},\"enabled\":$on,\"offers\":[$offers],\"last_error\":${lxsdk.json_string(sources[i].last_error.clone())}}"
         items = if items.is_empty() { one } else { "$items,$one" }
     }
     write_json(path, "[$items]")
@@ -213,7 +215,7 @@ priv fn source_of(v: std.json.Value) -> Option<Source> {
         .Ok(b) => match b.as_bool() { .Some(on) => on, .None => true }
         .Err(_) => true
     }
-    .Some(Source { path: path, name: lxsdk.text_of(v.clone(), "name"), enabled: enabled, offers: offers_json(v.clone()), last_error: lxsdk.text_of(v, "last_error") })
+    .Some(Source { path: path, name: lxsdk.text_of(v.clone(), "name"), version: lxsdk.text_of(v.clone(), "version"), enabled: enabled, offers: offers_json(v.clone()), last_error: lxsdk.text_of(v, "last_error") })
 }
 
 /// The platforms of a saved source, each with its qualities.
@@ -251,6 +253,17 @@ pub fn toggle_source(mut s: State, i: u64) {
     }
 }
 
+/// Moves the source at `i` one place up or down, and saves the list. A play asks the first enabled source that offers its platform, so this is the order of the plays.
+pub fn move_source(mut s: State, i: u64, up: bool) {
+    let n = s.sources.len()
+    if i >= n || (up && i == 0) || (!up && i + 1 >= n) { return }
+    let to = if up { i - 1 } else { i + 1 }
+    let other = s.sources[to].clone()
+    s.sources[to] = s.sources[i].clone()
+    s.sources[i] = other
+    s.sources_dirty = true
+}
+
 /// Drops the source at `i` from the list, and saves the list. Its script file is not touched.
 pub fn delete_source(mut s: State, i: u64) {
     if i >= s.sources.len() { return }
@@ -268,10 +281,12 @@ pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) {
     match s.importing.take() {
         .Some(cand) => {
             if list.is_empty() {
+                s.import_step = 6
                 s.source_note = "${cand.source.name} 没有声明支持的平台。"
             } else {
+                s.import_step = 3
                 s.source_note = "${cand.source.name} 提供 ${list.len()} 个平台，确认后才安装。"
-                let source = Source { path: cand.source.path, name: cand.source.name, offers: list }
+                let source = Source { path: cand.source.path, name: cand.source.name, version: cand.version.clone(), offers: list }
                 s.importing = .Some(Candidate { source: source, author: cand.author, version: cand.version, homepage: cand.homepage })
             }
         }
@@ -294,6 +309,7 @@ pub fn install_import(mut s: State) -> bool {
                 s.source_note = "已导入 ${cand.source.name}，提供 ${cand.source.offers.len()} 个平台。"
                 s.sources.push(cand.source)
                 s.sources_dirty = true
+                s.import_step = 4
                 true
             }
         }
@@ -305,6 +321,7 @@ pub fn install_import(mut s: State) -> bool {
 pub fn cancel_import(mut s: State) {
     if s.importing.is_some() {
         s.importing = .None
+        s.import_step = 0
         s.source_note = "已取消导入。"
     }
 }
@@ -321,6 +338,7 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
         s.source_note = "请先安装或取消待确认的音源。"
         return false
     }
+    s.import_step = 1
     let path = s.source_path.trim().clone()
     if path.is_empty() {
         s.source_note = "先输入音源文件、LX 备份的路径或 http(s) 地址。"
@@ -336,6 +354,7 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
             return false
         }
         s.job = 11
+        s.import_step = 2
         s.source_note = "正在下载音源…"
         return true
     }
@@ -345,6 +364,7 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
 /// Adds the loved songs of an LX backup to the loved shelf at once, skipping songs already there. False when the file is not a backup.
 /// shortcut: each song checks the whole loved list, so a backup of thousands of songs stalls the window; upgrade with an id set when that happens.
 priv fn import_backup(mut s: State, path: str) -> bool needs { std.sys.Fs } {
+    s.import_step = 6
     match lxmc_loved(path) {
         .None => {
             s.source_note = "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。"
@@ -399,6 +419,7 @@ priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native,
     let source = Source { path: path, name: name, offers: [] }
     s.importing = .Some(Candidate { source: source, author: script_header(head.clone(), "author"), version: script_header(head.clone(), "version"), homepage: script_header(head, "homepage") })
     s.job = 8
+    s.import_step = 2
     s.source_note = "正在校验…"
     true
 }
@@ -427,6 +448,7 @@ pub fn begin_check(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
     s.job = 9
     s.checking = true
     s.play_from = path
+    s.import_step = 5
     s.source_note = "正在自检…"
     true
 }
@@ -505,10 +527,12 @@ priv fn poll_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, st
         .Pending => return false
         .Failed { message } => {
             s.job = 0
+            s.import_step = 6
             s.source_note = "下载失败：${message}"
         }
         .Text { text } => {
             s.job = 0
+            s.import_step = 6
             let body: Option<str> = try std.sys.Fs.read_text(text.clone())
             // shortcut: a temporary download that cannot be deleted stays in the temp folder, as a self-test's does; upgrade with a note.
             let _ = lxsdk.delete_file(text)
@@ -564,6 +588,7 @@ priv fn poll_import(mut s: State) -> bool needs { lxsdk.Native } {
         .Offers { list } => offers_arrived(mut s, move list)
         .Failed { message } => {
             s.importing = .None
+            s.import_step = 6
             s.source_note = "导入失败：${message}"
         }
     }
@@ -644,7 +669,7 @@ priv fn play_done(mut s: State, note: str) -> bool {
     s.job = 0
     s.play_hit = .None
     s.play_from = ""
-    if s.checking { s.source_note = note.clone() } else { set_note(mut s, note.clone()) }
+    if s.checking { s.source_note = note.clone(); s.import_step = 6 } else { set_note(mut s, note.clone()) }
     s.checking = false
     true
 }
@@ -698,6 +723,19 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.spacer("gap-source-bar", .Fill, .Fixed { pt: 12.0 })
     v.text("source-note", s.source_note.clone(), note)
     v.spacer("gap-source-note", .Fill, .Fixed { pt: 10.0 })
+    if s.import_step > 0 {
+        let step = s.import_step
+        let names = ["选择", "读取", "确认", "安装", "自检", "结果"]
+        v.row("import-steps", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+            for k in 0..6 {
+                let now = k + 1 == step
+                v.row("import-step-$k", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if now { chip_on } else { chip } }) { mut v =>
+                    v.text("import-step-text-$k", names[k], if now { on_label } else { label })
+                }
+            }
+        }
+        v.spacer("gap-import-steps", .Fill, .Fixed { pt: 10.0 })
+    }
     if s.importing is .Some(cand) {
         if s.job != 8 {
             let card_st = v.style(ui.Style { bg: .Some(c.fill), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
@@ -722,20 +760,46 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.spacer("gap-import-card", .Fill, .Fixed { pt: 10.0 })
         }
     }
+    v.text("sources-platform-label", "默认搜索平台，搜索页也用这个", note)
+    v.spacer("gap-platform", .Fill, .Fixed { pt: 6.0 })
+    platform_chips(s.platform_id.clone(), mut v, c)
+    v.spacer("gap-platform-chips", .Fill, .Fixed { pt: 12.0 })
+    v.text("sources-rule", "播放时按列表顺序取第一个启用、且有所选音质的音源。脚本的单次请求 15 秒没有返回就算失败。", note)
+    v.spacer("gap-sources-rule", .Fill, .Fixed { pt: 10.0 })
     v.scroll("sources", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         for i in 0..s.sources.len() {
             let src = s.sources[i].clone()
+            let ok = src.enabled && src.last_error.is_empty()
             v.row("source-$i", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
                 v.col("source-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     v.text("source-name-$i", src.name.clone(), name_st)
-                    v.text("source-meta-$i", "${platforms_text(src.offers)} · ${src.path}", dim)
+                    v.text("source-meta-$i", if src.version.is_empty() { "${platforms_text(src.offers.clone())} · ${src.path}" } else { "版本 ${src.version} · ${platforms_text(src.offers.clone())} · ${src.path}" }, dim)
                     if !src.last_error.is_empty() {
                         v.text("source-error-$i", "上次失败：${src.last_error}", dim)
                     }
                 }
-                v.row("source-toggle-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if src.enabled { chip_on } else { chip } }) { mut v =>
+                v.row("source-status-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if ok { chip_on } else { chip } }) { mut v =>
+                    v.text("source-status-text-$i", if !src.enabled { "已停用" } else if ok { "可用" } else { "出错" }, if ok { on_label } else { label })
+                }
+                v.row("source-toggle-$i", ui.Box { w: .Hug, align: .Center }) { mut v =>
                     v.on_click(.ToggleSource(i))
-                    v.text("source-toggle-text-$i", if src.enabled { "已启用" } else { "已停用" }, if src.enabled { on_label } else { label })
+                    switch_control(mut v, c, "source-switch-$i", src.enabled)
+                }
+                v.row("source-up-slot-$i", ui.Box { w: .Fixed { pt: 56.0 }, align: .Center }) { mut v =>
+                    if i > 0 {
+                        v.row("source-up-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+                            v.on_click(.SourceUp(i))
+                            v.text("source-up-text-$i", "上移", label)
+                        }
+                    }
+                }
+                v.row("source-down-slot-$i", ui.Box { w: .Fixed { pt: 56.0 }, align: .Center }) { mut v =>
+                    if i + 1 < s.sources.len() {
+                        v.row("source-down-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+                            v.on_click(.SourceDown(i))
+                            v.text("source-down-text-$i", "下移", label)
+                        }
+                    }
                 }
                 v.row("source-delete-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
                     v.on_click(.DeleteSource(i))

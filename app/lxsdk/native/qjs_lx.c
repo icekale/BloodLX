@@ -25,7 +25,7 @@
 extern char **environ;
 #endif
 
-/* shortcut: lx.request runs curl on the job thread with the script's timeout (30 s by default) as --max-time; the host keeps
+/* shortcut: lx.request runs curl on the job thread with the script's timeout (15 s by default) as --max-time; the host keeps
  * no cookie jar and sets no proxy of its own. upgrade to libcurl or WinHTTP before a platform needs cookies or a proxy setting. */
 /* shortcut: utils.crypto has MD5, AES, random bytes and RSA with no padding only; PKCS1 padding throws, upgrade when a source needs it.
  * lx.utils.zlib.deflate writes stored blocks: a valid zlib stream that inflate reads, but not compressed, so its bytes differ
@@ -103,7 +103,7 @@ static const char *SHIM =
 "    var o = options || {};"
 "    var headers = Object.keys(o.headers || {}).map(function (k) { return k + ': ' + o.headers[k]; }).join('\\n');"
 "    var body = (o.body === undefined || o.body === null) ? '' : (typeof o.body === 'string' ? o.body : JSON.stringify(o.body));"
-"    var r = globalThis.__http(String(url), String(o.method || 'GET'), headers, body, Number(o.timeout) || 30000);"
+"    var r = globalThis.__http(String(url), String(o.method || 'GET'), headers, body, Number(o.timeout) || 15000);"
 "    setTimeout(function () {"
 "      if (r.error) cb(new Error(r.error), null, null);"
 "      else cb(null, { statusCode: r.status, headers: r.headers, bytes: r.bytes, body: r.body, raw: r.raw }, r.body);"
@@ -689,7 +689,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     const char *method = JS_ToCString(ctx, argv[1]);
     const char *headers = JS_ToCString(ctx, argv[2]);
     const char *body = JS_ToCString(ctx, argv[3]);
-    int64_t ms = 30000;
+    int64_t ms = 15000;
     JS_ToInt64(ctx, &ms, argv[4]);
     char secs[32];
     snprintf(secs, sizeof secs, "%lld", (long long)((ms + 999) / 1000));

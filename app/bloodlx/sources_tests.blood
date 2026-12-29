@@ -38,6 +38,7 @@ test "a handshake's platforms make a candidate that waits for install" {
         s.importing = .Some(Candidate { source: Source { path: "/x/latest.js", name: "测试", offers: [] }, author: "甲", version: "1", homepage: "" })
         offers_arrived(mut s, move [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }])
         assert s.sources.is_empty()
+        assert s.import_step == 3
         if s.importing is .Some(cand) {
             assert cand.source.offers.len() == 1
         } else {
@@ -114,6 +115,7 @@ test "an import with no path starts nothing and says so" {
             let s = State {}
             assert !begin_import(mut s)
             assert s.source_note == "先输入音源文件、LX 备份的路径或 http(s) 地址。"
+            assert s.import_step == 1
             assert s.sources.is_empty()
         }
     }
@@ -354,3 +356,60 @@ test "a downloaded file the decoder cannot read is not queued: it fails at decod
         }
     }
 }
+
+test "a source moves up or down, and a play asks the first enabled one that offers its platform in that order" {
+    let a = Source { path: "a.js", name: "a", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+    let b = Source { path: "b.js", name: "b", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+    let s = State { sources: [a, b] }
+    assert source_offering(s.sources.clone(), "kw", ["320k"]) == .Some(0)
+    move_source(mut s, 1, true)
+    assert s.sources[0].name == "b" && s.sources[1].name == "a" && s.sources_dirty
+    let first = match source_offering(s.sources.clone(), "kw", ["320k"]) {
+        .Some(i) => s.sources[i].name.clone()
+        .None => ""
+    }
+    assert first == "b"
+    move_source(mut s, 0, false)
+    assert s.sources[0].name == "a"
+    move_source(mut s, 0, true)
+    move_source(mut s, 1, false)
+    assert s.sources[0].name == "a" && s.sources[1].name == "b"
+    s.sources_dirty = false
+    move_source(mut s, 1, false)
+    move_source(mut s, 9, true)
+    assert !s.sources_dirty && s.sources.len() == 2
+}
+
+test "a source's version is saved and comes back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-sources")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "sources.json")
+        let list = [Source { path: "v.js", name: "v", version: "3.2.23", offers: [] }]
+        assert save_sources(file.clone(), list)
+        assert load_sources(file)[0].version == "3.2.23"
+    }
+}
+
+test "installing an import is step 4, and cancelling one hides the strip" {
+    let s = State {}
+    s.importing = .Some(Candidate { source: Source { path: "/x/a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }, author: "", version: "", homepage: "" })
+    assert install_import(mut s)
+    assert s.import_step == 4
+    s.importing = .Some(Candidate { source: Source { path: "/x/b.js", name: "乙", offers: [] }, author: "", version: "", homepage: "" })
+    s.import_step = 3
+    cancel_import(mut s)
+    assert s.import_step == 0 && !(s.importing is .Some(_))
+}
+
+test "a saved source with no version, from before versions were kept, loads with an empty one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-sources")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "sources.json")
+        std.sys.write_text(file.clone(), "[{\"name\":\"旧\",\"path\":\"/old.js\",\"enabled\":true,\"offers\":[],\"last_error\":\"\"}]")?
+        let back = load_sources(file)
+        assert back.len() == 1 && back[0].name == "旧" && back[0].version == ""
+    }
+}
+
