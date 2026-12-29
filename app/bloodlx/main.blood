@@ -58,12 +58,14 @@ pub enum Msg {
     Poll
     /// The play page opened or closed.
     ToggleNow
-    /// The play page's tab: 0 the lyrics, 1 the stage, 2 the songs to play next.
+    /// The play page's tab: 0 the lyrics, 1 the stage, 2 the songs to play next, 3 the wall.
     NowTab(u64)
     /// A lyric line was clicked: seek to its start, in ms.
     SeekLine(u64)
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
     StageStyle(u64)
+    /// A tick while the wall holds its pictures, 50 ms apart.
+    Wall
 }
 
 pub struct State {
@@ -128,6 +130,13 @@ pub struct State {
     /// The picture of the song that plays, as the window holds it: the song it is for ("" when none), and its image when it has one.
     pub cover_path: str = ""
     pub cover: Option<ui.ImageId> = .None
+    /// The wall's pictures, by song path: the picture beside each song, or the one found online for it, shrunk to the tile. A song with none is not in it.
+    pub wall_pics: Map<str, ui.ImageId> = Map.new()
+    /// The songs the wall has looked for a picture beside, and whose online picture it has held, by path: each is looked at once.
+    pub wall_looked: Set<str> = Set.new()
+    pub wall_online: Set<str> = Set.new()
+    /// Whether a Wall tick is on its way; the wall holds its pictures one a tick.
+    pub wall_timer: bool = false
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -171,6 +180,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ToggleNow => s.now_open = !s.now_open
         .NowTab(t) => s.now_tab = t
         .StageStyle(k) => s.stage_style = k
+        .Wall => s.wall_timer = false
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
@@ -335,9 +345,10 @@ priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
     }
 }
 
-/// How often the window ticks: as often as the play page's words need while it shows them, otherwise a quarter second.
+/// How often the window ticks: as often as the play page's words need while it shows them, otherwise a quarter second. The songs to play
+/// next and the wall show no words, and the progress line on the page still moves.
 priv fn tick_ms(s: State) -> i64 {
-    if !s.now_open || s.now_tab == 2 { 250 } else { stage_wait(s.lrc, shown_ms(s), stage_lead(s.stage_style)).to_i64() }
+    if !s.now_open || s.now_tab >= 2 { 250 } else { stage_wait(s.lrc, shown_ms(s), stage_lead(s.stage_style)).to_i64() }
 }
 
 /// The master volume: kept in the state, and applied to the output when there is one.
@@ -751,10 +762,12 @@ pub fn main() -> u8 {
                     }
                     _ => update(mut st, msg)
                 }
-                provide { std.sys.Host } {
+                let wall_ticks = provide { std.sys.Host } {
                     refresh_lyric(mut st)
                     refresh_cover(mut st, host)
+                    wall_tick(mut st, host)
                 }
+                if wall_ticks { c.after(std.time.millis(50), .Wall) }
                 if begin_online(mut st) {
                     c.after(std.time.millis(50), .Poll)
                 }

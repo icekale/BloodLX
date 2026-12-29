@@ -37,6 +37,8 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-cover-lyric.png` | 歌词标签，第 4 首 Paper Kites（有封面），静止，作为下一张的对照 |
 | `/tmp/bloodlx-shots/shot/play-cover-fly-mid.png` | 同上，封面（图片）飞行到一半（91 ms）：从底栏飞到页面，左上角约 165, 402，174 点见方，圆角 9 pt（`morph_radius`），图片随矩形放大，不是裁切 |
 | `/tmp/bloodlx-shots/shot/play-cover-fly-rest.png` | 同上，打开后 3 s，页面静止；与 `play-cover-lyric.png` 逐字节相同 |
+| `/tmp/bloodlx-shots/shot/play-wall.png` | 壁纸标签（`now_tab` 3，`WALL_TAB`），五首的队列：正在播放的第 2 首 Small Boats 带白圈、放大并有阴影；第 4 首 Paper Kites 有封面（`fixtures/kites/cover.jpg`），其余四首是占位图，第 5 首在第二行第一列 |
+| `/tmp/bloodlx-shots/shot/play-wall-online.png` | 同上，第 3 首 Night Ferry 没有封面，在线封面是 `fixtures/online/cover.jpg`（`SHOT_ONLINE_AT`），它显示在该格上 |
 
 每张图 1180 × 760，即窗口的 1180 × 760 点，1 点 = 1 像素。尺寸在 `shot.sh` 里写死，必须与 `app/bloodlx/theme.blood` 的 `WINDOW_W`、`WINDOW_H` 一致；`blood test` 里的 `shot's 1180 x 760` 测试会检查这一点。
 
@@ -80,6 +82,7 @@ blood test app/bloodlx -k "mid-word"            # 播放位置确实落在 count
 blood test app/bloodlx -k "1180"                # shot.sh 的尺寸与应用的 WINDOW_W、WINDOW_H 一致
 blood test app/bloodlx -k "glides"              # 换行后歌词窗口在 0 ms 不动、中途在两点之间、250 ms 内落在 30% 处；原生引擎
 blood test app/bloodlx -k "stage styles"        # 舞台的风格选择与云阶、倾诉两页的文字；原生引擎
+blood test app/bloodlx -k "wall"                # 壁纸的排列、标签、点击播放、封面和逐张取图；大部分可在 --engine vm 运行，取图和点击需原生引擎
 python3 -I tools/bloodlx-shot/png.py --self-test
 ```
 

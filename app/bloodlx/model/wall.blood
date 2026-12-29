@@ -1,0 +1,135 @@
+/// The wall: the queue as a wall of its covers, on the play page's wall tab. Its sizes and columns follow mygo-music's (internal/app/ui_wall.go:
+/// wallTile, wallGap, layWall), kept as plain functions, with the shortcuts noted where it differs; the pictures are held in the window a few
+/// at a time. See NOTICE.
+namespace bloodlx
+
+/// The tab of the play page the wall is on: after the songs to play next.
+pub const WALL_TAB: u64 = 3
+/// A cover on the wall, the gap between covers, and how far one is from the next, in points (wallTile, wallGap, wallPitch).
+pub const WALL_TILE: f32 = 112.0
+pub const WALL_GAP: f32 = 14.0
+pub const WALL_PITCH: f32 = 126.0
+/// The corner radius of a cover (ui_wall.go:612).
+pub const WALL_R: f32 = 12.0
+/// The room above and below the rows, so that the song playing, lifted, is not cut by the pane's edge.
+pub const WALL_TOP: f32 = 6.0
+/// The width of the wall's pane: the stage's.
+pub const WALL_W: f32 = 520.0
+/// A picture on the wall is held this many pixels square, twice the tile's points.
+pub const WALL_PX: u32 = 224
+/// The most songs the wall shows. It holds one picture per song on the wall, and refresh_wall lets go of the pictures of songs that leave it,
+/// so the wall holds no more than this many, however the queue changes.
+// shortcut: the wall shows only the first 200 songs, so a longer queue has no tile past them, where mygo-music lays out every song (ui_wall.go:282), since the window keeps 256 pictures; upgrade when the wall holds only the pictures of the rows in view.
+pub const WALL_MAX: u64 = 200
+
+/// Whether the play page shows the wall: it is open, on the wall's tab.
+pub fn wall_open(s: State) -> bool { s.now_open && s.now_tab == WALL_TAB }
+
+/// How many songs the wall shows: the first WALL_MAX of the queue.
+pub fn wall_count(n: u64) -> u64 { if n < WALL_MAX { n } else { WALL_MAX } }
+
+/// How many columns the wall has in a pane `w` points wide: as many covers as fit, no more than there are songs, and at least one.
+// shortcut: the wall is only as wide as its pane, so a long queue grows down and not out, where mygo-music widens it to about 2.5 times as wide as tall and pans it (ui_wall.go:70), upgrade when the pane pans both ways.
+// shortcut: the columns fit the pane's full width with no margin of their own, where mygo-music keeps 48 pt either side (ui_wall.go:68), upgrade when the wall fills the window under the song.
+pub fn wall_cols(n: u64, w: f32) -> u64 {
+    if n == 0 { return 1 }
+    let fit = ((fmax(w, 0.0) + WALL_GAP) / WALL_PITCH).to_u64()
+    if fit < 1 { 1 } else if fit > n { n } else { fit }
+}
+
+/// How wide `cols` columns of covers are, in points: from the first cover's left edge to the last one's right.
+pub fn wall_span(cols: u64) -> f32 { cols.to_f32() * WALL_PITCH - WALL_GAP }
+
+/// How many rows `n` songs make in `cols` columns: the last row is partly filled when `n` is not a multiple.
+pub fn wall_rows(n: u64, cols: u64) -> u64 { if cols == 0 { 0 } else { (n + cols - 1) / cols } }
+
+/// The song at row `r`, column `k` of a wall `cols` columns wide: the rows run on in queue order, from the top left.
+pub fn wall_at(r: u64, k: u64, cols: u64) -> u64 { r * cols + k }
+
+/// Whether the i-th song is the one playing, which the wall marks.
+pub fn wall_marked(i: u64, playing: Option<u64>) -> bool { playing == .Some(i) }
+
+/// The window's picture for a wall tile: `pic` shrunk to WALL_PX pixels square and uploaded. None when there is no picture, or the window keeps none.
+priv fn upload_wall(host: u64, pic: Option<image.Image>) -> Option<ui.ImageId> needs { ui.WindowHost } {
+    match pic {
+        .Some(img) => match try image.resize(img, WALL_PX, WALL_PX) {
+            .Ok(small) => upload_picture(host, .Some(small))
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+}
+
+/// Lets go of the pictures of the songs that are no longer on the wall, and forgets those songs in all three sets, so the window holds the
+/// wall's pictures and no others. refresh_wall calls it first, so the pictures go whether or not the wall tab is open.
+priv fn drop_off_wall(mut s: State, host: u64) needs { ui.WindowHost } {
+    let on: Set<str> = Set.new()
+    for i in 0..wall_count(s.queue.tracks.len()) { let _ = on.insert(s.queue.tracks[i].path.clone()) }
+    for path in s.wall_pics.keys() {
+        if !on.contains(path.clone()) {
+            match s.wall_pics.remove(path) {
+                .Some(id) => release_picture(host, id)
+                .None => {}
+            }
+        }
+    }
+    for path in s.wall_looked.items() {
+        if !on.contains(path.clone()) { let _ = s.wall_looked.remove(path) }
+    }
+    for path in s.wall_online.items() {
+        if !on.contains(path.clone()) { let _ = s.wall_online.remove(path) }
+    }
+}
+
+/// Holds the first picture the wall lacks, and says whether it held one: the caller asks again, on a tick, while it says so. A song's
+/// picture beside it is looked for once; the picture found online for it is held once that has come (see online_cover).
+// shortcut: one picture is held per message the window handles, decoded on the window's own thread, so the first covers of a long queue come in over seconds and a large cover stalls the window for a moment, upgrade when decoding runs on a thread of its own.
+// shortcut: only the song that plays is searched online, so a song shows its online picture on the wall only after it has played, upgrade when the wall searches its songs one at a time.
+// shortcut: a wall picture is stretched to the tile, where mygo-music fits its covers with ui.Cover (ui_kit.go:284), upgrade when ui.View.image takes a fit.
+pub fn refresh_wall(mut s: State, host: u64) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    drop_off_wall(mut s, host)
+    if !wall_open(s) || host == 0 { return false }
+    let n = wall_count(s.queue.tracks.len())
+    for i in 0..n {
+        let path = s.queue.tracks[i].path.clone()
+        if s.wall_pics.contains(path.clone()) { continue }
+        if !s.wall_looked.contains(path.clone()) {
+            let _ = s.wall_looked.insert(path.clone())
+            match upload_wall(host, read_cover(path)) {
+                .Some(id) => {
+                    s.wall_pics.insert(path, id)
+                    return true
+                }
+                .None => {}
+            }
+        }
+        if !s.wall_online.contains(path.clone()) && s.online_covers.contains(path.clone()) {
+            let _ = s.wall_online.insert(path.clone())
+            let bytes = s.online_covers.lookup(path.clone()) ?? Vec.new()
+            let pic: Option<image.Image> = if bytes.is_empty() { .None } else { decode_cover(bytes) }
+            match upload_wall(host, pic) {
+                .Some(id) => {
+                    s.wall_pics.insert(path, id)
+                    return true
+                }
+                .None => {}
+            }
+        }
+    }
+    false
+}
+
+/// Holds the wall's next picture, and says whether a Wall tick must be started to hold the one after: a picture was held and no tick is on its
+/// way. The tick holds the next, and stops when none is left.
+pub fn wall_tick(mut s: State, host: u64) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if refresh_wall(mut s, host) && !s.wall_timer {
+        s.wall_timer = true
+        return true
+    }
+    false
+}
+
+/// Holds every picture the wall shows at once. The shots use it, to draw the window at rest.
+pub fn load_wall(mut s: State, host: u64) needs { std.sys.Fs, ui.WindowHost } {
+    while refresh_wall(mut s, host) {}
+}
