@@ -41,6 +41,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-wall-online.png` | 同上，第 3 首 Night Ferry 没有封面，在线封面是 `fixtures/online/cover.jpg`（`SHOT_ONLINE_AT`），它显示在该格上 |
 | `/tmp/bloodlx-shots/shot/charts.png` | 榜单页，三个榜单、流行指数榜的三首歌（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/lists.png` | 推荐页，排序标签和三张歌单卡片（固定数据，不联网） |
+| `/tmp/bloodlx-shots/shot/settings.png` | 设置页，音质和 WebDAV 三个输入框（示例地址和假账号，不是真实的） |
 
 每张图 1180 × 760，即窗口的 1180 × 760 点，1 点 = 1 像素。尺寸在 `shot.sh` 里写死，必须与 `app/bloodlx/theme.blood` 的 `WINDOW_W`、`WINDOW_H` 一致；`blood test` 里的 `shot's 1180 x 760` 测试会检查这一点。
 
