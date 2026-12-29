@@ -25,7 +25,17 @@ pub fn read_lrc(path: str) -> Vec<LrcLine> needs { std.sys.Fs } {
     }
 }
 
+/// Whether the song has a .lrc file beside it. An empty file still counts: its lyric wins over the online one.
+pub fn has_lrc(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    match try std.sys.Fs.exists(lrc_path(path)) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
 /// Loads the lyric when the song changes; the window calls it after each message, where the file system is provided.
+/// A song with no .lrc takes the online lyric already found for it, if any; begin_online in search.blood finds the rest.
 pub fn refresh_lyric(mut s: State) needs { std.sys.Fs } {
     let path = match s.queue.current() {
         .Some(t) => t.path.clone()
@@ -33,7 +43,34 @@ pub fn refresh_lyric(mut s: State) needs { std.sys.Fs } {
     }
     if path != s.lrc_path {
         s.lrc_path = path.clone()
-        s.lrc = if path.is_empty() { Vec.new() } else { read_lrc(path) }
+        s.lrc_local = has_lrc(path)
+        s.lrc = if path.is_empty() {
+            Vec.new()
+        } else if s.lrc_local {
+            read_lrc(path)
+        } else {
+            match s.online.lookup(path.clone()) {
+                .Some(o) => o.lines
+                .None => Vec.new()
+            }
+        }
+    }
+}
+
+/// Keeps a song's online lyric for the session, and shows it when the song is still the one on screen with no .lrc beside it.
+/// A lyric that arrives after the song changed is kept for its own song and does not show on the new one.
+pub fn show_online_lyric(mut s: State, path: str, move o: OnlineLyric) {
+    if path == s.lrc_path && !s.lrc_local { s.lrc = o.lines.clone() }
+    s.online.insert(path.clone(), o)
+}
+
+/// Why the song on screen has no lyric, for the lyric tab and the stage: "" when a .lrc beside it has none, as before online
+/// lyrics, or when nothing is playing.
+pub fn no_lyric_reason(s: State) -> str {
+    if s.lrc_local || s.lrc_path.is_empty() { return "" }
+    match s.online.lookup(s.lrc_path.clone()) {
+        .Some(o) => o.note
+        .None => if s.platform_id == "wy" { "这个平台暂时没有歌词。" } else { "正在查找在线歌词…" }
     }
 }
 

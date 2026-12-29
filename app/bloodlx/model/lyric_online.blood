@@ -1,0 +1,106 @@
+/// The online lyric of a song with no .lrc beside it: which hit of the platform's search is the song, and the lines of its lyric.
+/// The rule is pure and tested in lyric_online_tests.blood; the requests are in search.blood.
+namespace bloodlx
+
+/// The online lyric of a song: its lines, empty when none matched or none could be had, and the reason there is none.
+pub struct OnlineLyric {
+    pub lines: Vec<LrcLine>
+    pub note: str
+}
+
+/// A name or singer as the match compares it: full-width forms are folded to ASCII, a bracketed suffix such as "(Live)" or
+/// "[remastered]" is left off, then the letters are lower case and spaces and punctuation are dropped.
+pub fn match_key(s: str) -> str {
+    let cps: Vec<u32> = Vec.new()
+    for c: u32 in s.chars() {
+        cps.push(if c >= 0xFF01 && c <= 0xFF5E { c - 0xFEE0 } else if c == 0x3000 { 32 } else { c })
+    }
+    let cut = bracket_suffix_at(cps)
+    let stop = if cut == 0 { cps.len() } else { cut }
+    let out = ""
+    for i in 0..stop {
+        if is_word(cps[i]) { out.push(std.text.from_scalar(cps[i])) }
+    }
+    std.text.lower(out)
+}
+
+/// Where the trailing bracketed groups of `cps` begin, so "Song (Live) [remastered]" gives the place of "[". 0 when the groups
+/// are all there is.
+priv fn bracket_suffix_at(cps: [u32]) -> u64 {
+    let stop = cps.len()
+    let more = true
+    while more {
+        while stop > 0 && cps[stop - 1] == 32 { stop -= 1 }
+        let opener: u32 = if stop == 0 { 0 } else if cps[stop - 1] == 41 { 40 } else if cps[stop - 1] == 93 { 91 } else if cps[stop - 1] == 0x3011 { 0x3010 } else { 0 }
+        more = false
+        if opener > 0 {
+            let j = stop - 1
+            while j > 0 && cps[j - 1] != opener { j -= 1 }
+            if j > 0 {
+                stop = j - 1
+                more = true
+            }
+        }
+    }
+    stop
+}
+
+/// Whether `match_key` keeps a scalar: letters, digits and CJK characters. Spaces and punctuation are dropped, and so are the
+/// punctuation blocks of Latin-1, General Punctuation, CJK symbols, halfwidth katakana and the small forms.
+priv fn is_word(c: u32) -> bool {
+    if c < 128 { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+    let punct = (c >= 0x80 && c <= 0xBF) || (c >= 0x2000 && c <= 0x206F) || (c >= 0x3000 && c <= 0x3004) || (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x303F) || c == 0x30FB || (c >= 0xFE30 && c <= 0xFE4F) || (c >= 0xFF61 && c <= 0xFF65)
+    !punct
+}
+
+/// Whether a hit is the song: the names are equal after match_key (and not empty), and the singers match, one containing the other.
+/// shortcut: a local song has no singer tag yet, so its singer is "" and then matches any singer, upgrade when the tags are read.
+/// shortcut: singers written in different scripts (Traditional or Simplified Chinese, or a romanised name) never match, so the song shows no lyric; upgrade when a script fold of the names is added.
+pub fn name_matches(name: str, singer: str, hit_name: str, hit_singer: str) -> bool {
+    let key = match_key(name)
+    if key.is_empty() || key != match_key(hit_name) { return false }
+    let artist = match_key(singer)
+    let hit_artist = match_key(hit_singer)
+    artist.contains(hit_artist) || hit_artist.contains(artist)
+}
+
+/// The index of the first hit that name_matches, or None when no hit does.
+pub fn first_match(name: str, singer: str, hits: [lxsdk.Song]) -> Option<u64> {
+    for i in 0..hits.len() {
+        if name_matches(name, singer, hits[i].name, hits[i].singer) { return .Some(i) }
+    }
+    .None
+}
+
+/// The track at `path` in the queue, or None when it is not there.
+pub fn track_at(tracks: [Track], path: str) -> Option<Track> {
+    for i in 0..tracks.len() {
+        if tracks[i].path == path { return .Some(tracks[i].clone()) }
+    }
+    .None
+}
+
+/// An online lyric as lines: its text and its translation, each read by parse_lrc, the two merged in time order and paired by
+/// pair_translations. The text's own line comes first when both start together.
+pub fn online_lines(text: str, translated: str) -> Vec<LrcLine> {
+    let orig = parse_lrc(text)
+    // A blank translation line carries no words, so it is no line of the lyric; the text's own blank line marks a gap and stays.
+    let all = parse_lrc(translated)
+    let tr: Vec<LrcLine> = Vec.new()
+    for i in 0..all.len() {
+        if !all[i].text.is_empty() { tr.push(all[i].clone()) }
+    }
+    let both: Vec<LrcLine> = Vec.new()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < orig.len() || j < tr.len() {
+        if j >= tr.len() || (i < orig.len() && orig[i].start <= tr[j].start) {
+            both.push(orig[i].clone())
+            i += 1
+        } else {
+            both.push(tr[j].clone())
+            j += 1
+        }
+    }
+    pair_translations(both)
+}

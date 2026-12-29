@@ -19,3 +19,44 @@ test "a song without a lyric file has no lines" {
         assert read_lrc("no-such-folder/none.mp3").is_empty()
     }
 }
+
+priv fn one_line(text: str) -> Vec<LrcLine> {
+    [LrcLine { start: 1000, text: text.clone() }]
+}
+
+test "a song with no .lrc takes its online lyric, and a .lrc beside the song wins over it" {
+    provide { std.sys.Host } {
+        let s = State { queue: Queue { tracks: [Track { id: "a", name: "a", path: "no-such-folder/none.mp3" }], at: .Some(0) } }
+        s.online.insert("no-such-folder/none.mp3", OnlineLyric { lines: one_line("online"), note: "" })
+        refresh_lyric(mut s)
+        assert !s.lrc_local
+        assert s.lrc.len() == 1 && s.lrc[0].text == "online"
+        let t = State { queue: Queue { tracks: [Track { id: "b", name: "b", path: "tools/bloodlx-shot/fixtures/song.flac" }], at: .Some(0) } }
+        t.online.insert("tools/bloodlx-shot/fixtures/song.flac", OnlineLyric { lines: one_line("online"), note: "" })
+        refresh_lyric(mut t)
+        assert t.lrc_local
+        assert t.lrc[0].text == "Morning light over the harbor wall"
+    }
+}
+
+test "an online lyric shows only on the song it was found for, and never over a .lrc" {
+    let s = State { lrc_path: "music/a.mp3" }
+    show_online_lyric(mut s, "music/b.mp3", OnlineLyric { lines: one_line("late"), note: "" })
+    assert s.lrc.is_empty()
+    assert s.online.contains("music/b.mp3")
+    show_online_lyric(mut s, "music/a.mp3", OnlineLyric { lines: one_line("here"), note: "" })
+    assert s.lrc.len() == 1 && s.lrc[0].text == "here"
+    let t = State { lrc_path: "music/c.mp3", lrc_local: true }
+    show_online_lyric(mut t, "music/c.mp3", OnlineLyric { lines: one_line("over"), note: "" })
+    assert t.lrc.is_empty()
+}
+
+test "the reason for no lyric: none beside a .lrc, the search on its way, Netease, or the note the search left" {
+    assert no_lyric_reason(State { lrc_path: "a.mp3", lrc_local: true }) == ""
+    assert no_lyric_reason(State {}) == ""
+    assert no_lyric_reason(State { lrc_path: "a.mp3" }) == "正在查找在线歌词…"
+    assert no_lyric_reason(State { lrc_path: "a.mp3", platform_id: "wy" }) == "这个平台暂时没有歌词。"
+    let s = State { lrc_path: "a.mp3" }
+    s.online.insert("a.mp3", OnlineLyric { lines: Vec.new(), note: "酷我没有找到同名同歌手的歌曲。" })
+    assert no_lyric_reason(s) == "酷我没有找到同名同歌手的歌曲。"
+}
