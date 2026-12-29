@@ -2711,9 +2711,6 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  var songIdMap2 = /* @__PURE__ */ new Map();
-  var promises2 = /* @__PURE__ */ new Map();
-
   // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/index.js
   var tx = {
     // tipSearch,
