@@ -11,16 +11,19 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 
 脚本先在仓库根目录运行 `blood run bloodlx_shot.main`，把每个状态画成原始 BGRA 帧，再用 `png.py`（只用标准库）转成 PNG。
 没有设置 `BLOOD_CC` 而 `/usr/bin/clang-19` 存在时，脚本使用它。
-每次运行都会先删掉旧的四张图，失败时不会留下旧图。
+每次运行都会先删掉旧的图，失败时不会留下旧图。
 
-## 四张图
+## 四张图，外加歌词滑动的三张
 
 | 输出文件 | 状态 |
 |---|---|
 | `/tmp/bloodlx-shots/shot/library.png` | 本地音乐页，播放页关闭，正在播放第 2 首 |
-| `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0） |
+| `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0），播放位置 23.275 秒，正唱的 Gulls 一行停在窗格高度的 30% 处 |
 | `/tmp/bloodlx-shots/shot/play-stage.png` | 播放页，舞台标签（`now_tab` 1），播放位置 23.275 秒，停在 counting 一词中间 |
 | `/tmp/bloodlx-shots/shot/play-up-next.png` | 播放页，待播放标签（`now_tab` 2） |
+| `/tmp/bloodlx-shots/shot/play-lyric-glide-0.png` | 歌词标签，正唱的行从 Gulls 换到 Every（26.8 秒起）的那一刻，窗口还在原处 |
+| `/tmp/bloodlx-shots/shot/play-lyric-glide-100.png` | 同上，换行后 100 ms，窗口在两个位置之间 |
+| `/tmp/bloodlx-shots/shot/play-lyric-glide-250.png` | 同上，换行后 250 ms，Every 已落在 30% 处 |
 
 每张图 1180 × 760，即窗口的 1180 × 760 点，1 点 = 1 像素。尺寸在 `shot.sh` 里写死，必须与 `app/bloodlx/theme.blood` 的 `WINDOW_W`、`WINDOW_H` 一致；`blood test` 里的 `shot's 1180 x 760` 测试会检查这一点。
 
@@ -53,7 +56,7 @@ Linux 版 `ui` 宿主需要下面三组，缺一样都画不出正确的页面�
 离屏表面不开窗口，只需要渲染器和一个 Vulkan 驱动；这台机器已经有 lavapipe（`/usr/share/vulkan/icd.d/lvp_icd.json`）。
 macOS 和 Windows 的宿主按各自平台提供离屏绘制。
 
-播放页的歌词列表超出页面底边时，应用把它裁在页面底边（`lyric_pane` 的 `clip_children`），不再压到底部播放条上；被裁掉的部分不滚动，见 `lyric_pane` 的 shortcut 注释。
+播放页的歌词窗格用 `clip_children` 裁掉超出窗格上下边的行，不再压到底部播放条上。正唱的行以 `LYRIC_SUNG_AT`（30%）定位，换行时每行用 `motion.SETTLE` 弹簧从原处滑到新位置（`lyric_pane`）；见它的 shortcut 注释。
 
 ## 检查（不需要窗口）
 
@@ -61,6 +64,7 @@ macOS 和 Windows 的宿主按各自平台提供离屏绘制。
 blood test app/bloodlx -k "each shot draws"    # 四个状态经应用的 draw 排版，检查各自显示的文字；需要从仓库根目录运行，原生引擎（--engine vm 会拒绝）
 blood test app/bloodlx -k "mid-word"            # 播放位置确实落在 counting 一词中间
 blood test app/bloodlx -k "1180"                # shot.sh 的尺寸与应用的 WINDOW_W、WINDOW_H 一致
+blood test app/bloodlx -k "glides"              # 换行后歌词窗口在 0 ms 不动、中途在两点之间、250 ms 内落在 30% 处；原生引擎
 python3 -I tools/bloodlx-shot/png.py --self-test
 ```
 

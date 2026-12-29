@@ -26,6 +26,7 @@ pub fn main() -> u8 {
             if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 0), out, "play-lyric") { return 1u8 }
             if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), out, "play-stage") { return 1u8 }
             if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 2), out, "play-up-next") { return 1u8 }
+            if !render_glide(tracks, out) { return 1u8 }
             0u8
         }
     }
@@ -75,6 +76,44 @@ priv fn render(s: bloodlx.State, out: str, name: str) -> bool needs { std.sys.Fs
     scene.prefer(ui.MotionPref.Instant)
     let kind = scene.step_host_with(s, mut sh, bloodlx.draw)
     let _ = sh.present_offscreen(mut scene, kind, true)
+    write_frame(mut sh, out, name)
+}
+
+/// The position the lyric glide starts from: the line Every is sung from 26.8 s, so the window moves on from Gulls.
+pub const GLIDE_POS_MS: u64 = 27000
+
+/// The lyric window moving on, from Gulls to Every: drawn at the change, 100 ms later and 250 ms later, on the app's motion clock.
+/// shortcut: the clock is set by hand at each picture, so the pictures are the window at those three moments, not a run of the app; upgrade when a shot can step the app's own clock.
+priv fn render_glide(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so the lyric glide is not drawn; see tools/bloodlx-shot/README.md")
+        return false
+    }
+    defer sh.close()
+    let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
+    let before = shot_state(tracks.clone(), bloodlx.Page.Local, true, 0)
+    let after = shot_state(tracks, bloodlx.Page.Local, true, 0)
+    after.position_ms = GLIDE_POS_MS
+    glide_step(mut scene, mut sh, mut before, 1000000000)
+    glide_step(mut scene, mut sh, mut after, 1000000000)
+    if !write_frame(mut sh, out, "play-lyric-glide-0") { return false }
+    glide_step(mut scene, mut sh, mut after, 1100000000)
+    if !write_frame(mut sh, out, "play-lyric-glide-100") { return false }
+    glide_step(mut scene, mut sh, mut after, 1250000000)
+    write_frame(mut sh, out, "play-lyric-glide-250")
+}
+
+/// Sets the state `s` on the scene at motion time `now` ns, and steps and presents one frame, so the window's pixels are that frame's.
+priv fn glide_step(mut scene: ui.Scene<bloodlx.Msg>, mut sh: ui.Window, mut s: bloodlx.State, now: u64) needs { ui.WindowHost } {
+    scene.invalidate()
+    scene.input_with(mut s, ui.Input.Tick { now_ns: now }, bloodlx.draw, |mut st: bloodlx.State, move msg: bloodlx.Msg, move cmds: ui.Cmds<bloodlx.Msg>| -> ui.Cmds<bloodlx.Msg> { cmds })
+    let kind = scene.step_host_with(s, mut sh, bloodlx.draw)
+    let _ = sh.present_offscreen(mut scene, kind, true)
+}
+
+/// Writes the pixels the window presented last to `out`/`name`.bgra. Returns false, with the reason on stderr, when the host gave none.
+priv fn write_frame(mut sh: ui.Window, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     let size = sh.pixel_size()
     let n = size.w.to_u64() * size.h.to_u64() * 4u64
     let px: Vec<u8> = Vec.filled(n, 0u8)

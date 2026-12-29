@@ -1,0 +1,69 @@
+namespace bloodlx
+
+/// The lyric of the fixture song in tools/bloodlx-shot/fixtures/song.lrc, with its translations paired as read_lrc pairs them.
+priv fn glide_lrc() -> Vec<LrcLine> {
+    pair_translations(parse_lrc("[00:10.00]Morning light over the harbor wall\n[00:10.00]港口墙上的晨光\n[00:15.20]Small boats wake and slip their ropes\n[00:15.20]小船醒来，解开缆绳\n[00:21.00]Gulls are counting out the tide\n[00:21.00]海鸥在数着潮水\n[00:26.80]Every window hums a little song\n[00:26.80]每扇窗都轻轻哼着歌\n[00:33.50]\n[00:38.00]We will row until the lamps go out\n[00:38.00]我们一直划到灯火熄灭\n[00:44.00]And the water keeps the light for us\n[00:44.00]而水替我们留着光\n"))
+}
+
+/// The play page's lyric tab at song position `pos`.
+priv fn lyric_tab(pos: u64) -> State {
+    State { now_open: true, now_tab: 0, lrc: glide_lrc(), position_ms: pos }
+}
+
+/// Draws one frame of the play page at motion time `now` ns, and returns the y of the run that reads `word`, or -1 when none does.
+priv fn frame_y(mut w: ui.Scene<Msg>, mut sh: ui.Window, mut s: State, now: u64, word: str) -> f32 {
+    w.invalidate()
+    w.input_with(mut s, ui.Input.Tick { now_ns: now }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let y: f32 = -1.0
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        let text = std.text.from_utf8_lossy(bytes[r.byte_off.to_u64()..r.byte_off.to_u64() + r.byte_len.to_u64()])
+        if text == word { y = std.simd.f32x4.lane(r.rect, 1) + std.simd.f32x2.lane(r.shift, 1) }
+    }
+    y
+}
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    if a > b { a - b <= tol } else { b - a <= tol }
+}
+
+test "the lyric window glides to the next line sung, and that line rests 30% down the pane" {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let rest = pane_top() + LYRIC_SUNG_AT * pane_height(WINDOW_H)
+    // Gulls is sung at 23.275 s: it rests at 30% of the pane.
+    assert near(frame_y(mut w, mut sh, mut lyric_tab(23275), 1000000000, "Gulls"), rest, 0.5)
+    // At the change to Every (26.8 s) the window has not moved yet, and Gulls moves up a line.
+    assert near(frame_y(mut w, mut sh, mut lyric_tab(27000), 1000000000, "Gulls"), rest, 0.5)
+    let mid = frame_y(mut w, mut sh, mut lyric_tab(27000), 1125000000, "Gulls")
+    let landed = frame_y(mut w, mut sh, mut lyric_tab(27000), 1500000000, "Gulls")
+    assert mid < rest - 1.0 && mid > landed + 1.0
+    assert near(frame_y(mut w, mut sh, mut lyric_tab(27000), 1250000000, "Gulls"), landed, 2.0)
+    assert near(frame_y(mut w, mut sh, mut lyric_tab(27000), 1500000000, "Every"), rest, 0.5)
+}
+
+test "a click on the line sung seeks to its start" {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let rest = pane_top() + LYRIC_SUNG_AT * pane_height(WINDOW_H)
+    let _ = frame_y(mut w, mut sh, mut lyric_tab(23275), 1000000000, "Gulls")
+    let hit = w.pick(ui.authority.Lane.Control, 900.0, rest + 10.0)
+    assert hit is .Some(_)
+    let st = lyric_tab(23275)
+    match hit {
+        .Some(p) => w.dispatch_pick_with(mut st, p, draw, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            match msg {
+                .SeekLine(ms) => app.position_ms = ms
+                _ => {}
+            }
+            cmds
+        })
+        .None => {}
+    }
+    assert st.position_ms == 21000
+}
