@@ -1,0 +1,65 @@
+namespace bloodlx
+
+test "settings, loved songs and the queue come back from the file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "sub/config.json")
+        let s = start_state("")
+        s.volume = 0.35
+        s.exclusive = true
+        s.platform_id = "tx"
+        s.stage_style = 2
+        s.queue.mode = .Random
+        s.queue.tracks = [Track { id: "a", name: "甲\t\"x\"", singer: "乙", interval_ms: 215000, path: "/m/a.flac" }, Track { id: "b", name: "B", source: "kw" }]
+        s.queue.at = .Some(1)
+        s.loved = [s.queue.tracks[0].clone()]
+        assert save_config(file.clone(), s)
+        let back = start_state("")
+        load_config(file, mut back)
+        assert back.volume == 0.35 && back.exclusive && back.platform_id == "tx" && back.stage_style == 2
+        assert back.queue.mode == .Random && back.queue.tracks.len() == 2
+        assert back.queue.tracks[0].name == "甲\t\"x\"" && back.queue.tracks[0].interval_ms == 215000 && back.queue.tracks[1].source == "kw"
+        if back.queue.at is .Some(i) {
+            assert i == 1
+        } else {
+            assert false
+        }
+        assert back.loved.len() == 1 && back.loves(back.queue.tracks[0].clone())
+    }
+}
+
+test "a missing or broken file keeps the defaults, and bad values are clamped or ignored" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        let s = start_state("")
+        load_config(file.clone(), mut s)
+        assert s.volume == 0.8 && s.queue.tracks.is_empty() && s.loved.is_empty()
+        std.sys.write_text(file.clone(), "{not json")?
+        load_config(file.clone(), mut s)
+        assert s.volume == 0.8 && s.queue.mode == .ListLoop
+        std.sys.write_text(file.clone(), "{\"volume\":250,\"mode\":7,\"stage_style\":9,\"platform\":\"zz\",\"loved\":[{\"name\":\"no id\"}],\"queue\":[{\"name\":\"no id\",\"interval_ms\":9000000000000000000}],\"queue_at\":5}")?
+        load_config(file, mut s)
+        assert s.volume == 1.0 && s.queue.mode == .ListLoop && s.stage_style == 0 && s.platform_id == "kw"
+        assert s.queue.tracks.len() == 1 && s.queue.tracks[0].interval_ms == 86400000 && s.queue.at.is_none()
+        assert s.loved.is_empty()
+    }
+}
+
+test "the saved queue is taken only when the start had no folder of songs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        let saved = start_state("")
+        saved.queue.tracks = [Track { id: "saved", name: "旧" }]
+        saved.loved = [Track { id: "love", name: "爱" }]
+        assert save_config(file.clone(), saved)
+        let s = State { queue: Queue { tracks: [Track { id: "folder", name: "新" }] } }
+        load_config(file, mut s)
+        assert s.queue.tracks.len() == 1 && s.queue.tracks[0].id == "folder"
+        assert s.loved.len() == 1 && s.loves(Track { id: "love", name: "爱" })
+    }
+}
