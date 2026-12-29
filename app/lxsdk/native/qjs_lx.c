@@ -739,7 +739,8 @@ static int load_script(JSRuntime *rt, JSContext *ctx, const char *path) {
 extern const unsigned char lx_sdk_bundle[];
 extern const size_t lx_sdk_bundle_len;
 
-/* Handshake only: what the script sent on `inited`, and whether its request handler is registered. */
+/* Handshake only. Prints {"ok":true,"value":{"inited":...,"handler":...}}: what the script sent on `inited`, and whether its request
+ * handler is registered; or {"ok":false,"error":...}. */
 const char *lx_probe(const char *script_path) {
     g_out[0] = 0;
     g_err[0] = 0;
@@ -748,7 +749,7 @@ const char *lx_probe(const char *script_path) {
     if (load_script(rt, ctx, script_path) != 0) {
         out_error(ctx, g_err);
     } else {
-        out_js(ctx, "JSON.stringify({inited: globalThis.__inited, handler: typeof globalThis.__handler})");
+        out_js(ctx, "JSON.stringify({ok: true, value: {inited: globalThis.__inited, handler: typeof globalThis.__handler}})");
     }
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
@@ -857,9 +858,37 @@ done:
     return g_out;
 }
 
+/* Downloads `url` into a new temporary file; the answer's value is that file's path. Redirects are followed. Fails on an HTTP error,
+ * after two minutes, or above 200 MB, and the empty file is removed. */
+static const char *lx_fetch(const char *url) {
+    char path[512];
+    if (make_temp(path, sizeof path) != 0) {
+        snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
+        return g_out;
+    }
+    char *argv[] = {"curl", "-fsSL", "--max-time", "120", "--max-filesize", "209715200", "-o", path, (char *)url, NULL};
+    char sink[256];
+    int rc = run_curl(argv, sink, sizeof sink);
+    if (rc != 0) {
+        remove(path);
+        snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"download failed: curl exit %d\"}", rc);
+        return g_out;
+    }
+    /* The path goes into JSON as text: backslashes (Windows) and quotes are escaped. */
+    char esc[1024];
+    size_t n = 0;
+    for (const char *p = path; *p && n + 2 < sizeof esc; p++) {
+        if (*p == '\\' || *p == '"') esc[n++] = '\\';
+        esc[n++] = *p;
+    }
+    esc[n] = 0;
+    snprintf(g_out, sizeof g_out, "{\"ok\":true,\"value\":\"%s\"}", esc);
+    return g_out;
+}
+
 /* ---- one background request at a time ----------------------------------------
  * The window thread starts a request, polls it on a timer and takes the answer. The request runs on its own thread, and
- * only one runs at a time because lx_sdk keeps its output in shared buffers. */
+ * only one runs at a time because the host keeps its output in shared buffers. */
 #if defined(_WIN32)
 /* An SRWLOCK has a static initialiser; a CRITICAL_SECTION needs InitializeCriticalSection before its first use. */
 static SRWLOCK job_lock = SRWLOCK_INIT;
@@ -882,32 +911,68 @@ static void job_finish(char *answer) {
     JOB_UNLOCK();
 }
 
+/* What a job runs: an SDK call (JOB_SDK), or the handshake (JOB_PROBE), the link (JOB_RESOLVE) and the download (JOB_FETCH) of a source. */
+enum { JOB_SDK, JOB_PROBE, JOB_RESOLVE, JOB_FETCH };
+
+struct job {
+    int op;
+    char *a;
+    char *b;
+};
+
+static const char *run_job(int op, const char *a, const char *b) {
+    switch (op) {
+    case JOB_PROBE: return lx_probe(a);
+    case JOB_RESOLVE: return lx_resolve(a, b);
+    case JOB_FETCH: return lx_fetch(a);
+    default: return lx_sdk(a);
+    }
+}
+
+static void job_refused(struct job *j) {
+    JOB_LOCK();
+    job_busy = 0;
+    JOB_UNLOCK();
+    free(j->a);
+    free(j->b);
+    free(j);
+}
+
 #if defined(_WIN32)
 static DWORD WINAPI job_main(LPVOID arg) {
-    char *call = (char *)arg;
-    const char *answer = lx_sdk(call);
-    job_finish(strdup(answer));
-    free(call);
+    struct job *j = (struct job *)arg;
+    job_finish(strdup(run_job(j->op, j->a, j->b)));
+    job_refused(j);
     return 0;
 }
 #else
 static void *job_main(void *arg) {
-    char *call = (char *)arg;
-    const char *answer = lx_sdk(call);
-    job_finish(strdup(answer));
-    free(call);
+    struct job *j = (struct job *)arg;
+    job_finish(strdup(run_job(j->op, j->a, j->b)));
+    job_refused(j);
     return NULL;
 }
 #endif
 
-/* Starts `call` on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
-int32_t lx_sdk_start(const char *call) {
-    char *copy = strdup(call);
-    if (!copy) return -1;
+/* Starts a job on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
+int32_t lx_job_start(int32_t op, const char *a, const char *b) {
+    struct job *j = malloc(sizeof *j);
+    if (!j) return -1;
+    j->op = op;
+    j->a = strdup(a);
+    j->b = strdup(b ? b : "");
+    if (!j->a || !j->b) {
+        free(j->a);
+        free(j->b);
+        free(j);
+        return -1;
+    }
     JOB_LOCK();
     if (job_busy) {
         JOB_UNLOCK();
-        free(copy);
+        free(j->a);
+        free(j->b);
+        free(j);
         return -1;
     }
     job_busy = 1;
@@ -916,27 +981,26 @@ int32_t lx_sdk_start(const char *call) {
     job_answer = NULL;
     JOB_UNLOCK();
 #if defined(_WIN32)
-    HANDLE t = CreateThread(NULL, 0, job_main, copy, 0, NULL);
+    HANDLE t = CreateThread(NULL, 0, job_main, j, 0, NULL);
     if (!t) {
-        JOB_LOCK();
-        job_busy = 0;
-        JOB_UNLOCK();
-        free(copy);
+        job_refused(j);
         return -1;
     }
     CloseHandle(t);
 #else
     pthread_t t;
-    if (pthread_create(&t, NULL, job_main, copy) != 0) {
-        JOB_LOCK();
-        job_busy = 0;
-        JOB_UNLOCK();
-        free(copy);
+    if (pthread_create(&t, NULL, job_main, j) != 0) {
+        job_refused(j);
         return -1;
     }
     pthread_detach(t);
 #endif
     return 0;
+}
+
+/* Starts the SDK call `call` on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
+int32_t lx_sdk_start(const char *call) {
+    return lx_job_start(JOB_SDK, call, NULL);
 }
 
 /* 1 when the answer is ready, else 0. */

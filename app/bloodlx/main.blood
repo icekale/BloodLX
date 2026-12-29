@@ -66,6 +66,12 @@ pub enum Msg {
     StageStyle(u64)
     /// A tick while the wall holds its pictures, 50 ms apart.
     Wall
+    /// Sources: the path typed, the import started (Enter or the button), and a source switched on or off.
+    SourcePath(str)
+    Import
+    ToggleSource(u64)
+    /// Search: the song of a hit played from its row.
+    PlayHit(u64)
 }
 
 pub struct State {
@@ -101,7 +107,8 @@ pub struct State {
     /// The row of the song whose lyric is shown.
     pub picked: Option<u64> = .None
     /// What the background request is for: 0 none, 1 a search, 2 a lyric, 3 the search for a song's online lyric, 4 that lyric,
-    /// 5 the search for a song's picture, 6 the address of that picture, 7 the picture's bytes; and the platform it was started on.
+    /// 5 the search for a song's picture, 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import,
+    /// 9 the link of a search hit to play, 10 its download; and the platform it was started on.
     pub job: u64 = 0
     pub job_platform: str = "kw"
     /// The lyric of the song that plays: its .lrc file beside it, or else its online lyric; empty when there is neither.
@@ -137,6 +144,14 @@ pub struct State {
     pub wall_online: Set<str> = Set.new()
     /// Whether a Wall tick is on its way; the wall holds its pictures one a tick.
     pub wall_timer: bool = false
+    /// The sources imported, in order, the path typed to import one, and what the last import said.
+    pub sources: Vec<Source> = Vec.new()
+    pub source_path: str = ""
+    pub source_note: str = ""
+    /// The source whose handshake is on its way (job 8); None when none is.
+    pub importing: Option<Source> = .None
+    /// The search hit whose link is on its way (jobs 9 and 10); None when none is.
+    pub play_hit: Option<lxsdk.Song> = .None
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -181,6 +196,10 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .NowTab(t) => s.now_tab = t
         .StageStyle(k) => s.stage_style = k
         .Wall => s.wall_timer = false
+        .SourcePath(p) => s.source_path = p.clone()
+        .Import => {}
+        .ToggleSource(i) => toggle_source(mut s, i)
+        .PlayHit(_) => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
@@ -268,7 +287,7 @@ priv fn unload(mut s: State) needs { playback.Native } {
 }
 
 /// Plays the song at the queue's place, after closing the one before it.
-priv fn start_current(mut s: State) needs { playback.Native } {
+pub fn start_current(mut s: State) needs { playback.Native } {
     unload(mut s)
     match s.queue.current() {
         .Some(track) => {
@@ -510,7 +529,7 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
             .Sources => {
                 v.text("page-sub", "导入、校验、启用和停用音源", sub)
-                placeholder(mut v, c, "音源管理在后续版本加入。")
+                sources_page(s, mut v, c)
             }
             .Search => {
                 v.text("page-sub", "", sub)
@@ -660,6 +679,11 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
     let cover = v.style(ui.Style { bg: .Some(c.fill), radius: BAR_COVER_R, clip_children: has_cover, opacity: if flying { 0.0 } else { 1.0 }, transition: .Snap })
     let cur = s.queue.current()
     let playing_any = cur is .Some(_)
+    // A song from a source is badged with its platform; a local file with 本地.
+    let badge_label = match s.queue.current() {
+        .Some(tr) => if tr.source == "local" { "本地" } else { lxsdk.platform_name(tr.source.clone()) }
+        .None => "本地"
+    }
     let (name, singer0) = match cur {
         .Some(tr) => (tr.name.clone(), if tr.singer.is_empty() { "本地文件" } else { tr.singer.clone() })
         .None => ("未在播放", "选择一首歌开始")
@@ -683,7 +707,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
                     v.text("now-singer", singer, singer_st)
                     if playing_any {
                         v.row("now-badge", ui.Box { w: .Hug, style: badge }) { mut v =>
-                            v.text("now-badge-text", "本地", badge_text)
+                            v.text("now-badge-text", badge_label, badge_text)
                         }
                     }
                 }
@@ -752,6 +776,17 @@ pub fn main() -> u8 {
                     }
                     .Pick(i) => {
                         if begin_lyric(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .PlayHit(i) => {
+                        if begin_play(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .Import => {
+                        let started = provide { std.sys.Host } { begin_import(mut st) }
+                        if started {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
