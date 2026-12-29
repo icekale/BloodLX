@@ -18,7 +18,7 @@ export const httpFetch = (url, options = { method: 'get' }) => {
   const promise = new Promise((resolve, reject) => {
     const stop = lx.request(
       url,
-      { method: String(o.method || 'GET').toUpperCase(), headers, body, timeout: o.timeout || 15000 },
+      { method: String(o.method || 'GET').toUpperCase(), headers, body, timeout: o.timeout || 20000 },
       (err, resp, body) => {
         if (err) return reject(err);
         let parsed = body;

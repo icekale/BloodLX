@@ -114,7 +114,7 @@
     const promise = new Promise((resolve2, reject) => {
       const stop = lx.request(
         url,
-        { method: String(o.method || "GET").toUpperCase(), headers, body, timeout: o.timeout || 15e3 },
+        { method: String(o.method || "GET").toUpperCase(), headers, body, timeout: o.timeout || 20e3 },
         (err, resp, body2) => {
           if (err) return reject(err);
           let parsed = body2;
