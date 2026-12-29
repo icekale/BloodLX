@@ -31,7 +31,7 @@ const replaced = {
 // getPic: tx's is in its index.js, where LX defines it. `image.fetch` is ours (shims/image.js): the bytes of a picture.
 const modules = {
   kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js'), pic: path.join(sdkRoot, 'kw/pic.js') },
-  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js') },
+  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), leaderboard: path.join(sdkRoot, 'tx/leaderboard.js') },
   kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js'), lyric: path.join(sdkRoot, 'kg/lyric.js'), pic: path.join(sdkRoot, 'kg/pic.js') },
   mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(sdkRoot, 'mg/pic.js') },
   wy: { musicSearch: path.join(here, 'wy-search.js') },

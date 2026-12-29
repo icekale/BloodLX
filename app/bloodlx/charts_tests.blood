@@ -1,0 +1,117 @@
+namespace bloodlx
+
+test "the board list is asked once: it loads from the SDK, and a visit with the list loaded asks nothing" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            let s = State {}
+            assert begin_boards(mut s)
+            assert s.job == 12
+            assert !begin_boards(mut s)
+            let rounds: u64 = 0
+            while !poll_charts(mut s) && rounds < 6000 {
+                playback.sleep_ms(10)
+                rounds += 1
+            }
+            assert s.job == 0 && s.boards.len() > 0
+            assert s.boards[0].bangid == "4" && s.boards[0].name == "流行指数榜"
+            assert !begin_boards(mut s)
+            assert s.job == 0
+        }
+    }
+}
+
+test "a board's songs are asked by its row, and a row the list does not have asks nothing" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            let s = State {}
+            s.boards.push(lxsdk.Board { bangid: "4", name: "流行指数榜" })
+            assert !begin_board(mut s, 1)
+            assert s.job == 0
+            assert begin_board(mut s, 0)
+            assert s.job == 13 && s.board_name == "流行指数榜"
+            let rounds: u64 = 0
+            while !poll_charts(mut s) && rounds < 6000 {
+                playback.sleep_ms(10)
+                rounds += 1
+            }
+            assert s.job == 0 && s.board_name == "流行指数榜"
+            assert s.board_note != "正在读取「流行指数榜」…"
+        }
+    }
+}
+
+test "a visit while another request runs waits for it, and asks for the list then" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            let s = State {}
+            s.job = 5
+            assert !begin_boards(mut s)
+            assert s.boards_wait && s.job == 5 && s.boards.is_empty()
+            assert s.board_note == "上一个请求还没有结束，榜单会在它结束后读取。"
+        }
+    }
+}
+
+test "a second visit while the board list loads starts nothing and waits for nothing" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        s.job = 12
+        assert !begin_boards(mut s)
+        assert !s.boards_wait && s.job == 12
+    }
+}
+
+test "a play's line goes to the page it was started from" {
+    provide { lxsdk.Native } {
+        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let s = State { hits: [song.clone()], board_songs: [song] }
+        s.page = Page.Charts
+        assert !begin_board_play(mut s, 0)
+        assert s.board_note == "没有启用的音源提供酷我，请先在音源页导入。" && s.note.is_empty()
+        s.page = Page.Search
+        assert !begin_play(mut s, 0)
+        assert s.note == "没有启用的音源提供酷我，请先在音源页导入。"
+    }
+}
+
+test "a play rejected while a leaderboard play runs writes to the page it was clicked on, and keeps the running play's page" {
+    provide { lxsdk.Native } {
+        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let s = State { hits: [song.clone()], board_songs: [song.clone()] }
+        s.job = 9
+        s.play_on_charts = true
+        s.page = Page.Search
+        assert !begin_play(mut s, 0)
+        assert s.note == "上一个请求还没有结束，请稍候。" && s.board_note.is_empty()
+        assert s.play_on_charts
+        s.note = ""
+        s.page = Page.Charts
+        assert !begin_board_play(mut s, 0)
+        assert s.board_note == "上一个请求还没有结束，请稍候。" && s.note.is_empty()
+        assert s.play_on_charts
+    }
+}
+
+test "a play rejected while a search play runs keeps the search play's page" {
+    provide { lxsdk.Native } {
+        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let s = State { board_songs: [song] }
+        s.job = 9
+        s.play_on_charts = false
+        s.page = Page.Charts
+        assert !begin_board_play(mut s, 0)
+        assert s.board_note == "上一个请求还没有结束，请稍候。" && s.note.is_empty()
+        assert !s.play_on_charts
+    }
+}
+
+test "a running leaderboard play's download and end stay on the leaderboards page after a switch to search" {
+    let s = State {}
+    s.job = 9
+    s.play_on_charts = true
+    s.page = Page.Search
+    progress(mut s, "正在下载…")
+    assert s.board_note == "正在下载…" && s.note.is_empty()
+    play_done(mut s, "播放完成")
+    assert s.board_note == "播放完成" && s.note.is_empty() && s.job == 0
+}

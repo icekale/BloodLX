@@ -358,6 +358,115 @@ pub fn poll(platform: str) -> Reply needs { Native } {
     }
 }
 
+/// One board of QQ Music's leaderboards: the id its songs are asked by, and its name.
+pub struct Board {
+    pub bangid: str
+    pub name: str
+}
+
+/// What the background request for the board list has come to: still running, the boards, or the reason it failed.
+pub enum BoardsReply {
+    Pending
+    Boards { list: Vec<Board> }
+    Failed { message: str }
+}
+
+/// The request for QQ Music's board list, from the leaderboard module of its SDK.
+priv fn boards_request() -> str {
+    "{\"module\":\"tx.leaderboard\",\"method\":\"getBoards\",\"args\":[]}"
+}
+
+/// The request for the songs of one board, its first page.
+priv fn board_request(bangid: str) -> str {
+    let args = "[${json_string(bangid)},1]"
+    "{\"module\":\"tx.leaderboard\",\"method\":\"getList\",\"args\":${args}}"
+}
+
+/// Starts the board list in the background. False when another request is still running.
+pub fn begin_boards() -> bool needs { Native } {
+    host_start(boards_request())
+}
+
+/// Starts the songs of a board in the background, by its id. False when another request is still running.
+pub fn begin_board(bangid: str) -> bool needs { Native } {
+    host_start(board_request(bangid))
+}
+
+/// The boards of a board list answer, or the reason it failed.
+pub fn boards_of(answer: str) -> BoardsReply {
+    match try value_of(answer) {
+        .Ok(value) => match try value.get("list") {
+            .Ok(list) => {
+                let boards = boards_from(list)
+                if boards.is_empty() { BoardsReply.Failed { message: "榜单没有列表。" } } else { BoardsReply.Boards { list: boards } }
+            }
+            .Err(_) => BoardsReply.Failed { message: "榜单没有列表。" }
+        }
+        .Err(err) => match err {
+            Error.Failed { message } => BoardsReply.Failed { message }
+        }
+    }
+}
+
+/// What the background request for the board list has come to.
+pub fn poll_boards() -> BoardsReply needs { Native } {
+    if Native.sdk_poll() != 1 {
+        return BoardsReply.Pending
+    }
+    boards_of(Native.sdk_take().to_str() ?? "")
+}
+
+/// The boards in the `list` of a board list answer.
+priv fn boards_from(list: std.json.Value) -> Vec<Board> {
+    let boards: Vec<Board> = Vec.new()
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try list.at(i) {
+            .Ok(item) => {
+                let bangid = text_of(item.clone(), "bangid")
+                let name = text_of(item, "name")
+                if !bangid.is_empty() && !name.is_empty() { boards.push(Board { bangid: bangid, name: name }) }
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    boards
+}
+
+/// The songs of a board's answer, or the reason it failed. Unlike `poll`, an answer without a `list` is a failure, not lyrics, and an
+/// item without a song id or name is left out.
+pub fn board_songs_of(answer: str) -> Reply {
+    match try value_of(answer) {
+        .Ok(value) => match try value.get("list") {
+            .Ok(list) => if list.is_array() { Reply.Songs { list: usable_songs(songs_from("tx", list)) } } else { Reply.Failed { message: "榜单没有歌曲列表。" } }
+            .Err(_) => Reply.Failed { message: "榜单没有歌曲列表。" }
+        }
+        .Err(err) => match err {
+            Error.Failed { message } => Reply.Failed { message }
+        }
+    }
+}
+
+/// The songs with a song id and a name.
+priv fn usable_songs(songs: Vec<Song>) -> Vec<Song> {
+    let kept: Vec<Song> = Vec.new()
+    for i in 0..songs.len() {
+        let song = songs[i].clone()
+        if !song.songmid.is_empty() && !song.name.is_empty() { kept.push(song) }
+    }
+    kept
+}
+
+/// What the background request for a board's songs has come to.
+pub fn poll_board_songs() -> Reply needs { Native } {
+    if Native.sdk_poll() != 1 {
+        return Reply.Pending
+    }
+    board_songs_of(Native.sdk_take().to_str() ?? "")
+}
+
 /// Starts a job on the host's thread: 1 reads a source's handshake, 2 asks it for a song's link, 3 downloads a link. False when another
 /// job is still running.
 priv fn start_job(op: i32, a: str, b: str) -> bool needs { Native } {

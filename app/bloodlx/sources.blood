@@ -391,27 +391,34 @@ priv fn check_decoded(mut s: State, path: str) -> bool needs { playback.Native }
 /// Starts the link of the search hit at `i`, from the first enabled source that offers its platform. poll_sources then downloads the
 /// link and plays it. False when nothing started, and the note says why.
 pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
-    if s.job != 0 {
-        s.search_note = "上一个请求还没有结束，请稍候。"
-        return false
-    }
     if i >= s.hits.len() { return false }
     let song = s.hits[i].clone()
+    play_song(mut s, song)
+}
+
+/// Starts the link of `song` (a search hit or a leaderboard song), as begin_play does. False when nothing started.
+pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    // A rejected play writes its line to the page it was clicked on; only a play that starts takes over the line of its page.
+    if s.job != 0 {
+        if s.page == .Charts { s.board_note = "上一个请求还没有结束，请稍候。" } else { s.note = "上一个请求还没有结束，请稍候。" }
+        return false
+    }
+    s.play_on_charts = s.page == .Charts
     let k = match source_offering(s.sources, song.platform.clone()) {
         .Some(k) => k
         .None => {
-            s.search_note = "没有启用的音源提供${lxsdk.platform_name(song.platform.clone())}，请先在音源页导入。"
+            set_note(mut s, "没有启用的音源提供${lxsdk.platform_name(song.platform.clone())}，请先在音源页导入。")
             return false
         }
     }
     let quality = quality_on(s.sources[k].offers, song.platform.clone())
     if !lxsdk.begin_resolve(s.sources[k].path.clone(), song.clone(), quality) {
-        s.search_note = "上一个请求还没有结束，请稍候。"
+        set_note(mut s, "上一个请求还没有结束，请稍候。")
         return false
     }
     s.job = 9
-    s.search_note = "正在取播放地址…"
-    s.play_hit = .Some(song)
+    set_note(mut s, "正在取播放地址…")
+    s.play_hit = .Some(song.clone())
     s.play_from = s.sources[k].path.clone()
     true
 }
@@ -532,17 +539,22 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
     play_done(mut s, "")
 }
 
-/// Shows a step of a play or a self-test on its page: the sources page for a self-test, else the search page.
-priv fn progress(mut s: State, note: str) {
-    if s.checking { s.source_note = note.clone() } else { s.search_note = note.clone() }
+/// Writes the line of the play now under way: the leaderboards' line if it was started there, else the search line.
+priv fn set_note(mut s: State, text: str) {
+    if s.play_on_charts { s.board_note = text.clone() } else { s.note = text.clone() }
 }
 
-/// Ends a play or a self-test, leaving `note` on the page it was started from: the sources page for a self-test, else the search page.
+/// Shows a step of a play or a self-test on its page: the sources page for a self-test, else the page the play started on.
+priv fn progress(mut s: State, note: str) {
+    if s.checking { s.source_note = note.clone() } else { set_note(mut s, note.clone()) }
+}
+
+/// Ends a play or a self-test, leaving `note` on the page it was started from: the sources page for a self-test, else the page the play started on.
 priv fn play_done(mut s: State, note: str) -> bool {
     s.job = 0
     s.play_hit = .None
     s.play_from = ""
-    if s.checking { s.source_note = note.clone() } else { s.search_note = note.clone() }
+    if s.checking { s.source_note = note.clone() } else { set_note(mut s, note.clone()) }
     s.checking = false
     true
 }
