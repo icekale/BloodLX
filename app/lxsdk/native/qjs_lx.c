@@ -97,7 +97,8 @@ static const char *SHIM =
 "    function (e) { globalThis.__result = { ok: false, error: String(e && e.message || e) }; });"
 "};";
 
-static char g_out[65536];
+/* shortcut: an answer over 8 MB of text is cut off, so a picture over 4 MB as hex shows none; upgrade when pictures stream to the app. */
+static char g_out[8 << 20];
 static char g_err[2048];
 
 static long long mono_ms(void) {

@@ -82,19 +82,41 @@ priv fn playing_path(s: State) -> str {
 /// cache rule: a song's picture is loaded once, as the song starts, and not again while it plays.
 pub fn cover_due(s: State) -> bool { playing_path(s) != s.cover_path }
 
-/// Loads the picture of the song that plays when cover_due says so, and lets go of the one held before. Called after each
-/// message and before each shot, where the file system and the window are provided. `host` is the window's handle, 0 with none.
+/// Loads the picture of the song that plays when cover_due says so, and lets go of the one held before. Called after each message and
+/// before each shot, where the file system and the window are provided. `host` is the window's handle, 0 with none. A song with no
+/// picture of its own holds the one its online search found, once that has come (see online_cover).
 /// shortcut: only the picture of the song that plays is held, so a song played again is loaded again, upgrade when the window keeps a picture for each song within a size limit.
 /// shortcut: the picture is decoded on the window's callback, so a large cover can stall the window at the song's start, upgrade when decoding runs on a thread of its own.
 pub fn refresh_cover(mut s: State, host: u64) needs { std.sys.Fs, ui.WindowHost } {
-    if !cover_due(s) { return }
-    match s.cover {
-        .Some(id) => release_picture(host, id)
-        .None => {}
+    if cover_due(s) {
+        match s.cover {
+            .Some(id) => release_picture(host, id)
+            .None => {}
+        }
+        let path = playing_path(s)
+        s.cover_path = path.clone()
+        s.cover = if path.is_empty() || host == 0 { .None } else { upload_picture(host, read_cover(path)) }
     }
-    let path = playing_path(s)
-    s.cover_path = path.clone()
-    s.cover = if path.is_empty() || host == 0 { .None } else { upload_picture(host, read_cover(path)) }
+    if s.cover.is_none() && host != 0 {
+        let bytes = online_cover(s)
+        if !bytes.is_empty() {
+            s.cover = upload_picture(host, decode_cover(bytes))
+            // A picture that does not decode, or that the window keeps none of, is kept as none, so it is not tried again.
+            if s.cover.is_none() {
+                let path = playing_path(s)
+                s.online_covers.insert(path, Vec.new())
+            }
+        }
+    }
+}
+
+/// The picture found online for the song that plays, or empty while there is none. Only the song that plays is looked up, so a
+/// picture that comes after the song has changed is kept for its own song and does not show on the new one.
+pub fn online_cover(s: State) -> Vec<u8> {
+    match s.online_covers.lookup(playing_path(s)) {
+        .Some(bytes) => bytes
+        .None => Vec.new()
+    }
 }
 
 /// Uploads a decoded picture to the window and returns its id; None when there is no picture, or the window keeps none.

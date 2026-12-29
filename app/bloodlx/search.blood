@@ -124,10 +124,32 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
+/// Starts the search for the song on screen, for its picture, when it has no picture of its own and none is kept for it yet. The
+/// search runs in the background, and poll_cover then asks for the picture of its first matching hit. False when nothing started,
+/// and the next message tries again.
+/// shortcut: the search is the file's name, as the lyric's is, so a file named "singer - name" rarely matches, upgrade when the tags are read.
+/// shortcut: the picture is searched on the platform chosen on the search page, as the lyric is, and Netease makes no request, upgrade when the SDK bundle has a Netease picture module.
+pub fn begin_online_cover(mut s: State) -> bool needs { lxsdk.Native } {
+    let path = playing_path(s)
+    if path.is_empty() || s.cover is .Some(_) || s.platform_id == "wy" || s.job != 0 || s.online_covers.contains(path.clone()) { return false }
+    let track = match s.queue.current() {
+        .Some(t) => t
+        .None => return false
+    }
+    if !lxsdk.begin_search(s.platform_id, track.name) { return false }
+    s.job = 5
+    s.job_platform = s.platform_id.clone()
+    s.cover_job = path
+    true
+}
+
 /// Shows the reply of the background request once it has come. True when there is nothing left to wait for.
 pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native } {
     if s.job == 0 {
         return true
+    }
+    if s.job >= 5 {
+        return poll_cover(mut s)
     }
     if s.job >= 3 {
         return poll_online(mut s)
@@ -189,6 +211,56 @@ priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
             show_online_lyric(mut s, path.clone(), OnlineLyric { lines: Vec.new(), note: note })
         }
     }
+    s.job = 0
+    true
+}
+
+/// The reply to the background request for a song's picture, in three steps: the search (job 5) gives the first hit that matches the
+/// song, the hit's picture address (job 6) gives the picture's bytes (job 7), and those are kept for the song. Each step starts the
+/// next when its answer has come. A step that fails or has no match keeps no picture for the song. True when there is nothing left to
+/// wait for.
+/// shortcut: a failed step keeps no picture for the song for the session, so the song is not tried again, upgrade when retries back off.
+/// shortcut: a picture costs three requests, search, address and bytes, where the lyric costs two, upgrade when the SDK bundle returns the bytes with the address.
+priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
+    let path = s.cover_job.clone()
+    let bytes: Vec<u8> = Vec.new()
+    if s.job == 5 {
+        match lxsdk.poll(s.job_platform) {
+            .Pending => return false
+            .Songs { list } => {
+                let (name, singer) = match track_at(s.queue.tracks, path.clone()) {
+                    .Some(t) => (t.name.clone(), t.singer.clone())
+                    .None => ("", "")
+                }
+                match first_match(name, singer, list) {
+                    .Some(i) => {
+                        if lxsdk.begin_picture(list[i].clone()) {
+                            s.job = 6
+                            return false
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    } else {
+        match lxsdk.poll_text() {
+            .Pending => return false
+            .Text { text } => {
+                if s.job == 6 {
+                    if !text.is_empty() && lxsdk.begin_image(text) {
+                        s.job = 7
+                        return false
+                    }
+                } else {
+                    bytes = lxsdk.hex_bytes(text)
+                }
+            }
+            .Failed { message } => {}
+        }
+    }
+    s.online_covers.insert(path, bytes)
     s.job = 0
     true
 }

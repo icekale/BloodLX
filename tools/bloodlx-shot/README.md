@@ -26,6 +26,8 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-cover.png` | 播放页，待播放标签（`now_tab` 2），第 4 首 Paper Kites（`fixtures/kites/cover.jpg`，有封面）；播放页的封面和播放条的封面都是这张图 |
 | `/tmp/bloodlx-shots/shot/play-lyric-online.png` | 歌词标签，第 3 首（没有 .lrc，歌词来自在线，见 `fixtures/online/`，带译文），播放位置 12.6 秒，正唱的 The last ferry 一行紧接在第一行下面，不在 30% 处：`lyric_rest_tops` 把正唱的行放在窗格高度的 30% 与它上面各行高度中较小的一个，这里它上面只有一行 |
 | `/tmp/bloodlx-shots/shot/play-lyric-no-match.png` | 歌词标签，第 5 首（没有 .lrc，在线没有匹配），“这首歌暂时没有歌词。”下面是原因 |
+| `/tmp/bloodlx-shots/shot/play-cover-online.png` | 播放页，待播放标签（`now_tab` 2），第 3 首 Night Ferry 没有封面，在线搜索取到的封面是 `fixtures/online/cover.jpg`（`kites/cover.jpg` 的副本，代替在线返回的图片）；播放页的封面和播放条的封面都是这张图 |
+| `/tmp/bloodlx-shots/shot/play-cover-stale.png` | 同上，正在播放第 5 首 Low Tide（没有封面），而那张在线封面是为第 3 首取到的：第 5 首显示占位图，不显示第 3 首的封面 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-0.png` | 歌词标签，正唱的行从 Gulls 换到 Every（26.8 秒起）的那一刻，窗口还在原处 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-100.png` | 同上，换行后 100 ms，窗口在两个位置之间 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-250.png` | 同上，换行后 250 ms，Every 已落在 30% 处 |
@@ -37,6 +39,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 - `app/bloodlx/shot/main.blood` 的 `shot_state` 设置 `now_open`、`now_tab`、`position_ms`（`SHOT_POS_MS`）和播放中的曲目（`SHOT_AT`）。歌词用应用自己的 `refresh_lyric` 读取。
 - 画面是应用自己的 `bloodlx.draw`：`ui.Window.open` 离屏打开 Headless 表面，`Scene.step_host_with` 排版和绘制，`present_offscreen` 提交，`read_pixels` 读回 BGRA。
 - `fixtures/queue.tsv`：五首虚构曲目（id、名称、歌手、专辑、长度毫秒、文件名，制表符分隔）。第 4 首的文件在 `fixtures/kites/` 里，那里的 `cover.jpg` 是它的封面（虚构的风筝画，只有它有封面）；其余曲目的文件夹里没有封面。`fixtures/song.lrc`：虚构歌词，带译文，33.5 秒处有一个空行（间奏）。两者都不是真实歌曲。
+- `fixtures/online/cover.jpg`：在线封面的替身，见上表的 `play-cover-online.png`。
 
 ## 中文字体
 

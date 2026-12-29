@@ -6,10 +6,12 @@ LX Music's platform search and lyrics, for BloodLX. Two parts:
   the system curl (`lx.request`), crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and one background request
   at a time (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`).
 - `sdk/`: the build of the SDK bundle from LX Music's `musicSdk` modules (Apache-2.0), with shims for the Node and desktop
-  modules they import. Output: `resources/lx-sdk.js` and `native/lx_sdk_bundle.c` (the same bundle as a C array, compiled
+  modules they import. It also has `image.fetch` (`sdk/shims/image.js`), which returns a picture's bytes as hex text. Output: `resources/lx-sdk.js` and `native/lx_sdk_bundle.c` (the same bundle as a C array, compiled
   into the host, so nothing is read from disk at run time).
 
 `lxsdk.blood` is the Blood API: `search`, `lyric` (blocking), and `begin_search`, `begin_lyric`, `poll` (background).
+A picture takes two requests: `begin_picture` gives the platform's address for the song (its `pic` method), and `begin_image`
+gives the bytes at that address as hex, which `hex_bytes` reads back; both are read with `poll_text`.
 
 ## Build
 

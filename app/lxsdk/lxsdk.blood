@@ -1,6 +1,6 @@
-/// LX Music's platform search and lyrics, run by the QuickJS host (`native/`) on the SDK bundle compiled into it.
-/// `search` and `lyric` block until the platform answers. `begin_search`, `begin_lyric` and `poll` run the same
-/// request on a thread of the host, so a window can keep drawing while it waits; one request runs at a time.
+/// LX Music's platform search, lyrics and pictures (covers), run by the QuickJS host (`native/`) on the SDK bundle compiled into it.
+/// `search` and `lyric` block until the platform answers. `begin_search`, `begin_lyric`, `begin_picture`, `begin_image` and `poll`
+/// run the same request on a thread of the host, so a window can keep drawing while it waits; one request runs at a time.
 namespace lxsdk
 
 /// Why a search or a lyric did not come back: the SDK's own message, or what the host could not do.
@@ -31,6 +31,8 @@ pub struct Song {
     pub lrc_url: str
     pub mrc_url: str
     pub trc_url: str
+    /// The album id, which Kugou's and Tencent's pictures need; "" on other platforms.
+    pub album_id: str = ""
 }
 
 /// A song's lyric as LX gives it: the text with its time tags, and the translation when there is one.
@@ -44,6 +46,14 @@ pub enum Reply {
     Pending
     Songs { list: Vec<Song> }
     Lyrics { lyric: Lyric }
+    Failed { message: str }
+}
+
+/// What a background request for a picture has come to: still running, its text (the address of a picture, or its bytes as
+/// hex, see hex_bytes), or the reason it failed. An answer of null is the empty text.
+pub enum TextReply {
+    Pending
+    Text { text: str }
     Failed { message: str }
 }
 
@@ -175,6 +185,7 @@ priv fn song_of(platform: str, v: std.json.Value) -> Song {
         lrc_url: text_of(v, "lrcUrl"),
         mrc_url: text_of(v, "mrcUrl"),
         trc_url: text_of(v, "trcUrl"),
+        album_id: text_of(v, "albumId"),
     }
 }
 
@@ -202,16 +213,32 @@ priv fn search_request(platform: str, keyword: str) -> str {
     "{\"module\":${module},\"method\":\"search\",\"args\":${args}}"
 }
 
-/// The request for a song's lyric. Migu asks for the song info by copyright id when there is no mrc address; LX passes
-/// that id in the songmid field. Empty addresses are "" rather than null: LX tests null, and an empty mrc address then
-/// falls back to the lrc one.
+/// A song as the SDK's lyric and picture methods take it: its ids, name, singer and album id. The songmid is the platform's song id
+/// from its search, as LX's own lookups pass it (Migu's song info is asked by it). Empty addresses are "" rather than null: LX tests
+/// null, and an empty mrc address then falls back to the lrc one.
+priv fn info_json(song: Song) -> str {
+    "{\"songmid\":${json_string(song.songmid)},\"songId\":${json_number(song.song_id)},\"copyrightId\":${json_string(song.copyright_id)},\"lrcUrl\":${json_string(song.lrc_url)},\"mrcUrl\":${json_string(song.mrc_url)},\"trcUrl\":${json_string(song.trc_url)},\"hash\":${json_string(song.hash)},\"name\":${json_string(song.name)},\"singer\":${json_string(song.singer)},\"albumId\":${json_string(song.album_id)},\"interval\":${json_string(song.interval)}}"
+}
+
+/// The request for a song's lyric.
 priv fn lyric_request(song: Song) -> str fails { Error } {
     let platform = song.platform.clone()
-    let songmid = if platform == "mg" { song.copyright_id.clone() } else { song.songmid.clone() }
-    let info = "{\"songmid\":${json_string(songmid)},\"songId\":${json_number(song.song_id)},\"copyrightId\":${json_string(song.copyright_id)},\"lrcUrl\":${json_string(song.lrc_url)},\"mrcUrl\":${json_string(song.mrc_url)},\"trcUrl\":${json_string(song.trc_url)},\"hash\":${json_string(song.hash)},\"name\":${json_string(song.name)},\"interval\":${json_string(song.interval)}}"
+    let info = info_json(song)
     let module = json_string("${platform}.lyric")
     let args = if platform == "kw" { "[${info},true]" } else if platform == "tx" || platform == "kg" || platform == "mg" { "[${info}]" } else { fail Error.Failed { message: "这个平台暂时没有歌词。" } }
     "{\"module\":${module},\"method\":\"getLyric\",\"args\":${args}}"
+}
+
+/// The request for a song's picture address: the pic method of its platform, as LX's cover lookup calls it.
+/// shortcut: Migu's picture fails in LX's pic method, which passes a promise to Promise.all, so Migu songs keep no picture, upgrade when LX's Migu song info is fixed.
+priv fn picture_request(song: Song) -> str {
+    let module = json_string("${song.platform}.pic")
+    "{\"module\":${module},\"method\":\"getPic\",\"args\":[${info_json(song)}]}"
+}
+
+/// The request for the bytes of a picture at `url`, as hex text (see hex_bytes).
+priv fn image_request(url: str) -> str {
+    "{\"module\":\"image.fetch\",\"method\":\"bytes\",\"args\":[${json_string(url)}]}"
 }
 
 /// The lyric text of a lyric answer.
@@ -248,6 +275,62 @@ pub fn begin_lyric(song: Song) -> bool needs { Native } {
         .Ok(request) => host_start(request)
         .Err(_) => false
     }
+}
+
+/// Starts a song's picture address in the background: the pic method of its platform, which poll_text gives. False when another
+/// request is still running, or the request cannot be made.
+pub fn begin_picture(song: Song) -> bool needs { Native } {
+    host_start(picture_request(song))
+}
+
+/// Starts the bytes of the picture at `url` in the background, which poll_text gives as hex (see hex_bytes). False when another
+/// request is still running.
+pub fn begin_image(url: str) -> bool needs { Native } {
+    host_start(image_request(url))
+}
+
+/// The text of a text answer, or the SDK's message as Failed. A null answer is "".
+priv fn text_reply(answer: str) -> TextReply {
+    match try value_of(answer) {
+        .Ok(value) => {
+            let text = match value.as_str() {
+                .Some(t) => t
+                .None => ""
+            }
+            TextReply.Text { text }
+        }
+        .Err(err) => match err {
+            Error.Failed { message } => TextReply.Failed { message }
+        }
+    }
+}
+
+/// What the background request for text has come to: an address or hex text, as begin_picture and begin_image give it.
+pub fn poll_text() -> TextReply needs { Native } {
+    if Native.sdk_poll() != 1 {
+        return TextReply.Pending
+    }
+    text_reply(Native.sdk_take().to_str() ?? "")
+}
+
+/// The bytes of hex text, two digits a byte, as begin_image answers them; the bytes stop at the first pair that is not hex.
+pub fn hex_bytes(text: str) -> Vec<u8> {
+    let digits = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < digits.len() {
+        let hi = hex_digit(digits[i])
+        let lo = hex_digit(digits[i + 1])
+        if hi > 15 || lo > 15 { return out }
+        out.push(hi * 16 + lo)
+        i += 2
+    }
+    out
+}
+
+/// The value of a hex digit, or 16 for a byte that is none.
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { 16 }
 }
 
 /// What the background request has come to. `platform` is the platform the search was started on.

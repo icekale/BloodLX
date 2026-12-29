@@ -27,13 +27,15 @@ const replaced = {
   dns: shim('dns.js'),
 };
 
-// The SDK modules that the probe runs, by name. Each one is reached as lxSdk.<platform>.<module>.
+// The SDK modules that the probe runs, by name. Each one is reached as lxSdk.<platform>.<module>. `pic` is the platform's
+// getPic: tx's is in its index.js, where LX defines it. `image.fetch` is ours (shims/image.js): the bytes of a picture.
 const modules = {
-  kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js') },
-  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js') },
-  kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js'), lyric: path.join(sdkRoot, 'kg/lyric.js') },
-  mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js') },
+  kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js'), pic: path.join(sdkRoot, 'kw/pic.js') },
+  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js') },
+  kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js'), lyric: path.join(sdkRoot, 'kg/lyric.js'), pic: path.join(sdkRoot, 'kg/pic.js') },
+  mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(sdkRoot, 'mg/pic.js') },
   wy: { musicSearch: path.join(here, 'wy-search.js') },
+  image: { fetch: path.join(here, 'shims', 'image.js') },
 };
 
 const entryLines = [];
