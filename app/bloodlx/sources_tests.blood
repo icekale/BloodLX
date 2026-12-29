@@ -123,3 +123,53 @@ test "a saved file that is not a list of sources, or is missing, loads as no sou
         assert load_sources(std.path.join(m, "missing.json")).is_empty()
     }
 }
+
+test "a deleted source leaves the list, the rest keep their order, and the list is saved" {
+    provide { std.sys.Host } {
+        let s = start_state("")
+        s.sources = [Source { path: "a.js", name: "甲" }, Source { path: "b.js", name: "乙" }, Source { path: "c.js", name: "丙" }]
+        delete_source(mut s, 1)
+        assert s.sources.len() == 2 && s.sources[0].name == "甲" && s.sources[1].name == "丙" && s.sources_dirty
+        s.sources_dirty = false
+        delete_source(mut s, 9)
+        assert s.sources.len() == 2 && !s.sources_dirty
+        let t = std.r#test.TempDir.with_prefix("bloodlx-sources")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "sources.json")
+        delete_source(mut s, 0)
+        assert save_sources(file.clone(), s.sources)
+        let back = load_sources(file)
+        assert back.len() == 1 && back[0].name == "丙"
+    }
+}
+
+test "a play that fails is its source's last error, until one of its plays goes through" {
+    provide { lxsdk.Native } {
+        let s = State { sources: [Source { path: "a.js", name: "甲" }] }
+        s.play_from = "a.js"
+        s.job = 9
+        assert fetch_link(mut s, "file:///etc/passwd")
+        assert s.sources[0].last_error == "没有返回可用的播放地址。" && s.sources_dirty && s.job == 0
+        s.sources_dirty = false
+        s.play_from = "a.js"
+        set_source_error(mut s, "没有返回可用的播放地址。")
+        assert !s.sources_dirty
+        s.play_from = "gone.js"
+        set_source_error(mut s, "")
+        assert s.sources[0].last_error == "没有返回可用的播放地址。"
+        s.play_from = "a.js"
+        set_source_error(mut s, "")
+        assert s.sources[0].last_error.is_empty() && s.sources_dirty
+    }
+}
+
+test "a source's last error is saved and comes back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-sources")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "sources.json")
+        assert save_sources(file.clone(), [Source { path: "a.js", name: "甲", last_error: "播放失败：下载超时" }])
+        let back = load_sources(file)
+        assert back[0].last_error == "播放失败：下载超时"
+    }
+}

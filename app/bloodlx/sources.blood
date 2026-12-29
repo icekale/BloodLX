@@ -9,6 +9,8 @@ pub struct Source {
     pub name: str
     pub enabled: bool = true
     pub offers: Vec<lxsdk.Offer> = []
+    /// The reason the last play that asked this source failed; "" once one of its plays went through.
+    pub last_error: str = ""
 }
 
 /// A source script read and checked, waiting for the user to install it: the source, and the header fields shown before install.
@@ -102,7 +104,7 @@ pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
             offers = if offers.is_empty() { o } else { "$offers,$o" }
         }
         let on = if sources[i].enabled { "true" } else { "false" }
-        let one = "{\"name\":${lxsdk.json_string(sources[i].name.clone())},\"path\":${lxsdk.json_string(sources[i].path.clone())},\"enabled\":$on,\"offers\":[$offers]}"
+        let one = "{\"name\":${lxsdk.json_string(sources[i].name.clone())},\"path\":${lxsdk.json_string(sources[i].path.clone())},\"enabled\":$on,\"offers\":[$offers],\"last_error\":${lxsdk.json_string(sources[i].last_error.clone())}}"
         items = if items.is_empty() { one } else { "$items,$one" }
     }
     match try std.path.parent(path) {
@@ -155,7 +157,7 @@ priv fn source_of(v: std.json.Value) -> Option<Source> {
         .Ok(b) => match b.as_bool() { .Some(on) => on, .None => true }
         .Err(_) => true
     }
-    .Some(Source { path: path, name: lxsdk.text_of(v.clone(), "name"), enabled: enabled, offers: offers_json(v) })
+    .Some(Source { path: path, name: lxsdk.text_of(v.clone(), "name"), enabled: enabled, offers: offers_json(v.clone()), last_error: lxsdk.text_of(v, "last_error") })
 }
 
 /// The platforms of a saved source, each with its qualities.
@@ -191,6 +193,18 @@ pub fn toggle_source(mut s: State, i: u64) {
         s.sources[i].enabled = !s.sources[i].enabled
         s.sources_dirty = true
     }
+}
+
+/// Drops the source at `i` from the list, and saves the list. Its script file is not touched.
+pub fn delete_source(mut s: State, i: u64) {
+    if i >= s.sources.len() { return }
+    let kept: Vec<Source> = Vec.new()
+    for j in 0..s.sources.len() {
+        if j != i { kept.push(s.sources[j].clone()) }
+    }
+    s.sources = kept
+    s.sources_dirty = true
+    s.source_note = "已删除音源，脚本文件没有动。"
 }
 
 /// The platforms of a source's handshake came back: it becomes a candidate that waits for install. None is listed until then.
@@ -292,6 +306,7 @@ pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
     s.job = 9
     s.search_note = "正在取播放地址…"
     s.play_hit = .Some(song)
+    s.play_from = s.sources[k].path.clone()
     true
 }
 
@@ -321,13 +336,13 @@ priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native } 
     match lxsdk.poll_text() {
         .Pending => false
         .Text { text } => if s.job == 9 { fetch_link(mut s, text) } else { add_and_play(mut s, text) }
-        .Failed { message } => play_done(mut s, "播放失败：${message}")
+        .Failed { message } => play_failed(mut s, "播放失败：${message}")
     }
 }
 
 /// Downloads the link of the song to play. False while the download is on its way.
 priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
-    if !valid_link(url.clone()) { return play_done(mut s, "没有返回可用的播放地址。") }
+    if !valid_link(url.clone()) { return play_failed(mut s, "没有返回可用的播放地址。") }
     if !lxsdk.begin_fetch(url) { return play_done(mut s, "下载没有开始，请稍后再试。") }
     s.job = 10
     s.search_note = "正在下载…"
@@ -344,6 +359,7 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native } 
         }
         .None => {}
     }
+    set_source_error(mut s, "")
     play_done(mut s, "")
 }
 
@@ -351,8 +367,25 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native } 
 priv fn play_done(mut s: State, note: str) -> bool {
     s.job = 0
     s.play_hit = .None
+    s.play_from = ""
     s.search_note = note.clone()
     true
+}
+
+/// Ends a play that the source it asked failed: `note` is shown on the search page and kept as that source's last error.
+priv fn play_failed(mut s: State, note: str) -> bool {
+    set_source_error(mut s, note.clone())
+    play_done(mut s, note)
+}
+
+/// Keeps `reason` as the last error of the source the play asked (`play_from`); "" once one of its plays goes through.
+priv fn set_source_error(mut s: State, reason: str) {
+    for i in 0..s.sources.len() {
+        if s.sources[i].path == s.play_from && s.sources[i].last_error != reason {
+            s.sources[i].last_error = reason.clone()
+            s.sources_dirty = true
+        }
+    }
 }
 
 /// The platforms a source offers, by name, joined with " · ".
@@ -374,7 +407,7 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let chip_on = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
     let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(12.0, 0.0) })
+    let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(12.0, 9.0) })
     v.row("source-bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
         v.field("source-path", "", s.source_path.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .SourcePath(p) })
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Import)
@@ -413,14 +446,21 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.scroll("sources", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         for i in 0..s.sources.len() {
             let src = s.sources[i].clone()
-            v.row("source-$i", ui.Box { h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+            v.row("source-$i", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
                 v.col("source-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     v.text("source-name-$i", src.name.clone(), name_st)
                     v.text("source-meta-$i", "${platforms_text(src.offers)} · ${src.path}", dim)
+                    if !src.last_error.is_empty() {
+                        v.text("source-error-$i", "上次失败：${src.last_error}", dim)
+                    }
                 }
                 v.row("source-toggle-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if src.enabled { chip_on } else { chip } }) { mut v =>
                     v.on_click(.ToggleSource(i))
                     v.text("source-toggle-text-$i", if src.enabled { "已启用" } else { "已停用" }, if src.enabled { on_label } else { label })
+                }
+                v.row("source-delete-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+                    v.on_click(.DeleteSource(i))
+                    v.text("source-delete-text-$i", "删除", label)
                 }
             }
         }
