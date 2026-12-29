@@ -230,19 +230,25 @@ pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) {
     }
 }
 
-/// Installs the source waiting for confirmation: it joins the list and is saved. Nothing joins the list without this.
-pub fn install_import(mut s: State) {
+/// Installs the source waiting for confirmation: it joins the list and is saved. Nothing joins the list without this. True when it joined.
+pub fn install_import(mut s: State) -> bool {
+    if s.job != 0 {
+        s.source_note = "上一个请求还没有结束，请稍后再安装。"
+        return false
+    }
     match s.importing.take() {
         .Some(cand) => {
             if cand.source.offers.is_empty() {
                 s.source_note = "${cand.source.name} 没有取到平台，不能安装。"
+                false
             } else {
                 s.source_note = "已导入 ${cand.source.name}，提供 ${cand.source.offers.len()} 个平台。"
                 s.sources.push(cand.source)
                 s.sources_dirty = true
+                true
             }
         }
-        .None => {}
+        .None => false
     }
 }
 
@@ -257,6 +263,10 @@ pub fn cancel_import(mut s: State) {
 /// Starts the import of the source script at the path typed. Its name is read from the file, and its handshake runs in the background;
 /// poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    if s.job != 0 {
+        s.source_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
     if s.importing.is_some() {
         s.source_note = "请先安装或取消待确认的音源。"
         return false
@@ -298,9 +308,65 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     true
 }
 
+/// Starts the self-test of the source at `i`, just installed: its link for a fixed song on Kuwo is downloaded, and the file must decode.
+/// False when nothing started, and the note says why; a failure is kept as the source's last error.
+pub fn begin_check(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    if s.job != 0 {
+        s.source_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    let path = s.sources[i].path.clone()
+    // shortcut: only Kuwo has a fixed song here, so a source without Kuwo is not self-tested; upgrade with a fixed song per platform.
+    if !offers_platform(s.sources[i].offers.clone(), "kw") {
+        s.play_from = path
+        s.checking = true
+        let _ = failed_at(mut s, "取固定歌曲", "这个音源没有酷我平台，没有固定歌曲可测。")
+        return false
+    }
+    let quality = quality_on(s.sources[i].offers.clone(), "kw")
+    if !lxsdk.begin_resolve(path.clone(), check_song(), quality) {
+        s.source_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    s.job = 9
+    s.checking = true
+    s.play_from = path
+    s.source_note = "正在自检…"
+    true
+}
+
+/// The song a self-test asks for: 晴天 on Kuwo, the one the link was checked with (tools/lx-probe/README.md).
+priv fn check_song() -> lxsdk.Song {
+    lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+}
+
+priv fn offers_platform(offers: [lxsdk.Offer], platform: str) -> bool {
+    for i in 0..offers.len() {
+        if offers[i].platform == platform { return true }
+    }
+    false
+}
+
+/// The self-test's last step: the file the link gave must decode. Only its header is read, so the 3-second listen is not played.
+/// shortcut: a file that decodes is a pass, though the song may be cut short; the listen is not played and no output is opened.
+/// shortcut: the download stays in the temp folder, as a played song's does; upgrade when the fetch can delete its file (item 8, the SDK).
+priv fn check_decoded(mut s: State, path: str) -> bool needs { playback.Native } {
+    match try playback.file_info(path) {
+        .Ok(_) => {
+            set_source_error(mut s, "")
+            play_done(mut s, "自检通过：这个音源能取到歌曲，文件能解码。")
+        }
+        .Err(_) => failed_at(mut s, "解码", "下载的文件不能解码。")
+    }
+}
+
 /// Starts the link of the search hit at `i`, from the first enabled source that offers its platform. poll_sources then downloads the
 /// link and plays it. False when nothing started, and the note says why.
 pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    if s.job != 0 {
+        s.search_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
     if i >= s.hits.len() { return false }
     let song = s.hits[i].clone()
     let k = match source_offering(s.sources, song.platform.clone()) {
@@ -348,21 +414,22 @@ priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native } 
     match lxsdk.poll_text() {
         .Pending => false
         .Text { text } => if s.job == 9 { fetch_link(mut s, text) } else { add_and_play(mut s, text) }
-        .Failed { message } => play_failed(mut s, "播放失败：${message}")
+        .Failed { message } => failed_at(mut s, if s.job == 9 { "取地址" } else { "下载" }, message)
     }
 }
 
 /// Downloads the link of the song to play. False while the download is on its way.
 priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
-    if !valid_link(url.clone()) { return play_failed(mut s, "没有返回可用的播放地址。") }
+    if !valid_link(url.clone()) { return failed_at(mut s, "取地址", "没有返回可用的播放地址。") }
     if !lxsdk.begin_fetch(url) { return play_done(mut s, "下载没有开始，请稍后再试。") }
     s.job = 10
-    s.search_note = "正在下载…"
+    progress(mut s, "正在下载…")
     false
 }
 
 /// Adds the downloaded file to the queue as the song's track, and plays it.
 priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native } {
+    if s.checking { return check_decoded(mut s, path) }
     match s.play_hit.take() {
         .Some(song) => {
             s.queue.tracks.push(Track { id: "${song.platform}:${song.songmid}", name: song.name.clone(), singer: song.singer.clone(), album: song.album.clone(), source: song.platform.clone(), path: path.clone() })
@@ -375,17 +442,25 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native } 
     play_done(mut s, "")
 }
 
-/// Ends a play, leaving `note` on the search page.
+/// Shows a step of a play or a self-test on its page: the sources page for a self-test, else the search page.
+priv fn progress(mut s: State, note: str) {
+    if s.checking { s.source_note = note.clone() } else { s.search_note = note.clone() }
+}
+
+/// Ends a play or a self-test, leaving `note` on the page it was started from: the sources page for a self-test, else the search page.
 priv fn play_done(mut s: State, note: str) -> bool {
     s.job = 0
     s.play_hit = .None
     s.play_from = ""
-    s.search_note = note.clone()
+    if s.checking { s.source_note = note.clone() } else { s.search_note = note.clone() }
+    s.checking = false
     true
 }
 
-/// Ends a play that the source it asked failed: `note` is shown on the search page and kept as that source's last error.
-priv fn play_failed(mut s: State, note: str) -> bool {
+/// Ends a play or a self-test that failed at `step`, saying the step and why; the note is kept as the source's last error.
+priv fn failed_at(mut s: State, step: str, why: str) -> bool {
+    let kind = if s.checking { "自检" } else { "播放" }
+    let note = "${kind}失败（$step）：$why"
     set_source_error(mut s, note.clone())
     play_done(mut s, note)
 }
