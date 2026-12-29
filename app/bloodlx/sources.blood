@@ -1,6 +1,6 @@
 /// The sources: LX Music's custom source scripts, imported from a file on this computer. A source offers platforms, and gives the link of a
 /// song on them; a search hit plays through the first enabled source that offers its platform.
-/// shortcut: the sources are kept for the session only, so they are imported again when the app starts; upgrade when the list is saved.
+/// shortcut: a saved source keeps the platforms it had when imported, so a script edited later needs importing again; a saved file that is gone stays listed, and its play says why.
 namespace bloodlx
 
 /// A source script imported: its file, the name it gives itself, whether it is on, and the platforms it offers.
@@ -57,9 +57,127 @@ pub fn valid_link(url: str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://")) && url.len() <= 2048
 }
 
+/// The file the sources are saved to: bloodlx/sources.json in the config folder (APPDATA on Windows, else ~/.config).
+priv fn sources_file() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("APPDATA") {
+        .Some(d) => d
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => std.path.join(h, ".config")
+            .None => "."
+        }
+    }
+    std.path.join(base, "bloodlx/sources.json")
+}
+
+/// The sources saved by the last run; none when there is no file yet.
+pub fn load_saved() -> Vec<Source> needs { std.sys.Fs, std.sys.Env } {
+    load_sources(sources_file())
+}
+
+/// Writes the sources to `path` as JSON, creating its folder. False when the file cannot be written.
+pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
+    let items = ""
+    for i in 0..sources.len() {
+        let offers = ""
+        for j in 0..sources[i].offers.len() {
+            let qualitys = ""
+            for k in 0..sources[i].offers[j].qualitys.len() {
+                let q = lxsdk.json_string(sources[i].offers[j].qualitys[k].clone())
+                qualitys = if qualitys.is_empty() { q } else { "$qualitys,$q" }
+            }
+            let o = "{\"platform\":${lxsdk.json_string(sources[i].offers[j].platform.clone())},\"qualitys\":[$qualitys]}"
+            offers = if offers.is_empty() { o } else { "$offers,$o" }
+        }
+        let on = if sources[i].enabled { "true" } else { "false" }
+        let one = "{\"name\":${lxsdk.json_string(sources[i].name.clone())},\"path\":${lxsdk.json_string(sources[i].path.clone())},\"enabled\":$on,\"offers\":[$offers]}"
+        items = if items.is_empty() { one } else { "$items,$one" }
+    }
+    match try std.path.parent(path) {
+        .Ok(dir) => match try std.sys.Fs.make_dir_all(dir) {
+            .Ok(_) => {}
+            .Err(_) => return false
+        }
+        .Err(_) => {}
+    }
+    match try std.sys.write_text(path, "[$items]") {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// The sources in `path`, as save_sources wrote them; none when the file is missing or is not a list of sources.
+pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
+    let out: Vec<Source> = Vec.new()
+    let body: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match body {
+        .Some(t) => t
+        .None => return out
+    }
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(text), 64) {
+        .Ok(d) => d
+        .Err(_) => return out
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try doc.at(i) {
+            .Ok(item) => {
+                match source_of(item) {
+                    .Some(src) => out.push(src)
+                    .None => {}
+                }
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    out
+}
+
+/// One saved source; none when it has no path.
+priv fn source_of(v: std.json.Value) -> Option<Source> {
+    let path = lxsdk.text_of(v.clone(), "path")
+    if path.is_empty() { return .None }
+    let enabled = match try v.get("enabled") {
+        .Ok(b) => match b.as_bool() { .Some(on) => on, .None => true }
+        .Err(_) => true
+    }
+    .Some(Source { path: path, name: lxsdk.text_of(v.clone(), "name"), enabled: enabled, offers: offers_json(v) })
+}
+
+/// The platforms of a saved source, each with its qualities.
+priv fn offers_json(v: std.json.Value) -> Vec<lxsdk.Offer> {
+    let out: Vec<lxsdk.Offer> = Vec.new()
+    let list = match try v.get("offers") {
+        .Ok(l) => l
+        .Err(_) => return out
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try list.at(i) {
+            .Ok(item) => {
+                out.push(lxsdk.Offer { platform: lxsdk.text_of(item.clone(), "platform"), qualitys: lxsdk.qualitys_of(item) })
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    out
+}
+
+/// Saves the sources, so the next start has them without importing again. A failure is said on the sources page.
+pub fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let saved = save_sources(sources_file(), s.sources)
+    if !saved { s.source_note = "音源没有保存下来，下次启动要重新导入。" }
+}
+
 /// Turns a source on or off. A source that is off gives no links.
 pub fn toggle_source(mut s: State, i: u64) {
-    if i < s.sources.len() { s.sources[i].enabled = !s.sources[i].enabled }
+    if i < s.sources.len() {
+        s.sources[i].enabled = !s.sources[i].enabled
+        s.sources_dirty = true
+    }
 }
 
 /// Starts the import of the source script at the path typed. Its name is read from the file, and its handshake runs in the background;
@@ -135,6 +253,7 @@ priv fn poll_import(mut s: State) -> bool needs { lxsdk.Native } {
                     } else {
                         s.source_note = "已导入 ${src.name}，提供 ${list.len()} 个平台。"
                         s.sources.push(Source { path: src.path, name: src.name, offers: list })
+                        s.sources_dirty = true
                     }
                 }
                 .None => {}
