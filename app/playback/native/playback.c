@@ -13,6 +13,7 @@
 #include "miniaudio.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -332,6 +333,9 @@ static void bl_pb_write_out(void *out, const float *in, ma_uint32 frames, ma_for
 /* ---- engine: the output ---------------------------------------------------- */
 
 #define BL_PB_SCRATCH 1024 /* frames rendered per step inside the device callback */
+#define BL_PB_BANDS 10
+#define BL_PB_EQ_MAX_DB 12.0f
+static const double BL_PB_BAND_HZ[BL_PB_BANDS] = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
 
 typedef struct {
     ma_engine engine;
@@ -340,7 +344,60 @@ typedef struct {
     int exclusive;      /* 1 when the device runs in exclusive mode */
     ma_format format;   /* the device's sample format */
     float *scratch;     /* BL_PB_SCRATCH stereo frames, for the device callback */
+    /* The equalizer. The UI thread sets a band's gain in hundredths of a dB and bumps `eq_gen`; the render thread rebuilds
+     * the coefficients when the generation moves. A band at 0 is skipped, so a flat equalizer is bit for bit the engine. */
+    _Atomic int32_t eq_cdb[BL_PB_BANDS];
+    _Atomic uint32_t eq_gen;
+    uint32_t coef_gen;                             /* the generation `coef` was built for; render thread only */
+    int32_t coef_cdb[BL_PB_BANDS];
+    double coef[BL_PB_BANDS][5];                   /* b0 b1 b2 -a1 -a2, normalised */
+    double eq_st[BL_PB_BANDS][BL_PB_CHANNELS][4];  /* x1 x2 y1 y2 per channel */
 } bl_pb_engine;
+
+/* Peaking bands from the RBJ cookbook, Q √2 (an octave wide), at the centres below. */
+static void bl_pb_eq_refresh(bl_pb_engine *e) {
+    uint32_t gen = atomic_load(&e->eq_gen);
+    if (gen == e->coef_gen) return;
+    double rate = (double)ma_engine_get_sample_rate(&e->engine);
+    for (int b = 0; b < BL_PB_BANDS; b++) {
+        int32_t cdb = atomic_load(&e->eq_cdb[b]);
+        e->coef_cdb[b] = cdb;
+        if (cdb == 0) continue;
+        double A = pow(10.0, cdb / 4000.0); /* dB / 40 */
+        double w0 = 2.0 * MA_PI * BL_PB_BAND_HZ[b] / rate;
+        double alpha = sin(w0) / (2.0 * 1.41421356237309504880); /* Q = sqrt(2) */
+        double cw = cos(w0);
+        double a0 = 1.0 + alpha / A;
+        e->coef[b][0] = (1.0 + alpha * A) / a0;
+        e->coef[b][1] = (-2.0 * cw) / a0;
+        e->coef[b][2] = (1.0 - alpha * A) / a0;
+        e->coef[b][3] = 2.0 * cw / a0;
+        e->coef[b][4] = -(1.0 - alpha / A) / a0;
+    }
+    e->coef_gen = gen;
+}
+
+/* Runs the ten bands over `frames` interleaved stereo frames in place, one band after another. */
+static void bl_pb_eq_apply(bl_pb_engine *e, float *buf, size_t frames) {
+    bl_pb_eq_refresh(e);
+    for (int b = 0; b < BL_PB_BANDS; b++) {
+        if (e->coef_cdb[b] == 0) continue;
+        const double *c = e->coef[b];
+        for (int ch = 0; ch < BL_PB_CHANNELS; ch++) {
+            double *st = e->eq_st[b][ch];
+            for (size_t k = 0; k < frames; k++) {
+                float *s = &buf[k * BL_PB_CHANNELS + ch];
+                double x = *s;
+                double y = c[0] * x + c[1] * st[0] + c[2] * st[1] + c[3] * st[2] + c[4] * st[3];
+                st[1] = st[0];
+                st[0] = x;
+                st[3] = st[2];
+                st[2] = y;
+                *s = (float)y;
+            }
+        }
+    }
+}
 
 static bl_pb_engine *bl_pb_engine_of(uint64_t h) { return (bl_pb_engine *)(uintptr_t)h; }
 
@@ -360,6 +417,7 @@ static void bl_pb_device_cb(ma_device *dev, void *out, const void *in, ma_uint32
             e->scratch[2 * k] = 0.0f;
             e->scratch[2 * k + 1] = 0.0f;
         }
+        bl_pb_eq_apply(e, e->scratch, n);
         bl_pb_write_out(o + (size_t)done * fb, e->scratch, n, dev->playback.format);
         done += n;
     }
@@ -507,6 +565,14 @@ uint32_t bl_pb_engine_format(uint64_t h) {
 
 int32_t bl_pb_engine_volume(uint64_t h, float v) { return ma_engine_set_volume(&bl_pb_engine_of(h)->engine, v); }
 
+/* Sets band `band` (0 to 9, 31 Hz to 16 kHz) to `db` decibels, -12 to 12. Any value outside that, NaN included, is refused. */
+int32_t bl_pb_engine_eq(uint64_t h, uint32_t band, float db) {
+    if (band >= BL_PB_BANDS || !(db >= -BL_PB_EQ_MAX_DB && db <= BL_PB_EQ_MAX_DB)) return MA_INVALID_ARGS;
+    atomic_store(&bl_pb_engine_of(h)->eq_cdb[band], (int32_t)lroundf(db * 100.0f));
+    atomic_fetch_add(&bl_pb_engine_of(h)->eq_gen, 1u);
+    return MA_SUCCESS;
+}
+
 /* Renders into `out` (n floats, interleaved stereo) and reports the frames made in `got`. Only for an engine without
  * a device: with one, the device does the rendering. */
 int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
@@ -515,6 +581,7 @@ int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
     if (e->has_device) return MA_INVALID_OPERATION;
     ma_uint64 frames = 0;
     ma_result r = ma_engine_read_pcm_frames(&e->engine, out, n / BL_PB_CHANNELS, &frames);
+    bl_pb_eq_apply(e, out, (size_t)frames);
     *got = (uint64_t)frames;
     return r == MA_AT_END ? MA_SUCCESS : r;
 }
