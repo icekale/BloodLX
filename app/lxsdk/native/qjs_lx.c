@@ -90,11 +90,12 @@ static const char *SHIM =
 "  }"
 "};"
 "globalThis.__start = function (req) {"
-"  var p;"
+"  var p, id = globalThis.__cur = (globalThis.__cur || 0) + 1;"
+"  globalThis.__result = null;"
 "  try { p = globalThis.__handler({ action: 'musicUrl', source: req.source, info: { type: req.quality, musicInfo: req.musicInfo } }); }"
 "  catch (e) { globalThis.__result = { ok: false, error: String(e && e.message || e) }; return; }"
-"  Promise.resolve(p).then(function (v) { globalThis.__result = { ok: true, value: v }; },"
-"    function (e) { globalThis.__result = { ok: false, error: String(e && e.message || e) }; });"
+"  Promise.resolve(p).then(function (v) { if (id === globalThis.__cur) globalThis.__result = { ok: true, value: v }; },"
+"    function (e) { if (id === globalThis.__cur) globalThis.__result = { ok: false, error: String(e && e.message || e) }; });"
 "};";
 
 /* shortcut: an answer over 8 MB of text is cut off, so a picture over 4 MB as hex shows none; upgrade when pictures stream to the app. */
@@ -220,6 +221,21 @@ static void pump(JSRuntime *rt, JSContext *ctx) {
         int e = JS_ExecutePendingJob(rt, &c1);
         if (e == 0) return;
         if (e < 0) take_exception(ctx, "job");
+    }
+}
+
+/* Runs the event loop until `done` is true or the deadline passes. Timers run as they come due. Returns 1 when done. */
+static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
+    long long t0 = mono_ms();
+    for (;;) {
+        pump(rt, ctx);
+        if (js_bool(ctx, done)) return 1;
+        js_bool(ctx, "(globalThis.__runDue(), true)");
+        pump(rt, ctx);
+        if (js_bool(ctx, done)) return 1;
+        int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
+        if (wait < 0 || mono_ms() - t0 > DEADLINE_MS) return 0;
+        sleep_ms(wait < 20 ? wait : 20);
     }
 }
 
@@ -735,24 +751,53 @@ static int load_script(JSRuntime *rt, JSContext *ctx, const char *path) {
     return rc;
 }
 
+/* The script kept between calls, so a link request reuses it instead of loading it again. */
+static JSRuntime *kept_rt;
+static JSContext *kept_ctx;
+/* shortcut: one script is kept, so a source played after another one loads its script again; upgrade to one kept script per source when several play. */
+static char *kept_path; /* NULL when the kept script did not load */
+
+static void drop_script(void) {
+    if (kept_ctx) JS_FreeContext(kept_ctx);
+    if (kept_rt) JS_FreeRuntime(kept_rt);
+    free(kept_path);
+    kept_ctx = NULL;
+    kept_rt = NULL;
+    kept_path = NULL;
+}
+
+/* The context with the script at path loaded: the kept one when reuse is set and it holds this path, else a new one.
+ * Returns -1 with g_err set when the script does not load; the context is still set, so the caller can write the error into it. */
+static int script_at(const char *path, int reuse, JSContext **ctx) {
+    if (reuse && kept_ctx && kept_path && strcmp(kept_path, path) == 0) {
+        *ctx = kept_ctx;
+        return 0;
+    }
+    drop_script();
+    kept_ctx = new_host(&kept_rt);
+    kept_path = strdup(path);
+    *ctx = kept_ctx;
+    if (load_script(kept_rt, kept_ctx, path) == 0) return 0;
+    free(kept_path);
+    kept_path = NULL;
+    return -1;
+}
+
 /* The SDK bundle, compiled in from resources/lx-sdk.js by sdk/build.mjs (native/lx_sdk_bundle.c). */
 extern const unsigned char lx_sdk_bundle[];
 extern const size_t lx_sdk_bundle_len;
 
 /* Handshake only. Prints {"ok":true,"value":{"inited":...,"handler":...}}: what the script sent on `inited`, and whether its request
- * handler is registered; or {"ok":false,"error":...}. */
+ * handler is registered; or {"ok":false,"error":...}. The script is loaded fresh and kept for the requests that follow. */
 const char *lx_probe(const char *script_path) {
     g_out[0] = 0;
     g_err[0] = 0;
-    JSRuntime *rt = NULL;
-    JSContext *ctx = new_host(&rt);
-    if (load_script(rt, ctx, script_path) != 0) {
+    JSContext *ctx = NULL;
+    if (script_at(script_path, 0, &ctx) != 0) {
         out_error(ctx, g_err);
     } else {
         out_js(ctx, "JSON.stringify({ok: true, value: {inited: globalThis.__inited, handler: typeof globalThis.__handler}})");
     }
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
     return g_out;
 }
 
@@ -761,65 +806,33 @@ const char *lx_probe(const char *script_path) {
 const char *lx_resolve(const char *script_path, const char *request_json) {
     g_out[0] = 0;
     g_err[0] = 0;
-    JSRuntime *rt = NULL;
-    JSContext *ctx = new_host(&rt);
-    if (load_script(rt, ctx, script_path) != 0) {
+    JSContext *ctx = NULL;
+    if (script_at(script_path, 1, &ctx) != 0) {
         out_error(ctx, g_err);
-        goto done;
+        return g_out;
     }
     if (js_bool(ctx, "typeof globalThis.__handler === 'function'") == 0) {
         out_error(ctx, "the script did not register a request handler");
-        goto done;
+        return g_out;
     }
     char *call = malloc(strlen(request_json) + 128);
     if (!call) {
         out_error(ctx, "out of memory");
-        goto done;
+        return g_out;
     }
     sprintf(call, "globalThis.__req = (%s); __start(globalThis.__req); 0", request_json);
-    if (run_js(ctx, call, strlen(call), "<request>") != 0) {
-        free(call);
-        out_error(ctx, g_err);
-        goto done;
-    }
+    int rc = run_js(ctx, call, strlen(call), "<request>");
     free(call);
-
-    long long t0 = mono_ms();
-    for (;;) {
-        pump(rt, ctx);
-        if (js_bool(ctx, "globalThis.__result !== null")) break;
-        js_bool(ctx, "(globalThis.__runDue(), true)");
-        pump(rt, ctx);
-        if (js_bool(ctx, "globalThis.__result !== null")) break;
-        int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
-        if (wait < 0) break;
-        if (mono_ms() - t0 > DEADLINE_MS) break;
-        sleep_ms(wait < 20 ? wait : 20);
+    if (rc != 0) {
+        out_error(ctx, g_err);
+        return g_out;
     }
-    if (!js_bool(ctx, "globalThis.__result !== null")) {
+    if (!wait_for(kept_rt, ctx, "globalThis.__result !== null")) {
         out_error(ctx, "no answer from the script before the deadline");
     } else {
         out_js(ctx, "JSON.stringify(globalThis.__result)");
     }
-done:
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
     return g_out;
-}
-
-/* Runs the event loop until `done` is true or the deadline passes. Timers run as they come due. Returns 1 when done. */
-static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
-    long long t0 = mono_ms();
-    for (;;) {
-        pump(rt, ctx);
-        if (js_bool(ctx, done)) return 1;
-        js_bool(ctx, "(globalThis.__runDue(), true)");
-        pump(rt, ctx);
-        if (js_bool(ctx, done)) return 1;
-        int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
-        if (wait < 0 || mono_ms() - t0 > DEADLINE_MS) return 0;
-        sleep_ms(wait < 20 ? wait : 20);
-    }
 }
 
 /* Calls one function of the compiled-in LX platform SDK. call_json is
