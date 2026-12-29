@@ -61,7 +61,7 @@ fn page_of(key: str) -> Page {
 /// Whether a message changes a saved setting. A song's start, and so the queue and its place, is marked by start_current instead.
 pub fn saves_config(msg: Msg) -> bool {
     match msg {
-        .SetVolume(_) | .VolumeBy(_) | .LyricSize(_) | .ToggleTranslation | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .Mode | .SetMode(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .NewList | .AddTo(_) | .RemoveRow(_) | .DeleteList | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetStartPage(_) | .ToggleNextOnError | .Go(_) | .OpenList(_) => true
+        .SetVolume(_) | .VolumeBy(_) | .LyricSize(_) | .ToggleTranslation | .SetEq(_, _) | .ResetEq | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .Mode | .SetMode(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .NewList | .AddTo(_) | .RemoveRow(_) | .DeleteList | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetStartPage(_) | .ToggleNextOnError | .Go(_) | .OpenList(_) => true
         _ => false
     }
 }
@@ -99,10 +99,17 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
     let exclusive = if s.exclusive { "true" } else { "false" }
     let next_on_error = if s.next_on_error { "true" } else { "false" }
     let translation = if s.show_translation { "true" } else { "false" }
+    let eqs: Vec<str> = Vec.new()
+    for b in 0..EQ_BANDS {
+        let x = s.eq[b] * 10.0
+        let t = if x < 0.0 { (x - 0.5).to_i64() } else { (x + 0.5).to_i64() }
+        eqs.push("$t")
+    }
+    let eq = std.text.join(eqs, ",")
     let names: Vec<str> = Vec.new()
     for q in s.play_qualitys.clone() { names.push(lxsdk.json_string(q)) }
     let qs = std.text.join(names, ",")
-    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"next_on_error\":$next_on_error,\"translation\":$translation,\"lyric_size\":${s.lyric_size},\"start\":${s.start_page},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
+    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"next_on_error\":$next_on_error,\"translation\":$translation,\"lyric_size\":${s.lyric_size},\"eq\":[$eq],\"start\":${s.start_page},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
     write_json(path, body)
 }
 
@@ -161,6 +168,8 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
     if int_of(doc.clone(), "lyric_size") is .Some(k) {
         if k >= LYRIC_MIN.to_i64() && k <= LYRIC_MAX.to_i64() { s.lyric_size = k.to_u64() }
     }
+    let eq = eq_of(doc.clone())
+    if !eq.is_empty() { s.eq = eq }
     if int_of(doc.clone(), "start") is .Some(k) {
         if k >= 0 && k <= 2 { s.start_page = k.to_u64() }
     }
@@ -181,6 +190,32 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
             if n >= 0 && n.to_u64() < s.queue.tracks.len() { s.queue.at = .Some(n.to_u64()) }
         }
     }
+}
+
+/// The ten equalizer gains saved under "eq" in tenths of a dB, each kept to EQ_MIN..EQ_MAX; anything but ten numbers gives an empty list.
+priv fn eq_of(doc: std.json.Value) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let list = match try doc.get("eq") {
+        .Ok(l) => l
+        .Err(_) => return out
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try list.at(i) {
+            .Ok(item) => match item.as_i64() {
+                .Some(t) => {
+                    let c = if t < -120 { -120 } else if t > 120 { 120 } else { t }
+                    out.push(c.to_f32() / 10.0)
+                    i += 1
+                }
+                .None => return Vec.new()
+            }
+            .Err(_) => more = false
+        }
+    }
+    if out.len() != EQ_BANDS { return Vec.new() }
+    out
 }
 
 /// The qualities saved under "qualitys" that the settings list, each once; a missing or empty list keeps the defaults.
