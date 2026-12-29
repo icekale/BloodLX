@@ -27,7 +27,7 @@ extern char **environ;
 
 /* shortcut: lx.request runs curl on the job thread with the script's timeout (30 s by default) as --max-time; the host keeps
  * no cookie jar and sets no proxy of its own. upgrade to libcurl or WinHTTP before a platform needs cookies or a proxy setting. */
-/* shortcut: utils.crypto has MD5, AES and random bytes; rsaEncrypt throws, so Netease's weapi path fails (eapi search works).
+/* shortcut: utils.crypto has MD5, AES, random bytes and RSA with no padding only; PKCS1 padding throws, upgrade when a source needs it.
  * lx.utils.zlib.deflate writes stored blocks: a valid zlib stream that inflate reads, but not compressed, so its bytes differ
  * from zlib's; upgrade when a script needs zlib's own output. */
 /* shortcut: one background request runs at a time: a second is refused while the first runs, and once the first finishes
@@ -70,6 +70,29 @@ static const char *SHIM =
 "  out.push(s >> 8, s & 255, a >> 8, a & 255);"
 "  return new Uint8Array(out);"
 "};"
+"globalThis.__rsaNoPad = function (msg, pem) {"
+"  var der = function (b, p) {"
+"    var len = b[p + 1], q = p + 2, i, v = 0;"
+"    if (len & 128) { for (i = 0; i < (len & 127); i++) v = v * 256 + b[q + i]; q += len & 127; len = v; }"
+"    return { from: q, to: q + len };"
+"  };"
+"  var big = function (u) { var s = '0x0'; for (var i = 0; i < u.length; i++) s += (u[i] < 16 ? '0' : '') + u[i].toString(16); return BigInt(s); };"
+"  var body = String(pem).split('-----')[2].replace(/[^A-Za-z0-9+/=]/g, '');"
+"  var key = new Uint8Array(__decode(body, 'base64'));"
+"  var outer = der(key, 0), alg = der(key, outer.from), bits = der(key, alg.to), seq = der(key, bits.from + 1);"
+"  var n = der(key, seq.from), e = der(key, n.to);"
+"  var m = new Uint8Array(msg), N = big(key.subarray(n.from, n.to)), E = big(key.subarray(e.from, e.to)), M = big(m);"
+"  var k = (N.toString(16).length + 1) >> 1;"
+"  if (!(N > BigInt(0)) || !(E > BigInt(0)) || e.to > key.length) throw new Error('RSA: bad public key');"
+"  if (M >= N || m.length > k) throw new Error('RSA: the message is longer than the key');"
+"  var c = BigInt(1), b = M % N;"
+"  for (var x = E; x > BigInt(0); x >>= BigInt(1)) { if (x & BigInt(1)) c = c * b % N; b = b * b % N; }"
+"  var hex = c.toString(16);"
+"  hex = '0'.repeat(2 * k - hex.length) + hex;"
+"  var out = new Uint8Array(k);"
+"  for (var j = 0; j < k; j++) out[j] = parseInt(hex.substr(2 * j, 2), 16);"
+"  return out;"
+"};"
 "globalThis.lx = {"
 "  version: '1.0.0', env: 'desktop',"
 "  currentScriptInfo: { name: '', description: '', version: '', author: '', homepage: '', rawScript: '' },"
@@ -97,7 +120,7 @@ static const char *SHIM =
 "      aesEncrypt: function (d, mode, key, iv) { return __aes(true, d, mode, key, iv === undefined ? '' : iv); },"
 "      aesDecrypt: function (d, mode, key, iv) { return __aes(false, d, mode, key, iv === undefined ? '' : iv); },"
 "      randomBytes: function (n) { return __random(n); },"
-"      rsaEncrypt: function () { throw new Error('rsaEncrypt not implemented'); }"
+"      rsaEncrypt: function (b, key) { return __rsaNoPad(b, key); }"
 "    },"
 "    zlib: { inflate: function (b) { return new Promise(function (ok) { ok(__inflate(b, true)); }); }, deflate: function (b) { return new Promise(function (ok) { ok(__deflateStored(b)); }); } }"
 "  }"
