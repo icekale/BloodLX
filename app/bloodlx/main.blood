@@ -2,7 +2,7 @@
 namespace bloodlx
 
 @derive(Copy, Eq)
-pub enum Page { Discover, Charts, Sources, Search, Local, Love, Recent, Settings }
+pub enum Page { Discover, Charts, Sources, Search, Local, Love, Recent, Mine, Settings }
 
 pub fn Page.title(p: Page) -> str {
     match p {
@@ -13,6 +13,7 @@ pub fn Page.title(p: Page) -> str {
         .Local => "本地音乐"
         .Love => "我喜欢的音乐"
         .Recent => "最近播放"
+        .Mine => "我的列表"
         .Settings => "设置"
     }
 }
@@ -26,6 +27,7 @@ priv fn Page.icon(p: Page) -> Icon {
         .Local => .Note
         .Love => .Heart
         .Recent => .List
+        .Mine => .List
         .Settings => .Gear
     }
 }
@@ -91,6 +93,21 @@ pub enum Msg {
     CancelImport
     /// Search: the song of a hit played from its row.
     PlayHit(u64)
+    /// The user lists: a new one made and opened, a list opened from the sidebar, a row's "+" (the song is offered to the lists),
+    /// a list picked for it or the offer cancelled, a row taken out of the open list, and the open list deleted (the first press asks again).
+    NewList
+    OpenList(u64)
+    AddRow(u64)
+    AddTo(u64)
+    AddCancel
+    RemoveRow(u64)
+    DeleteList
+}
+
+/// A list the user made: its name, and its songs in the order added.
+pub struct UserList {
+    pub name: str
+    pub tracks: Vec<Track> = Vec.new()
 }
 
 pub struct State {
@@ -101,6 +118,13 @@ pub struct State {
     pub loved: Vec<Track> = Vec.new()
     /// The songs played, the latest first, at most 100, each once; kept across runs.
     pub recent: Vec<Track> = Vec.new()
+    /// The lists the user made, in the order made, and the one the list page shows.
+    pub mine: Vec<UserList> = Vec.new()
+    pub mine_open: u64 = 0
+    /// The song whose "+" was pressed: the lists are offered for it until one is picked or the offer cancelled.
+    pub adding: Option<Track> = .None
+    /// Whether the open list's delete was pressed once: the next press deletes it.
+    pub mine_armed: bool = false
     /// 0 to 1. Shown; dragging it is not wired yet.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
@@ -209,6 +233,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Go(p) => {
             s.page = p
             s.now_open = false
+            s.adding = .None
+            s.mine_armed = false
         }
         .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
         .PlayAll => {
@@ -235,7 +261,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             if s.queue.tracks.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
         }
         .PlayShelf(i) => {
-            let list = shelf_list(s)
+            let list = table_list(s)
             if i < list.len() {
                 s.queue.tracks = list
                 s.queue.at = .Some(i)
@@ -243,7 +269,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             }
         }
         .LoveShelf(i) => {
-            let list = shelf_list(s)
+            let list = table_list(s)
             if list.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
         }
         .Query(q) => s.query = q.clone()
@@ -276,6 +302,15 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ListAt(_) => {}
         .ListBack => list_back(mut s)
         .ListPlay(_) => {}
+        .NewList => new_list(mut s)
+        .OpenList(i) => open_list(mut s, i)
+        .AddRow(i) => {
+            if table_list(s.clone()).get_cloned(i) is .Some(t) { s.adding = .Some(t) }
+        }
+        .AddTo(i) => add_to_list(mut s, i)
+        .AddCancel => s.adding = .None
+        .RemoveRow(i) => remove_row(mut s, i)
+        .DeleteList => delete_list(mut s)
     }
 }
 
@@ -519,9 +554,108 @@ pub fn toggle_loved(mut s: State, t: Track) {
     if s.loves(t.clone()) { s.loved = without(s.loved.clone(), t.id.clone()) } else { s.loved.push(t.clone()) }
 }
 
-/// The list the loved or recent page shows: the recent songs on the recent page, else the loved songs.
-priv fn shelf_list(s: State) -> Vec<Track> {
-    if s.page == .Recent { s.recent.clone() } else { s.loved.clone() }
+/// The songs the rows of the page show: the queue on the local page, and the loved, recent or open list's songs on theirs.
+priv fn table_list(s: State) -> Vec<Track> {
+    match s.page {
+        .Love => s.loved.clone()
+        .Recent => s.recent.clone()
+        .Mine => match s.mine.get_cloned(s.mine_open) {
+            .Some(l) => l.tracks
+            .None => Vec.new()
+        }
+        _ => s.queue.tracks.clone()
+    }
+}
+
+/// The name for a new list: 列表 N, with N the first number from the count on that no list has.
+pub fn new_list_name(lists: Vec<UserList>) -> str {
+    let n = lists.len() + 1
+    while named(lists.clone(), "列表 $n") { n += 1 }
+    "列表 $n"
+}
+
+priv fn named(lists: Vec<UserList>, name: str) -> bool {
+    for l in lists {
+        if l.name == name { return true }
+    }
+    false
+}
+
+/// Whether a song with id `id` is in the list.
+priv fn has_id(list: Vec<Track>, id: str) -> bool {
+    for t in list {
+        if t.id == id { return true }
+    }
+    false
+}
+
+/// A new list at the end, named by new_list_name, and its page opened.
+priv fn new_list(mut s: State) {
+    let name = new_list_name(s.mine.clone())
+    s.mine.push(UserList { name: name })
+    s.mine_open = s.mine.len() - 1
+    s.page = .Mine
+    s.now_open = false
+    s.adding = .None
+    s.mine_armed = false
+}
+
+/// Opens the list `i` from the sidebar.
+priv fn open_list(mut s: State, i: u64) {
+    if i < s.mine.len() {
+        s.mine_open = i
+        s.page = .Mine
+        s.now_open = false
+        s.adding = .None
+        s.mine_armed = false
+    }
+}
+
+/// Adds the song being offered to the list `i`, unless the list has it; the offer is over either way.
+/// shortcut: a song already in the list keeps the path it was saved with, as loved songs do, so an online song's old download stays; upgrade when online songs replay from their link.
+priv fn add_to_list(mut s: State, i: u64) {
+    let picked = s.adding.clone()
+    s.adding = .None
+    if picked is .Some(t) && i < s.mine.len() {
+        if !has_id(s.mine[i].tracks.clone(), t.id.clone()) {
+            let list = s.mine[i].tracks.clone()
+            list.push(t.clone())
+            s.mine[i].tracks = list
+        }
+    }
+}
+
+/// Takes the song at row `i` out of the open list. Rows are taken by place, so a song listed twice by hand is not dropped both times.
+priv fn remove_row(mut s: State, i: u64) {
+    if s.page != .Mine || s.mine_open >= s.mine.len() { return }
+    let open = s.mine_open
+    let kept: Vec<Track> = Vec.new()
+    for j in 0..s.mine[open].tracks.len() {
+        if j != i { kept.push(s.mine[open].tracks[j].clone()) }
+    }
+    s.mine[open].tracks = kept
+}
+
+/// Deletes the open list. The first press only asks again; the second deletes it, and the local page shows.
+priv fn delete_list(mut s: State) {
+    if s.page != .Mine || s.mine_open >= s.mine.len() { return }
+    if !s.mine_armed {
+        s.mine_armed = true
+        return
+    }
+    let kept: Vec<UserList> = Vec.new()
+    for i in 0..s.mine.len() {
+        if i != s.mine_open { kept.push(s.mine[i].clone()) }
+    }
+    s.mine = kept
+    s.mine_armed = false
+    s.adding = .None
+    s.page = .Local
+}
+
+/// The page's title: the open list's name on a list page, else the page's own.
+priv fn title_of(s: State) -> str {
+    if s.page == .Mine && s.mine_open < s.mine.len() { s.mine[s.mine_open].name.clone() } else { s.page.title() }
 }
 
 /// The recent songs with `t` first, an older copy of it dropped, and at most 100 kept.
@@ -604,7 +738,13 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
         nav(s, mut v, c, .Local)
         nav(s, mut v, c, .Love)
         nav(s, mut v, c, .Recent)
-        v.spacer("side-fill", .Fill, .Fill)
+        // The lists scroll, so many of them cannot push Settings off the window.
+        v.scroll("mine-scroll", ui.Box { h: .Fill }) { mut v =>
+            v.col("mine-list", ui.Box { gap: NAV_GAP }) { mut v =>
+                for i in 0..s.mine.len() { mine_nav(s, mut v, c, i) }
+                new_list_nav(mut v, c)
+            }
+        }
         nav(s, mut v, c, .Settings)
     }
 }
@@ -626,13 +766,43 @@ priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page) {
     }
 }
 
+/// A user list in the sidebar: the one open is lit, and a click opens it.
+priv fn mine_nav(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
+    let on = s.page == .Mine && s.mine_open == i
+    let ink = if on { c.text } else { c.muted }
+    let box = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 0.0)
+        radius: 8.0
+        bg: if on { .Some(c.selected) } else { .None }
+        hover_bg: .Some(if on { c.selected } else { c.hover })
+    })
+    let label = v.style(ui.Style { font: font(13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(ink) })
+    v.row("mine-nav-$i", ui.Box { h: .Fixed { pt: NAV_H }, gap: 12.0, align: .Center, style: box }) { mut v =>
+        v.on_click(.OpenList(i))
+        draw_icon(mut v, "mine-nav-icon-$i", .Note, 17.0, if on { c.accent } else { c.muted })
+        v.text("mine-nav-label-$i", s.mine[i].name.clone(), label)
+    }
+}
+
+/// The last entry of the sidebar: a new list, made and opened.
+priv fn new_list_nav(mut v: ui.View<Msg>, c: Palette) {
+    let box = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), radius: 8.0, hover_bg: .Some(c.hover) })
+    let plus = v.style(ui.Style { font: font(16.0, ui.FACE_REGULAR), color: .Some(c.faint) })
+    let label = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.faint) })
+    v.row("mine-new", ui.Box { h: .Fixed { pt: NAV_H }, gap: 12.0, align: .Center, style: box }) { mut v =>
+        v.on_click(.NewList)
+        v.text_box("mine-new-plus", "+", .Fixed { pt: 17.0 }, .Hug, plus)
+        v.text("mine-new-label", "新建列表", label)
+    }
+}
+
 priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let pane = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP + title_bar_inset(), right: PAGE_PAD, bottom: 0.0, specified: true } })
     let title = v.style(ui.Style { font: font(24.0, ui.FACE_BOLD), color: .Some(c.text) })
     let sub = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let count = s.queue.tracks.len()
     v.col("page", ui.Box { h: .Fill, style: pane }) { mut v =>
-        v.text("page-title", s.page.title(), title)
+        v.text("page-title", title_of(s.clone()), title)
         v.spacer("page-title-gap", .Fill, .Fixed { pt: TITLE_SUB_GAP })
         match s.page {
             .Local => {
@@ -666,6 +836,11 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Recent => {
                 v.text("page-sub", "${s.recent.len()} 首", sub)
                 if s.recent.is_empty() { placeholder(mut v, c, "还没有播放过歌曲。") } else { track_table(s, s.recent.clone(), true, mut v, c) }
+            }
+            .Mine => {
+                let tracks = table_list(s.clone())
+                v.text("page-sub", "${tracks.len()} 首", sub)
+                mine_page(s, tracks, mut v, c)
             }
         }
     }
@@ -706,6 +881,63 @@ priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
 priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
     let st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.faint), pad: ui.Insets { left: 0.0, top: 32.0, right: 0.0, bottom: 0.0, specified: true } })
     v.text("placeholder", words, st)
+}
+
+/// A user list's page: its play-all and delete buttons, then its songs. A row plays from its place, and its "×" takes the song out.
+priv fn mine_page(s: State, tracks: Vec<Track>, mut v: ui.View<Msg>, c: Palette) {
+    let accent = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
+    let on_accent = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
+    let btn = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
+    let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let armed = s.mine_armed
+    v.row("mine-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 16.0, specified: true } }) { mut v =>
+        if !tracks.is_empty() {
+            v.row("mine-play", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: accent }) { mut v =>
+                v.on_click(.PlayShelf(0))
+                draw_icon(mut v, "mine-play-icon", .PlayOutline, 20.0, c.on_accent)
+                v.text("mine-play-label", "播放全部", on_accent)
+            }
+        }
+        v.row("mine-delete", ui.Box { w: .Hug, align: .Center, style: btn }) { mut v =>
+            v.on_click(.DeleteList)
+            v.text("mine-delete-label", if armed { "再点一次，删除这个列表" } else { "删除列表" }, ink)
+        }
+    }
+    if tracks.is_empty() {
+        placeholder(mut v, c, "列表还是空的。在别的页面点歌曲右边的「+」加入这里。")
+    } else {
+        track_table(s, tracks, true, mut v, c)
+    }
+}
+
+/// The lists offered for the song whose "+" was pressed: its name, a cancel, and a chip for each list. Drawn above the songs until one is picked.
+priv fn picker(s: State, t: Track, mut v: ui.View<Msg>, c: Palette) {
+    let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(11.0, 5.0) })
+    let chip_text = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let hint = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+    // The lists stack one per line in a box of at most 160 pt that scrolls, so many lists cannot push the cancel off the page.
+    let rows = s.mine.len().to_f32() * 32.0
+    let list_h = if rows > 160.0 { 160.0 } else { rows }
+    v.col("picker", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0, specified: true } }) { mut v =>
+        v.row("picker-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("picker-song", "加入「${t.name}」到", hint)
+            v.row("pick-cancel", ui.Box { w: .Hug, align: .Center, style: chip }) { mut v =>
+                v.on_click(.AddCancel)
+                v.text("pick-cancel-label", "取消", chip_text)
+            }
+        }
+        if s.mine.is_empty() { v.text("picker-none", "还没有列表，先在侧栏点「新建列表」", hint) }
+        v.scroll("picker-lists", ui.Box { h: .Fixed { pt: list_h } }) { mut v =>
+            v.col("picker-col", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0..s.mine.len() {
+                    v.row("pick-$i", ui.Box { w: .Hug, align: .Center, style: chip }) { mut v =>
+                        v.on_click(.AddTo(i))
+                        v.text("pick-name-$i", s.mine[i].name.clone(), chip_text)
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn empty(mut v: ui.View<Msg>, c: Palette) {
@@ -764,6 +996,9 @@ priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Ms
     let cover = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0 })
     let tag = v.style(ui.Style { bg: .Some(c.tag), radius: 999.0, pad: ui.Insets.xy(6.5, 3.5) })
     let tag_text = v.style(ui.Style { font: font(10.5, ui.FACE_SEMIBOLD), color: .Some(c.accent) })
+    let plus = v.style(ui.Style { font: font(18.0, ui.FACE_REGULAR), color: .Some(c.faint) })
+    let on_mine = s.page == .Mine
+    if s.adding is .Some(t) { picker(s.clone(), t, mut v, c) }
     v.scroll("tracks", ui.Box { h: .Fill }) { mut v =>
         let playing = match s.queue.current() {
             .Some(c) => c.id
@@ -787,6 +1022,10 @@ priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Ms
                 v.row("love-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
                     if shelf { v.on_click(.LoveShelf(i)) } else { v.on_click(.Love(i)) }
                     draw_icon(mut v, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
+                }
+                v.row("add-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+                    if on_mine { v.on_click(.RemoveRow(i)) } else { v.on_click(.AddRow(i)) }
+                    v.text("add-text-$i", if on_mine { "×" } else { "+" }, plus)
                 }
                 // shortcut: each row keeps the placeholder, as only the song that plays has its picture in the window, where mygo-music shows each song's picture; upgrade when every row can hold its picture.
                 v.row("cover-$i", ui.Box { w: .Fixed { pt: ROW_COVER }, h: .Fixed { pt: ROW_COVER }, align: .Center, justify: .Center, style: cover }) { mut v =>
