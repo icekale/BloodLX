@@ -1,0 +1,57 @@
+namespace bloodlx_shot
+
+/// The fixture folder, as `blood test` sees it from the repository root.
+priv const FIXTURES: str = "tools/bloodlx-shot/fixtures"
+
+test "shot.sh's 1180 x 760 is the app's window size" {
+    assert bloodlx.WINDOW_W == 1180.0
+    assert bloodlx.WINDOW_H == 760.0
+}
+
+test "the queue file parses to its tracks, reads its file from the folder, and skips a short line" {
+    let tracks = parse_tracks("1\tA\tB\tC\t1000\tsong.flac\nshort\tline\n", "fx")
+    assert tracks.len() == 1
+    assert tracks[0].name == "A"
+    assert tracks[0].interval_ms == 1000
+    assert tracks[0].path == "fx/song.flac"
+}
+
+test "the shots are taken mid-word: the word counting is sung at SHOT_POS_MS" {
+    let words = bloodlx.spread_words("Gulls are counting out the tide", 21000, 26800)
+    assert words[2].text == "counting"
+    assert SHOT_POS_MS > words[2].start
+    assert SHOT_POS_MS < words[2].end
+}
+
+/// The text a state draws, one entry per text run, laid out by the app's own draw with no window host.
+priv fn drawn_text(s: bloodlx.State) -> Vec<str> {
+    let w: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, bloodlx.draw)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let out: Vec<str> = Vec.new()
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        out.push(std.text.from_utf8_lossy(bytes[r.byte_off.to_u64()..r.byte_off.to_u64() + r.byte_len.to_u64()]))
+    }
+    out
+}
+
+test "each shot draws its page: the library, the lyric, the stage and the songs to play next" {
+    provide { std.sys.Host } {
+        let tracks = fixture_tracks(FIXTURES)
+        assert tracks.len() == 5
+        assert drawn_text(shot_state(tracks.clone(), bloodlx.Page.Local, false, 0)).contains("Night Ferry")
+        assert drawn_text(shot_state(tracks.clone(), bloodlx.Page.Local, false, 0)).contains("5 首")
+        assert drawn_text(shot_state(tracks.clone(), bloodlx.Page.Local, true, 0)).contains("counting")
+        let stage = drawn_text(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1))
+        assert stage.contains("海鸥在数着潮水")
+        assert stage.contains("Every window hums a little song")
+        let next = drawn_text(shot_state(tracks, bloodlx.Page.Local, true, 2))
+        assert next.contains("Night Ferry")
+        assert !next.contains("Harbor Morning")
+    }
+}

@@ -1,0 +1,93 @@
+/// `bloodlx_shot`: draws BloodLX's pages offscreen, one frame each, and writes each as raw BGRA for shot.sh to make into a PNG.
+/// The frame is the app's own `draw`, with the state set here. Run it through tools/bloodlx-shot/shot.sh; see its README.md.
+namespace bloodlx_shot
+
+/// The song position the shots are taken at, in ms: inside the word "counting" of the fixture line at 21.00 s, so the stage shows it mid-word.
+pub const SHOT_POS_MS: u64 = 23275
+/// The track that plays in the shots: the second line of queue.tsv, whose lyric is song.lrc.
+pub const SHOT_AT: u64 = 1
+
+/// `bloodlx_shot OUT_DIR FIXTURE_DIR`: writes library.bgra, play-lyric.bgra, play-stage.bgra and play-up-next.bgra into OUT_DIR.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost } {
+            let out = (std.sys.Env.arg(0)) ?? ""
+            let fixtures = (std.sys.Env.arg(1)) ?? ""
+            if out.is_empty() || fixtures.is_empty() {
+                std.sys.Stdio.eprintln("usage: bloodlx_shot OUT_DIR FIXTURE_DIR (shot.sh runs it)")
+                return 2u8
+            }
+            let tracks = fixture_tracks(fixtures)
+            if tracks.is_empty() {
+                std.sys.Stdio.eprintln("bloodlx_shot: no tracks in ${fixtures}/queue.tsv")
+                return 2u8
+            }
+            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, false, 0), out, "library") { return 1u8 }
+            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 0), out, "play-lyric") { return 1u8 }
+            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), out, "play-stage") { return 1u8 }
+            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 2), out, "play-up-next") { return 1u8 }
+            0u8
+        }
+    }
+}
+
+/// The tracks of a queue file: one per line, as id, name, singer, album, length in ms and file name, tab-separated.
+/// The file name is read from `dir`. A line with fewer than six fields is skipped; a length that is not a number is 0.
+pub fn parse_tracks(text: str, dir: str) -> Vec<bloodlx.Track> {
+    let out: Vec<bloodlx.Track> = Vec.new()
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 6 { continue }
+        let parsed: Option<u64> = try std.num.parse_u64(f[4].trim())
+        let file = f[5].trim()
+        out.push(bloodlx.Track { id: f[0].trim().clone(), name: f[1].clone(), singer: f[2].clone(), album: f[3].clone(), interval_ms: parsed ?? 0, path: "${dir}/${file}" })
+    }
+    out
+}
+
+priv fn fixture_tracks(dir: str) -> Vec<bloodlx.Track> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("${dir}/queue.tsv")
+    match text {
+        .Some(t) => parse_tracks(t, dir)
+        .None => Vec.new()
+    }
+}
+
+/// The app state a shot shows: the queue with the fixture track playing at SHOT_POS_MS, its lyric read the way the app reads it,
+/// the page under the play page, and the play page's state.
+priv fn shot_state(tracks: Vec<bloodlx.Track>, page: bloodlx.Page, now_open: bool, tab: u64) -> bloodlx.State needs { std.sys.Fs } {
+    let s = bloodlx.State { page: page, queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_AT) }, position_ms: SHOT_POS_MS, now_open: now_open, now_tab: tab }
+    bloodlx.refresh_lyric(mut s)
+    s
+}
+
+/// Draws one frame of `s` at 1x, so its size in pixels is the window's size in points, and writes it to `out`/`name`.bgra.
+/// Returns false, with the reason on stderr, when the host cannot draw.
+priv fn render(s: bloodlx.State, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so ${name} is not drawn; see tools/bloodlx-shot/README.md")
+        return false
+    }
+    defer sh.close()
+    let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
+    // shortcut: transitions snap, so a shot is the page at rest and never a frame in the middle of a move; upgrade when a shot must show a transition.
+    scene.prefer(ui.MotionPref.Instant)
+    let kind = scene.step_host_with(s, mut sh, bloodlx.draw)
+    let _ = sh.present_offscreen(mut scene, kind, true)
+    let size = sh.pixel_size()
+    let n = size.w.to_u64() * size.h.to_u64() * 4u64
+    let px: Vec<u8> = Vec.filled(n, 0u8)
+    let got = sh.read_pixels(mut px)
+    if n == 0u64 || got != n {
+        std.sys.Stdio.eprintln("bloodlx_shot: the host gave no pixels for ${name} (${got} of ${n} bytes)")
+        return false
+    }
+    match try std.sys.Fs.write("${out}/${name}.bgra", px) {
+        .Ok(_) => true
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloodlx_shot: could not write ${out}/${name}.bgra")
+            false
+        }
+    }
+}

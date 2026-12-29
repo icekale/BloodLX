@@ -1,0 +1,71 @@
+# bloodlx-shot
+
+离线把 BloodLX 的页面画成 PNG，用来逐页看界面。不是播放器的一部分。
+
+## 运行
+
+```sh
+tools/bloodlx-shot/shot.sh                 # 输出到 /tmp/bloodlx-shots/shot/
+tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
+```
+
+脚本先在仓库根目录运行 `blood run bloodlx_shot.main`，把每个状态画成原始 BGRA 帧，再用 `png.py`（只用标准库）转成 PNG。
+没有设置 `BLOOD_CC` 而 `/usr/bin/clang-19` 存在时，脚本使用它。
+每次运行都会先删掉旧的四张图，失败时不会留下旧图。
+
+## 四张图
+
+| 输出文件 | 状态 |
+|---|---|
+| `/tmp/bloodlx-shots/shot/library.png` | 本地音乐页，播放页关闭，正在播放第 2 首 |
+| `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0） |
+| `/tmp/bloodlx-shots/shot/play-stage.png` | 播放页，舞台标签（`now_tab` 1），播放位置 23.275 秒，停在 counting 一词中间 |
+| `/tmp/bloodlx-shots/shot/play-up-next.png` | 播放页，待播放标签（`now_tab` 2） |
+
+每张图 1180 × 760，即窗口的 1180 × 760 点，1 点 = 1 像素。尺寸在 `shot.sh` 里写死，必须与 `app/bloodlx/theme.blood` 的 `WINDOW_W`、`WINDOW_H` 一致；`blood test` 里的 `shot's 1180 x 760` 测试会检查这一点。
+
+## 状态从哪里来
+
+- `app/bloodlx/shot/main.blood` 的 `shot_state` 设置 `now_open`、`now_tab`、`position_ms`（`SHOT_POS_MS`）和播放中的曲目（`SHOT_AT`）。歌词用应用自己的 `refresh_lyric` 读取。
+- 画面是应用自己的 `bloodlx.draw`：`ui.Window.open` 离屏打开 Headless 表面，`Scene.step_host_with` 排版和绘制，`present_offscreen` 提交，`read_pixels` 读回 BGRA。
+- `fixtures/queue.tsv`：五首虚构曲目（id、名称、歌手、专辑、长度毫秒、文件名，制表符分隔）。`fixtures/song.lrc`：虚构歌词，带译文，33.5 秒处有一个空行（间奏）。两者都不是真实歌曲。
+
+## 中文字体
+
+应用的文字只用内置字槽 0–15，这些字槽由 fontconfig 的 `sans-serif` 决定；后备字体固定为 DejaVu Sans，没有中文字形。
+`ui.Window.font` 只能注册 `ui.FACE_USER`（16）及以上的字槽，应用从不使用它们，所以在窗口上注册中文字体不会改变画面。
+
+因此 `shot.sh` 只为自己的 `blood run` 进程设置 `FONTCONFIG_FILE=tools/bloodlx-shot/fonts.conf`，让 `sans-serif` 优先 Noto Sans CJK SC（`fonts-noto-cjk`）。应用代码不做任何改动。
+`fc-match :lang=zh` 报的是 DejaVu Sans，它并不含中文，所以字体按字形覆盖面选定，而不是按这个命令的结果。
+
+代价：截图里的西文也用 Noto Sans CJK 画，字形与 DejaVu 不同。
+真实的 Linux 应用没有这份配置，中文仍会画成方框，那是 `pkg/ui` 的 Linux 文字后备问题，不在本工具范围内。
+
+## 运行条件和现状
+
+Linux 版 `ui` 宿主需要下面三组，缺一样都画不出正确的页面。这台 WSL 上三组都已安装，四张图都能画出，中文显示为文字：
+
+- 窗口协议头文件：`wayland-client.h`、`xcb/xcb.h`、`xkbcommon/xkbcommon.h`、`xkbcommon/xkbcommon-keysyms.h`（Debian 包 `libwayland-dev libxkbcommon-dev libxcb1-dev`，可选 `libxcb-randr0-dev`）。缺它们时宿主是桩，打印 `native window host unavailable`。
+- 渲染器：wgpu-native v29 的 `webgpu/webgpu.h`、`webgpu/wgpu.h` 和 `libwgpu_native.so`，放在 `/usr/local/include` 与 `/usr/local/lib`。缺它时打印 `built without the wgpu-native v29 renderer`。
+- 文字头文件：`ft2build.h`、`hb.h`、`hb-ft.h`、`fontconfig/fontconfig.h`（包 `libfreetype-dev libharfbuzz-dev libfontconfig-dev`）。缺它们时 `ui_text_create` 返回空，文字不会画出来。
+- 中文字体：`fonts-noto-cjk`，提供 `NotoSansCJK-Regular.ttc`，给 `fonts.conf` 使用。
+
+离屏表面不开窗口，只需要渲染器和一个 Vulkan 驱动；这台机器已经有 lavapipe（`/usr/share/vulkan/icd.d/lvp_icd.json`）。
+macOS 和 Windows 的宿主按各自平台提供离屏绘制。
+
+已知的版面问题（不是本工具的问题）：`play-lyric.png` 里歌词列表超出播放页，压到底部播放条上，并且越过窗口底边。去掉中文字体配置后同样如此，因此不是字体引起的。
+
+## 检查（不需要窗口）
+
+```sh
+blood test app/bloodlx -k "each shot draws"    # 四个状态经应用的 draw 排版，检查各自显示的文字；需要从仓库根目录运行，原生引擎（--engine vm 会拒绝）
+blood test app/bloodlx -k "mid-word"            # 播放位置确实落在 counting 一词中间
+blood test app/bloodlx -k "1180"                # shot.sh 的尺寸与应用的 WINDOW_W、WINDOW_H 一致
+python3 -I tools/bloodlx-shot/png.py --self-test
+```
+
+## 为什么代码在 app/bloodlx 里
+
+`.Path` 依赖必须指向同一工作区的成员，而这个仓库只有根目录一个工作区，`tools/bloodlx-shot` 不是成员。
+所以入口放在 `app/bloodlx/shot/`，命名空间 `bloodlx_shot`，和应用同属 `bloodlx` 包；`bloodlx.main` 不变。
+为此，`app/bloodlx/main.blood` 里的 `draw` 改为 `pub`。

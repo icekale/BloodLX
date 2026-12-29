@@ -1,0 +1,21 @@
+#!/bin/bash
+# Draws the four BloodLX pages offscreen at 1180 x 760 and writes each as a PNG. See README.md.
+# usage: tools/bloodlx-shot/shot.sh [OUT_DIR]     (default /tmp/bloodlx-shots/shot)
+# The page code is app/bloodlx/shot/main.blood (bloodlx_shot.main); the size 1180 x 760 must match bloodlx.WINDOW_W x WINDOW_H in app/bloodlx/theme.blood (shot_tests checks it).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+out=${1:-/tmp/bloodlx-shots/shot}
+export PATH="$HOME/.blood/bin:$PATH"
+if [ -z "${BLOOD_CC:-}" ] && [ -x /usr/bin/clang-19 ]; then export BLOOD_CC=/usr/bin/clang-19; fi
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+# Old pictures go first, so a failed run cannot leave a picture that looks current.
+rm -f "$out/library.png" "$out/play-lyric.png" "$out/play-stage.png" "$out/play-up-next.png"
+raw=$(mktemp -d "${TMPDIR:-/tmp}/bloodlx-shot.XXXXXX")
+trap 'rm -rf "$raw"' EXIT
+(cd "$repo" && FONTCONFIG_FILE="$here/fonts.conf" blood run bloodlx_shot.main -- "$raw" "$here/fixtures")
+for frame in "$raw"/*.bgra; do
+    name=$(basename "$frame" .bgra)
+    python3 -I "$here/png.py" "$frame" 1180 760 "$out/$name.png"
+done
