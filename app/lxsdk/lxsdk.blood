@@ -440,8 +440,8 @@ priv fn boards_from(list: std.json.Value) -> Vec<Board> {
 pub fn board_songs_of(answer: str) -> Reply {
     match try value_of(answer) {
         .Ok(value) => match try value.get("list") {
-            .Ok(list) => if list.is_array() { Reply.Songs { list: usable_songs(songs_from("tx", list)) } } else { Reply.Failed { message: "榜单没有歌曲列表。" } }
-            .Err(_) => Reply.Failed { message: "榜单没有歌曲列表。" }
+            .Ok(list) => if list.is_array() { Reply.Songs { list: usable_songs(songs_from("tx", list)) } } else { Reply.Failed { message: "没有歌曲列表。" } }
+            .Err(_) => Reply.Failed { message: "没有歌曲列表。" }
         }
         .Err(err) => match err {
             Error.Failed { message } => Reply.Failed { message }
@@ -459,12 +459,80 @@ priv fn usable_songs(songs: Vec<Song>) -> Vec<Song> {
     kept
 }
 
-/// What the background request for a board's songs has come to.
+/// What the background request for a board's songs, or a song list's, has come to.
 pub fn poll_board_songs() -> Reply needs { Native } {
     if Native.sdk_poll() != 1 {
         return Reply.Pending
     }
     board_songs_of(Native.sdk_take().to_str() ?? "")
+}
+
+/// One song list of QQ Music's recommended, hottest or newest lists: the id its songs are asked by, its name, its author and its play count.
+pub struct SongList {
+    pub id: str
+    pub name: str
+    pub author: str
+    pub play_count: str
+}
+/// What the background request for song lists has come to: still running, the lists, or the reason it failed.
+pub enum ListsReply {
+    Pending
+    Lists { list: Vec<SongList> }
+    Failed { message: str }
+}
+/// The request for the first page of a sort's song lists: sort is "-1" (recommended), "3" (hottest) or "2" (newest), as the SDK takes it.
+priv fn lists_request(sort: str) -> str {
+    let args = "[${sort},null,1]"
+    "{\"module\":\"tx.songList\",\"method\":\"getList\",\"args\":${args}}"
+}
+/// The request for the songs of the song list `id`.
+priv fn list_songs_request(id: str) -> str {
+    let args = "[${json_string(id)}]"
+    "{\"module\":\"tx.songList\",\"method\":\"getListDetail\",\"args\":${args}}"
+}
+pub fn begin_lists(sort: str) -> bool needs { Native } { host_start(lists_request(sort)) }
+pub fn begin_list_songs(id: str) -> bool needs { Native } { host_start(list_songs_request(id)) }
+/// The song lists of a song list answer, or the reason it failed.
+pub fn lists_of(answer: str) -> ListsReply {
+    match try value_of(answer) {
+        .Ok(value) => match try value.get("list") {
+            .Ok(list) => {
+                let lists = lists_from(list)
+                if lists.is_empty() { ListsReply.Failed { message: "歌单没有列表。" } } else { ListsReply.Lists { list: lists } }
+            }
+            .Err(_) => ListsReply.Failed { message: "歌单没有列表。" }
+        }
+        .Err(err) => match err {
+            Error.Failed { message } => ListsReply.Failed { message }
+        }
+    }
+}
+/// What the background request for song lists has come to.
+pub fn poll_lists() -> ListsReply needs { Native } {
+    if Native.sdk_poll() != 1 {
+        return ListsReply.Pending
+    }
+    lists_of(Native.sdk_take().to_str() ?? "")
+}
+/// The song lists in the `list` of a song list answer; an item without an id or a name is left out.
+priv fn lists_from(list: std.json.Value) -> Vec<SongList> {
+    let lists: Vec<SongList> = Vec.new()
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try list.at(i) {
+            .Ok(item) => {
+                let id = text_of(item.clone(), "id")
+                let name = text_of(item.clone(), "name")
+                if !id.is_empty() && !name.is_empty() {
+                    lists.push(SongList { id: id, name: name, author: text_of(item.clone(), "author"), play_count: text_of(item, "play_count") })
+                }
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    lists
 }
 
 /// Starts a job on the host's thread: 1 reads a source's handshake, 2 asks it for a song's link, 3 downloads a link. False when another

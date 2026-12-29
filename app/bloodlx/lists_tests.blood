@@ -1,0 +1,82 @@
+namespace bloodlx
+
+test "a song list answer gives its cards, and an item without an id or a name is left out" {
+    match lxsdk.lists_of("{\"ok\":true,\"value\":{\"list\":[{\"id\":\"9402769600\",\"name\":\"包好听的\",\"author\":\"柳京熙\",\"play_count\":\"358万\"},{\"id\":\"\",\"name\":\"没有编号\"},{\"id\":\"3\"}]}}") {
+        .Lists { list } => {
+            assert list.len() == 1
+            assert list[0].id == "9402769600" && list[0].name == "包好听的"
+            assert list[0].author == "柳京熙" && list[0].play_count == "358万"
+        }
+        _ => assert false
+    }
+}
+
+test "a song list answer without cards, or an error, is a failure with its reason" {
+    match lxsdk.lists_of("{\"ok\":false,\"error\":\"no lists\"}") {
+        .Failed { message } => assert message == "no lists"
+        _ => assert false
+    }
+    match lxsdk.lists_of("{\"ok\":true,\"value\":{\"list\":null}}") {
+        .Failed { message } => assert message == "歌单没有列表。"
+        _ => assert false
+    }
+    match lxsdk.lists_of("{\"ok\":true,\"value\":{\"list\":[{\"name\":\"无编号\"}]}}") {
+        .Failed { message } => assert message == "歌单没有列表。"
+        _ => assert false
+    }
+}
+
+test "a visit to the recommended page while another request runs waits for it, and starts nothing" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        s.page = Page.Discover
+        s.job = 5
+        assert !begin_lists(mut s)
+        assert s.lists_wait && s.job == 5 && s.lists.is_empty()
+        assert s.list_note == "上一个请求还没有结束，歌单会在它结束后读取。"
+    }
+}
+
+test "a sort tab picked while another request runs changes nothing, and says so" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        s.job = 5
+        assert !begin_list_sort(mut s, 1)
+        assert s.list_sort == 0 && s.job == 5
+        assert s.list_note == "上一个请求还没有结束，请稍候。"
+    }
+}
+
+test "a card or a song that the page does not have asks nothing" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        s.lists.push(lxsdk.SongList { id: "9402769600", name: "包好听的", author: "柳京熙", play_count: "358万" })
+        assert !begin_list(mut s, 1)
+        assert s.job == 0 && !s.list_open
+        assert !begin_list_play(mut s, 0)
+    }
+}
+
+test "a play from an open list writes its line to the recommended page" {
+    provide { lxsdk.Native } {
+        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let s = State { list_songs: [song] }
+        s.page = Page.Discover
+        assert !begin_list_play(mut s, 0)
+        assert s.list_note == "没有启用的音源提供酷我，请先在音源页导入。" && s.note.is_empty() && s.board_note.is_empty()
+        assert s.play_page == Page.Discover
+    }
+}
+
+test "a play rejected while another request runs writes to the recommended page it was clicked on" {
+    provide { lxsdk.Native } {
+        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let s = State { list_songs: [song] }
+        s.page = Page.Discover
+        s.job = 9
+        s.play_page = Page.Search
+        assert !begin_list_play(mut s, 0)
+        assert s.list_note == "上一个请求还没有结束，请稍候。" && s.note.is_empty()
+        assert s.play_page == Page.Search
+    }
+}
