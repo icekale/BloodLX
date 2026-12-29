@@ -72,7 +72,7 @@ QuickJS 验证（2026-12-28，探针在 `tools/lx-probe/`；正式实现已在 `
 - 歌曲必须带平台 ID（酷我的 `songmid` 或 `rid`）。脚本本身没有搜索能力，所以只靠歌名取不到链接。
 - Blood 包加载只接受普通文件，不跟随符号链接。
 - 当时未验证：`utils.crypto`、`flac` 取链（酷我 flac 接口返回 410 或超时）、Windows 上编译 QuickJS、其他源脚本（`fish` 686 KB）。
-- 后续状态（2026-12-29，本次会话的验证，未入仓库）：`utils.crypto` 的 MD5、AES、随机数已在 `app/lxsdk` 实现，RSA 未实现，所以网易 weapi 路径不可用；`fish` 整首验证过；`xinghai` 没有卡密时只给约 15.7 秒试听，没有绕过许可闸门。
+- 后续状态（2026-12-29，本次会话的验证，未入仓库）：`utils.crypto` 的 MD5、AES、随机数已在 `app/lxsdk` 实现，RSA 已实现（仅无填充，与 OpenSSL 测试向量一致），网易 weapi 路径未对真实服务验证；`fish` 整首验证过；`xinghai` 没有卡密时只给约 15.7 秒试听，没有绕过许可闸门。
 - 复现：`cd tools/lx-probe && ./build-quickjs.sh`，再按该目录 README 运行握手、取链和 `play-one.sh`；`vendor/` 和二进制不入库。
 
 ### 导入落雪收藏和配置（未排期）

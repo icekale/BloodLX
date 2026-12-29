@@ -232,8 +232,9 @@
   function randomBytes(n) {
     return Buffer.from(__random(n));
   }
-  function publicEncrypt() {
-    throw new Error("RSA is not implemented yet");
+  function publicEncrypt(opts, data) {
+    if (!opts || opts.padding !== constants.RSA_NO_PADDING) throw new Error("RSA: only RSA_NO_PADDING is implemented");
+    return Buffer.from(__rsaNoPad(data, opts.key));
   }
   var constants = { RSA_PKCS1_PADDING: 1, RSA_NO_PADDING: 3 };
   var crypto_default = { createHash, createCipheriv, createDecipheriv, randomBytes, publicEncrypt, constants };

@@ -1,5 +1,5 @@
 // The part of Node's `crypto` that the LX SDK uses, on top of the host's MD5, AES and random functions.
-// shortcut: only md5 and sha1 hashes, and AES (ECB and CBC); RSA is not here yet, so the Netease weapi path throws.
+// shortcut: only md5 and sha1 hashes, AES (ECB and CBC), and RSA with no padding; PKCS1 padding throws, upgrade when a source needs it.
 const joinBytes = (list) => Buffer.concat(list.map((x) => Buffer.from(x)));
 
 export function createHash(alg) {
@@ -49,8 +49,9 @@ export function randomBytes(n) {
   return Buffer.from(__random(n));
 }
 
-export function publicEncrypt() {
-  throw new Error('RSA is not implemented yet');
+export function publicEncrypt(opts, data) {
+  if (!opts || opts.padding !== constants.RSA_NO_PADDING) throw new Error('RSA: only RSA_NO_PADDING is implemented');
+  return Buffer.from(__rsaNoPad(data, opts.key));
 }
 
 export const constants = { RSA_PKCS1_PADDING: 1, RSA_NO_PADDING: 3 };
