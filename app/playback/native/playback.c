@@ -361,6 +361,8 @@ static void bl_pb_eq_refresh(bl_pb_engine *e) {
     double rate = (double)ma_engine_get_sample_rate(&e->engine);
     for (int b = 0; b < BL_PB_BANDS; b++) {
         int32_t cdb = atomic_load(&e->eq_cdb[b]);
+        if (BL_PB_BAND_HZ[b] * 2.0 >= rate) cdb = 0; /* at or above Nyquist the filter is unstable, so the band is left out */
+        if (e->coef_cdb[b] == 0) memset(e->eq_st[b], 0, sizeof e->eq_st[b]); /* a band switched on starts from silence */
         e->coef_cdb[b] = cdb;
         if (cdb == 0) continue;
         double A = pow(10.0, cdb / 4000.0); /* dB / 40 */
