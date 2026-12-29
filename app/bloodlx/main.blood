@@ -39,6 +39,9 @@ pub enum Msg {
     Prev
     Mode
     Love(u64)
+    /// The loved or recent page: a row played (that page's list becomes the queue), or a row's heart toggled.
+    PlayShelf(u64)
+    LoveShelf(u64)
     /// Every quarter second while a song plays, tagged with the timer chain it belongs to.
     Tick(u64)
     /// Dragging the progress bar: where it points while dragging, and the seek when the drag ends.
@@ -84,6 +87,8 @@ pub struct State {
     pub playing: bool = false
     /// The loved songs, in the order they were loved.
     pub loved: Vec<Track> = Vec.new()
+    /// The songs played, the latest first, at most 100, each once; kept across runs.
+    pub recent: Vec<Track> = Vec.new()
     /// 0 to 1. Shown; dragging it is not wired yet.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
@@ -195,9 +200,19 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
         .Mode => s.queue.mode = s.queue.mode.next_mode()
         .Love(i) => {
-            if s.queue.tracks.get_cloned(i) is .Some(t) {
-                if s.loves(t.clone()) { s.loved = without(s.loved.clone(), t.id) } else { s.loved.push(t) }
+            if s.queue.tracks.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
+        }
+        .PlayShelf(i) => {
+            let list = shelf_list(s)
+            if i < list.len() {
+                s.queue.tracks = list
+                s.queue.at = .Some(i)
+                start_current(mut s)
             }
+        }
+        .LoveShelf(i) => {
+            let list = shelf_list(s)
+            if list.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
         }
         .Query(q) => s.query = q.clone()
         .PlatformAt(i) => s.platform_id = platform_id_at(i)
@@ -309,7 +324,13 @@ pub fn start_current(mut s: State) needs { playback.Native } {
         .Some(track) => {
             let out = s.out.take()
             match try output_for(out, s.exclusive, track.path) {
-                .Ok(engine) => load_and_play(mut s, move engine, track.path)
+                .Ok(engine) => {
+                    load_and_play(mut s, move engine, track.path)
+                    // Recorded once it plays, with the length it has now.
+                    if loaded(s) {
+                        if s.queue.current() is .Some(now) { s.recent = recent_add(s.recent.clone(), now) }
+                    }
+                }
                 .Err(err) => report(mut s, err)
             }
         }
@@ -454,6 +475,26 @@ priv fn without(list: Vec<Track>, id: str) -> Vec<Track> {
     kept
 }
 
+/// Adds the song to the loved songs, or takes it out when it is loved already.
+pub fn toggle_loved(mut s: State, t: Track) {
+    if s.loves(t.clone()) { s.loved = without(s.loved.clone(), t.id.clone()) } else { s.loved.push(t.clone()) }
+}
+
+/// The list the loved or recent page shows: the recent songs on the recent page, else the loved songs.
+priv fn shelf_list(s: State) -> Vec<Track> {
+    if s.page == .Recent { s.recent.clone() } else { s.loved.clone() }
+}
+
+/// The recent songs with `t` first, an older copy of it dropped, and at most 100 kept.
+priv fn recent_add(list: Vec<Track>, t: Track) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    out.push(t.clone())
+    for x in list {
+        if out.len() < 100 && x.id != t.id { out.push(x.clone()) }
+    }
+    out
+}
+
 /// Total length of the queue as `h:mm:ss`, or `m:ss` under an hour.
 pub fn total_length(tracks: Vec<Track>) -> str {
     let ms: u64 = 0
@@ -570,6 +611,14 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text("page-sub", "", sub)
                 settings(s, mut v, c)
             }
+            .Love => {
+                v.text("page-sub", "${s.loved.len()} 首", sub)
+                if s.loved.is_empty() { placeholder(mut v, c, "还没有喜欢的歌。点歌曲前面的心形就收藏它。") } else { track_table(s, s.loved.clone(), true, mut v, c) }
+            }
+            .Recent => {
+                v.text("page-sub", "${s.recent.len()} 首", sub)
+                if s.recent.is_empty() { placeholder(mut v, c, "还没有播放过歌曲。") } else { track_table(s, s.recent.clone(), true, mut v, c) }
+            }
             _ => {
                 v.text("page-sub", "", sub)
                 placeholder(mut v, c, "即将推出")
@@ -648,10 +697,11 @@ priv fn list_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
         }
     }
-    track_table(s, mut v, c)
+    track_table(s, s.queue.tracks.clone(), false, mut v, c)
 }
 
-priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
+/// A table of songs: a row plays it (PlayAt on the queue, PlayShelf on the loved or recent page) and its heart toggles it.
+priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Msg>, c: Palette) {
     let no = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint) })
     let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
     let time = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.faint) })
@@ -659,9 +709,13 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
     let tag = v.style(ui.Style { bg: .Some(c.tag), radius: 999.0, pad: ui.Insets.xy(6.5, 3.5) })
     let tag_text = v.style(ui.Style { font: font(10.5, ui.FACE_SEMIBOLD), color: .Some(c.accent) })
     v.scroll("tracks", ui.Box { h: .Fill }) { mut v =>
-        for i in 0..s.queue.tracks.len() {
-            let tr = s.queue.tracks[i].clone()
-            let on = s.queue.at == .Some(i)
+        let playing = match s.queue.current() {
+            .Some(c) => c.id
+            .None => ""
+        }
+        for i in 0..tracks.len() {
+            let tr = tracks[i].clone()
+            let on = if shelf { tr.id == playing } else { s.queue.at == .Some(i) }
             let loved = s.loves(tr)
             let row = v.style(ui.Style {
                 pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }
@@ -672,10 +726,10 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
             let name = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(if on { c.accent } else { c.text }) })
             let singer = if tr.singer.is_empty() { "本地文件" } else { tr.singer.clone() }
             v.row("row-$i", ui.Box { h: .Fixed { pt: ROW_H }, gap: ROW_GAP, align: .Center, style: row }) { mut v =>
-                v.on_click(.PlayAt(i))
+                if shelf { v.on_click(.PlayShelf(i)) } else { v.on_click(.PlayAt(i)) }
                 v.text_box("no-$i", "${i + 1}", .Fixed { pt: NO_COL }, .Hug, no)
                 v.row("love-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.on_click(.Love(i))
+                    if shelf { v.on_click(.LoveShelf(i)) } else { v.on_click(.Love(i)) }
                     draw_icon(mut v, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
                 }
                 // shortcut: each row keeps the placeholder, as only the song that plays has its picture in the window, where mygo-music shows each song's picture; upgrade when every row can hold its picture.
