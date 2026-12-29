@@ -99,6 +99,9 @@ pub enum Msg {
     LyricSize(f32)
     /// The settings switch for a lyric line's translation.
     ToggleTranslation
+    /// Settings: equalizer band `u64` set to this gain in dB, and all ten back to 0.
+    SetEq(u64, f32)
+    ResetEq
     /// A lyric line was clicked: seek to its start, in ms.
     SeekLine(u64)
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
@@ -189,7 +192,9 @@ pub struct State {
     pub show_translation: bool = true
     /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set by the slider on the play page.
     pub lyric_size: u64 = 30
-    /// The settings group shown: 0 general, 1 playback, 2 lyric, 3 remote, 4 keys. Not kept across runs.
+    /// The ten equalizer bands' gains in dB, EQ_MIN to EQ_MAX; 0 leaves a band alone.
+    pub eq: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// The settings group shown: 0 general, 1 playback, 2 lyric, 3 remote, 4 keys, 5 equalizer. Not kept across runs.
     pub settings_group: u64 = 0
     /// Whether the window has had its first event. Not kept across runs.
     pub booted: bool = false
@@ -389,6 +394,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Stay => {}
         .LyricSize(r) => s.lyric_size = lyric_size_at(r)
         .ToggleTranslation => s.show_translation = !s.show_translation
+        .SetEq(b, db) => set_eq(mut s, b, db)
+        .ResetEq => reset_eq(mut s)
         .BoardAt(_) => {}
         .BoardPlay(_) => {}
         .ListSort(_) => {}
@@ -450,6 +457,12 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
     match try engine.set_volume(s.volume) {
         .Ok(_) => {}
         .Err(_) => {}
+    }
+    for b in 0..EQ_BANDS {
+        match try engine.set_eq(b, s.eq[b]) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
     }
     let opened = try playback.Sound.open(engine, path)
     s.out = .Some(engine)
@@ -640,6 +653,64 @@ priv fn set_volume(mut s: State, v: f32) needs { playback.Native } {
             s.out = .Some(e)
         }
         .None => {}
+    }
+}
+
+/// The equalizer bands' center frequencies, low to high; the engine's ten bands are these.
+pub const EQ_BANDS: u64 = 10
+pub const EQ_MIN: f32 = -12.0
+pub const EQ_MAX: f32 = 12.0
+
+/// A gain kept to EQ_MIN..EQ_MAX and to steps of 0.1 dB.
+fn round_db(db: f32) -> f32 {
+    let d = if db < EQ_MIN { EQ_MIN } else if db > EQ_MAX { EQ_MAX } else { db }
+    let x = d * 10.0
+    let t = if x < 0.0 { (x - 0.5).to_i64() } else { (x + 0.5).to_i64() }
+    t.to_f32() / 10.0
+}
+
+/// The gain a band slider at `r` (0 to 1) of its width sets.
+pub fn eq_db_at(r: f32) -> f32 {
+    round_db(EQ_MIN + (EQ_MAX - EQ_MIN) * clamp01(r))
+}
+
+/// Where a band's gain sits on its slider, 0 at EQ_MIN and 1 at EQ_MAX.
+pub fn eq_ratio(db: f32) -> f32 {
+    clamp01((round_db(db) - EQ_MIN) / (EQ_MAX - EQ_MIN))
+}
+
+/// A gain as the settings show it: "+3.0 dB", "-1.5 dB", "0.0 dB".
+pub fn eq_db_label(db: f32) -> str {
+    let x = db * 10.0
+    let t = if x < 0.0 { (x - 0.5).to_i64() } else { (x + 0.5).to_i64() }
+    let a = if t < 0 { -t } else { t }
+    let sign = if t > 0 { "+" } else if t < 0 { "-" } else { "" }
+    let whole = a / 10
+    let frac = a % 10
+    "${sign}${whole}.${frac} dB"
+}
+
+/// Sets one equalizer band's gain, on the state and on the open output.
+priv fn set_eq(mut s: State, band: u64, db: f32) needs { playback.Native } {
+    if band >= EQ_BANDS { return }
+    let v = round_db(db)
+    s.eq[band] = v
+    match s.out.take() {
+        .Some(e) => {
+            match try e.set_eq(band, v) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            s.out = .Some(e)
+        }
+        .None => {}
+    }
+}
+
+/// Puts every equalizer band back to 0, on the state and on the open output.
+priv fn reset_eq(mut s: State) needs { playback.Native } {
+    for b in 0..EQ_BANDS {
+        set_eq(mut s, b, 0.0)
     }
 }
 
@@ -1028,15 +1099,17 @@ priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                 lyric_settings(s.clone(), mut v, c)
             } else if s.settings_group == 3 {
                 remote_settings(s.clone(), mut v, c)
-            } else {
+            } else if s.settings_group == 4 {
                 key_settings(mut v, c)
+            } else {
+                eq_settings(s.clone(), mut v, c)
             }
         }
     }
 }
 
 priv fn settings_group_label(i: u64) -> str {
-    if i == 0 { "通用" } else if i == 1 { "播放" } else if i == 2 { "歌词" } else if i == 3 { "远程与数据" } else { "快捷键" }
+    if i == 0 { "通用" } else if i == 1 { "播放" } else if i == 2 { "歌词" } else if i == 3 { "远程与数据" } else if i == 4 { "快捷键" } else { "均衡器" }
 }
 
 /// The groups of the settings at the left; the one shown is filled.
@@ -1045,7 +1118,7 @@ priv fn settings_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
     let picked = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 8.0 })
     let plain = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), hover_bg: .Some(c.hover), radius: 8.0 })
     v.col("settings-nav", ui.Box { w: .Fixed { pt: 150.0 }, gap: 4.0 }) { mut v =>
-        for g in 0..5 {
+        for g in 0..6 {
             v.row("settings-group-$g", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: if s.settings_group == g { picked } else { plain } }) { mut v =>
                 v.on_click(.SettingsGroup(g))
                 v.text("settings-group-name-$g", settings_group_label(g), row)
@@ -1195,6 +1268,35 @@ priv fn lyric_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
         }
         v.text("translation-note", "有译文时显示在歌词下面，歌词和舞台标签都按这里。歌词字号在播放页的标签旁边调整。", note)
+    }
+}
+
+/// The equalizer: ten bands from 31 Hz to 16 kHz, each from -12 to +12 dB, and a reset to flat.
+priv fn eq_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let pill = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let names = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"]
+    v.col("settings-eq", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("eq-head", ui.Box { w: .Fill, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("eq-title", "10 段均衡器", row)
+            v.row("eq-reset", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+                v.on_click(.ResetEq)
+                v.text("eq-reset-name", "全部归零", row)
+            }
+        }
+        for b in 0..EQ_BANDS {
+            v.row("eq-row-$b", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                v.row("eq-band-slot-$b", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
+                    v.text("eq-band-$b", names[b], row)
+                }
+                ratio_slider(mut v, c, "eq-$b", 220.0, eq_ratio(s.eq[b]), |r: f32| -> Msg { .SetEq(b, eq_db_at(r)) })
+                v.row("eq-value-slot-$b", ui.Box { w: .Fixed { pt: 72.0 }, align: .Center, justify: ui.Justify.End }) { mut v =>
+                    v.text("eq-value-$b", eq_db_label(s.eq[b]), row)
+                }
+            }
+        }
+        v.text("eq-note", "每段 −12 到 +12 dB，中间是 0.0，不动。改动能听到，切歌后保持，也会记住。", note)
     }
 }
 
