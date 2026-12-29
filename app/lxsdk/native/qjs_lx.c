@@ -33,7 +33,12 @@ extern char **environ;
 /* shortcut: one background request runs at a time: a second is refused while the first runs, and once the first finishes
  * a new request replaces its answer if that answer was not taken yet; upgrade to a queue when the player needs several sources at once. */
 
+/* One call into QuickJS runs at most this long before it is interrupted. */
 #define DEADLINE_MS 30000
+/* One job (a search, a link answer or a probe) may wait this long: two 20 s requests fit with slack. A script that never ends burns
+ * this long before it is stopped, so it stays under the test harness's 60 s case limit. The clock is checked between jobs, so the
+ * last request started can run past it. */
+#define ANSWER_MS 45000
 
 /* The host: `lx` as a source script expects it, timers the loop runs, and `lx.request` through `__http`. */
 static const char *SHIM =
@@ -288,7 +293,7 @@ static void pump(JSRuntime *rt, JSContext *ctx, long long until) {
 /* Runs the event loop until `done` is true or the deadline passes. Timers run as they come due. Returns 1 when done. */
 static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
     long long t0 = mono_ms();
-    long long until = t0 + DEADLINE_MS;
+    long long until = t0 + ANSWER_MS;
     for (;;) {
         pump(rt, ctx, until);
         if (js_bool(ctx, done)) return 1;
@@ -296,7 +301,7 @@ static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
         pump(rt, ctx, until);
         if (js_bool(ctx, done)) return 1;
         int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
-        if (wait < 0 || mono_ms() - t0 > DEADLINE_MS) return 0;
+        if (wait < 0 || mono_ms() - t0 > ANSWER_MS) return 0;
         sleep_ms(wait < 20 ? wait : 20);
     }
 }
