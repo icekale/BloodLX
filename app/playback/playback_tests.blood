@@ -197,12 +197,12 @@ test "an offline engine keeps its engine for a song, and is never exclusive" {
     }
 }
 
-/// How much 62 Hz the first `blocks` 512-frame blocks of the tone hold as the engine renders them, with band `band` set to `db` first (`band` 10 sets none).
-/// The tone is a sweep, so only the 62 Hz component shows the 62 Hz band; the other frequencies dilute the total energy.
+/// How much 62 Hz the first `blocks` 512-frame blocks of the sine hold as the engine renders them, with band `band` set to `db` first (`band` 10 sets none).
+/// The sine is steady at 62 Hz, so the band at 62 Hz is what changes its level.
 priv fn tone_energy(band: u64, db: f32, blocks: u64) -> f64 needs { playback.Native } fails { playback.Error } {
     let e = Engine.offline(44100)?
     if band < 10 { e.set_eq(band, db)? }
-    let s = Sound.open(e, fixture("tone.wav"))?
+    let s = Sound.open(e, fixture("sine62.wav"))?
     s.play()?
     let buf: Vec<f32> = Vec.filled(512 * 2, 0.0)
     let k: f64 = 2.0 * 3.141592653589793 * 62.0 / 44100.0
@@ -229,8 +229,28 @@ test "a flat equalizer leaves the song as it was, a boost at 62 Hz is louder, a 
         let flat = tone_energy(10, 0.0, 1000)?
         assert flat == tone_energy(0, 0.0, 1000)?
         let low = tone_energy(10, 0.0, 40)?
-        assert tone_energy(1, 12.0, 40)? > low * 8.0
-        assert tone_energy(1, -12.0, 40)? < low * 0.2
+        // At its centre a peaking band is exactly its gain, so +12 dB is about 15.8 times the energy and -12 dB about 0.063.
+        // The bounds sit at about 10 dB and -10 dB, which leaves room for the filter to settle.
+        assert tone_energy(1, 12.0, 40)? > low * 10.0
+        assert tone_energy(1, -12.0, 40)? < low * 0.1
+    }
+}
+
+test "a band at or above half the engine rate is left out, so a low-rate song stays stable" {
+    provide { playback.Native } {
+        let e = Engine.offline(22050)?
+        e.set_eq(9, 12.0)?
+        let s = Sound.open(e, fixture("sine62.wav"))?
+        s.play()?
+        let buf: Vec<f32> = Vec.filled(512 * 2, 0.0)
+        let rounds: u64 = 0
+        while !s.at_end() && rounds < 40 {
+            let got = e.read(mut buf)?
+            for i in 0..got * 2 { assert buf[i] < 10.0 && buf[i] > -10.0 }
+            rounds += 1
+        }
+        s.close()
+        e.close()
     }
 }
 
@@ -241,11 +261,15 @@ test "the equalizer refuses a band that does not exist, or a gain past 12 dB" {
             .Ok(_) => false
             .Err(_) => true
         }
+        let wrapped_band = match try e.set_eq(4294967296 + 9, 5.0) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
         let too_loud = match try e.set_eq(0, 13.0) {
             .Ok(_) => false
             .Err(_) => true
         }
-        assert bad_band && too_loud
+        assert bad_band && wrapped_band && too_loud
         e.close()
     }
 }
