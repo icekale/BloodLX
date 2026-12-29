@@ -29,10 +29,39 @@ fn theme_key(mode: ThemeMode) -> str {
     }
 }
 
+/// The page's name in config.json. Mine needs a list open, so it is kept as the recommended page.
+fn page_key(p: Page) -> str {
+    match p {
+        .Discover => "discover"
+        .Charts => "charts"
+        .Sources => "sources"
+        .Search => "search"
+        .Local => "local"
+        .Remote => "remote"
+        .Love => "love"
+        .Recent => "recent"
+        .Settings => "settings"
+        .Mine => "discover"
+    }
+}
+
+/// The page named in config.json; a missing or unknown name opens the local music.
+fn page_of(key: str) -> Page {
+    if key == "discover" { return .Discover }
+    if key == "charts" { return .Charts }
+    if key == "sources" { return .Sources }
+    if key == "search" { return .Search }
+    if key == "remote" { return .Remote }
+    if key == "love" { return .Love }
+    if key == "recent" { return .Recent }
+    if key == "settings" { return .Settings }
+    .Local
+}
+
 /// Whether a message changes a saved setting. A song's start, and so the queue and its place, is marked by start_current instead.
 pub fn saves_config(msg: Msg) -> bool {
     match msg {
-        .SetVolume(_) | .ToggleExclusive | .ToggleQuality(_) | .StageStyle(_) | .PlatformAt(_) | .Mode | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .NewList | .AddTo(_) | .RemoveRow(_) | .DeleteList | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) => true
+        .SetVolume(_) | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .Mode | .SetMode(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .NewList | .AddTo(_) | .RemoveRow(_) | .DeleteList | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetStartPage(_) | .ToggleNextOnError | .Go(_) | .OpenList(_) => true
         _ => false
     }
 }
@@ -65,12 +94,14 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
         .ListLoop => 0
         .SingleLoop => 1
         .Random => 2
+        .Sequence => 3
     }
     let exclusive = if s.exclusive { "true" } else { "false" }
+    let next_on_error = if s.next_on_error { "true" } else { "false" }
     let names: Vec<str> = Vec.new()
     for q in s.play_qualitys.clone() { names.push(lxsdk.json_string(q)) }
     let qs = std.text.join(names, ",")
-    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
+    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"next_on_error\":$next_on_error,\"start\":${s.start_page},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
     write_json(path, body)
 }
 
@@ -122,8 +153,13 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
         if k >= 0 && k <= 2 { s.stage_style = k.to_u64() }
     }
     if int_of(doc.clone(), "mode") is .Some(m) {
-        s.queue.mode = if m == 1 { .SingleLoop } else if m == 2 { .Random } else { .ListLoop }
+        s.queue.mode = if m == 1 { .SingleLoop } else if m == 2 { .Random } else if m == 3 { .Sequence } else { .ListLoop }
     }
+    if bool_of(doc.clone(), "next_on_error") is .Some(on) { s.next_on_error = on }
+    if int_of(doc.clone(), "start") is .Some(k) {
+        if k >= 0 && k <= 2 { s.start_page = k.to_u64() }
+    }
+    s.page = if s.start_page == 0 { .Discover } else if s.start_page == 2 { page_of(lxsdk.text_of(doc.clone(), "last_page")) } else { .Local }
     // A loved song is found again by its id, so a saved one without an id is left out.
     s.loved = without(tracks_of(doc.clone(), "loved"), "")
     s.recent = tracks_of(doc.clone(), "recent")
@@ -165,6 +201,14 @@ priv fn qualitys_of(doc: std.json.Value) -> Vec<str> {
         }
     }
     out
+}
+
+/// A yes or no under `key` of a saved object, or None when it is missing or not one.
+priv fn bool_of(v: std.json.Value, key: str) -> Option<bool> {
+    match try v.get(key) {
+        .Ok(x) => x.as_bool()
+        .Err(_) => .None
+    }
 }
 
 /// A number under `key` of a saved object, or None when it is missing or not a number.

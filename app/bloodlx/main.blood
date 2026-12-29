@@ -60,6 +60,11 @@ pub enum Msg {
     ToggleExclusive
     /// Settings: the look picked. It shows at the next start.
     SetTheme(ThemeMode)
+    /// Settings: the group shown, the start page picked, the play mode picked, and the move on after a song that will not play switched.
+    SettingsGroup(u64)
+    SetStartPage(u64)
+    SetMode(PlayMode)
+    ToggleNextOnError
     /// Settings: the WebDAV address, login and password typed.
     WebdavUrl(str)
     WebdavUser(str)
@@ -96,6 +101,9 @@ pub enum Msg {
     Import
     ToggleSource(u64)
     ToggleQuality(u64)
+    /// Settings: a checked quality moved up or down the order a play tries them in.
+    QualityUp(u64)
+    QualityDown(u64)
     DeleteSource(u64)
     InstallImport
     CancelImport
@@ -159,8 +167,16 @@ pub struct State {
     /// The look the settings choose, and whether the window is drawn dark. The look is read once at start, so a change shows at the next start.
     pub theme: ThemeMode = .System
     pub is_dark: bool = true
-    /// The qualities checked in the settings: a play takes the best checked one that its source offers.
-    pub play_qualitys: Vec<str> = ["flac", "320k"]
+    /// The qualities checked in the settings, in the order a play tries them: a play takes the first one that its source offers.
+    pub play_qualitys: Vec<str> = ["flac24bit", "flac", "320k"]
+    /// The page a start opens: 0 the recommended, 1 the local music, 2 the page last open.
+    pub start_page: u64 = 1
+    /// Whether a song that will not play is followed by the next one, with a note on the status line.
+    pub next_on_error: bool = false
+    /// The settings group shown: 0 general, 1 playback, 2 remote. Not kept across runs.
+    pub settings_group: u64 = 0
+    /// Whether the window has had its first event. Not kept across runs.
+    pub booted: bool = false
     /// What went wrong last, for the status line; "" when nothing has.
     pub problem: str = ""
     /// Which timer chain is current; ticks from older chains stop.
@@ -321,6 +337,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Import => {}
         .ToggleSource(i) => toggle_source(mut s, i)
         .ToggleQuality(i) => toggle_quality(mut s, i)
+        .QualityUp(i) => move_quality(mut s, i, true)
+        .QualityDown(i) => move_quality(mut s, i, false)
         .DeleteSource(i) => delete_source(mut s, i)
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
@@ -330,6 +348,10 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .SetTheme(m) => s.theme = m
+        .SettingsGroup(g) => s.settings_group = g
+        .SetStartPage(k) => s.start_page = k
+        .SetMode(m) => s.queue.mode = m
+        .ToggleNextOnError => s.next_on_error = !s.next_on_error
         .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
         .ScrubCancel => s.scrub = .None
         .SeekTo(r) => seek_to(mut s, r)
@@ -443,8 +465,20 @@ priv fn unload(mut s: State) needs { playback.Native } {
     s.length_ms = 0
 }
 
-/// Plays the song at the queue's place, after closing the one before it.
+/// Plays the song at the queue's place. With the move on set, a song that will not play is followed by the next one, once.
 pub fn start_current(mut s: State) needs { playback.Native } {
+    start_track(mut s)
+    // Only a song that fails on an open output moves on: a device that will not open would fail every song.
+    // shortcut: in exclusive mode a file error reads as a device error and does not move on, upgrade when playback reports which one failed.
+    if loaded(s) || !s.next_on_error || !(s.out is .Some(_)) { return }
+    let was = s.queue.at
+    if !(s.queue.next(false) is .Some(_)) || s.queue.at == was { return }
+    start_track(mut s)
+    if loaded(s) { s.problem = "这首歌无法播放，已跳到下一首。" }
+}
+
+/// Plays the song at the queue's place, after closing the one before it.
+priv fn start_track(mut s: State) needs { playback.Native } {
     s.config_dirty = true
     unload(mut s)
     match s.queue.current() {
@@ -916,12 +950,69 @@ priv fn theme_label(mode: ThemeMode) -> str {
     }
 }
 
+/// The settings: the groups at the left, and the chosen group's settings at the right.
 priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
+    v.row("settings", ui.Box { h: .Fill, gap: 28.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        settings_nav(s.clone(), mut v, c)
+        v.scroll("settings-body", ui.Box { w: .Fixed { pt: 560.0 }, h: .Fill }) { mut v =>
+            if s.settings_group == 0 {
+                general_settings(s.clone(), mut v, c)
+            } else if s.settings_group == 1 {
+                playback_settings(s.clone(), mut v, c)
+            } else {
+                remote_settings(s.clone(), mut v, c)
+            }
+        }
+    }
+}
+
+priv fn settings_group_label(i: u64) -> str {
+    if i == 0 { "通用" } else if i == 1 { "播放" } else { "远程与数据" }
+}
+
+/// The groups of the settings at the left; the one shown is filled.
+priv fn settings_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
+    let picked = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 8.0 })
+    let plain = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), hover_bg: .Some(c.hover), radius: 8.0 })
+    v.col("settings-nav", ui.Box { w: .Fixed { pt: 150.0 }, gap: 4.0 }) { mut v =>
+        for g in 0..3 {
+            v.row("settings-group-$g", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: if s.settings_group == g { picked } else { plain } }) { mut v =>
+                v.on_click(.SettingsGroup(g))
+                v.text("settings-group-name-$g", settings_group_label(g), row)
+            }
+        }
+    }
+}
+
+/// An on or off switch, 40 by 22 pt, its knob at the right when on. The caller puts the click on it.
+priv fn switch_control(mut v: ui.View<Msg>, c: Palette, key: str, on: bool) {
+    let track = v.style(ui.Style { bg: .Some(if on { c.accent } else { c.track }), radius: 999.0 })
+    let knob = v.style(ui.Style { bg: .Some(if on { c.on_accent } else { c.muted }), radius: 999.0 })
+    v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: if on { ui.Justify.End } else { ui.Justify.Start }, pad: ui.Insets.xy(3.0, 0.0), style: track }) { mut v =>
+        v.rect("${key}-knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+    }
+}
+
+priv fn start_label(i: u64) -> str {
+    if i == 0 { "推荐" } else if i == 1 { "本地音乐" } else { "上次打开的页面" }
+}
+
+priv fn mode_at(i: u64) -> PlayMode {
+    if i == 0 { .Sequence } else if i == 1 { .SingleLoop } else if i == 2 { .ListLoop } else { .Random }
+}
+
+priv fn quality_label(i: u64) -> str {
+    if i == 0 { "128K" } else if i == 1 { "320K" } else if i == 2 { "FLAC" } else { "FLAC 24 位" }
+}
+
+/// The look and the start page.
+priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
     let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let pill = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let picked = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    v.col("settings", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+    v.col("settings-general", ui.Box { gap: 12.0 }) { mut v =>
         v.text("theme-label", "外观", row)
         v.row("theme-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             for i in 0..3 {
@@ -933,29 +1024,100 @@ priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
         }
         v.text("theme-note", "外观在启动时确定，改动后重启 BloodLX 生效。跟随系统时，启动时读取一次系统设置。", note)
+        v.text("start-label", "启动页面", row)
+        v.row("start-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..3 {
+                v.row("start-$i", ui.Box { w: .Hug, align: .Center, style: if i == s.start_page { picked } else { pill } }) { mut v =>
+                    v.on_click(.SetStartPage(i))
+                    v.text("start-name-$i", start_label(i), row)
+                }
+            }
+        }
+        v.text("start-note", "下次启动时打开这里选的页面。", note)
+    }
+}
+
+/// The output, the qualities in the order a play tries them, the play mode, and the move on after a song that will not play.
+priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let pill = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let picked = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let rows = quality_rows(s.play_qualitys.clone())
+    v.col("settings-playback", ui.Box { gap: 12.0 }) { mut v =>
         if std.os.target() is .Windows {
-            v.row("exclusive-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.row("exclusive-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("exclusive-label", "独占输出", row)
-                v.row("exclusive-toggle", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+                v.row("exclusive-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
                     v.on_click(.ToggleExclusive)
-                    v.text("exclusive-state", if s.exclusive { "开" } else { "关" }, row)
+                    switch_control(mut v, c, "exclusive", s.exclusive)
                 }
             }
             v.text("exclusive-note", "开启后，每首歌按自己的采样率和位深独占输出，切歌时有短暂间隔。", note)
         } else {
             v.text("exclusive-note", "独占输出目前只在 Windows 上可用。", note)
         }
-        v.text("quality-label", "优先播放的音质（如果可用）", row)
-        v.row("qualitys", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            for i in 0..4 {
+        v.text("quality-label", "优先音质", row)
+        v.col("qualitys", ui.Box { gap: 8.0 }) { mut v =>
+            for k in 0..4 {
+                let i = rows[k]
                 let on = has_quality(s.play_qualitys.clone(), quality_at(i))
-                v.row("quality-$i", ui.Box { w: .Hug, align: .Center, style: if on { picked } else { pill } }) { mut v =>
-                    v.on_click(.ToggleQuality(i))
-                    v.text("quality-name-$i", quality_at(i), row)
+                v.row("quality-$k", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                    v.row("quality-toggle-$k", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                        v.on_click(.ToggleQuality(i))
+                        switch_control(mut v, c, "quality-$k", on)
+                    }
+                    v.row("quality-name-$k", ui.Box { w: .Fixed { pt: 120.0 }, align: .Center }) { mut v =>
+                        v.text("quality-text-$k", quality_label(i), row)
+                    }
+                    // Each arrow keeps its slot, so the names line up; the first and last qualities have no arrow past them.
+                    v.row("quality-up-slot-$k", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
+                        if on && k > 0 {
+                            v.row("quality-up-$k", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+                                v.on_click(.QualityUp(i))
+                                v.text("quality-up-name-$k", "上移", row)
+                            }
+                        }
+                    }
+                    v.row("quality-down-slot-$k", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
+                        if on && k + 1 < s.play_qualitys.len() {
+                            v.row("quality-down-$k", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+                                v.on_click(.QualityDown(i))
+                                v.text("quality-down-name-$k", "下移", row)
+                            }
+                        }
+                    }
                 }
             }
         }
-        v.text("quality-note", "选中的音质里，音源提供的最高一档会被播放；没有所选音质的音源不能播放。", note)
+        v.text("quality-note", "排在前面的先取：音源有这一档就用它。都没有的音源不能播放。", note)
+        v.text("mode-label", "默认播放模式", row)
+        v.row("mode-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..4 {
+                let mode = mode_at(i)
+                v.row("mode-$i", ui.Box { w: .Hug, align: .Center, style: if mode == s.queue.mode { picked } else { pill } }) { mut v =>
+                    v.on_click(.SetMode(mode))
+                    v.text("mode-name-$i", PlayMode.label(mode), row)
+                }
+            }
+        }
+        v.text("mode-note", "选择后会记住，下次启动仍是这个模式。顺序播放会在最后一首后停止。", note)
+        v.row("next-error-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("next-error-label", "出错后下一首", row)
+            v.row("next-error-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                v.on_click(.ToggleNextOnError)
+                switch_control(mut v, c, "next-error", s.next_on_error)
+            }
+        }
+        v.text("next-error-note", "一首歌无法播放时，播放下一首，并在状态栏说明。", note)
+    }
+}
+
+/// The WebDAV server: its address, login and password.
+priv fn remote_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    v.col("settings-remote", ui.Box { gap: 12.0 }) { mut v =>
         v.text("webdav-label", "远程列表（WebDAV）", row)
         v.col("webdav-url", ui.Box { gap: 6.0 }) { mut v =>
             v.text("webdav-url-label", "地址", note)
@@ -1363,6 +1525,14 @@ pub fn main() -> u8 {
                         }
                     }
                     _ => update(mut st, msg)
+                }
+                // The window sends no message when it opens, so the first event starts the page it shows, if that page reads the network.
+                // shortcut: a window nobody clicks stays blank until its first click, upgrade when the window has a start message.
+                if !st.booted {
+                    st.booted = true
+                    if st.job == 0 && st.page == .Discover && begin_lists(mut st) { c.after(std.time.millis(50), .Poll) }
+                    if st.job == 0 && st.page == .Charts && begin_boards(mut st) { c.after(std.time.millis(50), .Poll) }
+                    if st.job == 0 && st.page == .Remote && st.remote_path.is_empty() && begin_remote(mut st, root_of(st.webdav.url.clone())) { c.after(std.time.millis(50), .Poll) }
                 }
                 if st.sources_dirty {
                     st.sources_dirty = false
