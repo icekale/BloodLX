@@ -11,12 +11,25 @@ pub struct Source {
     pub offers: Vec<lxsdk.Offer> = []
 }
 
-/// The name a script gives itself on its `@name` line, as in `* @name 星海音乐源 v3.2.23`; "" when it has none.
-pub fn script_name(text: str) -> str {
+/// A source script read and checked, waiting for the user to install it: the source, and the header fields shown before install.
+pub struct Candidate {
+    pub source: Source
+    pub author: str
+    pub version: str
+    pub homepage: str
+}
+
+/// The value of a header field of a script, as `name` for `* @name 星海音乐源 v3.2.23`; "" when it has none.
+/// shortcut: the whole script is searched, so a field written in its code can match; upgrade when only the comment block at the top is read.
+pub fn script_header(text: str, key: str) -> str {
+    let mark = "@$key"
     for line in text.lines() {
-        if line.contains("@name") {
-            let parts = line.split("@name")
-            return parts[1].trim().clone()
+        match try line.find(mark) {
+            .Ok(at) => {
+                let after = line[at + mark.len()..line.len()]
+                if after.starts_with(" ") { return after.trim().clone() }
+            }
+            .Err(_) => {}
         }
     }
     ""
@@ -180,33 +193,80 @@ pub fn toggle_source(mut s: State, i: u64) {
     }
 }
 
+/// The platforms of a source's handshake came back: it becomes a candidate that waits for install. None is listed until then.
+pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) {
+    match s.importing.take() {
+        .Some(cand) => {
+            if list.is_empty() {
+                s.source_note = "${cand.source.name} 没有声明支持的平台。"
+            } else {
+                s.source_note = "${cand.source.name} 提供 ${list.len()} 个平台，确认后才安装。"
+                let source = Source { path: cand.source.path, name: cand.source.name, offers: list }
+                s.importing = .Some(Candidate { source: source, author: cand.author, version: cand.version, homepage: cand.homepage })
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Installs the source waiting for confirmation: it joins the list and is saved. Nothing joins the list without this.
+pub fn install_import(mut s: State) {
+    match s.importing.take() {
+        .Some(cand) => {
+            if cand.source.offers.is_empty() {
+                s.source_note = "${cand.source.name} 没有取到平台，不能安装。"
+            } else {
+                s.source_note = "已导入 ${cand.source.name}，提供 ${cand.source.offers.len()} 个平台。"
+                s.sources.push(cand.source)
+                s.sources_dirty = true
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Drops the source waiting for confirmation; nothing is installed.
+pub fn cancel_import(mut s: State) {
+    if s.importing.is_some() {
+        s.importing = .None
+        s.source_note = "已取消导入。"
+    }
+}
+
 /// Starts the import of the source script at the path typed. Its name is read from the file, and its handshake runs in the background;
-/// poll_sources adds the source once the platforms it offers have come back. False when nothing started, and the note says why.
+/// poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    if s.importing.is_some() {
+        s.source_note = "请先安装或取消待确认的音源。"
+        return false
+    }
     let path = s.source_path.trim().clone()
     if path.is_empty() {
         s.source_note = "先输入音源文件的路径。"
         return false
     }
     for i in 0..s.sources.len() {
+        // shortcut: the same file typed two ways (a/b and a/./b) imports twice; upgrade when the path is normalized.
         if s.sources[i].path == path {
             s.source_note = "这个音源已经导入。"
             return false
         }
     }
     let text: Option<str> = try std.sys.Fs.read_text(path)
-    let name = match text {
-        .Some(t) => script_name(t)
+    let head = match text {
+        .Some(t) => t
         .None => {
             s.source_note = "读不到这个文件。"
             return false
         }
     }
+    let name = script_header(head.clone(), "name")
     if !lxsdk.begin_probe(path.clone()) {
         s.source_note = "上一个请求还没有结束，请稍候。"
         return false
     }
-    s.importing = .Some(Source { path: path, name: if name.is_empty() { "未命名音源" } else { name }, offers: [] })
+    let source = Source { path: path, name: if name.is_empty() { "未命名音源" } else { name }, offers: [] }
+    s.importing = .Some(Candidate { source: source, author: script_header(head.clone(), "author"), version: script_header(head.clone(), "version"), homepage: script_header(head, "homepage") })
     s.job = 8
     s.source_note = "正在校验…"
     true
@@ -241,24 +301,12 @@ pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native 
     poll_play(mut s)
 }
 
-/// The handshake of the source being imported: its platforms make it a source in the list.
+/// The handshake of the source being imported: its platforms make it a candidate, which waits for install.
+/// shortcut: a search or play started in the 50 ms after the handshake ends can take its answer; then the card shows no platforms and install refuses; upgrade when the job keeps its answer until it is taken.
 priv fn poll_import(mut s: State) -> bool needs { lxsdk.Native } {
     match lxsdk.poll_offers() {
         .Pending => return false
-        .Offers { list } => {
-            match s.importing.take() {
-                .Some(src) => {
-                    if list.is_empty() {
-                        s.source_note = "${src.name} 没有声明支持的平台。"
-                    } else {
-                        s.source_note = "已导入 ${src.name}，提供 ${list.len()} 个平台。"
-                        s.sources.push(Source { path: src.path, name: src.name, offers: list })
-                        s.sources_dirty = true
-                    }
-                }
-                .None => {}
-            }
-        }
+        .Offers { list } => offers_arrived(mut s, move list)
         .Failed { message } => {
             s.importing = .None
             s.source_note = "导入失败：${message}"
@@ -338,6 +386,30 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.spacer("gap-source-bar", .Fill, .Fixed { pt: 12.0 })
     v.text("source-note", s.source_note.clone(), note)
     v.spacer("gap-source-note", .Fill, .Fixed { pt: 10.0 })
+    if s.importing is .Some(cand) {
+        if s.job != 8 {
+            let card_st = v.style(ui.Style { bg: .Some(c.fill), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
+            v.col("import-card", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                v.text("import-name", cand.source.name.clone(), name_st)
+                v.text("import-info", "作者 ${cand.author} · 版本 ${cand.version}", dim)
+                if !cand.homepage.is_empty() {
+                    v.text("import-home", "主页 ${cand.homepage}", dim)
+                }
+                v.text("import-offers", "平台：${platforms_text(cand.source.offers.clone())} · ${cand.source.path}", dim)
+                v.row("import-buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.row("import-install", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip_on }) { mut v =>
+                        v.on_click(.InstallImport)
+                        v.text("import-install-text", "安装", on_label)
+                    }
+                    v.row("import-cancel", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+                        v.on_click(.CancelImport)
+                        v.text("import-cancel-text", "取消", label)
+                    }
+                }
+            }
+            v.spacer("gap-import-card", .Fill, .Fixed { pt: 10.0 })
+        }
+    }
     v.scroll("sources", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         for i in 0..s.sources.len() {
             let src = s.sources[i].clone()
