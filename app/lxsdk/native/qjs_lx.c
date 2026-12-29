@@ -914,6 +914,8 @@ static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 #define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
 #endif
 
+/* shortcut: a script whose code never returns (while (true) {}) holds the job thread, and every later request is refused until
+ * restart; upgrade with a QuickJS interrupt handler that ends a job at its deadline. */
 static int job_busy;     /* a thread is running or its answer has not been taken */
 static int job_done;     /* the answer is ready */
 static char *job_answer; /* the answer, until the next start */
