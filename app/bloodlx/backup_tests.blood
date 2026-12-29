@@ -1,0 +1,93 @@
+namespace bloodlx
+
+// A synthetic LX backup (gzip of JSON): one loved song from kw, a local song and a song without an id, which are left out.
+priv fn backup_hex() -> str { "1f8b0800000000000203ab562aa92c4855b252504accc971492c498c2f3352d251502ac849acf4c92c2e01ca44572b65a68054a4a4a62596e69480a4f31273c19a5eee9ef162dd1290480e9ae2ecf2784364954f76f43e9db3e2d9946d2fa6f7bf6cef01491567e6a5a71681249f4fd90416c82f2d4a4e85e806f133f34a528bca12734022207e6e6a4922905d5d5b1b5baba300b32927bf2c15d9a6a7d3e63c5bb308879b8c8c2c2c0d2c90953f9bb9e5e99295a8ee793a71c5b3b91b9eec5946c8550626564696c84e0306635269ae1fcc29fddb9e352f78beaf4fa916c5c1c98939f1e6288e98b3e6e99c0da88e40b51bac097fa0206cc84d8f47317dd3c267733a9fef99f6b47f3baa1d15a896e4a6130af6d85a00f3469b3232020000" }
+
+// The same backup shape with a love list that has no song array, and with an empty love list.
+priv fn backup_nolist_hex() -> str { "1f8b0800000000000203ab562ac849acf4c92c2e51b28aae56ca4c51b252cac92f4b55aa8dad0500c47887cb1c000000" }
+
+priv fn backup_empty_hex() -> str { "1f8b0800000000000203ab562ac849acf4c92c2e51b28aae56ca4c51b252cac92f4b55d251ca8108c6d6c6d6020028b4d29926000000" }
+
+priv fn backup_text_list_hex() -> str { "1f8b0800000000000203ab562ac849acf4c92c2e51b28aae56ca4c51b252cac92f4b55d251ca010b2a5528d5c6d60200891931d227000000" }
+
+test "an LX backup's loved list becomes loved tracks, and a file that is not a backup gives none" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-lxmc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "backup.lxmc")
+        std.sys.Fs.write(file.clone(), lxsdk.hex_bytes(backup_hex()))?
+        match lxmc_loved(file.clone()) {
+            .Some(list) => {
+                assert list.len() == 1
+                assert list[0].id == "kw:228908" && list[0].name == "晴天" && list[0].singer == "周杰伦"
+                assert list[0].album == "叶惠美" && list[0].source == "kw" && list[0].path.is_empty()
+            }
+            .None => assert false
+        }
+        let plain = std.path.join(t.path(), "plain.lxmc")
+        std.sys.write_text(plain.clone(), "console.log(1)\n")?
+        assert lxmc_loved(plain).is_none()
+    }
+}
+
+test "importing a backup adds its loved songs once, and says so" {
+    provide { lxsdk.Native } {
+        provide { std.sys.Host } {
+            let t = std.r#test.TempDir.with_prefix("bloodlx-lxmc-import")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let file = std.path.join(t.path(), "backup.lxmc")
+            std.sys.Fs.write(file.clone(), lxsdk.hex_bytes(backup_hex()))?
+            let s = State {}
+            s.source_path = file.clone()
+            assert begin_import(mut s)
+            assert s.loved.len() == 1 && s.config_dirty
+            assert s.source_note == "已导入 1 首收藏歌曲（LX「我的喜欢」）。"
+            s.source_path = file.clone()
+            assert begin_import(mut s)
+            assert s.loved.len() == 1
+            assert s.source_note == "LX「我的喜欢」里没有可导入的新歌。"
+            assert s.importing.is_none() && s.sources.is_empty() && s.job == 0
+        }
+    }
+}
+
+test "a love list with no song array is not a backup, and an empty love list has no tracks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-lxmc-list")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let broken = std.path.join(t.path(), "broken.lxmc")
+        std.sys.Fs.write(broken.clone(), lxsdk.hex_bytes(backup_nolist_hex()))?
+        assert lxmc_loved(broken).is_none()
+        let text_list = std.path.join(t.path(), "text_list.lxmc")
+        std.sys.Fs.write(text_list.clone(), lxsdk.hex_bytes(backup_text_list_hex()))?
+        assert lxmc_loved(text_list).is_none()
+        let empty = std.path.join(t.path(), "empty.lxmc")
+        std.sys.Fs.write(empty.clone(), lxsdk.hex_bytes(backup_empty_hex()))?
+        match lxmc_loved(empty) {
+            .Some(list) => assert list.len() == 0
+            .None => assert false
+        }
+    }
+}
+
+test "importing a backup with nothing new says so and leaves the config alone; a file that is not a backup is refused" {
+    provide { lxsdk.Native } {
+        provide { std.sys.Host } {
+            let t = std.r#test.TempDir.with_prefix("bloodlx-lxmc-nothing")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let empty = std.path.join(t.path(), "empty.lxmc")
+            std.sys.Fs.write(empty.clone(), lxsdk.hex_bytes(backup_empty_hex()))?
+            let s = State {}
+            s.source_path = empty.clone()
+            assert begin_import(mut s)
+            assert s.loved.len() == 0 && !s.config_dirty
+            assert s.source_note == "LX「我的喜欢」里没有可导入的新歌。"
+            let plain = std.path.join(t.path(), "plain.lxmc")
+            std.sys.write_text(plain.clone(), "console.log(1)\n")?
+            s.source_path = plain.clone()
+            assert !begin_import(mut s)
+            assert s.loved.len() == 0 && !s.config_dirty
+            assert s.source_note == "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。"
+        }
+    }
+}

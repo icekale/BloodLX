@@ -243,7 +243,8 @@ pub fn cancel_import(mut s: State) {
     }
 }
 
-/// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy.
+/// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy;
+/// an LX backup (.lxmc) adds its loved songs at once.
 /// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     if s.job != 0 {
@@ -256,8 +257,11 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     }
     let path = s.source_path.trim().clone()
     if path.is_empty() {
-        s.source_note = "先输入音源文件的路径或 http(s) 地址。"
+        s.source_note = "先输入音源文件、LX 备份的路径或 http(s) 地址。"
         return false
+    }
+    if path.ends_with(".lxmc") {
+        return import_backup(mut s, path)
     }
     // shortcut: the same URL downloads a new copy and imports twice (only paths are compared, and each copy has a new path); upgrade when sources keep their URL.
     if path.starts_with("http://") || path.starts_with("https://") {
@@ -270,6 +274,33 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
         return true
     }
     start_import(mut s, move path)
+}
+
+/// Adds the loved songs of an LX backup to the loved shelf at once, skipping songs already there. False when the file is not a backup.
+/// shortcut: each song checks the whole loved list, so a backup of thousands of songs stalls the window; upgrade with an id set when that happens.
+priv fn import_backup(mut s: State, path: str) -> bool needs { std.sys.Fs } {
+    match lxmc_loved(path) {
+        .None => {
+            s.source_note = "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。"
+            false
+        }
+        .Some(list) => {
+            let added: u64 = 0
+            for t in list {
+                if !s.loves(t.clone()) {
+                    s.loved.push(t.clone())
+                    added += 1
+                }
+            }
+            if added == 0 {
+                s.source_note = "LX「我的喜欢」里没有可导入的新歌。"
+            } else {
+                s.config_dirty = true
+                s.source_note = "已导入 $added 首收藏歌曲（LX「我的喜欢」）。"
+            }
+            true
+        }
+    }
 }
 
 /// Imports the script at `path`: its name is read from the file, and its handshake runs in the background (poll_import).

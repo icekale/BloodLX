@@ -1,0 +1,92 @@
+namespace bloodlx
+
+/// The loved songs of an LX backup (a .lxmc file: gzip of JSON, with the list "love" under `playList`), as tracks. None when the file is not
+/// such a backup, or its love list has no song array. A song keeps its platform, id, name, singer and album; a local or unknown source is left out.
+/// shortcut: a song keeps no link data (hash, song id, lyric addresses) and no length, so it plays only where a search gives it back; upgrade when imported songs replay from their link.
+/// shortcut: the id is LX's id after its first underscore, which may differ from the id a search gives for a kg song; upgrade when kg search ids are checked.
+/// shortcut: the whole file is read into memory with no size limit (the output is capped at 64 MiB); upgrade with a file size check if backups grow.
+pub fn lxmc_loved(path: str) -> Option<Vec<Track>> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let bytes = match raw {
+        .Some(b) => b
+        .None => return .None
+    }
+    let json = match try std.compress.gzip.decompress(bytes, 67108864) {
+        .Ok(j) => j
+        .Err(_) => return .None
+    }
+    let doc = match try std.json.decode_value_bytes(json, 64) {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    let lists = match list_of(doc, "playList") {
+        .Some(l) => l
+        .None => return .None
+    }
+    let out: Vec<Track> = Vec.new()
+    let found = false
+    for item in items_of(lists) {
+        if lxsdk.text_of(item.clone(), "id") == "love" {
+            match list_of(item, "list") {
+                .Some(songs) => {
+                    found = true
+                    for song in items_of(songs) {
+                        match lx_track(song) {
+                            .Some(t) => {
+                                out.push(t)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => return .None
+            }
+        }
+    }
+    if found { .Some(out) } else { .None }
+}
+
+/// The array under `key` of an object; None when there is no such array.
+priv fn list_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try v.get(key) {
+        .Ok(l) => if l.is_array() { .Some(l) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// The items of an array, in order.
+priv fn items_of(list: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try list.at(i) {
+            .Ok(item) => {
+                out.push(item)
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    out
+}
+
+/// A song of an LX list as a track, with the id BloodLX gives a search song (platform:songmid). None for a local or unknown source, or a song
+/// without a name or id.
+priv fn lx_track(v: std.json.Value) -> Option<Track> {
+    let source = lxsdk.text_of(v.clone(), "source")
+    let known = source == "kw" || source == "kg" || source == "mg" || source == "tx" || source == "wy"
+    let name = lxsdk.text_of(v.clone(), "name")
+    if !known || name.is_empty() { return .None }
+    let id = lxsdk.text_of(v.clone(), "id")
+    let mid = match try id.find("_") {
+        .Ok(at) => id[at + 1..id.len()].clone()
+        .Err(_) => return .None
+    }
+    if mid.is_empty() { return .None }
+    let album = match try v.get("meta") {
+        .Ok(m) => lxsdk.text_of(m, "albumName")
+        .Err(_) => ""
+    }
+    .Some(Track { id: "${source}:${mid}", name: name, singer: lxsdk.text_of(v.clone(), "singer"), album: album, source: source, path: "" })
+}
