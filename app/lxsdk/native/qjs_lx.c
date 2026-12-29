@@ -25,12 +25,13 @@
 extern char **environ;
 #endif
 
-/* shortcut: lx.request runs the system curl and blocks the loop while it waits, and it has no cookies or proxy;
- * upgrade to libcurl or WinHTTP before any platform needs them. */
-/* shortcut: utils.crypto throws (not implemented), so platforms that need AES/RSA fail with a message;
- * upgrade before wy or tx are used. utils.zlib passes its input through. */
-/* shortcut: the loop waits for one request at a time and gives up after DEADLINE_MS; upgrade to a real event loop
- * when the player needs several sources at once. */
+/* shortcut: lx.request runs curl on the job thread with the script's timeout (30 s by default) as --max-time; the host keeps
+ * no cookie jar and sets no proxy of its own. upgrade to libcurl or WinHTTP before a platform needs cookies or a proxy setting. */
+/* shortcut: utils.crypto has MD5, AES and random bytes; rsaEncrypt throws, so Netease's weapi path fails (eapi search works).
+ * lx.utils.zlib passes its input through for inflate and deflate, so a script that uses them gets wrong data;
+ * upgrade both before a script relies on them. */
+/* shortcut: one background request runs at a time: a second is refused while the first runs, and once the first finishes
+ * a new request replaces its answer if that answer was not taken yet; upgrade to a queue when the player needs several sources at once. */
 
 #define DEADLINE_MS 30000
 
