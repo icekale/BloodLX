@@ -19,6 +19,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 |---|---|
 | `/tmp/bloodlx-shots/shot/library.png` | 本地音乐页，播放页关闭，正在播放第 2 首 |
 | `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0），播放位置 23.275 秒，正唱的 Gulls 一行停在窗格高度的 30% 处 |
+| `/tmp/bloodlx-shots/shot/play-lyric-large.png` | 同 `play-lyric.png`，歌词字号 38 点（`lyric_size`），译文关闭（`show_translation` false），标签右侧的字号滑块在对应位置 |
 | `/tmp/bloodlx-shots/shot/play-stage.png` | 播放页，舞台标签（`now_tab` 1），流光风格（`stage_style` 0，默认），播放位置 23.275 秒，停在 counting 一词中间 |
 | `/tmp/bloodlx-shots/shot/play-stage-steps.png` | 同上，云阶风格（`stage_style` 1，mygo 的 partita），同一位置 |
 | `/tmp/bloodlx-shots/shot/play-stage-tilt.png` | 同上，倾诉风格（`stage_style` 2，mygo 的 tilt，带火花），播放位置 22.700 秒，counting 的第一个字刚唱过 0.18 秒，火花还在飞；见 `SHOT_SPARK_POS_MS` |
@@ -43,7 +44,9 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/lists.png` | 推荐页，排序标签和三张歌单卡片（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/settings.png` | 设置页的通用组：外观和启动页面 |
 | `/tmp/bloodlx-shots/shot/settings-playback.png` | 设置页的播放组：独占输出、优先音质（排序按钮）、默认播放模式、出错后下一首 |
+| `/tmp/bloodlx-shots/shot/settings-lyric.png` | 设置页的歌词组，“显示译文”开关 |
 | `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页的远程与数据组，WebDAV 三个输入框（示例地址和假账号，不是真实的） |
+| `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页的快捷键组，四组按键和说明 |
 | `/tmp/bloodlx-shots/shot/sources.png` | 音源页：三个示例音源（示例名字），每行有版本、状态、开关、上移下移；上面是默认搜索平台 |
 | `/tmp/bloodlx-shots/shot/sources-import.png` | 音源页导入中：六步进度条停在第 3 步「确认」，示例音源 D 等待安装 |
 | `/tmp/bloodlx-shots/shot/sources-result.png` | 音源页导入结束：六步进度条停在第 6 步「结果」 |

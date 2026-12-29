@@ -19,6 +19,9 @@ pub const STAGE_W: f32 = 520.0
 pub const LYRIC_SIZE: f32 = 30.0
 pub const TR_SIZE: f32 = 17.0
 pub const STAGE_SIZE: f32 = 36.0
+/// The lyric size slider's range, in points; LYRIC_SIZE is where it starts.
+pub const LYRIC_MIN: u64 = 20
+pub const LYRIC_MAX: u64 = 40
 /// A line of text is this many times its font size tall.
 pub const LINE_H: f32 = 1.25
 /// Space between a lyric line and its translation.
@@ -111,7 +114,7 @@ priv fn now_controls(s: State, mut v: ui.View<Msg>, c: Palette) {
 /// The tabs over the pane: the lyrics, the stage, the songs to play next and the wall. The one shown is lit.
 priv fn now_tabs(s: State, mut v: ui.View<Msg>, c: Palette) {
     let names = ["歌词", "舞台", "待播放", "壁纸"]
-    v.row("now-tabs", ui.Box { h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center }) { mut v =>
+    v.row("now-tabs", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center }) { mut v =>
         for k in 0u64..4u64 {
             let on = s.now_tab == k
             let bg: Option<ui.Color> = if on { .Some(c.text.with_alpha(0.14)) } else { .None }
@@ -123,7 +126,31 @@ priv fn now_tabs(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text("now-tab-label-$k", names[k], label)
             }
         }
+        if s.now_tab == 0 {
+            v.spacer("now-tabs-gap", .Fill, .Fixed { pt: 0.0 })
+            lyric_size_control(s, mut v, c)
+        }
     }
+}
+
+/// The lyric size slider at the right of the tabs, on the lyric tab.
+priv fn lyric_size_control(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let label = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.text.with_alpha(0.55)) })
+    v.row("lyric-size", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.text("lyric-size-label", "字号", label)
+        ratio_slider(mut v, c, "lyric-size", 88.0, lyric_size_ratio(s.lyric_size), |r: f32| -> Msg { .LyricSize(r) })
+    }
+}
+
+/// The lyric size the slider sets at `r` of its width: LYRIC_MIN at the left to LYRIC_MAX at the right, in whole points.
+pub fn lyric_size_at(r: f32) -> u64 {
+    LYRIC_MIN + (clamp01(r) * (LYRIC_MAX - LYRIC_MIN).to_f32() + 0.5).to_u64()
+}
+
+/// Where the slider shows `size`: the share of its width that lyric_size_at turns back into `size`.
+pub fn lyric_size_ratio(size: u64) -> f32 {
+    if size <= LYRIC_MIN { return 0.0 }
+    clamp01((size - LYRIC_MIN).to_f32() / (LYRIC_MAX - LYRIC_MIN).to_f32())
 }
 
 /// The lyric lines around the line sung. The line sung rests at LYRIC_SUNG_AT of the pane, as mygo-music's timedLines brings it, and the
@@ -158,7 +185,7 @@ priv fn lyric_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
         let sets: Vec<LyricSet> = Vec.new()
         let heights: Vec<f32> = Vec.new()
         for i in from..to {
-            let set = lyric_set(mut v, s.lrc, i)
+            let set = lyric_set(mut v, s.lrc, i, s.lyric_size.to_f32(), s.show_translation)
             heights.push(set.h)
             sets.push(set)
         }
@@ -186,35 +213,41 @@ priv struct LyricSet {
     tr_places: Vec<WordPlace>
     tr_top: f32
     h: f32
+    /// The words' size in points.
+    size: f32
 }
 
-/// Sets lyric line `i`: its words, the width of each, and where each stands; its translation the same, `tr_top` below the words.
-priv fn lyric_set(mut v: ui.View<Msg>, lrc: [LrcLine], i: u64) -> LyricSet {
-    let f = font(LYRIC_SIZE, ui.FACE_BOLD)
+/// Sets lyric line `i` at `size` points: its words, the width of each, and where each stands; its translation the same, `tr_top` below
+/// the words. With `show_tr` off the line has no translation.
+priv fn lyric_set(mut v: ui.View<Msg>, lrc: [LrcLine], i: u64, size: f32, show_tr: bool) -> LyricSet {
+    let f = font(size, ui.FACE_BOLD)
     let start = lrc[i].start
     let words = spread_words(lrc[i].text, start, line_end(lrc, i))
     let cw = cell_widths(mut v, words, f)
-    let row_h = LYRIC_SIZE * LINE_H
+    let row_h = size * LINE_H
     let h = flow_rows(cw, LYRIC_W).len().to_f32() * row_h
     let places = place_words(cw, 0.0, LYRIC_W, h, row_h, 0.0, 0.0)
-    let tr = spread_words(lrc[i].translation, start, start)
-    let tf = font(TR_SIZE, ui.FACE_REGULAR)
+    let tr = spread_words(if show_tr { lrc[i].translation } else { "" }, start, start)
+    let tf = font(tr_size(size), ui.FACE_REGULAR)
     let tcw = cell_widths(mut v, tr, tf)
-    let tr_row_h = TR_SIZE * LINE_H
+    let tr_row_h = tr_size(size) * LINE_H
     let tr_h = flow_rows(tcw, LYRIC_W).len().to_f32() * tr_row_h
     let tr_places = place_words(tcw, 0.0, LYRIC_W, tr_h, tr_row_h, 0.0, 0.0)
     let tr_top = h + TR_GAP
     let total = if tr.is_empty() { h } else { tr_top + tr_h }
-    LyricSet { words: words, cw: cw, places: places, tr: tr, tcw: tcw, tr_places: tr_places, tr_top: tr_top, h: total }
+    LyricSet { words: words, cw: cw, places: places, tr: tr, tcw: tcw, tr_places: tr_places, tr_top: tr_top, h: total, size: size }
 }
+
+/// The translation's size under a lyric of `size` points: TR_SIZE's share of LYRIC_SIZE.
+priv fn tr_size(size: f32) -> f32 { size * TR_SIZE / LYRIC_SIZE }
 
 /// Paints lyric line `i` with its top at `top` in the pane: each word lit as it is sung, and the translation under the words. `sung` says
 /// it is the line sung; `t` eases it between dim and lit.
 priv fn lyric_paint(mut v: ui.View<Msg>, c: Palette, set: LyricSet, i: u64, top: f32, pos: u64, sung: bool) {
-    let f = font(LYRIC_SIZE, ui.FACE_BOLD)
-    let row_h = LYRIC_SIZE * LINE_H
-    let tf = font(TR_SIZE, ui.FACE_REGULAR)
-    let tr_row_h = TR_SIZE * LINE_H
+    let f = font(set.size, ui.FACE_BOLD)
+    let row_h = set.size * LINE_H
+    let tf = font(tr_size(set.size), ui.FACE_REGULAR)
+    let tr_row_h = tr_size(set.size) * LINE_H
     let t = v.spring("lyric-line-$i", if sung { 1.0 } else { 0.0 }, motion.SETTLE)
     for k in 0..set.words.len() {
         let span = fmax(50.0, set.words[k].end.to_f32() - set.words[k].start.to_f32())
@@ -346,7 +379,7 @@ priv fn stage_body(s: State, mut v: ui.View<Msg>, c: Palette, h: f32, mut sparks
                 stage_styles_row(s, mut v, c)
                 v.spacer("now-stage-gap", .Fill, .Fill)
             }
-            stage_footer(mut v, c, s, i + 1, s.lrc[i].translation)
+            stage_footer(mut v, c, s, i + 1, if s.show_translation { s.lrc[i].translation } else { "" })
         }
     }
 }

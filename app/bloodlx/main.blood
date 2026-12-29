@@ -56,6 +56,12 @@ pub enum Msg {
     ScrubCancel
     /// Dragging the volume bar, 0 to 1.
     SetVolume(f32)
+    /// A window key: jump this many milliseconds in the song, back when negative.
+    SeekBy(i64)
+    /// A window key: move the volume by this much.
+    VolumeBy(f32)
+    /// A key a focused text field keeps for itself: nothing happens.
+    Stay
     /// Windows: the output is exclusive, or shared.
     ToggleExclusive
     /// Settings: the look picked. It shows at the next start.
@@ -89,6 +95,10 @@ pub enum Msg {
     ToggleNow
     /// The play page's tab: 0 the lyrics, 1 the stage, 2 the songs to play next, 3 the wall.
     NowTab(u64)
+    /// The lyric size slider on the play page, at this share of its width.
+    LyricSize(f32)
+    /// The settings switch for a lyric line's translation.
+    ToggleTranslation
     /// A lyric line was clicked: seek to its start, in ms.
     SeekLine(u64)
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
@@ -175,7 +185,11 @@ pub struct State {
     pub start_page: u64 = 1
     /// Whether a song that will not play is followed by the next one, with a note on the status line.
     pub next_on_error: bool = false
-    /// The settings group shown: 0 general, 1 playback, 2 remote. Not kept across runs.
+    /// Whether a lyric line shows its translation under it, on the lyric tab and the stage.
+    pub show_translation: bool = true
+    /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set by the slider on the play page.
+    pub lyric_size: u64 = 30
+    /// The settings group shown: 0 general, 1 playback, 2 lyric, 3 remote, 4 keys. Not kept across runs.
     pub settings_group: u64 = 0
     /// Whether the window has had its first event. Not kept across runs.
     pub booted: bool = false
@@ -370,6 +384,11 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ScrubCancel => s.scrub = .None
         .SeekTo(r) => seek_to(mut s, r)
         .SetVolume(v) => set_volume(mut s, v)
+        .SeekBy(ms) => seek_by(mut s, ms)
+        .VolumeBy(d) => set_volume(mut s, clamp01(s.volume + d))
+        .Stay => {}
+        .LyricSize(r) => s.lyric_size = lyric_size_at(r)
+        .ToggleTranslation => s.show_translation = !s.show_translation
         .BoardAt(_) => {}
         .BoardPlay(_) => {}
         .ListSort(_) => {}
@@ -560,6 +579,33 @@ pub fn ratio_ms(s: State, r: f32) -> u64 {
 priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
     s.scrub = .None
     seek_to_ms(mut s, ratio_ms(s, r))
+}
+
+/// Jumps `delta` ms from where the loaded song is, within the song. Nothing when no song is loaded or its length is not known.
+priv fn seek_by(mut s: State, delta: i64) needs { playback.Native } {
+    if !loaded(s) || s.length_ms == 0 { return }
+    seek_to_ms(mut s, seek_target(s.position_ms, s.length_ms, delta))
+}
+
+/// Where a jump of `delta` ms from `pos` lands in a song `len` ms long: not before its start, not past its end.
+pub fn seek_target(pos: u64, len: u64, delta: i64) -> u64 {
+    let to = pos.to_i64() + delta
+    if to <= 0 { 0 } else if to.to_u64() > len { len } else { to.to_u64() }
+}
+
+/// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓ move the volume 5%.
+/// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut.
+/// shortcut: a focused button or switch gets Space only after the window's keys, so Space plays or pauses there (Enter still presses it);
+/// upgrade when the toolkit lets a focused control keep Space first.
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    v.key(.Space, plain, .Toggle)
+    v.key(.Char { ch: '[' }, plain, .Prev)
+    v.key(.Char { ch: ']' }, plain, .Next)
+    v.key(.Left, plain, .SeekBy(-5000))
+    v.key(.Right, plain, .SeekBy(5000))
+    v.key(.Up, plain, .VolumeBy(0.05))
+    v.key(.Down, plain, .VolumeBy(-0.05))
 }
 
 /// Moves the loaded song to `ms`.
@@ -791,6 +837,7 @@ pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
 
 /// The whole window. Public so that the offscreen shots in app/bloodlx/shot draw the same pages.
 pub fn draw(s: State, mut v: ui.View<Msg>) {
+    shortcuts(mut v)
     let c = palette(s.is_dark)
     // The cover's flight: a number that runs from 0 at the bar to 1 at the play page as the page opens. Asked on every draw, so it is not forgotten while the page is shut.
     let morph = v.spring("cover-morph", if s.now_open { 1.0 } else { 0.0 }, COVER_MORPH)
@@ -977,15 +1024,19 @@ priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                 general_settings(s.clone(), mut v, c)
             } else if s.settings_group == 1 {
                 playback_settings(s.clone(), mut v, c)
-            } else {
+            } else if s.settings_group == 2 {
+                lyric_settings(s.clone(), mut v, c)
+            } else if s.settings_group == 3 {
                 remote_settings(s.clone(), mut v, c)
+            } else {
+                key_settings(mut v, c)
             }
         }
     }
 }
 
 priv fn settings_group_label(i: u64) -> str {
-    if i == 0 { "通用" } else if i == 1 { "播放" } else { "远程与数据" }
+    if i == 0 { "通用" } else if i == 1 { "播放" } else if i == 2 { "歌词" } else if i == 3 { "远程与数据" } else { "快捷键" }
 }
 
 /// The groups of the settings at the left; the one shown is filled.
@@ -994,7 +1045,7 @@ priv fn settings_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
     let picked = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 8.0 })
     let plain = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), hover_bg: .Some(c.hover), radius: 8.0 })
     v.col("settings-nav", ui.Box { w: .Fixed { pt: 150.0 }, gap: 4.0 }) { mut v =>
-        for g in 0..3 {
+        for g in 0..5 {
             v.row("settings-group-$g", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: if s.settings_group == g { picked } else { plain } }) { mut v =>
                 v.on_click(.SettingsGroup(g))
                 v.text("settings-group-name-$g", settings_group_label(g), row)
@@ -1131,6 +1182,40 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
+/// The lyric: whether a line shows its translation. Its size is set on the play page, beside the tabs.
+priv fn lyric_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    v.col("settings-lyric", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("translation-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("translation-label", "显示译文", row)
+            v.row("translation-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                v.on_click(.ToggleTranslation)
+                switch_control(mut v, c, "translation", s.show_translation)
+            }
+        }
+        v.text("translation-note", "有译文时显示在歌词下面，歌词和舞台标签都按这里。歌词字号在播放页的标签旁边调整。", note)
+    }
+}
+
+/// The window's keys, as shortcuts binds them.
+priv fn key_settings(mut v: ui.View<Msg>, c: Palette) {
+    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
+    let key = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let acts = ["播放和暂停", "上一首、下一首", "快退、快进 5 秒", "音量增大、减小 5%"]
+    let keys = ["空格", "[ 和 ]", "← 和 →", "↑ 和 ↓"]
+    v.col("settings-keys", ui.Box { gap: 12.0 }) { mut v =>
+        for i in 0u64..4u64 {
+            v.row("key-row-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("key-act-$i", acts[i], row)
+                v.text("key-name-$i", keys[i], key)
+            }
+        }
+        v.text("keys-note", "输入框里打字时，空格、方向键和 [ ] 留给输入框，不算快捷键。", note)
+    }
+}
+
 /// The WebDAV server: its address, login and password.
 priv fn remote_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
@@ -1140,15 +1225,18 @@ priv fn remote_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.col("webdav-url", ui.Box { gap: 6.0 }) { mut v =>
             v.text("webdav-url-label", "地址", note)
             v.field("webdav-url-field", "", s.webdav.url.clone(), ui.FieldSpec {}, |move u: str| -> Msg { .WebdavUrl(u) })
+            keep_arrows(mut v)
         }
         v.col("webdav-user", ui.Box { gap: 6.0 }) { mut v =>
             v.text("webdav-user-label", "账号", note)
             v.field("webdav-user-field", "", s.webdav.user.clone(), ui.FieldSpec {}, |move u: str| -> Msg { .WebdavUser(u) })
+            keep_arrows(mut v)
         }
         // shortcut: the password shows as typed, since the field has no hidden mode; upgrade when ui.FieldSpec gets one.
         v.col("webdav-password", ui.Box { gap: 6.0 }) { mut v =>
             v.text("webdav-password-label", "密码", note)
             v.field("webdav-password-field", "", s.webdav.password.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .WebdavPassword(p) })
+            keep_arrows(mut v)
         }
         v.text("webdav-note", "地址以 http:// 或 https:// 开头，可以带文件夹。账号和密码明文保存在 config.json 里，改动后立即生效。", note)
     }

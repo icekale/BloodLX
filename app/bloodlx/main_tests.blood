@@ -408,3 +408,106 @@ test "a one-song list that will not play stops with its error" {
         finish(mut s)
     }
 }
+
+test "a jump from the keys lands within the song" {
+    assert seek_target(3000, 10000, -5000) == 0
+    assert seek_target(8000, 10000, 5000) == 10000
+    assert seek_target(3000, 10000, 5000) == 8000 && seek_target(9000, 10000, -5000) == 4000
+}
+
+test "the arrow keys jump within the playing song, and leave a song of unknown length where it is" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(0))
+        update(mut s, .SeekBy(5000))
+        assert s.length_ms > 0 && s.position_ms == s.length_ms
+        update(mut s, .SeekBy(-5000))
+        assert s.position_ms == 0
+        update(mut s, .SeekTo(0.5))
+        let at = s.position_ms
+        s.length_ms = 0
+        update(mut s, .SeekBy(5000))
+        assert s.position_ms == at && s.problem.is_empty()
+        finish(mut s)
+    }
+}
+
+test "the lyric size slider and the translation switch change the state the play page draws from" {
+    provide { playback.Native } {
+        let s = State {}
+        update(mut s, .LyricSize(1.0))
+        assert s.lyric_size == 40
+        update(mut s, .LyricSize(0.0))
+        assert s.lyric_size == 20
+        update(mut s, .ToggleTranslation)
+        assert !s.show_translation
+        update(mut s, .Stay)
+        assert !s.show_translation && s.lyric_size == 20
+    }
+}
+
+test "the volume keys move it 5% a press and stop at the ends" {
+    provide { playback.Native } {
+        let s = State { volume: 0.98 }
+        update(mut s, .VolumeBy(0.05))
+        assert s.volume == 1.0
+        update(mut s, .VolumeBy(-0.05))
+        assert s.volume > 0.949 && s.volume < 0.951
+        s.volume = 0.02
+        update(mut s, .VolumeBy(-0.05))
+        assert s.volume == 0.0
+    }
+}
+
+/// What the window sends for `key` pressed with no field focused, named in one word; "" when it sends nothing.
+priv fn key_sends(key: ui.KeyIn) -> str { key_sends_on(.Local, false, key) }
+
+/// What the window sends for `key` pressed on `page`, named in one word; "" when it sends nothing. With `in_field`, Tab first moves
+/// the focus to the page's first text field.
+priv fn key_sends_on(page: Page, in_field: bool, key: ui.KeyIn) -> str {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let s = State { page: page }
+    w.input_with(mut s, ui.Input.Tick { now_ns: 1000000000 }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+    let tabs: u64 = 0
+    while in_field && w.field_route(w.focused()) is .None && tabs < 60 {
+        w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
+        let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+        tabs += 1
+    }
+    assert !in_field || w.field_route(w.focused()) is .Some(_)
+    w.input_with(mut s, ui.Input.Key { key: key, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+        st.problem = match msg {
+            .Toggle => "toggle"
+            .Prev => "prev"
+            .Next => "next"
+            .SeekBy(ms) => "seek $ms"
+            .VolumeBy(d) => if d > 0.0 { "louder" } else { "quieter" }
+            .Stay => ""
+            _ => "other"
+        }
+        cmds
+    })
+    s.problem
+}
+
+test "Space plays or pauses, [ and ] go back and on, the arrows jump 5 s and move the volume, and other keys do nothing" {
+    assert key_sends(.Space) == "toggle"
+    assert key_sends(.Char { ch: '[' }) == "prev"
+    assert key_sends(.Char { ch: ']' }) == "next"
+    assert key_sends(.Left) == "seek -5000"
+    assert key_sends(.Right) == "seek 5000"
+    assert key_sends(.Up) == "louder"
+    assert key_sends(.Down) == "quieter"
+    assert key_sends(.Char { ch: 'x' }) == ""
+}
+
+test "the search field with focus keeps Space, the arrows and brackets, so typing there plays, seeks and moves nothing" {
+    assert key_sends_on(.Search, true, .Up) == ""
+    assert key_sends_on(.Search, true, .Down) == ""
+    assert key_sends_on(.Search, true, .Left) == ""
+    assert key_sends_on(.Search, true, .Right) == ""
+    assert key_sends_on(.Search, true, .Space) == "other"
+    assert key_sends_on(.Search, true, .Char { ch: '[' }) == "other"
+}
