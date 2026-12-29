@@ -82,8 +82,8 @@ pub struct State {
     pub page: Page = .Local
     pub queue: Queue = Queue {}
     pub playing: bool = false
-    /// Ids of loved songs.
-    pub loved: Set<str> = Set.new()
+    /// The loved songs, in the order they were loved.
+    pub loved: Vec<Track> = Vec.new()
     /// 0 to 1. Shown; dragging it is not wired yet.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
@@ -162,6 +162,8 @@ pub struct State {
     pub play_from: str = ""
     /// Whether the play on its way is the self-test of the source just installed: its result goes to the sources page, and its file is not queued.
     pub checking: bool = false
+    /// Whether the settings changed since they were saved; the window loop saves them.
+    pub config_dirty: bool = false
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -194,7 +196,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Mode => s.queue.mode = s.queue.mode.next_mode()
         .Love(i) => {
             if s.queue.tracks.get_cloned(i) is .Some(t) {
-                if !s.loved.remove(t.id.clone()) { let _ = s.loved.insert(t.id) }
+                if s.loves(t.clone()) { s.loved = without(s.loved.clone(), t.id) } else { s.loved.push(t) }
             }
         }
         .Query(q) => s.query = q.clone()
@@ -301,6 +303,7 @@ priv fn unload(mut s: State) needs { playback.Native } {
 
 /// Plays the song at the queue's place, after closing the one before it.
 pub fn start_current(mut s: State) needs { playback.Native } {
+    s.config_dirty = true
     unload(mut s)
     match s.queue.current() {
         .Some(track) => {
@@ -434,7 +437,22 @@ priv fn toggle_exclusive(mut s: State) needs { playback.Native } {
     s.problem = "输出模式已更改，请重新播放。"
 }
 
-pub fn State.loves(s: State, t: Track) -> bool { s.loved.contains(t.id) }
+/// shortcut: a scan of the loved songs for each row drawn, upgrade to a set kept beside the list when a few thousand songs are loved and the lists lag.
+pub fn State.loves(s: State, t: Track) -> bool {
+    for i in 0..s.loved.len() {
+        if s.loved[i].id == t.id { return true }
+    }
+    false
+}
+
+/// The tracks without the one with id `id`, in their order.
+priv fn without(list: Vec<Track>, id: str) -> Vec<Track> {
+    let kept: Vec<Track> = Vec.new()
+    for t in list {
+        if t.id != id { kept.push(t.clone()) }
+    }
+    kept
+}
 
 /// Total length of the queue as `h:mm:ss`, or `m:ss` under an hour.
 pub fn total_length(tracks: Vec<Track>) -> str {
@@ -761,6 +779,7 @@ pub fn main() -> u8 {
     let dir = provide { std.sys.Host } { (std.sys.Env.arg(0)) ?? "" }
     let s = provide { std.sys.Host } { start_state(dir) }
     s.sources = provide { std.sys.Host } { load_saved() }
+    provide { std.sys.Host } { load_config(config_file(), mut s) }
     provide { ui.WindowHost } {
         provide { playback.Native } {
         provide { lxsdk.Native } {
@@ -781,6 +800,7 @@ pub fn main() -> u8 {
                     _ => false
                 }
                 if stale { return cmds }
+                if saves_config(msg.clone()) { st.config_dirty = true }
                 let c = cmds
                 match msg.clone() {
                     .Submit => {
@@ -822,6 +842,10 @@ pub fn main() -> u8 {
                 if st.sources_dirty {
                     st.sources_dirty = false
                     provide { std.sys.Host } { persist(mut st) }
+                }
+                if st.config_dirty {
+                    st.config_dirty = false
+                    provide { std.sys.Host } { persist_config(mut st) }
                 }
                 let wall_ticks = provide { std.sys.Host } {
                     refresh_lyric(mut st)
