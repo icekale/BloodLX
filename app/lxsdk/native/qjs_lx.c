@@ -28,8 +28,8 @@ extern char **environ;
 /* shortcut: lx.request runs curl on the job thread with the script's timeout (30 s by default) as --max-time; the host keeps
  * no cookie jar and sets no proxy of its own. upgrade to libcurl or WinHTTP before a platform needs cookies or a proxy setting. */
 /* shortcut: utils.crypto has MD5, AES and random bytes; rsaEncrypt throws, so Netease's weapi path fails (eapi search works).
- * lx.utils.zlib passes its input through for inflate and deflate, so a script that uses them gets wrong data;
- * upgrade both before a script relies on them. */
+ * lx.utils.zlib.deflate writes stored blocks: a valid zlib stream that inflate reads, but not compressed, so its bytes differ
+ * from zlib's; upgrade when a script needs zlib's own output. */
 /* shortcut: one background request runs at a time: a second is refused while the first runs, and once the first finishes
  * a new request replaces its answer if that answer was not taken yet; upgrade to a queue when the player needs several sources at once. */
 
@@ -57,6 +57,18 @@ static const char *SHIM =
 "globalThis.__nextDelay = function () {"
 "  if (!globalThis.__timers.length) return -1;"
 "  return Math.max(0, Math.min.apply(null, globalThis.__timers.map(function (t) { return t.at; })) - Date.now());"
+"};"
+"globalThis.__deflateStored = function (b) {"
+"  var u = new Uint8Array(lx.utils.buffer.from(b)), out = [120, 1], i = 0, a = 1, s = 0, n = u.length, len, last, k;"
+"  do {"
+"    len = Math.min(65535, n - i); last = i + len >= n ? 1 : 0;"
+"    out.push(last, len & 255, len >> 8, ~len & 255, (~len >> 8) & 255);"
+"    for (k = 0; k < len; k++) out.push(u[i + k]);"
+"    i += len;"
+"  } while (i < n);"
+"  for (k = 0; k < n; k++) { a = (a + u[k]) % 65521; s = (s + a) % 65521; }"
+"  out.push(s >> 8, s & 255, a >> 8, a & 255);"
+"  return new Uint8Array(out);"
 "};"
 "globalThis.lx = {"
 "  version: '1.0.0', env: 'desktop',"
@@ -87,7 +99,7 @@ static const char *SHIM =
 "      randomBytes: function (n) { return __random(n); },"
 "      rsaEncrypt: function () { throw new Error('rsaEncrypt not implemented'); }"
 "    },"
-"    zlib: { inflate: function (b) { return Promise.resolve(b); }, deflate: function (b) { return Promise.resolve(b); } }"
+"    zlib: { inflate: function (b) { return new Promise(function (ok) { ok(__inflate(b, true)); }); }, deflate: function (b) { return new Promise(function (ok) { ok(__deflateStored(b)); }); } }"
 "  }"
 "};"
 "globalThis.__start = function (req) {"
@@ -137,12 +149,34 @@ static int make_temp(char *path, size_t cap) {
 #endif
 }
 
-static void remove_temp(const char *path) {
+/* Deletes a file the SDK downloaded to its temporary folder. Returns 0 when it is gone. */
+int lx_remove(const char *path) {
 #if defined(_WIN32)
-    DeleteFileA(path);
+    return DeleteFileA(path) ? 0 : -1;
 #else
-    unlink(path);
+    return unlink(path);
 #endif
+}
+
+/* The time (mono_ms) when the script running now is interrupted. Each call into QuickJS gets DEADLINE_MS, and a request restarts
+ * it when its download ends, so a script that never returns fails instead of holding the job thread. */
+/* Thread-local: each call sets it on the thread that runs the script, so two threads never reset each other's budget. */
+#ifdef _MSC_VER
+#define JS_TLS __declspec(thread)
+#else
+#define JS_TLS _Thread_local
+#endif
+static JS_TLS long long js_deadline;
+
+static int js_interrupted(JSContext *ctx, void *opaque) {
+    (void)ctx;
+    (void)opaque;
+    return mono_ms() > js_deadline;
+}
+
+static JSValue eval_js(JSContext *ctx, const char *code, size_t len, const char *name) {
+    js_deadline = mono_ms() + DEADLINE_MS;
+    return JS_Eval(ctx, code, len, name, JS_EVAL_TYPE_GLOBAL);
 }
 
 /* Keeps the exception text of a failed script in g_err. */
@@ -156,7 +190,7 @@ static void take_exception(JSContext *ctx, const char *name) {
 
 /* Runs code; 0 on success, -1 with g_err set on an exception. */
 static int run_js(JSContext *ctx, const char *code, size_t len, const char *name) {
-    JSValue r = JS_Eval(ctx, code, len, name, JS_EVAL_TYPE_GLOBAL);
+    JSValue r = eval_js(ctx, code, len, name);
     if (JS_IsException(r)) {
         take_exception(ctx, name);
         return -1;
@@ -171,7 +205,7 @@ static void out_error(JSContext *ctx, const char *msg) {
     JS_SetPropertyStr(ctx, g, "__errmsg", JS_NewString(ctx, msg));
     JS_FreeValue(ctx, g);
     const char *code = "JSON.stringify({ ok: false, error: __errmsg })";
-    JSValue v = JS_Eval(ctx, code, strlen(code), "<out>", JS_EVAL_TYPE_GLOBAL);
+    JSValue v = eval_js(ctx, code, strlen(code), "<out>");
     const char *s = JS_IsException(v) ? NULL : JS_ToCString(ctx, v);
     snprintf(g_out, sizeof g_out, "%s", s ? s : "{\"ok\":false,\"error\":\"output\"}");
     if (s) JS_FreeCString(ctx, s);
@@ -180,7 +214,7 @@ static void out_error(JSContext *ctx, const char *msg) {
 
 /* Evaluates an expression and copies its string value into g_out. */
 static void out_js(JSContext *ctx, const char *code) {
-    JSValue v = JS_Eval(ctx, code, strlen(code), "<out>", JS_EVAL_TYPE_GLOBAL);
+    JSValue v = eval_js(ctx, code, strlen(code), "<out>");
     if (JS_IsException(v)) {
         take_exception(ctx, "output");
         out_error(ctx, g_err);
@@ -193,7 +227,7 @@ static void out_js(JSContext *ctx, const char *code) {
 }
 
 static int js_bool(JSContext *ctx, const char *code) {
-    JSValue v = JS_Eval(ctx, code, strlen(code), "<check>", JS_EVAL_TYPE_GLOBAL);
+    JSValue v = eval_js(ctx, code, strlen(code), "<check>");
     if (JS_IsException(v)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return 0;
@@ -205,7 +239,7 @@ static int js_bool(JSContext *ctx, const char *code) {
 
 static int64_t js_int(JSContext *ctx, const char *code) {
     int64_t x = -1;
-    JSValue v = JS_Eval(ctx, code, strlen(code), "<check>", JS_EVAL_TYPE_GLOBAL);
+    JSValue v = eval_js(ctx, code, strlen(code), "<check>");
     if (JS_IsException(v)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return -1;
@@ -215,10 +249,13 @@ static int64_t js_int(JSContext *ctx, const char *code) {
     return x;
 }
 
-/* Runs the jobs that are ready (promise reactions). An exception in one is kept in g_err and does not stop the rest. */
-static void pump(JSRuntime *rt, JSContext *ctx) {
+/* Runs the jobs that are ready (promise reactions) until `until`, counting network time too, so a chain of jobs that never ends stops there.
+ * An exception in one job is kept in g_err and does not stop the rest. */
+static void pump(JSRuntime *rt, JSContext *ctx, long long until) {
     for (;;) {
         JSContext *c1 = NULL;
+        if (mono_ms() > until) return;
+        js_deadline = mono_ms() + DEADLINE_MS;
         int e = JS_ExecutePendingJob(rt, &c1);
         if (e == 0) return;
         if (e < 0) take_exception(ctx, "job");
@@ -228,11 +265,12 @@ static void pump(JSRuntime *rt, JSContext *ctx) {
 /* Runs the event loop until `done` is true or the deadline passes. Timers run as they come due. Returns 1 when done. */
 static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
     long long t0 = mono_ms();
+    long long until = t0 + DEADLINE_MS;
     for (;;) {
-        pump(rt, ctx);
+        pump(rt, ctx, until);
         if (js_bool(ctx, done)) return 1;
         js_bool(ctx, "(globalThis.__runDue(), true)");
-        pump(rt, ctx);
+        pump(rt, ctx, until);
         if (js_bool(ctx, done)) return 1;
         int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
         if (wait < 0 || mono_ms() - t0 > DEADLINE_MS) return 0;
@@ -625,7 +663,9 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     snprintf(secs, sizeof secs, "%lld", (long long)((ms + 999) / 1000));
 
     char tmpl[512], hdr[512];
-    int made = make_temp(tmpl, sizeof tmpl) == 0 && make_temp(hdr, sizeof hdr) == 0;
+    int made_body = make_temp(tmpl, sizeof tmpl) == 0;
+    int made_hdr = made_body && make_temp(hdr, sizeof hdr) == 0;
+    int made = made_body && made_hdr;
     char *hcopy = strdup(headers ? headers : "");
     char *argvc[64];
     int n = 0;
@@ -710,18 +750,20 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
         else fprintf(stderr, "[http] %s %s -> curl exit %d\n", method ? method : "GET", url ? url : "", rc);
     }
     free(data_for_trace);
-    remove_temp(tmpl);
-    remove_temp(hdr);
+    if (made_body) lx_remove(tmpl);
+    if (made_hdr) lx_remove(hdr);
     free(hcopy);
     if (url) JS_FreeCString(ctx, url);
     if (method) JS_FreeCString(ctx, method);
     if (headers) JS_FreeCString(ctx, headers);
     if (body) JS_FreeCString(ctx, body);
+    js_deadline = mono_ms() + DEADLINE_MS;
     return res;
 }
 
 static JSContext *new_host(JSRuntime **rt_out) {
     JSRuntime *rt = JS_NewRuntime();
+    JS_SetInterruptHandler(rt, js_interrupted, NULL);
     JSContext *ctx = JS_NewContext(rt);
     JSValue g = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, g, "__http", JS_NewCFunction(ctx, js_http, "__http", 5));
@@ -748,7 +790,7 @@ static int load_script(JSRuntime *rt, JSContext *ctx, const char *path) {
     }
     int rc = run_js(ctx, src, n, path);
     free(src);
-    pump(rt, ctx);
+    pump(rt, ctx, mono_ms() + DEADLINE_MS);
     return rc;
 }
 
@@ -848,7 +890,7 @@ const char *lx_sdk(const char *call_json) {
         out_error(ctx, g_err);
         goto done;
     }
-    pump(rt, ctx);
+    pump(rt, ctx, mono_ms() + DEADLINE_MS);
     char *call = malloc(strlen(call_json) + 128);
     if (!call) {
         out_error(ctx, "out of memory");
@@ -914,8 +956,6 @@ static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 #define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
 #endif
 
-/* shortcut: a script whose code never returns (while (true) {}) holds the job thread, and every later request is refused until
- * restart; upgrade with a QuickJS interrupt handler that ends a job at its deadline. */
 static int job_busy;     /* a thread is running or its answer has not been taken */
 static int job_done;     /* the answer is ready */
 static char *job_answer; /* the answer, until the next start */
