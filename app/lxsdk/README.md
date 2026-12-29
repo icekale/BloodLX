@@ -42,6 +42,6 @@ The test song is 晴天 周杰伦.
 
 - Search and lyric endpoints are unofficial, and can change at any time. Lyric and search may need the user's network.
 - Playing a search result needs an imported source script: its link is downloaded whole to a temporary file that is not removed when the app exits. The script stays loaded between requests (one at a time: playing a source after another one loads it again). Scripts that call `btoa`, `atob`, `Buffer` or `URL` fail with a ReferenceError; the fish and xinghai sources do not need them.
-- `lx.utils.zlib` passes its input through for both `inflate` and `deflate`, so a script that uses them gets the wrong data. The SDK's own inflate is real. LX uses deflate only for some Netease request headers.
+- `lx.utils.zlib.inflate` reads zlib-wrapped streams. `deflate` writes stored blocks (valid zlib, no compression), so its bytes differ from zlib's. LX uses deflate only for some Netease request headers.
 - RSA is not implemented; the Netease weapi path throws.
 - Only one background request runs at a time: a second one is refused while the first runs, and once the first finishes, a new request replaces its answer if that answer was not taken yet.

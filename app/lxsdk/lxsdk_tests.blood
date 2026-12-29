@@ -195,3 +195,63 @@ test "a script kept after its handshake answers the next links from the same run
         assert link_at(counter_path()) == "http://127.0.0.1/1"
     }
 }
+
+priv fn zlib_path() -> str { "app/lxsdk/testdata/zlib.js" }
+
+priv fn spin_path() -> str { "app/lxsdk/testdata/spin.js" }
+
+priv fn chain_path() -> str { "app/lxsdk/testdata/chain.js" }
+
+// The fixture inflates a compressed "hello", deflates "hi" and 70000 bytes (two stored blocks), and reads each back. Its last value is the bytes of an empty zlib stream.
+test "the host's zlib inflates a compressed stream, and reads back what it deflates" {
+    provide { Native } {
+        assert link_at(zlib_path()) == "hello hi 70000 221 120,1,1,0,0,255,255,0,0,0,1"
+    }
+}
+
+// The fixture's request never returns: the host stops it at the deadline (30 s), and its link answers Failed with the interrupt.
+// The script is stopped at its 30 s deadline; the test waits a little longer than that.
+@timeout(ms: 60000)
+test "a script that never returns is stopped at its deadline, and its link answers Failed" {
+    provide { Native } {
+        assert begin_resolve(spin_path(), counter_song(), "128k")
+        let reply = poll_text()
+        while reply is .Pending {
+            reply = poll_text()
+        }
+        match reply {
+            .Failed { message } => assert message.contains("interrupted")
+            _ => assert false
+        }
+    }
+}
+
+test "a file the SDK downloaded is deleted, and deleting it again says so" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk-delete")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "song.flac")
+        std.sys.write_text(file.clone(), "x")?
+        provide { Native } {
+            assert delete_file(file.clone())
+            assert !delete_file(file.clone())
+        }
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+// The chain never settles, so the request never answers: the host stops the chain at the same 30 s deadline, and its link answers Failed.
+@timeout(ms: 60000)
+test "a promise chain that never ends is stopped at the deadline, and its link answers Failed" {
+    provide { Native } {
+        assert begin_resolve(chain_path(), counter_song(), "128k")
+        let reply = poll_text()
+        while reply is .Pending {
+            reply = poll_text()
+        }
+        match reply {
+            .Failed { message } => assert message.contains("deadline")
+            _ => assert false
+        }
+    }
+}
