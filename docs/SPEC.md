@@ -25,12 +25,12 @@ BloodLX 采用 AGPL-3.0。
 
 | 切片 | 内容 | 状态 |
 | --- | --- | --- |
-| 1 | 规格；曲目、列表、队列模型；本地文件夹扫描；界面骨架（侧边栏、列表、播放栏） | 进行中 |
-| 2 | 音频输出：macOS 用 CoreAudio，Windows 用 WASAPI；FLAC/WAV 解码（Blood `flac` 包），MP3/AAC 走系统解码器；进度、拖动、音量 | 未开始 |
-| 3 | 列表持久化（默认、我喜欢、最近播放、自建列表）；配置文件；浅色/深色主题 | 未开始 |
-| 4 | 播放页：封面取色、歌词滚动、歌词与队列视图切换 | 未开始 |
-| 5 | 音源系统：音源清单格式、导入向导、启用和停用、试听校验；落雪（LX）自定义源兼容（内嵌 QuickJS，见下文） | 未开始 |
-| 6 | 远程列表（WebDAV）；搜索；歌单和排行榜 | 未开始 |
+| 1 | 规格；曲目、列表、队列模型；本地文件夹扫描；界面骨架（侧边栏、列表、播放栏） | 基本完成：列表模型未做 |
+| 2 | 音频输出：macOS 用 CoreAudio，Windows 用 WASAPI；FLAC/WAV 解码（Blood `flac` 包），MP3/AAC 走系统解码器；进度、拖动、音量 | 基本完成：解码用 miniaudio，WAV、FLAC、MP3 可播，AAC 未支持；真实声卡上的独占输出未测 |
+| 3 | 列表持久化（默认、我喜欢、最近播放、自建列表）；配置文件；浅色/深色主题 | 部分完成：导入的音源已保存；列表和设置还没保存 |
+| 4 | 播放页：封面取色、歌词滚动、歌词与队列视图切换 | 部分完成：播放页、封面、歌词滚动、歌词与待播放标签切换已做；封面取色未找到实现 |
+| 5 | 音源系统：音源清单格式、导入向导、启用和停用、试听校验；落雪（LX）自定义源兼容（内嵌 QuickJS，见下文） | 进行中：本地导入、保存、启用和停用、播放已做；URL 导入、导入前确认、删除、自检未做 |
+| 6 | 远程列表（WebDAV）；搜索；歌单和排行榜 | 部分完成：在线搜索已做；WebDAV、歌单和排行榜未做 |
 | 7 | 10 段均衡器、系统托盘、媒体键、中英文界面 | 未开始 |
 
 ## 数据模型
@@ -60,18 +60,19 @@ BloodLX 采用 AGPL-3.0。
 - 宿主提供 `globalThis.lx`：`version`、`env`（`desktop`）、`currentScriptInfo`、`EVENT_NAMES`（`request` / `inited` / `updateAlert`）、`on`、`send`、`request`（不受跨域限制的 HTTP），以及 `utils.buffer`、`utils.crypto`（AES、RSA、MD5、randomBytes）、`utils.zlib`（inflate / deflate）。
 - 握手：脚本 `send('inited', {sources})` 声明平台（`kw`/`kg`/`tx`/`wy`/`mg`/`local`）、actions 和音质（`128k`/`320k`/`flac`/`flac24bit`）；应用通过 `on('request', handler)` 回调取 `musicUrl` / `lyric` / `pic`，回调必须返回 Promise。取链结果要求是 http(s) URL 且不超过 2048 字节。
 - **兼容边界**：自定义源只提供 `musicUrl`（`local` 还提供 `lyric` / `pic`）。搜索、曲目/歌手/专辑信息和非 local 的歌词、封面来自 LX 内置平台接口，源脚本本身不提供。BloodLX 需要另做歌曲信息来源（平台接口，或导入 LX 歌单/备份数据提供 `musicInfo`），否则导入了源也没有歌可播。
-- **宿主全局对象不能只有 `lx`**：实测 `allinone`、`xinghai` 用到 `setTimeout` / `clearTimeout`，`xinghai` 还用到 `URL`、`btoa`、`Buffer`。宿主需补齐这些对象，并为定时器实现事件循环。
+- **宿主全局对象不能只有 `lx`**：实测 `allinone`、`xinghai` 用到 `setTimeout` / `clearTimeout`。宿主已提供这两个函数，定时器由事件循环触发；`URL`、`btoa`、`atob`、`Buffer` 不提供，取链时 `fish` 和 `xinghai` 用不到它们（见 `app/lxsdk/README.md`）。
 - **运行方式**：内嵌 QuickJS-ng（C 库，经 Blood FFI 调用）。每个源在独立上下文或进程里运行，设置内存上限、栈上限和超时中断；`lx.request` 由宿主实现，源不能直接访问文件系统或进程。
 - **许可**：源脚本是第三方作品，不打包进仓库，由用户通过 URL 或本地文件导入。
 
-QuickJS 验证（2026-12-28，探针在 `tools/lx-probe/`，未入主工作区）：
+QuickJS 验证（2026-12-28，探针在 `tools/lx-probe/`；正式实现已在 `app/lxsdk/`）：
 
 - QuickJS-ng 0.19.0 静态编进探针（`libqjs.a`，不需要运行时共享库）。宿主提供 `lx`、`setTimeout`（由循环真正触发）和 `lx.request`（经系统 curl 发真实 HTTP，返回状态码、响应头和响应体）。
 - 脚本初始化成功，收到 `inited`：平台 `wy`/`tx`/`kw`/`kg`/`mg`，音质 `128k`/`320k`/`flac`（`mg` 只有 `128k`/`320k`），并注册了 request handler。
 - 取链（Linux，真实网络）：`kw` 320k 经酷我手机接口得到 320 kbps mp3，脚本自己的 HEAD 校验通过，下载后由 playback 播放，超过 265 秒仍在播放。`kw` 128k 被脚本拒绝，因为酷我给的是约 5 秒的试听片段（码率远低于 128k），这是脚本的校验在正常工作。
 - 歌曲必须带平台 ID（酷我的 `songmid` 或 `rid`）。脚本本身没有搜索能力，所以只靠歌名取不到链接。
 - Blood 包加载只接受普通文件，不跟随符号链接。
-- 未验证：`utils.crypto`（宿主未实现，`wy`、`tx` 等需要 AES/RSA 的平台不可用）、`flac` 取链（酷我 flac 接口返回 410 或超时）、Windows 上编译 QuickJS、其他源脚本（`fish` 686 KB；`xinghai` 用到 `URL` / `btoa` / `Buffer`）。
+- 当时未验证：`utils.crypto`、`flac` 取链（酷我 flac 接口返回 410 或超时）、Windows 上编译 QuickJS、其他源脚本（`fish` 686 KB）。
+- 后续状态（2026-12-29，本次会话的验证，未入仓库）：`utils.crypto` 的 MD5、AES、随机数已在 `app/lxsdk` 实现，RSA 未实现，所以网易 weapi 路径不可用；`fish` 整首验证过；`xinghai` 没有卡密时只给约 15.7 秒试听，没有绕过许可闸门。
 - 复现：`cd tools/lx-probe && ./build-quickjs.sh`，再按该目录 README 运行握手、取链和 `play-one.sh`；`vendor/` 和二进制不入库。
 
 ### 导入落雪收藏和配置（未排期）
