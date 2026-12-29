@@ -22,7 +22,7 @@ pub fn config_file() -> str needs { std.sys.Env } {
 /// Whether a message changes a saved setting. A song's start, and so the queue and its place, is marked by start_current instead.
 pub fn saves_config(msg: Msg) -> bool {
     match msg {
-        .SetVolume(_) | .ToggleExclusive | .StageStyle(_) | .PlatformAt(_) | .Mode | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) => true
+        .SetVolume(_) | .ToggleExclusive | .ToggleQuality(_) | .StageStyle(_) | .PlatformAt(_) | .Mode | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) => true
         _ => false
     }
 }
@@ -57,7 +57,10 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
         .Random => 2
     }
     let exclusive = if s.exclusive { "true" } else { "false" }
-    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
+    let names: Vec<str> = Vec.new()
+    for q in s.play_qualitys.clone() { names.push(lxsdk.json_string(q)) }
+    let qs = std.text.join(names, ",")
+    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
     write_json(path, body)
 }
 
@@ -91,6 +94,8 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
         }
         .Err(_) => s.exclusive
     }
+    let qs = qualitys_of(doc.clone())
+    if !qs.is_empty() { s.play_qualitys = qs }
     let platform = lxsdk.text_of(doc.clone(), "platform")
     for i in 0..5 {
         if platform_id_at(i) == platform { s.platform_id = platform.clone() }
@@ -111,6 +116,31 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
             if n >= 0 && n.to_u64() < s.queue.tracks.len() { s.queue.at = .Some(n.to_u64()) }
         }
     }
+}
+
+/// The qualities saved under "qualitys" that the settings list, each once; a missing or empty list keeps the defaults.
+priv fn qualitys_of(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let list = match try doc.get("qualitys") {
+        .Ok(l) => l
+        .Err(_) => return out
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try list.at(i) {
+            .Ok(item) => {
+                let name = match item.as_str() {
+                    .Some(q) => q
+                    .None => ""
+                }
+                if is_quality(name.clone()) && !has_quality(out.clone(), name.clone()) { out.push(name) }
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    out
 }
 
 /// A number under `key` of a saved object, or None when it is missing or not a number.

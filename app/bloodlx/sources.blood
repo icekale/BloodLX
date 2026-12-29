@@ -44,32 +44,65 @@ pub fn script_header(text: str, key: str) -> str {
     ""
 }
 
-/// The quality to ask a source for: flac when it has it, else 320k, else 128k, which every source is asked for last.
-pub fn quality_for(qualitys: [str]) -> str {
-    let best = "128k"
-    for i in 0..qualitys.len() {
-        if qualitys[i] == "flac" { return "flac" }
-        if qualitys[i] == "320k" { best = "320k" }
+/// The quality to ask a source for: the best one checked in the settings that the source offers; "" when it offers none of them.
+pub fn quality_for(qualitys: [str], prefs: [str]) -> str {
+    for k in 0..4 {
+        let q = quality_at(3 - k)
+        if has_quality(prefs, q.clone()) && has_quality(qualitys, q.clone()) { return q }
     }
-    best
+    ""
 }
 
-/// The quality asked of a source for a platform it offers; 128k when it does not offer that platform.
-priv fn quality_on(offers: [lxsdk.Offer], platform: str) -> str {
-    for i in 0..offers.len() {
-        if offers[i].platform == platform { return quality_for(offers[i].qualitys) }
-    }
-    "128k"
+/// The qualities the settings can check, in the settings' order.
+pub fn quality_at(i: u64) -> str {
+    if i == 0 { "128k" } else if i == 1 { "320k" } else if i == 2 { "flac" } else { "flac24bit" }
 }
 
-/// The first enabled source, by its place in the list, that offers the platform; None when there is none.
-pub fn source_offering(sources: [Source], platform: str) -> Option<u64> {
-    for i in 0..sources.len() {
-        if sources[i].enabled {
-            for j in 0..sources[i].offers.len() {
-                if sources[i].offers[j].platform == platform { return .Some(i) }
-            }
+priv fn is_quality(q: str) -> bool {
+    for i in 0..4 {
+        if quality_at(i) == q { return true }
+    }
+    false
+}
+
+priv fn has_quality(list: [str], q: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == q { return true }
+    }
+    false
+}
+
+/// Checks or unchecks a quality in the settings. The last one checked stays checked, so a play always has a quality to ask for.
+pub fn toggle_quality(mut s: State, i: u64) {
+    let q = quality_at(i)
+    if has_quality(s.play_qualitys.clone(), q.clone()) {
+        if s.play_qualitys.len() == 1 {
+            s.problem = "至少要选一种音质。"
+            return
         }
+        let kept: Vec<str> = Vec.new()
+        for x in s.play_qualitys.clone() {
+            if x != q { kept.push(x.clone()) }
+        }
+        s.play_qualitys = kept
+    } else {
+        s.play_qualitys.push(q.clone())
+    }
+    if s.problem == "至少要选一种音质。" { s.problem = "" }
+}
+
+/// The quality asked of a source for a platform: "" when it does not offer that platform at a checked quality.
+priv fn quality_on(offers: [lxsdk.Offer], platform: str, prefs: [str]) -> str {
+    for i in 0..offers.len() {
+        if offers[i].platform == platform { return quality_for(offers[i].qualitys, prefs) }
+    }
+    ""
+}
+
+/// The first enabled source, by its place in the list, that offers the platform at a checked quality; None when there is none.
+pub fn source_offering(sources: [Source], platform: str, prefs: [str]) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i].enabled && !quality_on(sources[i].offers.clone(), platform.clone(), prefs).is_empty() { return .Some(i) }
     }
     .None
 }
@@ -346,13 +379,14 @@ pub fn begin_check(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
     }
     let path = s.sources[i].path.clone()
     // shortcut: only Kuwo has a fixed song here, so a source without Kuwo is not self-tested; upgrade with a fixed song per platform.
-    if !offers_platform(s.sources[i].offers.clone(), "kw") {
+    let quality = quality_on(s.sources[i].offers.clone(), "kw", s.play_qualitys.clone())
+    if quality.is_empty() {
         s.play_from = path
         s.checking = true
-        let _ = failed_at(mut s, "取固定歌曲", "这个音源没有酷我平台，没有固定歌曲可测。")
+        let why = if offers_platform(s.sources[i].offers.clone(), "kw") { "这个音源的酷我没有所选音质，没有固定歌曲可测。" } else { "这个音源没有酷我平台，没有固定歌曲可测。" }
+        let _ = failed_at(mut s, "取固定歌曲", why)
         return false
     }
-    let quality = quality_on(s.sources[i].offers.clone(), "kw")
     if !lxsdk.begin_resolve(path.clone(), check_song(), quality) {
         s.source_note = "上一个请求还没有结束，请稍候。"
         return false
@@ -384,7 +418,7 @@ priv fn check_decoded(mut s: State, path: str) -> bool needs { playback.Native }
             set_source_error(mut s, "")
             play_done(mut s, "自检通过：这个音源能取到歌曲，文件能解码。")
         }
-        .Err(_) => failed_at(mut s, "解码", "下载的文件不能解码。")
+        .Err(_) => failed_at(mut s, "解码", "下载的文件不能解码（M4A、AAC 暂不支持）。")
     }
 }
 
@@ -405,14 +439,14 @@ pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } 
         return false
     }
     s.play_page = s.page
-    let k = match source_offering(s.sources, song.platform.clone()) {
+    let k = match source_offering(s.sources, song.platform.clone(), s.play_qualitys.clone()) {
         .Some(k) => k
         .None => {
-            set_note(mut s, "没有启用的音源提供${lxsdk.platform_name(song.platform.clone())}，请先在音源页导入。")
+            set_note(mut s, "没有启用的音源提供${lxsdk.platform_name(song.platform.clone())}的所选音质，请先在音源页导入或启用，或在设置中调整音质。")
             return false
         }
     }
-    let quality = quality_on(s.sources[k].offers, song.platform.clone())
+    let quality = quality_on(s.sources[k].offers, song.platform.clone(), s.play_qualitys.clone())
     if !lxsdk.begin_resolve(s.sources[k].path.clone(), song.clone(), quality) {
         set_note(mut s, "上一个请求还没有结束，请稍候。")
         return false
@@ -527,6 +561,15 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
         // shortcut: a download that cannot be deleted stays in the temp folder without a note; upgrade when the self-test reports it.
         let _ = lxsdk.delete_file(path)
         return ok
+    }
+    // Only what the decoder reads is queued: a file it cannot read (M4A, AAC) is deleted and the play fails at decode.
+    match try playback.file_info(path.clone()) {
+        .Ok(_) => {}
+        .Err(_) => {
+            let _ = s.play_hit.take()
+            let _ = lxsdk.delete_file(path)
+            return failed_at(mut s, "解码", "下载的文件不能解码（M4A、AAC 暂不支持）。")
+        }
     }
     match s.play_hit.take() {
         .Some(song) => {
