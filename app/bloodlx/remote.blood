@@ -1,0 +1,366 @@
+/// The remote songs: a WebDAV server's folders, listed and played from the config's webdav address and login. A song is downloaded to a
+/// temporary file, which joins the queue and plays, as a search hit does.
+namespace bloodlx
+
+/// The server in the config: its address (http or https, with the folder to start in), and its login.
+/// shortcut: the login is kept in config.json as plain text and sent in each address (curl's argument list shows it to other users here), upgrade to the system's keychain, curl's config file, or a Settings field.
+pub struct Webdav {
+    pub url: str = ""
+    pub user: str = ""
+    pub password: str = ""
+}
+
+/// An entry of a folder on the server: its path as the server gives it (percent-encoded), its name, and whether it is a folder.
+pub struct RemoteEntry {
+    pub href: str
+    pub name: str
+    pub dir: bool
+}
+
+/// Whether the config has a server: an http or https address.
+pub fn configured(w: Webdav) -> bool {
+    w.url.starts_with("http://") || w.url.starts_with("https://")
+}
+
+/// The folder a server address starts in: its path after the host, "/" when there is none.
+pub fn root_of(url: str) -> str {
+    let rest = after_scheme(url)
+    match try rest.find("/") {
+        .Ok(i) => rest[i..rest.len()].clone()
+        .Err(_) => "/"
+    }
+}
+
+/// The address of `path` on the server, with the login in it when there is one. The name and password are percent-encoded, as curl reads them.
+pub fn url_of(w: Webdav, path: str) -> str {
+    let scheme = match try w.url.find("://") {
+        .Ok(i) => w.url[0..i + 3].clone()
+        .Err(_) => ""
+    }
+    let login = if w.user.is_empty() { "" } else { "${pct_encode(w.user.clone())}:${pct_encode(w.password.clone())}@" }
+    "$scheme$login${host_of(w.url.clone())}$path"
+}
+
+/// The folder above `path`. `root`, the folder itself, and any path outside `root` stay at `root`.
+pub fn parent_of(path: str, root: str) -> str {
+    if same_folder(path.clone(), root.clone()) || !under(path.clone(), root.clone()) { return root.clone() }
+    let t = trim_slash(path)
+    let at = last_at(t.clone(), 47)
+    if at >= t.len() { return root.clone() }
+    let up = t[0..at + 1].clone()
+    if under(up.clone(), root.clone()) { up } else { root.clone() }
+}
+
+/// Whether two paths are the same folder: a trailing "/" does not count, and the escapes are read first.
+pub fn same_folder(a: str, b: str) -> bool {
+    pct_decode(trim_slash(a)) == pct_decode(trim_slash(b))
+}
+
+/// The folders and playable songs of a folder's PROPFIND answer (Depth 1), in the server's order. The folder itself (`path`) is left out.
+/// shortcut: reads the answer by its elements (a response opens an entry, its first href names it, a collection element makes it a folder), upgrade to a real XML reader when a server answers in another shape.
+pub fn entries_of(xml: str, path: str) -> Vec<RemoteEntry> {
+    let out: Vec<RemoteEntry> = Vec.new()
+    let href = ""
+    let seen = false
+    let dir = false
+    let open = false
+    for piece in xml.split("<") {
+        let tag = local_name(piece.clone())
+        if tag == "response" {
+            if open { keep(mut out, href.clone(), dir, path.clone()) }
+            href = ""
+            seen = false
+            dir = false
+            open = true
+        } else if tag == "href" && open && !seen {
+            href = server_path(xml_text(text_after(piece)))
+            seen = true
+        } else if tag == "collection" {
+            dir = true
+        }
+    }
+    if open { keep(mut out, href.clone(), dir, path.clone()) }
+    out
+}
+
+/// Whether an answer is a complete WebDAV listing: its root element is a multistatus, and it ends with that element's closing tag.
+pub fn is_listing(xml: str) -> bool {
+    let t = xml.trim()
+    let root = ""
+    for piece in t.split("<") {
+        if root.is_empty() && !piece.starts_with("?") && !piece.starts_with("!") { root = local_name(piece.clone()) }
+    }
+    root == "multistatus" && t.ends_with("multistatus>")
+}
+
+/// `s` with its %XX escapes read as bytes, as a server's names give them. A malformed escape stays as it is.
+pub fn pct_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let hi = if c == 37 && i + 2 < s.len() { hex_at(s, i + 1) } else { -1 }
+        let lo = if hi >= 0 { hex_at(s, i + 2) } else { -1 }
+        if lo >= 0 {
+            out.push_byte((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// `s` with every byte outside the unreserved set (letters, digits, "-._~") as %XX, for a login in an address.
+pub fn pct_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex_digit(c / 16))
+            out.push_byte(hex_digit(c % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Lists the folder at `path` on the server in the background; poll_remote gives its entries. False when nothing started, and the note says why.
+/// The first listing waits for a request that is running (remote_wait), and the page's poll starts the root when it ends.
+pub fn begin_remote(mut s: State, path: str) -> bool needs { lxsdk.Native } {
+    if !configured(s.webdav.clone()) { return false }
+    if s.job != 0 {
+        // a running listing is the first one itself, so it is not waited for again
+        s.remote_wait = s.remote_path.is_empty() && s.job != 16
+        s.remote_note = if s.remote_wait { "上一个请求还没有结束，列表会在它结束后读取。" } else { "上一个请求还没有结束，请稍候。" }
+        return false
+    }
+    s.remote_wait = false
+    if !lxsdk.begin_webdav(url_of(s.webdav.clone(), path.clone())) {
+        s.remote_note = "读取没有开始，请稍后再试。"
+        return false
+    }
+    s.job = 16
+    s.remote_next = path.clone()
+    s.remote_note = "正在读取…"
+    true
+}
+
+/// Opens the folder at `i` of the listing. False when it is not a folder, or nothing started.
+pub fn open_remote(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    if i >= s.remote.len() || !s.remote[i].dir { return false }
+    let href = s.remote[i].href.clone()
+    begin_remote(mut s, href)
+}
+
+/// Lists the folder above the open one; the server's folder is the top.
+pub fn remote_up(mut s: State) -> bool needs { lxsdk.Native } {
+    let up = parent_of(s.remote_path.clone(), root_of(s.webdav.url.clone()))
+    begin_remote(mut s, up)
+}
+
+/// The folder's answer (job 16): its entries replace the listing, or the failure is the page's note and the listing shown stays.
+pub fn poll_remote(mut s: State) -> bool needs { lxsdk.Native } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Text { text } => {
+            // shortcut: an answer over the SDK's 8 MiB reply buffer is cut short and cannot be read, upgrade by listing a folder in pages.
+            if is_listing(text.clone()) {
+                s.remote = entries_of(text, s.remote_next.clone())
+                s.remote_path = s.remote_next.clone()
+                s.remote_note = ""
+            } else {
+                s.remote_note = "读取失败：服务器返回的不是文件列表。"
+            }
+            s.job = 0
+            true
+        }
+        .Failed { message } => {
+            s.remote_note = "读取失败：$message"
+            s.job = 0
+            true
+        }
+    }
+}
+
+/// Starts the download of the song at `i` of the listing (job 10). Its file joins the queue and plays, as a search hit does. False when
+/// nothing started, and the note says why.
+pub fn begin_remote_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    if i >= s.remote.len() || s.remote[i].dir { return false }
+    if s.job != 0 {
+        s.remote_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    let e = s.remote[i].clone()
+    if !lxsdk.begin_fetch(url_of(s.webdav.clone(), e.href.clone())) {
+        s.remote_note = "下载没有开始，请稍后再试。"
+        return false
+    }
+    // shortcut: the song's id is only its path on the server, so two servers with the same path give the same id, upgrade when the config keeps more than one server.
+    s.job = 10
+    s.play_page = .Remote
+    s.play_from = ""
+    s.play_hit = .Some(lxsdk.Song { platform: "webdav", songmid: e.href.clone(), name: e.name.clone(), singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+    s.remote_note = "正在下载…"
+    true
+}
+
+/// The remote page: the folder's folders and songs as rows (a folder opens it, a song plays), and "上一级" above them below the server's folder.
+pub fn remote_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true } })
+    if !configured(s.webdav.clone()) {
+        v.text("remote-empty", "还没有远程列表。在配置文件 config.json 的 webdav 里填写 url、user 和 password，然后重启播放器。", dim)
+        return
+    }
+    if !s.remote_note.is_empty() { v.text("remote-note", s.remote_note.clone(), dim) }
+    if !s.remote_path.is_empty() && !same_folder(s.remote_path.clone(), root_of(s.webdav.url.clone())) {
+        v.row("remote-up", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+            v.on_click(.RemoteUp)
+            v.text("remote-up-text", "上一级", label)
+        }
+    }
+    v.scroll("remote-list", ui.Box { h: .Fill }) { mut v =>
+        v.col("remote-rows", ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..s.remote.len() {
+                let e = s.remote[i].clone()
+                v.row("remote-$i", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, style: row_st }) { mut v =>
+                    v.on_click(if e.dir { .OpenRemote(i) } else { .PlayRemote(i) })
+                    v.text("remote-name-$i", if e.dir { "${e.name}/" } else { e.name.clone() }, name_st)
+                }
+            }
+        }
+    }
+    if s.remote.is_empty() && !s.remote_path.is_empty() {
+        v.text("remote-none", "这个文件夹里没有可播放的歌曲（FLAC、MP3、WAV）。", dim)
+    }
+}
+
+/// Whether `path` is `root` or a folder inside it, both read with their escapes decoded.
+priv fn under(path: str, root: str) -> bool {
+    let p = pct_decode(trim_slash(path))
+    let r = pct_decode(trim_slash(root))
+    p == r || p.starts_with("$r/")
+}
+
+/// The path of an href: an address keeps only its path, so the entries are always read from the configured server.
+priv fn server_path(href: str) -> str {
+    if href.starts_with("http://") || href.starts_with("https://") { root_of(href) } else { href }
+}
+
+/// `s` with the five XML entities read as their characters. "&amp;" comes last, so "&amp;lt;" reads as "&lt;".
+priv fn xml_text(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Adds an entry of the folder `path`: a folder or a playable song inside it. The folder itself, an empty or relative href, and anything outside the folder are left out.
+priv fn keep(mut out: Vec<RemoteEntry>, href: str, dir: bool, path: str) {
+    if href.is_empty() || same_folder(href.clone(), path.clone()) || !under(href.clone(), path.clone()) { return }
+    let name = name_of(href.clone())
+    if dir || playable(name.clone()) {
+        out.push(RemoteEntry { href: href.clone(), name, dir })
+    }
+}
+
+/// Whether a name is a song the decoder here reads: FLAC, MP3 or WAV, in any case (M4A and AAC are not played).
+priv fn playable(name: str) -> bool {
+    let low = lower_ascii(name)
+    low.ends_with(".flac") || low.ends_with(".mp3") || low.ends_with(".wav")
+}
+
+/// The name of an href: its last part, percent-decoded.
+priv fn name_of(href: str) -> str {
+    let t = trim_slash(href)
+    let at = last_at(t.clone(), 47)
+    if at >= t.len() { return pct_decode(t) }
+    pct_decode(t[at + 1..t.len()].clone())
+}
+
+/// The name of the element a piece of the answer opens (the text after a "<"); "" for a closing tag or for text.
+priv fn local_name(piece: str) -> str {
+    if piece.starts_with("/") { return "" }
+    let end = piece.len()
+    for i in 0..piece.len() {
+        let c = piece.byte(i)
+        if end == piece.len() && (c == 62 || c == 32 || c == 47 || c == 10 || c == 13 || c == 9) { end = i }
+    }
+    after_last(piece[0..end].clone(), 58)
+}
+
+/// The text of a piece after its first ">", trimmed: the text of the element it opens.
+priv fn text_after(piece: str) -> str {
+    match try piece.find(">") {
+        .Ok(i) => piece[i + 1..piece.len()].trim()
+        .Err(_) => ""
+    }
+}
+
+/// The address after "scheme://", or "" when there is none.
+priv fn after_scheme(url: str) -> str {
+    match try url.find("://") {
+        .Ok(i) => url[i + 3..url.len()].clone()
+        .Err(_) => ""
+    }
+}
+
+/// The host and port of an address: its part after the scheme, before the first "/".
+priv fn host_of(url: str) -> str {
+    let rest = after_scheme(url)
+    match try rest.find("/") {
+        .Ok(i) => rest[0..i].clone()
+        .Err(_) => rest
+    }
+}
+
+/// `s` without one trailing "/".
+priv fn trim_slash(s: str) -> str {
+    if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// The position of the last `c` in `s`, or the length of `s` when there is none.
+priv fn last_at(s: str, c: u8) -> u64 {
+    let at = s.len()
+    for i in 0..s.len() {
+        if s.byte(i) == c { at = i }
+    }
+    at
+}
+
+/// The text after the last `c` in `s`, or `s` when there is none.
+priv fn after_last(s: str, c: u8) -> str {
+    let at = last_at(s.clone(), c)
+    if at >= s.len() { return s.clone() }
+    s[at + 1..s.len()].clone()
+}
+
+/// The value of the hex digit at `i` of `s`, or -1 when it is not one.
+priv fn hex_at(s: str, i: u64) -> i64 {
+    let c = s.byte(i).to_i64()
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+
+priv fn hex_digit(d: u8) -> u8 {
+    if d < 10 { 48 + d } else { 55 + d }
+}
+
+priv fn is_unreserved(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}

@@ -672,6 +672,15 @@ static JSValue js_decode(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 }
 
 /* __http(url, method, headersText, body, timeoutMs) -> {status, body} or {error}. headersText is "Name: value" lines. */
+/* The URL for the trace, with its login (user:password@) replaced by ***. */
+static void trace_url(const char *url, char *out, size_t n) {
+    const char *scheme = url ? strstr(url, "://") : NULL;
+    const char *at = scheme ? strchr(scheme + 3, '@') : NULL;
+    const char *slash = scheme ? strchr(scheme + 3, '/') : NULL;
+    if (!at || (slash && slash < at)) snprintf(out, n, "%s", url ? url : "");
+    else snprintf(out, n, "%.*s***%s", (int)(scheme + 3 - url), url, at);
+}
+
 static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     (void)argc;
@@ -751,8 +760,10 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
         JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, msg));
     }
     if (getenv("LX_TRACE")) {
+        char shown[1024];
+        trace_url(url, shown, sizeof shown);
         if (rc == 0) {
-            fprintf(stderr, "[http] %s %s -> %s\n", method ? method : "GET", url ? url : "", code);
+            fprintf(stderr, "[http] %s %s -> %s\n", method ? method : "GET", shown, code);
             FILE *hf = fopen(hdr, "rb");
             char hl[512];
             while (hf && fgets(hl, sizeof hl, hf)) fprintf(stderr, "[http]   %s", hl);
@@ -770,7 +781,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
                 fprintf(stderr, "\n");
             }
         }
-        else fprintf(stderr, "[http] %s %s -> curl exit %d\n", method ? method : "GET", url ? url : "", rc);
+        else fprintf(stderr, "[http] %s %s -> curl exit %d\n", method ? method : "GET", shown, rc);
     }
     free(data_for_trace);
     if (made_body) lx_remove(tmpl);

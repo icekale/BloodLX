@@ -3635,6 +3635,16 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
+  // shims/webdav.js
+  var webdav_default = {
+    propfind(url) {
+      return httpFetch(url, { method: "PROPFIND", headers: { Depth: "1" } }).promise.then(({ statusCode, body }) => {
+        if (statusCode < 200 || statusCode >= 300) throw new Error(`WebDAV HTTP ${statusCode}`);
+        return body;
+      });
+    }
+  };
+
   // build/entry.js
   globalThis.lxSdk = {
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
@@ -3642,7 +3652,8 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
     mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: pic_default3 },
     wy: { musicSearch: wy_search_default },
-    image: { fetch: image_default }
+    image: { fetch: image_default },
+    webdav: { folder: webdav_default }
   };
   globalThis.__sdkResult = null;
   globalThis.__sdkCall = function(req) {

@@ -28,7 +28,7 @@ const replaced = {
 };
 
 // The SDK modules that the probe runs, by name. Each one is reached as lxSdk.<platform>.<module>. `pic` is the platform's
-// getPic: tx's is in its index.js, where LX defines it. `image.fetch` is ours (shims/image.js): the bytes of a picture.
+// getPic: tx's is in its index.js, where LX defines it. `image.fetch` is ours (shims/image.js): the bytes of a picture, and `webdav.folder` (shims/webdav.js) lists a WebDAV folder by PROPFIND.
 const modules = {
   kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js'), pic: path.join(sdkRoot, 'kw/pic.js') },
   tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), leaderboard: path.join(sdkRoot, 'tx/leaderboard.js'), songList: path.join(sdkRoot, 'tx/songList.js') },
@@ -36,6 +36,7 @@ const modules = {
   mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(sdkRoot, 'mg/pic.js') },
   wy: { musicSearch: path.join(here, 'wy-search.js') },
   image: { fetch: path.join(here, 'shims', 'image.js') },
+  webdav: { folder: path.join(here, 'shims', 'webdav.js') },
 };
 
 const entryLines = [];
