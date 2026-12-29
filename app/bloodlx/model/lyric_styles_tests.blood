@@ -1,0 +1,85 @@
+namespace bloodlx
+
+test "Tilt waits 250 ms ahead of its words, the other styles 80 ms" {
+    assert TILT_LEAD_MS == 250
+    assert stage_lead(STYLE_TILT) == 250.0
+    assert stage_lead(STYLE_FLOW) == 80.0
+    assert stage_lead(STYLE_STEPS) == 80.0
+}
+
+test "the stage asks for the frame a Tilt word rises, 250 ms before it is sung" {
+    let lines = [LrcLine { start: 1000, text: "a" }, LrcLine { start: 20000, text: "b" }]
+    assert stage_wait(lines, 19800, stage_lead(STYLE_FLOW)) == 120
+    assert stage_wait(lines, 19800, stage_lead(STYLE_TILT)) == 33
+}
+
+test "spaced words are units of their own, and a long run of CJK characters is cut in fours" {
+    let en = stage_units(spread_words("Gulls are counting", 0, 4000))
+    assert en.len() == 3
+    assert en[0].to == 1
+    let zh = stage_units(spread_words("海鸥在数着潮水", 0, 7000))
+    assert zh.len() == 2
+    assert zh[0].to == 3
+    assert zh[1].from == 3 && zh[1].to == 7
+}
+
+test "punctuation stays with the word before it" {
+    let units = stage_units(spread_words("来，解开", 0, 4000))
+    assert units.len() == 2
+    assert units[0].to == 2
+    assert units[1].from == 2
+}
+
+test "Steps rows cover the line in order, alternate their guide sides, and break the same way each time" {
+    let words = spread_words("Gulls are counting out the tide, and the boats come in", 21000, 30000)
+    let rows = step_rows(words, stage_units(words), 21000, 564.0)
+    assert rows.len() >= 1 && rows.len() <= 3
+    assert rows[0].from == 0
+    assert rows[rows.len() - 1].to == words.len()
+    for r in 1..rows.len() {
+        assert rows[r].from == rows[r - 1].to
+        assert rows[r].left != rows[r - 1].left
+    }
+    let again = step_rows(words, stage_units(words), 21000, 564.0)
+    assert again.len() == rows.len()
+    assert again[0].scale == rows[0].scale
+}
+
+test "Tilt parts cover the line in order, one to four of them, and at most one leans" {
+    let words = spread_words("Morning light over the harbor wall, the gulls come back to the quay", 10000, 20000)
+    let reg: Vec<f32> = Vec.new()
+    let light: Vec<f32> = Vec.new()
+    for k in 0..words.len() {
+        reg.push(word_runes(words[k].text).to_f32() * 20.0)
+        light.push(word_runes(words[k].text).to_f32() * 19.0)
+    }
+    let parts = tilt_parts(words, stage_units(words), reg, light, 8.0, 36.0, 442.0, 10000)
+    assert parts.len() >= 1 && parts.len() <= 4
+    assert parts[0].from == 0
+    assert parts[parts.len() - 1].to == words.len()
+    let leans: u64 = 0
+    for p in 0..parts.len() {
+        if parts[p].lean { leans += 1 }
+        if p > 0 { assert parts[p].from == parts[p - 1].to }
+    }
+    assert leans <= 1
+    let again = tilt_parts(words, stage_units(words), reg, light, 8.0, 36.0, 442.0, 10000)
+    assert again.len() == parts.len()
+}
+
+test "a word's sparks are the same every time, differ between words, and start on its edge" {
+    let a = spark_seg(12000.0, 3, 9, 30.0, 40.0, 30.0, 0.5)
+    let b = spark_seg(12000.0, 3, 9, 30.0, 40.0, 30.0, 0.5)
+    assert a.x2 == b.x2 && a.y2 == b.y2
+    let c = spark_seg(21000.0, 3, 9, 30.0, 40.0, 30.0, 0.5)
+    assert a.x2 != c.x2 || a.y2 != c.y2
+    let start = spark_seg(12000.0, 3, 9, 30.0, 40.0, 30.0, 0.0)
+    assert start.x1 == start.x2 && start.y1 == start.y2
+}
+
+test "a line's last word throws more sparks, and they reach farther" {
+    assert spark_count(false) == 9
+    assert spark_count(true) == 16
+    assert spark_reach(30.0, 40.0, false) == 30.0
+    assert spark_reach(30.0, 40.0, true) > 47.9 && spark_reach(30.0, 40.0, true) < 48.1
+}

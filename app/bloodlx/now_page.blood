@@ -277,44 +277,90 @@ priv fn queue_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
 }
 
 /// The stage: each word rises as it is sung and settles; the line before fades out; a break shows three dots breathing; the translation and the next line wait at the foot.
+/// The style choice sits at the top. The sparks of Tilt are drawn on a canvas over the words, which the stack puts above the column.
 priv fn stage_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let n = s.lrc.len()
     let h = pane_height(v.vp().h)
-    v.col("now-stage", ui.Box { w: .Fixed { pt: STAGE_W }, h: .Fixed { pt: h }, gap: 8.0 }) { mut v =>
-        if n == 0 {
-            let st = v.style(ui.Style { font: font(28.0, ui.FACE_BOLD), color: .Some(c.text.with_alpha(0.4)) })
-            v.spacer("now-stage-top", .Fill, .Fill)
-            v.text("now-stage-none", "这首歌没有歌词，享受音乐。", st)
-            v.spacer("now-stage-bottom", .Fill, .Fill)
-        } else {
-            let pos = shown_ms(s)
-            match lyric_index(s.lrc, pos) {
-                .None => {
-                    stage_break(mut v, c, pos, 0, s.lrc[0].start)
-                    stage_footer(mut v, c, s, 0, "")
-                }
-                .Some(i) => {
-                    let start = s.lrc[i].start
-                    if i > 0 && pos < start + 400 {
-                        let gone = (pos - start).to_f32() / 400.0
-                        stage_line(mut v, c, s, i - 1, pos, 1.0 - ease_out_cubic(gone), h)
-                    }
-                    let end = line_end(s.lrc, i)
-                    if i + 1 < n && pos > end + 1000 && s.lrc[i + 1].start > end + 4000 {
-                        stage_break(mut v, c, pos, end, s.lrc[i + 1].start)
-                    } else {
-                        stage_line(mut v, c, s, i, pos, 1.0, h)
-                        v.spacer("now-stage-gap", .Fill, .Fill)
-                    }
-                    stage_footer(mut v, c, s, i + 1, s.lrc[i].translation)
-                }
+    let sparks: Vec<SparkSource> = Vec.new()
+    v.stack("now-stage", ui.Box { w: .Fixed { pt: STAGE_W }, h: .Fixed { pt: h } }) { mut v =>
+        v.col("now-stage-body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            stage_body(s, mut v, c, h, mut sparks)
+        }
+        if sparks.len() > 0 {
+            let white = c.text
+            v.canvas("now-stage-sparks", ui.Size { w: STAGE_W, h: h }, |mut ctx, _| { paint_sparks(mut ctx, sparks, white) })
+            v.decorative()
+        }
+    }
+}
+
+/// The stage's column. Words are painted, and a painted group takes no paint once a child is in it, so the lines come first and the style
+/// choice, the break or the gap, and the foot after them.
+priv fn stage_body(s: State, mut v: ui.View<Msg>, c: Palette, h: f32, mut sparks: Vec<SparkSource>) {
+    let n = s.lrc.len()
+    if n == 0 {
+        stage_styles_row(s, mut v, c)
+        let st = v.style(ui.Style { font: font(28.0, ui.FACE_BOLD), color: .Some(c.text.with_alpha(0.4)) })
+        v.spacer("now-stage-top", .Fill, .Fill)
+        v.text("now-stage-none", "这首歌没有歌词，享受音乐。", st)
+        v.spacer("now-stage-bottom", .Fill, .Fill)
+        return
+    }
+    let pos = shown_ms(s)
+    match lyric_index(s.lrc, pos) {
+        .None => {
+            stage_styles_row(s, mut v, c)
+            stage_break(mut v, c, pos, 0, s.lrc[0].start)
+            stage_footer(mut v, c, s, 0, "")
+        }
+        .Some(i) => {
+            let start = s.lrc[i].start
+            if i > 0 && pos < start + 400 {
+                let gone = (pos - start).to_f32() / 400.0
+                stage_line(mut v, c, s, i - 1, pos, 1.0 - ease_out_cubic(gone), h, mut sparks)
+            }
+            let end = line_end(s.lrc, i)
+            if i + 1 < n && pos > end + 1000 && s.lrc[i + 1].start > end + 4000 {
+                stage_styles_row(s, mut v, c)
+                stage_break(mut v, c, pos, end, s.lrc[i + 1].start)
+            } else {
+                stage_line(mut v, c, s, i, pos, 1.0, h, mut sparks)
+                stage_styles_row(s, mut v, c)
+                v.spacer("now-stage-gap", .Fill, .Fill)
+            }
+            stage_footer(mut v, c, s, i + 1, s.lrc[i].translation)
+        }
+    }
+}
+
+/// The stage's style choice: Flow, Steps and Tilt as the segments of a pill, the one shown lit. The labels are mygo-music's.
+/// shortcut: the choice lasts the session, where mygo-music saves it in its settings, and there is no Sparks switch, so Tilt always throws sparks and Steps throws none; upgrade when BloodLX keeps settings and the stage has the switch.
+priv fn stage_styles_row(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let names = ["流光", "云阶", "倾诉"]
+    v.row("now-stage-styles", ui.Box { h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center }) { mut v =>
+        for k in 0u64..3u64 {
+            let on = s.stage_style == k
+            let bg: Option<ui.Color> = if on { .Some(c.text.with_alpha(0.14)) } else { .None }
+            let ink: ui.Color = if on { c.text } else { c.text.with_alpha(0.55) }
+            let seg = v.style(ui.Style { bg: bg, hover_bg: .Some(c.text.with_alpha(0.06)), radius: 13.0, pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 4.0, specified: true } })
+            let label = v.style(ui.Style { font: font(12.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+            v.row("now-stage-style-$k", ui.Box { w: .Hug, style: seg }) { mut v =>
+                v.on_click(.StageStyle(k))
+                v.text("now-stage-style-label-$k", names[k], label)
             }
         }
     }
 }
 
-/// The words of line `i` as they are at `pos`, in a stage `h` points tall. Each is placed by the flow, then moved by its shape and look.
-priv fn stage_line(mut v: ui.View<Msg>, c: Palette, s: State, i: u64, pos: u64, fade: f32, h: f32) {
+/// The words of line `i` as they are at `pos`, in a stage `h` points tall, in the stage's style: Flow places each by the flow, then moves it by its shape and look.
+priv fn stage_line(mut v: ui.View<Msg>, c: Palette, s: State, i: u64, pos: u64, fade: f32, h: f32, mut sparks: Vec<SparkSource>) {
+    if s.stage_style == STYLE_STEPS {
+        stage_steps(mut v, c, s, i, pos, fade, h)
+        return
+    }
+    if s.stage_style == STYLE_TILT {
+        stage_tilt(mut v, c, s, i, pos, fade, h, mut sparks)
+        return
+    }
     let start = s.lrc[i].start
     let words = spread_words(s.lrc[i].text, start, line_end(s.lrc, i))
     let f = font(STAGE_SIZE, ui.FACE_BOLD)

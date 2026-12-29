@@ -13,13 +13,15 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 没有设置 `BLOOD_CC` 而 `/usr/bin/clang-19` 存在时，脚本使用它。
 每次运行都会先删掉旧的图，失败时不会留下旧图。
 
-## 四张图，外加歌词滑动的三张
+## 四张图，外加舞台的两种风格和歌词滑动的三张
 
 | 输出文件 | 状态 |
 |---|---|
 | `/tmp/bloodlx-shots/shot/library.png` | 本地音乐页，播放页关闭，正在播放第 2 首 |
 | `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0），播放位置 23.275 秒，正唱的 Gulls 一行停在窗格高度的 30% 处 |
-| `/tmp/bloodlx-shots/shot/play-stage.png` | 播放页，舞台标签（`now_tab` 1），播放位置 23.275 秒，停在 counting 一词中间 |
+| `/tmp/bloodlx-shots/shot/play-stage.png` | 播放页，舞台标签（`now_tab` 1），流光风格（`stage_style` 0，默认），播放位置 23.275 秒，停在 counting 一词中间 |
+| `/tmp/bloodlx-shots/shot/play-stage-steps.png` | 同上，云阶风格（`stage_style` 1，mygo 的 partita），同一位置 |
+| `/tmp/bloodlx-shots/shot/play-stage-tilt.png` | 同上，倾诉风格（`stage_style` 2，mygo 的 tilt，带火花），播放位置 22.700 秒，counting 的第一个字刚唱过 0.18 秒，火花还在飞；见 `SHOT_SPARK_POS_MS` |
 | `/tmp/bloodlx-shots/shot/play-up-next.png` | 播放页，待播放标签（`now_tab` 2） |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-0.png` | 歌词标签，正唱的行从 Gulls 换到 Every（26.8 秒起）的那一刻，窗口还在原处 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-100.png` | 同上，换行后 100 ms，窗口在两个位置之间 |
@@ -65,6 +67,7 @@ blood test app/bloodlx -k "each shot draws"    # 四个状态经应用的 draw �
 blood test app/bloodlx -k "mid-word"            # 播放位置确实落在 counting 一词中间
 blood test app/bloodlx -k "1180"                # shot.sh 的尺寸与应用的 WINDOW_W、WINDOW_H 一致
 blood test app/bloodlx -k "glides"              # 换行后歌词窗口在 0 ms 不动、中途在两点之间、250 ms 内落在 30% 处；原生引擎
+blood test app/bloodlx -k "stage styles"        # 舞台的风格选择与云阶、倾诉两页的文字；原生引擎
 python3 -I tools/bloodlx-shot/png.py --self-test
 ```
 

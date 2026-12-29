@@ -1,0 +1,295 @@
+/// The two stage styles beside Flow, ported from mygo-music (AGPL-3.0), internal/app/ui_stage_styles.go: Steps (partita), where a line
+/// stands in staggered rows, and Tilt (tilt), where it is broken into a few large parts, one of them leaning, with sparks off each word
+/// as it lands. This file is their maths: the units a line breaks between, the rows of Steps, the parts of Tilt and the sparks. The
+/// view is in now_styles.blood. See NOTICE.
+namespace bloodlx
+
+/// The stage styles: Flow, the classic stage; Steps, mygo-music's partita; Tilt, mygo-music's tilt.
+pub const STYLE_FLOW: u64 = 0
+pub const STYLE_STEPS: u64 = 1
+pub const STYLE_TILT: u64 = 2
+/// A part of a line in Tilt shows this long before its first word, as mygo-music's tiltLead does, and the stage waits for it too.
+pub const TILT_LEAD_MS: u64 = 250
+/// The sparks a word throws fly this long after it is sung, in seconds.
+pub const SPARK_TIME: f32 = 0.6
+
+/// How long before its time a word rises, in ms, in a stage style: Tilt's lead, otherwise WORD_LEAD_MS.
+pub fn stage_lead(style: u64) -> f32 {
+    if style == STYLE_TILT { TILT_LEAD_MS.to_f32() } else { WORD_LEAD_MS }
+}
+
+/// A run of words, from `from` up to `to`, that a line may break between.
+@derive(Copy)
+pub struct UnitSpan {
+    pub from: u64
+    pub to: u64
+}
+
+/// Punctuation: the ASCII marks, and the CJK, general and fullwidth punctuation that lyrics use.
+// shortcut: punctuation is these blocks, not every Unicode P class, so a rarer mark does not break a line; upgrade when a lyric breaks on one.
+pub fn is_punct(c: u32) -> bool {
+    let low = c == 33u32 || (c >= 34u32 && c <= 35u32) || c == 37u32 || (c >= 38u32 && c <= 42u32) || (c >= 44u32 && c <= 47u32) || (c >= 58u32 && c <= 59u32) || c == 63u32 || c == 64u32 || (c >= 91u32 && c <= 93u32) || c == 95u32 || c == 123u32 || c == 125u32
+    let wide = (c >= 0x2010u32 && c <= 0x2027u32) || (c >= 0x3001u32 && c <= 0x3003u32) || (c >= 0x3008u32 && c <= 0x3011u32) || (c >= 0xff01u32 && c <= 0xff0fu32) || (c >= 0xff1au32 && c <= 0xff1fu32)
+    low || wide
+}
+
+/// A mark breaks a line: a space, or punctuation.
+pub fn is_mark(c: u32) -> bool { c == 32u32 || is_punct(c) }
+
+/// Whether `text` is nothing but marks (an empty word too).
+priv fn only_marks(text: str) -> bool {
+    for c in text.chars() {
+        if !is_mark(c) { return false }
+    }
+    true
+}
+
+/// The last character of `text`, or 0 when it is empty.
+pub fn tail_char(text: str) -> u32 {
+    let out: u32 = 0u32
+    for ch in text.chars() {
+        let keep: u32 = ch
+        out = keep;
+    }
+    out
+}
+
+/// The characters of a word, not counting the space after it.
+pub fn word_runes(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+/// The characters of the words `from`..`to`, not counting spaces.
+priv fn span_runes(words: [StageWord], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for k in from..to { n += word_runes(words[k].text) }
+    n
+}
+
+/// The characters of all the words in a line, not counting spaces: how mygo-music's wordsLength counts them.
+pub fn words_length(words: [StageWord]) -> u64 {
+    span_runes(words, 0, words.len())
+}
+
+/// Adds the units of a run of words with no mark to break it: one unit up to six words, and in pieces of about four when longer.
+priv fn push_phrase(mut units: Vec<UnitSpan>, from: u64, to: u64) {
+    let n: u64 = if to - from <= 6 { 1 } else { (to - from + 3) / 4 }
+    for k in 0..n {
+        units.push(UnitSpan { from: from + (to - from) * k / n, to: from + (to - from) * (k + 1) / n })
+    }
+}
+
+/// The units a line breaks between, as mygo-music's stageUnits does: a word of spaced text is a unit of its own, and a run of CJK
+/// characters is a unit up to a space or punctuation, cut in pieces of about four when long. Punctuation stays with the word before
+/// it, and an apostrophe or a hyphen joins a word to the next.
+pub fn stage_units(words: [StageWord]) -> Vec<UnitSpan> {
+    let units: Vec<UnitSpan> = Vec.new()
+    let from: u64 = 0
+    let n = words.len()
+    for i in 0..n {
+        if i == from && units.len() > 0 && only_marks(words[i].text) {
+            // Punctuation alone, after a break: onto the unit before.
+            units[units.len() - 1].to = i + 1
+            from = i + 1
+            continue
+        }
+        let last = if words[i].space { 32u32 } else { tail_char(words[i].text) }
+        if i + 1 == n || (is_mark(last) && last != 39u32 && last != 0x2019u32 && last != 45u32) {
+            push_phrase(mut units, from, i + 1)
+            from = i + 1
+        }
+    }
+    units
+}
+
+/// A row of a line in Steps (mygo-music's partitaRow): its words `from`..`to`, where it sits (`x` to one side of the middle, `y` from
+/// the block's middle), its scale, and whether its guide is on the left.
+@derive(Copy)
+pub struct StepRow {
+    pub from: u64
+    pub to: u64
+    pub x: f32
+    pub y: f32
+    pub scale: f32
+    pub left: bool
+}
+
+/// The rows a line breaks into in Steps, as partitaRows does: as many as its units, up to as many as fit in `h` points, each a few
+/// units long, unevenly, as a hand would. The line's start in ms seeds the breaks, so a line always breaks the same way.
+pub fn step_rows(words: [StageWord], units: [UnitSpan], at: u64, h: f32) -> Vec<StepRow> {
+    let rows: Vec<StepRow> = Vec.new()
+    if units.len() == 0 { return rows }
+    let seed = at.to_f64() / 1000.0
+    let count = std.num.min(units.len(), std.num.max(1, (h * 0.65 / 100.0).to_u64()))
+    let left = units.len()
+    let unit: u64 = 0
+    let k: f64 = 0.0
+    for i in 0..count {
+        let n = left
+        if i + 1 < count {
+            k += 1.0
+            let avg = left.to_f32() / (count - i).to_f32()
+            let pick = (avg + (line_random(seed, k) - 0.5) * avg).round().to_u64()
+            n = std.num.min((avg * 1.5).ceil().to_u64(), std.num.max(1, pick))
+        }
+        n = std.num.max(1, std.num.min(n, left - (count - i - 1)))
+        k += 1.0
+        let stagger = 20.0 + line_random(seed, k) * 80.0
+        k += 1.0
+        let scale = 0.8 + line_random(seed, k) * 0.9
+        let is_left = i % 2 == 0
+        rows.push(StepRow {
+            from: units[unit].from,
+            to: units[unit + n - 1].to,
+            x: if is_left { -stagger } else { stagger },
+            y: (i.to_f32() - (count - 1).to_f32() / 2.0) * 2.5,
+            scale: scale,
+            left: is_left,
+        })
+        unit += n
+        left -= n
+    }
+    rows
+}
+
+/// A part of a line in Tilt (mygo-music's tiltPart): its words `from`..`to`, whether it leans, and whether it is a short last part,
+/// which is set larger.
+@derive(Copy)
+pub struct TiltPart {
+    pub from: u64
+    pub to: u64
+    pub lean: bool
+    pub tail: bool
+}
+
+/// The spacing of a part's letters, as a share of its size: a leaning part is spaced wider.
+pub fn part_spacing(lean: bool) -> f32 {
+    if lean { 0.15 } else { 0.08 }
+}
+
+/// How wide a part is at `size` points, as tiltLine measures it: its words in the regular face (`reg`) or the light one for a leaning
+/// part (`light`), the spaces inside it, and the spacing of its letters. The widths are those of the words at the base size.
+// shortcut: each word is measured alone, so kerning between a part's words is not in its width; upgrade when ui shapes a whole part.
+priv fn part_width(words: [StageWord], p: TiltPart, reg: [f32], light: [f32], space: f32, size: f32) -> f32 {
+    let w: f32 = 0.0
+    let gaps: u64 = 0
+    for k in p.from..p.to {
+        let wk = if p.lean { light[k] } else { reg[k] }
+        w += wk
+        if words[k].space && k + 1 < p.to { gaps += 1 }
+    }
+    let marks = span_runes(words, p.from, p.to) + gaps
+    w + gaps.to_f32() * space + marks.to_f32() * size * part_spacing(p.lean)
+}
+
+/// The width of the widest part of a line, at `size` points.
+pub fn tilt_widest(words: [StageWord], parts: [TiltPart], reg: [f32], light: [f32], space: f32, size: f32) -> f32 {
+    let m: f32 = 0.0
+    for k in 0..parts.len() {
+        m = fmax(m, part_width(words, parts[k], reg, light, space, size))
+    }
+    m
+}
+
+/// Splits a line into `n` parts at unit ends, each break where the share of characters before it is nearest k/n of the whole, and
+/// after punctuation rather than a space, as mygo-music's splitParts does.
+priv fn split_parts(words: [StageWord], units: [UnitSpan], n: u64) -> Vec<TiltPart> {
+    let total = words_length(words).to_f32()
+    let before: Vec<f32> = Vec.new()
+    before.push(0.0)
+    for u in 0..units.len() {
+        before.push(before[u] + span_runes(words, units[u].from, units[u].to).to_f32())
+    }
+    let parts: Vec<TiltPart> = Vec.new()
+    let from: u64 = 0
+    for k in 1..n {
+        let at: u64 = from + 1
+        let best: f32 = 0.0
+        let set = false
+        for cut in (from + 1)..(units.len() - (n - k) + 1) {
+            let d = (before[cut] - total * k.to_f32() / n.to_f32()).abs()
+            if is_punct(tail_char(words[units[cut - 1].to - 1].text)) { d -= total * 0.15 }
+            if !set || d < best {
+                at = cut
+                best = d
+                set = true
+            }
+        }
+        parts.push(TiltPart { from: units[from].from, to: units[at - 1].to, lean: false, tail: false })
+        from = at
+    }
+    parts.push(TiltPart { from: units[from].from, to: units[units.len() - 1].to, lean: false, tail: false })
+    parts
+}
+
+/// The parts a line is set in Tilt, as mygo-music's tiltParts does: from one to four, more the longer it is, and one part in about three
+/// leans, at most one of them. A line grows into more parts while its widest part at `size` is wider than `avail` points. `at` is the
+/// line's start in ms, which seeds the choices, so a line always breaks the same way.
+pub fn tilt_parts(words: [StageWord], units: [UnitSpan], reg: [f32], light: [f32], space: f32, size: f32, avail: f32, at: u64) -> Vec<TiltPart> {
+    if units.len() == 0 { return Vec.new() }
+    let seed = at.to_f64() / 1000.0
+    let chars = words_length(words).to_f64()
+    let base: f64 = 24.0
+    let score = (chars + 4.0).ln() / base.ln() * (line_random(seed, 1.0) * 0.6 + 0.7).to_f64() * 0.75
+    let first: u64 = 4
+    if score < 0.45 { first = 1 } else if score < 1.05 { first = 2 } else if score < 1.7 { first = 3 }
+    let n = first
+    let parts: Vec<TiltPart> = Vec.new()
+    for _ in 0u64..4u64 {
+        parts = split_parts(words, units, std.num.min(n, units.len()))
+        let lean_at: Vec<u64> = Vec.new()
+        for k in 0..parts.len() {
+            if line_random(seed, 100.0 + k.to_f64()) < 0.35 { lean_at.push(k) }
+        }
+        if lean_at.len() > 0 {
+            let pick = (line_random(seed, 200.0) * lean_at.len().to_f32()).to_u64()
+            parts[lean_at[pick]].lean = true
+        }
+        if n >= 4 || n >= units.len() || tilt_widest(words, parts, reg, light, space, size) <= avail { break }
+        n += 1
+    }
+    let k = parts.len()
+    if k > 1 && !parts[k - 1].lean {
+        let last = span_runes(words, parts[k - 1].from, parts[k - 1].to)
+        let before = span_runes(words, parts[k - 2].from, parts[k - 2].to)
+        parts[k - 1].tail = last <= 2 && last * 2 <= before
+    }
+    parts
+}
+
+/// How many sparks a word throws: more off a line's last word.
+pub fn spark_count(last: bool) -> u64 {
+    if last { 16 } else { 9 }
+}
+
+/// How far a word's sparks reach from its box of `w` x `h` points, past its edge: farther off a line's last word.
+pub fn spark_reach(w: f32, h: f32, last: bool) -> f32 {
+    let r = fmax(w, h) * 0.75
+    if last { r * 1.6 } else { r }
+}
+
+/// One spark as a segment, from its tail to its head, relative to the centre of its word's box.
+@derive(Copy)
+pub struct SparkSeg {
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+}
+
+/// Spark `i` of `n` at `t` (0 to 1 through SPARK_TIME) for a word's box `w` x `h` points with `reach`. It leaves the box's edge at its own
+/// angle; its head flies out and its tail follows, slowing, shortening and fading, as mygo-music's stageSparks draws it. The angle and
+/// the speed come from `seed`, the word's start in ms, so a word throws the same sparks every frame.
+pub fn spark_seg(seed: f64, i: u64, n: u64, w: f32, h: f32, reach: f32, t: f32) -> SparkSeg {
+    let fi = i.to_f64()
+    let angle = 2.0 * 3.141592653589793 * (fi + line_random(seed, fi).to_f64() * 0.7) / n.to_f64()
+    let dx = angle.cos().to_f32()
+    let dy = angle.sin().to_f32()
+    let edge = w / 2.0 * 0.7 * dx.abs() + h / 2.0 * 0.7 * dy.abs()
+    let out = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    let head = edge + reach * (0.55 + 0.45 * line_random(seed, fi + 50.0)) * out
+    let tail = fmax(edge, head - reach * 0.3 * (1.0 - t))
+    SparkSeg { x1: dx * tail, y1: dy * tail, x2: dx * head, y2: dy * head }
+}

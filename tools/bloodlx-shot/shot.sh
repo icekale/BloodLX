@@ -11,7 +11,7 @@ if [ -z "${BLOOD_CC:-}" ] && [ -x /usr/bin/clang-19 ]; then export BLOOD_CC=/usr
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 # Old pictures go first, so a failed run cannot leave a picture that looks current.
-rm -f "$out/library.png" "$out/play-lyric.png" "$out/play-stage.png" "$out/play-up-next.png" "$out/play-lyric-glide-0.png" "$out/play-lyric-glide-100.png" "$out/play-lyric-glide-250.png"
+rm -f "$out/library.png" "$out/play-lyric.png" "$out/play-stage.png" "$out/play-stage-steps.png" "$out/play-stage-tilt.png" "$out/play-up-next.png" "$out/play-lyric-glide-0.png" "$out/play-lyric-glide-100.png" "$out/play-lyric-glide-250.png"
 raw=$(mktemp -d "${TMPDIR:-/tmp}/bloodlx-shot.XXXXXX")
 trap 'rm -rf "$raw"' EXIT
 (cd "$repo" && FONTCONFIG_FILE="$here/fonts.conf" blood run bloodlx_shot.main -- "$raw" "$here/fixtures")
