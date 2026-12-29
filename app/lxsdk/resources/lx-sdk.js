@@ -3638,7 +3638,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   // build/entry.js
   globalThis.lxSdk = {
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
-    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default },
+    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default },
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
     mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: pic_default3 },
     wy: { musicSearch: wy_search_default },

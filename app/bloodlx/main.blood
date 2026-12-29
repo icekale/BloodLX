@@ -2,11 +2,12 @@
 namespace bloodlx
 
 @derive(Copy, Eq)
-pub enum Page { Discover, Sources, Search, Local, Love, Recent, Settings }
+pub enum Page { Discover, Charts, Sources, Search, Local, Love, Recent, Settings }
 
 pub fn Page.title(p: Page) -> str {
     match p {
         .Discover => "推荐"
+        .Charts => "榜单"
         .Sources => "音源"
         .Search => "搜索"
         .Local => "本地音乐"
@@ -19,6 +20,7 @@ pub fn Page.title(p: Page) -> str {
 priv fn Page.icon(p: Page) -> Icon {
     match p {
         .Discover => .Home
+        .Charts => .Radio
         .Sources => .Plug
         .Search => .Search
         .Local => .Note
@@ -57,6 +59,10 @@ pub enum Msg {
     PlatformAt(u64)
     Submit
     Pick(u64)
+    /// A board of the leaderboards, by its row: its songs are asked for.
+    BoardAt(u64)
+    /// A song of the board shown, by its row: it plays as a search hit does.
+    BoardPlay(u64)
     /// Every 50 ms while a search or a lyric is on its way: is the answer here yet.
     Poll
     /// The play page opened or closed.
@@ -110,7 +116,17 @@ pub struct State {
     pub query: str = ""
     pub platform_id: str = "kw"
     pub hits: Vec<lxsdk.Song> = Vec.new()
-    pub search_note: str = ""
+    /// The leaderboards: the board list, the board whose songs are shown, those songs, and whether the list waits for a request to end.
+    pub boards: Vec<lxsdk.Board> = Vec.new()
+    pub board_name: str = ""
+    pub board_songs: Vec<lxsdk.Song> = Vec.new()
+    pub boards_wait: bool = false
+    /// The line under the search page: what the last search or lyric did, or why nothing started.
+    pub note: str = ""
+    /// The line under the leaderboards: what the board list and the songs of the board did.
+    pub board_note: str = ""
+    /// The play now under way was started from the leaderboards: its lines go there, not to the search page.
+    pub play_on_charts: bool = false
     pub lyric_title: str = ""
     pub lyric_lines: Vec<str> = Vec.new()
     /// The row of the song whose lyric is shown.
@@ -237,6 +253,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ScrubCancel => s.scrub = .None
         .SeekTo(r) => seek_to(mut s, r)
         .SetVolume(v) => set_volume(mut s, v)
+        .BoardAt(_) => {}
+        .BoardPlay(_) => {}
     }
 }
 
@@ -558,6 +576,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.text("brand", "BloodLX", brand)
         }
         nav(s, mut v, c, .Discover)
+        nav(s, mut v, c, .Charts)
         nav(s, mut v, c, .Sources)
         nav(s, mut v, c, .Search)
         v.text("my-music", "我的音乐", group)
@@ -606,6 +625,10 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Search => {
                 v.text("page-sub", "", sub)
                 search_page(s, mut v, c)
+            }
+            .Charts => {
+                v.text("page-sub", "QQ 音乐", sub)
+                charts_page(s, mut v, c)
             }
             .Settings => {
                 v.text("page-sub", "", sub)
@@ -857,6 +880,22 @@ pub fn main() -> u8 {
                 if saves_config(msg.clone()) { st.config_dirty = true }
                 let c = cmds
                 match msg.clone() {
+                    .Go(p) => {
+                        update(mut st, .Go(p))
+                        if p == .Charts && begin_boards(mut st) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .BoardAt(i) => {
+                        if begin_board(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .BoardPlay(i) => {
+                        if begin_board_play(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
                     .Submit => {
                         if begin_search(mut st) {
                             c.after(std.time.millis(50), .Poll)
@@ -888,6 +927,8 @@ pub fn main() -> u8 {
                     }
                     .Poll => {
                         if !provide { std.sys.Host } { poll_reply(mut st) } {
+                            c.after(std.time.millis(50), .Poll)
+                        } else if st.boards_wait && st.page == .Charts && begin_boards(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }

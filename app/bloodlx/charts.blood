@@ -1,0 +1,117 @@
+namespace bloodlx
+
+// QQ Music's leaderboards: the board list on the left, and the songs of the board picked on the right, each with a play button. Its own line is board_note; a play
+// shows its lines on the page it started from (set_note).
+// shortcut: only QQ Music's boards, and one page of each (the SDK's first page, up to 300 songs); upgrade with the other platforms' boards and paging when a board is longer.
+// shortcut: a board's songs only play, with no lyric panel as search has; upgrade by showing the lyric when a board needs it.
+
+/// Starts the board list in the background, when none is loaded. A visit while another request runs waits for it (boards_wait).
+pub fn begin_boards(mut s: State) -> bool needs { lxsdk.Native } {
+    // A list already on its way shows when it ends, so a second visit starts nothing.
+    if !s.boards.is_empty() || s.job == 12 { return false }
+    if s.job != 0 {
+        s.boards_wait = true
+        s.board_note = "上一个请求还没有结束，榜单会在它结束后读取。"
+        return false
+    }
+    s.boards_wait = false
+    if !lxsdk.begin_boards() {
+        s.board_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    s.job = 12
+    s.board_note = "正在读取榜单…"
+    true
+}
+
+/// Starts the songs of the board at row `i` in the background. False when it did not start.
+pub fn begin_board(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    if i >= s.boards.len() { return false }
+    if s.job != 0 {
+        s.board_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    let board = s.boards[i].clone()
+    if !lxsdk.begin_board(board.bangid.clone()) {
+        s.board_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    s.job = 13
+    s.board_name = board.name.clone()
+    s.board_songs = Vec.new()
+    s.board_note = "正在读取「${board.name}」…"
+    true
+}
+
+/// Starts the link of the board song at row `i`, as a search hit plays. False when nothing started, and the note says why.
+pub fn begin_board_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    if i >= s.board_songs.len() { return false }
+    let song = s.board_songs[i].clone()
+    play_song(mut s, song)
+}
+
+/// Takes the answer of the board list (job 12) or of a board's songs (job 13), when it is here. False while it is not.
+pub fn poll_charts(mut s: State) -> bool needs { lxsdk.Native } {
+    if s.job == 12 {
+        match lxsdk.poll_boards() {
+            .Pending => return false
+            .Boards { list } => {
+                s.boards = list
+                s.board_note = ""
+            }
+            .Failed { message } => s.board_note = "读取榜单失败：${message}"
+        }
+    } else {
+        match lxsdk.poll_board_songs() {
+            .Pending => return false
+            .Songs { list } => {
+                s.board_note = if list.is_empty() { "「${s.board_name}」没有歌。" } else { "「${s.board_name}」共 ${list.len()} 首。" }
+                s.board_songs = list
+            }
+            .Failed { message } => s.board_note = "读取「${s.board_name}」失败：${message}"
+            _ => s.board_note = "读取「${s.board_name}」失败：没有歌曲。"
+        }
+    }
+    s.job = 0
+    true
+}
+
+/// The leaderboards page: the boards in a column, and the songs of the board picked, each with a play button.
+pub fn charts_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    v.text("charts-note", s.board_note.clone(), note)
+    v.spacer("charts-gap", .Fill, .Fixed { pt: 10.0 })
+    v.row("charts-body", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
+        v.scroll("boards", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fill }) { mut v =>
+            for i in 0..s.boards.len() {
+                let board = s.boards[i].clone()
+                let on = board.name == s.board_name
+                let row_here = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), bg: if on { .Some(c.selected) } else { .None }, pad: ui.Insets.xy(12.0, 0.0) })
+                v.row("board-$i", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, style: row_here }) { mut v =>
+                    v.on_click(.BoardAt(i))
+                    v.text("board-name-$i", board.name.clone(), label)
+                }
+            }
+        }
+        v.scroll("board-songs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..s.board_songs.len() {
+                let song = s.board_songs[i].clone()
+                v.row("board-song-$i", ui.Box { h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center }) { mut v =>
+                    v.col("board-song-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.text("board-song-name-$i", song.name.clone(), name_st)
+                        let meta = if song.album.is_empty() { "${song.singer} · ${song.interval}" } else { "${song.singer} · ${song.album} · ${song.interval}" }
+                        v.text("board-song-meta-$i", meta, dim)
+                    }
+                    v.row("board-play-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+                        v.on_click(.BoardPlay(i))
+                        v.text("board-play-text-$i", "播放", label)
+                    }
+                }
+            }
+        }
+    }
+}
