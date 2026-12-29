@@ -53,7 +53,7 @@ Linux 版 `ui` 宿主需要下面三组，缺一样都画不出正确的页面�
 离屏表面不开窗口，只需要渲染器和一个 Vulkan 驱动；这台机器已经有 lavapipe（`/usr/share/vulkan/icd.d/lvp_icd.json`）。
 macOS 和 Windows 的宿主按各自平台提供离屏绘制。
 
-已知的版面问题（不是本工具的问题）：`play-lyric.png` 里歌词列表超出播放页，压到底部播放条上，并且越过窗口底边。去掉中文字体配置后同样如此，因此不是字体引起的。
+播放页的歌词列表超出页面底边时，应用把它裁在页面底边（`lyric_pane` 的 `clip_children`），不再压到底部播放条上；被裁掉的部分不滚动，见 `lyric_pane` 的 shortcut 注释。
 
 ## 检查（不需要窗口）
 
