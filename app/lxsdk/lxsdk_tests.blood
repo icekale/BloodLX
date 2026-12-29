@@ -98,3 +98,54 @@ test "a picture's hex text reads back as its bytes, and stops at the first pair 
     assert hex_bytes("0g12").is_empty()
     assert hex_bytes("").is_empty()
 }
+
+// A recorded handshake: kw with its qualities, and its request handler registered.
+test "a source's handshake gives the platforms it declares, with their qualities, when its handler is registered" {
+    match offers_of("{\"ok\":true,\"value\":{\"inited\":{\"sources\":{\"kw\":{\"name\":\"酷我\",\"qualitys\":[\"128k\",\"320k\",\"flac\"]}}},\"handler\":\"function\"}}") {
+        .Offers { list } => {
+            assert list.len() == 1
+            assert list[0].platform == "kw"
+            assert list[0].qualitys.len() == 3
+            assert list[0].qualitys[2] == "flac"
+        }
+        _ => assert false
+    }
+}
+
+test "a source with no request handler, or no platforms, is refused with the reason" {
+    match offers_of("{\"ok\":true,\"value\":{\"inited\":{\"sources\":{\"kw\":{}}},\"handler\":\"undefined\"}}") {
+        .Failed { message } => assert message == "脚本没有注册请求处理函数。"
+        _ => assert false
+    }
+    match offers_of("{\"ok\":true,\"value\":{\"handler\":\"function\"}}") {
+        .Failed { message } => assert message == "脚本没有声明平台。"
+        _ => assert false
+    }
+}
+
+test "a source that fails its handshake answers Failed with the SDK's message" {
+    match offers_of("{\"ok\":false,\"error\":\"脚本读不出来\"}") {
+        .Failed { message } => assert message == "脚本读不出来"
+        _ => assert false
+    }
+}
+
+test "a link's request carries the source, the quality and the song's info, as LX's handler reads them" {
+    let song = Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    assert resolve_request(song, "flac").starts_with("{\"source\":\"kw\",\"quality\":\"flac\",\"musicInfo\":{\"songmid\":\"228908\"")
+}
+
+// The host's download on a port nothing listens on: curl fails at once, and the answer is Failed.
+test "a download that cannot connect answers Failed" {
+    provide { Native } {
+        assert begin_fetch("http://127.0.0.1:9/x.flac")
+        let reply = poll_text()
+        while reply is .Pending {
+            reply = poll_text()
+        }
+        match reply {
+            .Failed { message } => assert message.starts_with("download failed")
+            _ => assert false
+        }
+    }
+}

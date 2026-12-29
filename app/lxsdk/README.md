@@ -41,7 +41,7 @@ The test song is 晴天 周杰伦.
 ## Known limits
 
 - Search and lyric endpoints are unofficial, and can change at any time. Lyric and search may need the user's network.
-- Playing a song from a search result is not wired: that needs a source for playable links (slice 5).
+- Playing a search result needs an imported source script: its link is downloaded whole to a temporary file that is not removed when the app exits. Each request re-runs the script (no persistent context).
 - `deflate` (zlib) is not implemented; LX uses it only for some Netease request headers.
 - RSA is not implemented; the Netease weapi path throws.
 - Only one background request runs at a time; a second one is refused until the first has been taken.

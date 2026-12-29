@@ -348,3 +348,124 @@ pub fn poll(platform: str) -> Reply needs { Native } {
         }
     }
 }
+
+/// Starts a job on the host's thread: 1 reads a source's handshake, 2 asks it for a song's link, 3 downloads a link. False when another
+/// job is still running.
+priv fn start_job(op: i32, a: str, b: str) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(a) {
+            .Ok(ca) => match try std.ffi.CStr.from_str(b) {
+                .Ok(cb) => Native.job_start(op, ca, cb) == 0
+                .Err(_) => false
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+/// A platform a source offers in its handshake: its id, and the qualities it has, as LX names them (128k, 320k, flac...).
+pub struct Offer {
+    pub platform: str
+    pub qualitys: Vec<str>
+}
+
+/// What a source's handshake has come to: still running, the platforms it offers, or the reason it did not answer.
+pub enum OffersReply {
+    Pending
+    Offers { list: Vec<Offer> }
+    Failed { message: str }
+}
+
+/// The request for a song's link at a quality, as LX's request handler takes it: the source, the quality and the song's info.
+pub fn resolve_request(song: Song, quality: str) -> str {
+    let platform = song.platform.clone()
+    let info = info_json(song)
+    "{\"source\":${json_string(platform)},\"quality\":${json_string(quality)},\"musicInfo\":${info}}"
+}
+
+/// Reads a source script's handshake in the background; poll_offers gives its platforms. False when another request is still running.
+pub fn begin_probe(path: str) -> bool needs { Native } {
+    start_job(1, path, "")
+}
+
+/// Asks a source script for a song's link at a quality, in the background; poll_text gives the link. False when another request is still
+/// running.
+pub fn begin_resolve(path: str, song: Song, quality: str) -> bool needs { Native } {
+    start_job(2, path, resolve_request(song, quality))
+}
+
+/// Downloads a link into a new temporary file in the background; poll_text gives the file's path. False when another request is still
+/// running.
+pub fn begin_fetch(url: str) -> bool needs { Native } {
+    start_job(3, url, "")
+}
+
+/// The platforms the search has, in the order of its chips.
+priv fn platform_at(i: u64) -> str {
+    if i == 0 { "kw" } else if i == 1 { "tx" } else if i == 2 { "kg" } else if i == 3 { "mg" } else { "wy" }
+}
+
+/// The qualities of a platform's object in a handshake: its `qualitys` array, as text.
+priv fn qualitys_of(p: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let q = match try p.get("qualitys") {
+        .Ok(v) => v
+        .Err(_) => return out
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try q.at(i) {
+            .Ok(item) => {
+                match item.as_str() {
+                    .Some(s) => out.push(s)
+                    .None => {}
+                }
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    out
+}
+
+/// What a source's handshake says, read from the envelope of its answer. A source is refused when it did not register its request handler,
+/// or did not declare its platforms.
+pub fn offers_of(answer: str) -> OffersReply {
+    match try value_of(answer) {
+        .Ok(value) => offers_from(value)
+        .Err(err) => match err {
+            Error.Failed { message } => OffersReply.Failed { message }
+        }
+    }
+}
+
+priv fn offers_from(value: std.json.Value) -> OffersReply {
+    if text_of(value, "handler") != "function" {
+        return OffersReply.Failed { message: "脚本没有注册请求处理函数。" }
+    }
+    let sources = match try value.get("inited") {
+        .Ok(inited) => match try inited.get("sources") {
+            .Ok(v) => v
+            .Err(_) => return OffersReply.Failed { message: "脚本没有声明平台。" }
+        }
+        .Err(_) => return OffersReply.Failed { message: "脚本没有声明平台。" }
+    }
+    let list: Vec<Offer> = Vec.new()
+    for i in 0..5 {
+        let id = platform_at(i)
+        match try sources.get(id) {
+            .Ok(p) => list.push(Offer { platform: id.clone(), qualitys: qualitys_of(p) })
+            .Err(_) => {}
+        }
+    }
+    OffersReply.Offers { list }
+}
+
+/// The platforms a source offers, once its handshake has come back. Pending until then.
+pub fn poll_offers() -> OffersReply needs { Native } {
+    if Native.sdk_poll() != 1 {
+        return OffersReply.Pending
+    }
+    offers_of(Native.sdk_take().to_str() ?? "")
+}

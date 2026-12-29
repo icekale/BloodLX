@@ -1,0 +1,237 @@
+/// The sources: LX Music's custom source scripts, imported from a file on this computer. A source offers platforms, and gives the link of a
+/// song on them; a search hit plays through the first enabled source that offers its platform.
+/// shortcut: the sources are kept for the session only, so they are imported again when the app starts; upgrade when the list is saved.
+namespace bloodlx
+
+/// A source script imported: its file, the name it gives itself, whether it is on, and the platforms it offers.
+pub struct Source {
+    pub path: str
+    pub name: str
+    pub enabled: bool = true
+    pub offers: Vec<lxsdk.Offer> = []
+}
+
+/// The name a script gives itself on its `@name` line, as in `* @name 星海音乐源 v3.2.23`; "" when it has none.
+pub fn script_name(text: str) -> str {
+    for line in text.lines() {
+        if line.contains("@name") {
+            let parts = line.split("@name")
+            return parts[1].trim().clone()
+        }
+    }
+    ""
+}
+
+/// The quality to ask a source for: flac when it has it, else 320k, else 128k, which every source is asked for last.
+pub fn quality_for(qualitys: [str]) -> str {
+    let best = "128k"
+    for i in 0..qualitys.len() {
+        if qualitys[i] == "flac" { return "flac" }
+        if qualitys[i] == "320k" { best = "320k" }
+    }
+    best
+}
+
+/// The quality asked of a source for a platform it offers; 128k when it does not offer that platform.
+priv fn quality_on(offers: [lxsdk.Offer], platform: str) -> str {
+    for i in 0..offers.len() {
+        if offers[i].platform == platform { return quality_for(offers[i].qualitys) }
+    }
+    "128k"
+}
+
+/// The first enabled source, by its place in the list, that offers the platform; None when there is none.
+pub fn source_offering(sources: [Source], platform: str) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i].enabled {
+            for j in 0..sources[i].offers.len() {
+                if sources[i].offers[j].platform == platform { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+/// A link a source gives is an http or https address of at most 2048 bytes, as LX's spec allows.
+pub fn valid_link(url: str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && url.len() <= 2048
+}
+
+/// Turns a source on or off. A source that is off gives no links.
+pub fn toggle_source(mut s: State, i: u64) {
+    if i < s.sources.len() { s.sources[i].enabled = !s.sources[i].enabled }
+}
+
+/// Starts the import of the source script at the path typed. Its name is read from the file, and its handshake runs in the background;
+/// poll_sources adds the source once the platforms it offers have come back. False when nothing started, and the note says why.
+pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    let path = s.source_path.trim().clone()
+    if path.is_empty() {
+        s.source_note = "先输入音源文件的路径。"
+        return false
+    }
+    for i in 0..s.sources.len() {
+        if s.sources[i].path == path {
+            s.source_note = "这个音源已经导入。"
+            return false
+        }
+    }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let name = match text {
+        .Some(t) => script_name(t)
+        .None => {
+            s.source_note = "读不到这个文件。"
+            return false
+        }
+    }
+    if !lxsdk.begin_probe(path.clone()) {
+        s.source_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    s.importing = .Some(Source { path: path, name: if name.is_empty() { "未命名音源" } else { name }, offers: [] })
+    s.job = 8
+    s.source_note = "正在校验…"
+    true
+}
+
+/// Starts the link of the search hit at `i`, from the first enabled source that offers its platform. poll_sources then downloads the
+/// link and plays it. False when nothing started, and the note says why.
+pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    if i >= s.hits.len() { return false }
+    let song = s.hits[i].clone()
+    let k = match source_offering(s.sources, song.platform.clone()) {
+        .Some(k) => k
+        .None => {
+            s.search_note = "没有启用的音源提供${lxsdk.platform_name(song.platform.clone())}，请先在音源页导入。"
+            return false
+        }
+    }
+    let quality = quality_on(s.sources[k].offers, song.platform.clone())
+    if !lxsdk.begin_resolve(s.sources[k].path.clone(), song.clone(), quality) {
+        s.search_note = "上一个请求还没有结束，请稍候。"
+        return false
+    }
+    s.job = 9
+    s.search_note = "正在取播放地址…"
+    s.play_hit = .Some(song)
+    true
+}
+
+/// The reply to the background request of an import (job 8), or of a play (jobs 9 and 10). True when there is nothing left to wait for.
+pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
+    if s.job == 8 { return poll_import(mut s) }
+    poll_play(mut s)
+}
+
+/// The handshake of the source being imported: its platforms make it a source in the list.
+priv fn poll_import(mut s: State) -> bool needs { lxsdk.Native } {
+    match lxsdk.poll_offers() {
+        .Pending => return false
+        .Offers { list } => {
+            match s.importing.take() {
+                .Some(src) => {
+                    if list.is_empty() {
+                        s.source_note = "${src.name} 没有声明支持的平台。"
+                    } else {
+                        s.source_note = "已导入 ${src.name}，提供 ${list.len()} 个平台。"
+                        s.sources.push(Source { path: src.path, name: src.name, offers: list })
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Failed { message } => {
+            s.importing = .None
+            s.source_note = "导入失败：${message}"
+        }
+    }
+    s.job = 0
+    true
+}
+
+/// The link of the song to play (job 9), then the file it is downloaded to (job 10), which joins the queue and plays.
+priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Text { text } => if s.job == 9 { fetch_link(mut s, text) } else { add_and_play(mut s, text) }
+        .Failed { message } => play_done(mut s, "播放失败：${message}")
+    }
+}
+
+/// Downloads the link of the song to play. False while the download is on its way.
+priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
+    if !valid_link(url.clone()) { return play_done(mut s, "没有返回可用的播放地址。") }
+    if !lxsdk.begin_fetch(url) { return play_done(mut s, "下载没有开始，请稍后再试。") }
+    s.job = 10
+    s.search_note = "正在下载…"
+    false
+}
+
+/// Adds the downloaded file to the queue as the song's track, and plays it.
+priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native } {
+    match s.play_hit.take() {
+        .Some(song) => {
+            s.queue.tracks.push(Track { id: "${song.platform}:${song.songmid}", name: song.name.clone(), singer: song.singer.clone(), album: song.album.clone(), source: song.platform.clone(), path: path.clone() })
+            s.queue.at = .Some(s.queue.tracks.len() - 1)
+            start_current(mut s)
+        }
+        .None => {}
+    }
+    play_done(mut s, "")
+}
+
+/// Ends a play, leaving `note` on the search page.
+priv fn play_done(mut s: State, note: str) -> bool {
+    s.job = 0
+    s.play_hit = .None
+    s.search_note = note.clone()
+    true
+}
+
+/// The platforms a source offers, by name, joined with " · ".
+priv fn platforms_text(offers: [lxsdk.Offer]) -> str {
+    let out = ""
+    for i in 0..offers.len() {
+        let name = lxsdk.platform_name(offers[i].platform.clone())
+        out = if out.is_empty() { name } else { "$out · $name" }
+    }
+    out
+}
+
+/// The sources page: the path field and the import button, the note, then each source imported with its platforms and its switch.
+pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
+    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let chip_on = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("source-bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.field("source-path", "", s.source_path.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .SourcePath(p) })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Import)
+        v.row("source-import", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: chip_on }) { mut v =>
+            v.on_click(.Import)
+            v.text("source-import-text", "导入", on_label)
+        }
+    }
+    v.spacer("gap-source-bar", .Fill, .Fixed { pt: 12.0 })
+    v.text("source-note", s.source_note.clone(), note)
+    v.spacer("gap-source-note", .Fill, .Fixed { pt: 10.0 })
+    v.scroll("sources", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..s.sources.len() {
+            let src = s.sources[i].clone()
+            v.row("source-$i", ui.Box { h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+                v.col("source-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("source-name-$i", src.name.clone(), name_st)
+                    v.text("source-meta-$i", "${platforms_text(src.offers)} · ${src.path}", dim)
+                }
+                v.row("source-toggle-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if src.enabled { chip_on } else { chip } }) { mut v =>
+                    v.on_click(.ToggleSource(i))
+                    v.text("source-toggle-text-$i", if src.enabled { "已启用" } else { "已停用" }, if src.enabled { on_label } else { label })
+                }
+            }
+        }
+    }
+}
