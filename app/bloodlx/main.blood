@@ -58,6 +58,8 @@ pub enum Msg {
     SetVolume(f32)
     /// Windows: the output is exclusive, or shared.
     ToggleExclusive
+    /// Settings: the look picked. It shows at the next start.
+    SetTheme(ThemeMode)
     /// Settings: the WebDAV address, login and password typed.
     WebdavUrl(str)
     WebdavUser(str)
@@ -154,6 +156,9 @@ pub struct State {
     pub length_ms: u64 = 0
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
+    /// The look the settings choose, and whether the window is drawn dark. The look is read once at start, so a change shows at the next start.
+    pub theme: ThemeMode = .System
+    pub is_dark: bool = true
     /// The qualities checked in the settings: a play takes the best checked one that its source offers.
     pub play_qualitys: Vec<str> = ["flac", "320k"]
     /// What went wrong last, for the status line; "" when nothing has.
@@ -324,6 +329,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
+        .SetTheme(m) => s.theme = m
         .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
         .ScrubCancel => s.scrub = .None
         .SeekTo(r) => seek_to(mut s, r)
@@ -737,7 +743,7 @@ pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
 
 /// The whole window. Public so that the offscreen shots in app/bloodlx/shot draw the same pages.
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let c = dark()
+    let c = palette(s.is_dark)
     // The cover's flight: a number that runs from 0 at the bar to 1 at the play page as the page opens. Asked on every draw, so it is not forgotten while the page is shut.
     let morph = v.spring("cover-morph", if s.now_open { 1.0 } else { 0.0 }, COVER_MORPH)
     // shortcut: the cover does not fly back into the bar as the page closes, where npMorph runs the flight in reverse (internal/app/ui_nowplaying.go:298-299), upgrade when the page can hold its cover until the flight back lands.
@@ -898,12 +904,35 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
+priv fn theme_at(i: u64) -> ThemeMode {
+    if i == 0 { .System } else if i == 1 { .Light } else { .Dark }
+}
+
+priv fn theme_label(mode: ThemeMode) -> str {
+    match mode {
+        .System => "跟随系统"
+        .Light => "浅色"
+        .Dark => "深色"
+    }
+}
+
 priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
     let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let pill = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let picked = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     v.col("settings", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.text("theme-label", "外观", row)
+        v.row("theme-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..3 {
+                let mode = theme_at(i)
+                v.row("theme-$i", ui.Box { w: .Hug, align: .Center, style: if mode == s.theme { picked } else { pill } }) { mut v =>
+                    v.on_click(.SetTheme(mode))
+                    v.text("theme-name-$i", theme_label(mode), row)
+                }
+            }
+        }
+        v.text("theme-note", "外观在启动时确定，改动后重启 BloodLX 生效。跟随系统时，启动时读取一次系统设置。", note)
         if std.os.target() is .Windows {
             v.row("exclusive-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text("exclusive-label", "独占输出", row)
@@ -1198,11 +1227,12 @@ pub fn main() -> u8 {
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
     s.sources = provide { std.sys.Host } { load_saved() }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
+    s.is_dark = provide { std.sys.Host } { resolve_dark(s.theme) }
     provide { ui.WindowHost } {
         provide { playback.Native } {
         provide { lxsdk.Native } {
             // The window is opened here, not by ui.run, so the callback has its handle: pictures are uploaded to this window.
-            let sh = ui.Window.open(WINDOW_W, WINDOW_H, app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+            let sh = ui.Window.open(WINDOW_W, WINDOW_H, app_name(), if s.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }, ui.SurfaceMode.Standard {})
             if !sh.is_open() { return 2u8 }
             defer sh.close()
             let host = sh.host_handle()
