@@ -2344,11 +2344,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       return {
         list: body.playlist.data.FeedRsp.List?.map(({ Playlist }) => ({
           play_count: formatPlayCount(Playlist.basic.play_cnt),
-          id: String(Playlist.basic.tid),
-          author: decodeName(Playlist.basic.creator.nick),
+          id: String(Playlist.basic.tid || ""),
+          author: decodeName(Playlist.basic.creator?.nick),
           name: decodeName(Playlist.basic.title),
           time: Playlist.basic.modify_time ? dateFormat(Playlist.basic.modify_time * 1e3, "Y-M-D") : "",
-          img: Playlist.basic.cover.medium_url || Playlist.basic.cover.default_url,
+          img: Playlist.basic.cover?.medium_url || Playlist.basic.cover?.default_url,
           total: Playlist.basic.song_cnt,
           desc: decodeName(Playlist.basic.desc).replace(/<br>/g, "\n"),
           source: "tx"
@@ -2399,11 +2399,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       return {
         list: content.v_item.map(({ basic }) => ({
           play_count: formatPlayCount(basic.play_cnt),
-          id: String(basic.tid),
-          author: basic.creator.nick,
+          id: String(basic.tid || ""),
+          author: basic.creator?.nick,
           name: basic.title,
           // time: basic.publish_time,
-          img: basic.cover.medium_url || basic.cover.default_url,
+          img: basic.cover?.medium_url || basic.cover?.default_url,
           // grade: basic.favorcnt / 10,
           desc: decodeName(basic.desc).replace(/<br>/g, "\n"),
           source: "tx"
@@ -3638,7 +3638,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   // build/entry.js
   globalThis.lxSdk = {
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
-    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default },
+    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default },
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
     mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: pic_default3 },
     wy: { musicSearch: wy_search_default },

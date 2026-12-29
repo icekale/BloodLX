@@ -63,6 +63,11 @@ pub enum Msg {
     BoardAt(u64)
     /// A song of the board shown, by its row: it plays as a search hit does.
     BoardPlay(u64)
+    /// The recommended page: a sort tab picked, a song list card opened, the open list closed, or a song of it played, by its row.
+    ListSort(u64)
+    ListAt(u64)
+    ListBack
+    ListPlay(u64)
     /// Every 50 ms while a search or a lyric is on its way: is the answer here yet.
     Poll
     /// The play page opened or closed.
@@ -125,8 +130,16 @@ pub struct State {
     pub note: str = ""
     /// The line under the leaderboards: what the board list and the songs of the board did.
     pub board_note: str = ""
-    /// The play now under way was started from the leaderboards: its lines go there, not to the search page.
-    pub play_on_charts: bool = false
+    /// The recommended song lists: the tab picked, the lists of that tab, the list opened, its name, its songs, its line, and whether the lists wait for a request to end.
+    pub list_sort: u64 = 0
+    pub lists: Vec<lxsdk.SongList> = Vec.new()
+    pub list_open: bool = false
+    pub list_name: str = ""
+    pub list_songs: Vec<lxsdk.Song> = Vec.new()
+    pub list_note: str = ""
+    pub lists_wait: bool = false
+    /// The page the play now under way was started from: its lines go to that page's line, not to the others.
+    pub play_page: Page = Page.Search
     pub lyric_title: str = ""
     pub lyric_lines: Vec<str> = Vec.new()
     /// The row of the song whose lyric is shown.
@@ -255,6 +268,10 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .SetVolume(v) => set_volume(mut s, v)
         .BoardAt(_) => {}
         .BoardPlay(_) => {}
+        .ListSort(_) => {}
+        .ListAt(_) => {}
+        .ListBack => list_back(mut s)
+        .ListPlay(_) => {}
     }
 }
 
@@ -630,6 +647,10 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text("page-sub", "QQ 音乐", sub)
                 charts_page(s, mut v, c)
             }
+            .Discover => {
+                v.text("page-sub", "QQ 音乐", sub)
+                lists_page(s, mut v, c)
+            }
             .Settings => {
                 v.text("page-sub", "", sub)
                 settings(s, mut v, c)
@@ -641,10 +662,6 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Recent => {
                 v.text("page-sub", "${s.recent.len()} 首", sub)
                 if s.recent.is_empty() { placeholder(mut v, c, "还没有播放过歌曲。") } else { track_table(s, s.recent.clone(), true, mut v, c) }
-            }
-            _ => {
-                v.text("page-sub", "", sub)
-                placeholder(mut v, c, "即将推出")
             }
         }
     }
@@ -885,6 +902,9 @@ pub fn main() -> u8 {
                         if p == .Charts && begin_boards(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         }
+                        if p == .Discover && begin_lists(mut st) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
                     }
                     .BoardAt(i) => {
                         if begin_board(mut st, i) {
@@ -893,6 +913,21 @@ pub fn main() -> u8 {
                     }
                     .BoardPlay(i) => {
                         if begin_board_play(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .ListSort(i) => {
+                        if begin_list_sort(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .ListAt(i) => {
+                        if begin_list(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .ListPlay(i) => {
+                        if begin_list_play(mut st, i) {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
@@ -929,6 +964,8 @@ pub fn main() -> u8 {
                         if !provide { std.sys.Host } { poll_reply(mut st) } {
                             c.after(std.time.millis(50), .Poll)
                         } else if st.boards_wait && st.page == .Charts && begin_boards(mut st) {
+                            c.after(std.time.millis(50), .Poll)
+                        } else if st.lists_wait && st.page == .Discover && begin_lists(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
