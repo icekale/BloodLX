@@ -1,0 +1,114 @@
+/// The picture of the song that plays. It is the picture beside the song, in its folder: a file named cover, folder, front or
+/// album, as .jpg, .jpeg or .png, the best ranked first. The rule is mygo-music's sidecar rule (internal/local/scan.go,
+/// sidecarRank); see NOTICE. The bytes are decoded to RGBA8 and uploaded to the window once, when the song starts.
+namespace bloodlx
+
+/// How a picture file's name ranks among the pictures beside a song: cover.jpg is 0, folder.jpeg 4, album.png 11. None when
+/// the name is none of those.
+pub fn cover_rank(name: str) -> Option<u64> {
+    let lower = std.text.lower(name)
+    let names = ["cover", "folder", "front", "album"]
+    let exts = [".jpg", ".jpeg", ".png"]
+    for n in 0u64..4u64 {
+        for e in 0u64..3u64 {
+            if lower == "${names[n]}${exts[e]}" { return .Some(n * 3u64 + e) }
+        }
+    }
+    .None
+}
+
+/// The folder of a path, with its last slash; "" for a bare name.
+priv fn folder_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' && path.byte(i - 1) != '\\' {
+        i -= 1
+    }
+    path[0..i].clone()
+}
+
+/// The path of the picture beside `song`, the best ranked in its folder; "" when there is none.
+/// shortcut: the picture inside the song's tags is not read, only one beside the song, where mygo-music shows the tags' picture first, upgrade when BloodLX reads tags.
+pub fn cover_file(song: str) -> str needs { std.sys.Fs } {
+    let folder = folder_of(song)
+    let entries = match try std.sys.Fs.list(folder) {
+        .Ok(list) => list
+        .Err(_) => return ""
+    }
+    let best = ""
+    let best_rank: u64 = 0
+    for e in entries {
+        if e.kind is .File {
+            match cover_rank(e.name) {
+                .Some(r) => if best.is_empty() || r < best_rank {
+                    best = e.name.clone()
+                    best_rank = r
+                }
+                .None => {}
+            }
+        }
+    }
+    if best.is_empty() { "" } else { "${folder}${best}" }
+}
+
+/// The pixels of a picture as RGBA8, decoded from its bytes. None when the bytes are not a picture, or the picture is over the decoder's cap.
+/// shortcut: pictures over 32,000,000 pixels or 4096 chunks are refused and show the placeholder, upgrade when a larger cover must show.
+/// shortcut: a cover is uploaded at its full size, where mygo-music shrinks one over 1.5 times the size shown and caps concurrent decodes at 12M pixels; upgrade when a large cover is seen to cost too much memory.
+pub fn decode_cover(bytes: [u8]) -> Option<image.Image> {
+    match try image.decode(bytes, image.Caps.default()) {
+        .Ok(img) => .Some(img)
+        .Err(_) => .None
+    }
+}
+
+/// The picture beside `song`, decoded; None when there is none, or its file does not decode.
+pub fn read_cover(song: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let file = cover_file(song)
+    if file.is_empty() { return .None }
+    match try std.sys.Fs.read(file) {
+        .Ok(bytes) => decode_cover(bytes)
+        .Err(_) => .None
+    }
+}
+
+/// The path of the song that plays; "" when none does.
+priv fn playing_path(s: State) -> str {
+    match s.queue.current() {
+        .Some(t) => t.path.clone()
+        .None => ""
+    }
+}
+
+/// Whether the window must load a picture: when the song that plays is not the one the picture it holds is for. This is the
+/// cache rule: a song's picture is loaded once, as the song starts, and not again while it plays.
+pub fn cover_due(s: State) -> bool { playing_path(s) != s.cover_path }
+
+/// Loads the picture of the song that plays when cover_due says so, and lets go of the one held before. Called after each
+/// message and before each shot, where the file system and the window are provided. `host` is the window's handle, 0 with none.
+/// shortcut: only the picture of the song that plays is held, so a song played again is loaded again, upgrade when the window keeps a picture for each song within a size limit.
+/// shortcut: the picture is decoded on the window's callback, so a large cover can stall the window at the song's start, upgrade when decoding runs on a thread of its own.
+pub fn refresh_cover(mut s: State, host: u64) needs { std.sys.Fs, ui.WindowHost } {
+    if !cover_due(s) { return }
+    match s.cover {
+        .Some(id) => release_picture(host, id)
+        .None => {}
+    }
+    let path = playing_path(s)
+    s.cover_path = path.clone()
+    s.cover = if path.is_empty() || host == 0 { .None } else { upload_picture(host, read_cover(path)) }
+}
+
+/// Uploads a decoded picture to the window and returns its id; None when there is no picture, or the window keeps none.
+priv fn upload_picture(host: u64, pic: Option<image.Image>) -> Option<ui.ImageId> needs { ui.WindowHost } {
+    match pic {
+        .Some(img) => {
+            let id = ui.ImageId { raw: ui.WindowHost.image(host, 0u64, img.pixels, img.w.to_u64(), img.h.to_u64()).to_u32() }
+            if id.is_none() { .None } else { .Some(id) }
+        }
+        .None => .None
+    }
+}
+
+/// Lets the window go of a picture it holds.
+priv fn release_picture(host: u64, id: ui.ImageId) needs { ui.WindowHost } {
+    if host != 0 { let _ = ui.WindowHost.release_image(host, id.raw.to_u64()) }
+}

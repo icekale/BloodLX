@@ -119,6 +119,9 @@ pub struct State {
     pub now_tab: u64 = 0
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
     pub stage_style: u64 = 0
+    /// The picture of the song that plays, as the window holds it: the song it is for ("" when none), and its image when it has one.
+    pub cover_path: str = ""
+    pub cover: Option<ui.ImageId> = .None
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -544,6 +547,7 @@ priv fn list_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let round = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0 })
     let count = s.queue.tracks.len()
     v.row("hero", ui.Box { gap: 24.0, align: .Start, pad: ui.Insets { left: 8.0, top: HERO_TOP, right: 0.0, bottom: HERO_AFTER, specified: true } }) { mut v =>
+        // shortcut: the header keeps the placeholder, where mygo-music shows the picture of the playlist's first track that has one; upgrade when the header loads a picture of its own.
         v.row("hero-cover", ui.Box { w: .Fixed { pt: HERO_COVER }, h: .Fixed { pt: HERO_COVER }, align: .Center, justify: .Center, style: cover }) { mut v =>
             draw_icon(mut v, "hero-note", .Note, 56.0, c.faint)
         }
@@ -597,6 +601,7 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
                     v.on_click(.Love(i))
                     draw_icon(mut v, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
                 }
+                // shortcut: each row keeps the placeholder, as only the song that plays has its picture in the window, where mygo-music shows each song's picture; upgrade when every row can hold its picture.
                 v.row("cover-$i", ui.Box { w: .Fixed { pt: ROW_COVER }, h: .Fixed { pt: ROW_COVER }, align: .Center, justify: .Center, style: cover }) { mut v =>
                     draw_icon(mut v, "cover-icon-$i", .Note, 18.0, c.faint)
                 }
@@ -622,7 +627,8 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
     let singer_st = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let badge = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0, pad: ui.Insets.xy(7.0, 2.0) })
     let badge_text = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.accent) })
-    let cover = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0 })
+    let has_cover = s.cover is .Some(_)
+    let cover = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0, clip_children: has_cover })
     let cur = s.queue.current()
     let playing_any = cur is .Some(_)
     let (name, singer0) = match cur {
@@ -635,7 +641,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.row("now", ui.Box { w: .Fixed { pt: 300.0 }, gap: 12.0, align: .Center }) { mut v =>
             v.on_click(.ToggleNow)
             v.row("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: cover }) { mut v =>
-                draw_icon(mut v, "now-cover-icon", .Note, 20.0, c.faint)
+                cover_picture(s, mut v, c, 48.0, "now-cover-icon", 20.0)
             }
             v.col("now-text", ui.Box { gap: 4.0 }) { mut v =>
                 v.row("now-line1", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -691,7 +697,13 @@ pub fn main() -> u8 {
     provide { ui.WindowHost } {
         provide { playback.Native } {
         provide { lxsdk.Native } {
-            ui.run(app_name(), WINDOW_W, WINDOW_H, move s, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            // The window is opened here, not by ui.run, so the callback has its handle: pictures are uploaded to this window.
+            let sh = ui.Window.open(WINDOW_W, WINDOW_H, app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+            if !sh.is_open() { return 2u8 }
+            defer sh.close()
+            let host = sh.host_handle()
+            let scene: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                 let was = st.playing
                 let ticked = match msg.clone() {
                     .Tick(_) => true
@@ -721,7 +733,10 @@ pub fn main() -> u8 {
                     }
                     _ => update(mut st, msg)
                 }
-                provide { std.sys.Host } { refresh_lyric(mut st) }
+                provide { std.sys.Host } {
+                    refresh_lyric(mut st)
+                    refresh_cover(mut st, host)
+                }
                 if begin_online(mut st) {
                     c.after(std.time.millis(50), .Poll)
                 }
@@ -733,6 +748,7 @@ pub fn main() -> u8 {
                 }
                 c
             })
+            0u8
         }
         }
     }

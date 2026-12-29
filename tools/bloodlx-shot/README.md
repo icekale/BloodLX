@@ -13,7 +13,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 没有设置 `BLOOD_CC` 而 `/usr/bin/clang-19` 存在时，脚本使用它。
 每次运行都会先删掉旧的图，失败时不会留下旧图。
 
-## 四张图，外加舞台的两种风格、歌词滑动的三张，以及在线歌词的两张
+## 四张图，外加舞台的两种风格、歌词滑动的三张、在线歌词的两张，以及有封面的一张
 
 | 输出文件 | 状态 |
 |---|---|
@@ -23,6 +23,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-stage-steps.png` | 同上，云阶风格（`stage_style` 1，mygo 的 partita），同一位置 |
 | `/tmp/bloodlx-shots/shot/play-stage-tilt.png` | 同上，倾诉风格（`stage_style` 2，mygo 的 tilt，带火花），播放位置 22.700 秒，counting 的第一个字刚唱过 0.18 秒，火花还在飞；见 `SHOT_SPARK_POS_MS` |
 | `/tmp/bloodlx-shots/shot/play-up-next.png` | 播放页，待播放标签（`now_tab` 2） |
+| `/tmp/bloodlx-shots/shot/play-cover.png` | 播放页，待播放标签（`now_tab` 2），第 4 首 Paper Kites（`fixtures/kites/cover.jpg`，有封面）；播放页的封面和播放条的封面都是这张图 |
 | `/tmp/bloodlx-shots/shot/play-lyric-online.png` | 歌词标签，第 3 首（没有 .lrc，歌词来自在线，见 `fixtures/online/`，带译文），播放位置 12.6 秒，正唱的 The last ferry 一行紧接在第一行下面，不在 30% 处：`lyric_rest_tops` 把正唱的行放在窗格高度的 30% 与它上面各行高度中较小的一个，这里它上面只有一行 |
 | `/tmp/bloodlx-shots/shot/play-lyric-no-match.png` | 歌词标签，第 5 首（没有 .lrc，在线没有匹配），“这首歌暂时没有歌词。”下面是原因 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-0.png` | 歌词标签，正唱的行从 Gulls 换到 Every（26.8 秒起）的那一刻，窗口还在原处 |
@@ -35,7 +36,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 
 - `app/bloodlx/shot/main.blood` 的 `shot_state` 设置 `now_open`、`now_tab`、`position_ms`（`SHOT_POS_MS`）和播放中的曲目（`SHOT_AT`）。歌词用应用自己的 `refresh_lyric` 读取。
 - 画面是应用自己的 `bloodlx.draw`：`ui.Window.open` 离屏打开 Headless 表面，`Scene.step_host_with` 排版和绘制，`present_offscreen` 提交，`read_pixels` 读回 BGRA。
-- `fixtures/queue.tsv`：五首虚构曲目（id、名称、歌手、专辑、长度毫秒、文件名，制表符分隔）。`fixtures/song.lrc`：虚构歌词，带译文，33.5 秒处有一个空行（间奏）。两者都不是真实歌曲。
+- `fixtures/queue.tsv`：五首虚构曲目（id、名称、歌手、专辑、长度毫秒、文件名，制表符分隔）。第 4 首的文件在 `fixtures/kites/` 里，那里的 `cover.jpg` 是它的封面（虚构的风筝画，只有它有封面）；其余曲目的文件夹里没有封面。`fixtures/song.lrc`：虚构歌词，带译文，33.5 秒处有一个空行（间奏）。两者都不是真实歌曲。
 
 ## 中文字体
 

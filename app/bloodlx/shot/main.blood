@@ -12,10 +12,13 @@ pub const SHOT_AT: u64 = 1
 /// at the line "The last ferry leaves on the tide" (12.50 s), sung.
 pub const SHOT_ONLINE_AT: u64 = 2
 pub const SHOT_ONLINE_MS: u64 = 12600
+/// The track whose picture is shot: the fourth line of queue.tsv, Paper Kites, with fixtures/kites/cover.jpg beside it. No other shot
+/// plays it, so their pictures keep the placeholder.
+pub const SHOT_COVER_AT: u64 = 3
 /// The track whose online search found nothing: the fifth line of queue.tsv, which has no .lrc either.
 pub const SHOT_NONE_AT: u64 = 4
 
-/// `bloodlx_shot OUT_DIR FIXTURE_DIR`: writes library, play-lyric, play-stage, play-stage-steps, play-stage-tilt, play-up-next and the lyric glide .bgra into OUT_DIR.
+/// `bloodlx_shot OUT_DIR FIXTURE_DIR`: writes library, play-lyric, play-stage, play-stage-steps, play-stage-tilt, play-up-next, play-cover and the lyric glide .bgra into OUT_DIR.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { ui.WindowHost } {
@@ -30,15 +33,16 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("bloodlx_shot: no tracks in ${fixtures}/queue.tsv")
                 return 2u8
             }
-            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, false, 0), out, "library") { return 1u8 }
-            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 0), out, "play-lyric") { return 1u8 }
-            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), out, "play-stage") { return 1u8 }
-            if !render(in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), bloodlx.STYLE_STEPS, SHOT_POS_MS), out, "play-stage-steps") { return 1u8 }
-            if !render(in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), bloodlx.STYLE_TILT, SHOT_SPARK_POS_MS), out, "play-stage-tilt") { return 1u8 }
-            if !render(shot_state(tracks.clone(), bloodlx.Page.Local, true, 2), out, "play-up-next") { return 1u8 }
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, false, 0), out, "library") { return 1u8 }
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 0), out, "play-lyric") { return 1u8 }
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), out, "play-stage") { return 1u8 }
+            if !render(mut in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), bloodlx.STYLE_STEPS, SHOT_POS_MS), out, "play-stage-steps") { return 1u8 }
+            if !render(mut in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), bloodlx.STYLE_TILT, SHOT_SPARK_POS_MS), out, "play-stage-tilt") { return 1u8 }
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 2), out, "play-up-next") { return 1u8 }
+            if !render(mut cover_shot_state(tracks.clone()), out, "play-cover") { return 1u8 }
             let online = fixture_online(fixtures)
-            if !render(lyric_shot_state(tracks.clone(), SHOT_ONLINE_AT, SHOT_ONLINE_MS, bloodlx.OnlineLyric { lines: online, note: "" }), out, "play-lyric-online") { return 1u8 }
-            if !render(lyric_shot_state(tracks.clone(), SHOT_NONE_AT, SHOT_POS_MS, bloodlx.OnlineLyric { lines: Vec.new(), note: "酷我没有找到同名同歌手的歌曲。" }), out, "play-lyric-no-match") { return 1u8 }
+            if !render(mut lyric_shot_state(tracks.clone(), SHOT_ONLINE_AT, SHOT_ONLINE_MS, bloodlx.OnlineLyric { lines: online, note: "" }), out, "play-lyric-online") { return 1u8 }
+            if !render(mut lyric_shot_state(tracks.clone(), SHOT_NONE_AT, SHOT_POS_MS, bloodlx.OnlineLyric { lines: Vec.new(), note: "酷我没有找到同名同歌手的歌曲。" }), out, "play-lyric-no-match") { return 1u8 }
             if !render_glide(tracks, out) { return 1u8 }
             0u8
         }
@@ -75,6 +79,13 @@ priv fn shot_state(tracks: Vec<bloodlx.Track>, page: bloodlx.Page, now_open: boo
     s
 }
 
+/// The play page on the track whose picture is beside it, with the songs to play next shown: the picture is drawn on the page and in the bar.
+priv fn cover_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs } {
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_COVER_AT) }, position_ms: SHOT_POS_MS, now_open: true, now_tab: 2 }
+    bloodlx.refresh_lyric(mut s)
+    s
+}
+
 /// The online lyric of the fixture song in fixtures/online: its text and its translation, read the way the app reads a platform's answer.
 priv fn fixture_online(dir: str) -> Vec<bloodlx.LrcLine> needs { std.sys.Fs } {
     let text: Option<str> = try std.sys.Fs.read_text("${dir}/online/lyric.lrc")
@@ -101,14 +112,15 @@ priv fn in_style(move s: bloodlx.State, style: u64, ms: u64) -> bloodlx.State {
 }
 
 /// Draws one frame of `s` at 1x, so its size in pixels is the window's size in points, and writes it to `out`/`name`.bgra.
-/// Returns false, with the reason on stderr, when the host cannot draw.
-priv fn render(s: bloodlx.State, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+/// The window loads the picture of the song first, as the app does. Returns false, with the reason on stderr, when the host cannot draw.
+priv fn render(mut s: bloodlx.State, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so ${name} is not drawn; see tools/bloodlx-shot/README.md")
         return false
     }
     defer sh.close()
+    bloodlx.refresh_cover(mut s, sh.host_handle())
     let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
     // shortcut: transitions snap, so a shot is the page at rest and never a frame in the middle of a move; upgrade when a shot must show a transition.
     scene.prefer(ui.MotionPref.Instant)
@@ -133,6 +145,7 @@ priv fn render_glide(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.s
     let before = shot_state(tracks.clone(), bloodlx.Page.Local, true, 0)
     let after = shot_state(tracks, bloodlx.Page.Local, true, 0)
     after.position_ms = GLIDE_POS_MS
+    bloodlx.refresh_cover(mut after, sh.host_handle())
     glide_step(mut scene, mut sh, mut before, 1000000000)
     glide_step(mut scene, mut sh, mut after, 1000000000)
     if !write_frame(mut sh, out, "play-lyric-glide-0") { return false }
