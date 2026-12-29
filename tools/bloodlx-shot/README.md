@@ -32,10 +32,10 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-100.png` | 同上，换行后 100 ms，窗口在两个位置之间 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-250.png` | 同上，换行后 250 ms，Every 已落在 30% 处 |
 | `/tmp/bloodlx-shots/shot/play-lyric-fly-0.png` | 歌词标签，播放页刚打开（动画时刻 1.000 s）：封面在底栏封面的位置，底栏的封面隐去 |
-| `/tmp/bloodlx-shots/shot/play-lyric-fly-mid.png` | 同上，打开后 91 ms，弹簧走到一半（`FLY_MID_NS`，t ≈ 0.50）：封面在底栏与页面的位置之间，左上角约 165, 402，174 点见方（`morph_rect`） |
+| `/tmp/bloodlx-shots/shot/play-lyric-fly-mid.png` | 同上，打开后 91 ms，弹簧走到一半（`FLY_MID_NS`，t ≈ 0.50）：封面在底栏与页面的位置之间，左上角约 165, 424，174 点见方（`morph_rect`） |
 | `/tmp/bloodlx-shots/shot/play-lyric-fly-rest.png` | 同上，打开后 3 s，页面静止；与 `play-lyric.png` 逐字节相同 |
 | `/tmp/bloodlx-shots/shot/play-cover-lyric.png` | 歌词标签，第 4 首 Paper Kites（有封面），静止，作为下一张的对照 |
-| `/tmp/bloodlx-shots/shot/play-cover-fly-mid.png` | 同上，封面（图片）飞行到一半（91 ms）：从底栏飞到页面，左上角约 165, 402，174 点见方，圆角 9 pt（`morph_radius`），图片随矩形放大，不是裁切 |
+| `/tmp/bloodlx-shots/shot/play-cover-fly-mid.png` | 同上，封面（图片）飞行到一半（91 ms）：从底栏飞到页面，左上角约 165, 424，174 点见方，圆角 9 pt（`morph_radius`），图片随矩形放大，不是裁切 |
 | `/tmp/bloodlx-shots/shot/play-cover-fly-rest.png` | 同上，打开后 3 s，页面静止；与 `play-cover-lyric.png` 逐字节相同 |
 | `/tmp/bloodlx-shots/shot/play-wall.png` | 壁纸标签（`now_tab` 3，`WALL_TAB`），五首的队列：正在播放的第 2 首 Small Boats 带白圈、放大并有阴影；第 4 首 Paper Kites 有封面（`fixtures/kites/cover.jpg`），其余四首是占位图，第 5 首在第二行第一列 |
 | `/tmp/bloodlx-shots/shot/play-wall-online.png` | 同上，第 3 首 Night Ferry 没有封面，在线封面是 `fixtures/online/cover.jpg`（`SHOT_ONLINE_AT`），它显示在该格上 |
