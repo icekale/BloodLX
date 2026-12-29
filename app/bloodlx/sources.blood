@@ -243,8 +243,8 @@ pub fn cancel_import(mut s: State) {
     }
 }
 
-/// Starts the import of the source script at the path typed. Its name is read from the file, and its handshake runs in the background;
-/// poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
+/// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy.
+/// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     if s.job != 0 {
         s.source_note = "上一个请求还没有结束，请稍候。"
@@ -256,9 +256,24 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     }
     let path = s.source_path.trim().clone()
     if path.is_empty() {
-        s.source_note = "先输入音源文件的路径。"
+        s.source_note = "先输入音源文件的路径或 http(s) 地址。"
         return false
     }
+    // shortcut: the same URL downloads a new copy and imports twice (only paths are compared, and each copy has a new path); upgrade when sources keep their URL.
+    if path.starts_with("http://") || path.starts_with("https://") {
+        if !lxsdk.begin_fetch(path.clone()) {
+            s.source_note = "上一个请求还没有结束，请稍候。"
+            return false
+        }
+        s.job = 11
+        s.source_note = "正在下载音源…"
+        return true
+    }
+    start_import(mut s, move path)
+}
+
+/// Imports the script at `path`: its name is read from the file, and its handshake runs in the background (poll_import).
+priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native, std.sys.Fs } {
     for i in 0..s.sources.len() {
         // shortcut: the same file typed two ways (a/b and a/./b) imports twice; upgrade when the path is normalized.
         if s.sources[i].path == path {
@@ -371,9 +386,66 @@ pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
 }
 
 /// The reply to the background request of an import (job 8), or of a play (jobs 9 and 10). True when there is nothing left to wait for.
-pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
+pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
     if s.job == 8 { return poll_import(mut s) }
+    if s.job == 11 { return poll_download(mut s) }
     poll_play(mut s)
+}
+
+/// The script downloaded from a URL (job 11): it is copied into the sources folder, so a saved source still has its file after a restart,
+/// then imported like a file. The temporary download is deleted either way.
+priv fn poll_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
+    match lxsdk.poll_text() {
+        .Pending => return false
+        .Failed { message } => {
+            s.job = 0
+            s.source_note = "下载失败：${message}"
+        }
+        .Text { text } => {
+            s.job = 0
+            let body: Option<str> = try std.sys.Fs.read_text(text.clone())
+            // shortcut: a temporary download that cannot be deleted stays in the temp folder, as a self-test's does; upgrade with a note.
+            let _ = lxsdk.delete_file(text)
+            match body {
+                .None => {
+                    s.source_note = "读不到下载的音源。"
+                }
+                .Some(b) => {
+                    let dest = free_script_path(s.sources.clone())
+                    if dest.is_empty() || !write_json(dest.clone(), b) {
+                        s.source_note = "下载的音源没有保存下来。"
+                    } else {
+                        // The handshake is still running: keep polling until poll_import ends it.
+                        return !start_import(mut s, move dest)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A file name in the sources folder that no file has yet and no saved source uses, even when that source's file is gone.
+/// Empty when none is free, or the folder cannot be read.
+/// shortcut: a copy that is never installed (no @name, a failed handshake, a cancel) keeps its name, so names run out after 999; upgrade with a cleanup of uninstalled copies.
+priv fn free_script_path(sources: [Source]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.path.join(config_dir(), "sources")
+    for k in 1..1000 {
+        let p = std.path.join(dir.clone(), "url-$k.js")
+        let used = false
+        for i in 0..sources.len() {
+            if sources[i].path == p { used = true }
+        }
+        if !used {
+            match try std.sys.Fs.exists(p.clone()) {
+                .Ok(taken) => {
+                    if !taken { return p }
+                }
+                .Err(_) => return ""
+            }
+        }
+    }
+    ""
 }
 
 /// The handshake of the source being imported: its platforms make it a candidate, which waits for install.

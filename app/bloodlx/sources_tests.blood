@@ -79,7 +79,7 @@ test "an import with no path starts nothing and says so" {
         provide { std.sys.Host } {
             let s = State {}
             assert !begin_import(mut s)
-            assert s.source_note == "先输入音源文件的路径。"
+            assert s.source_note == "先输入音源文件的路径或 http(s) 地址。"
             assert s.sources.is_empty()
         }
     }
@@ -233,5 +233,70 @@ test "while another request is on its way, an install, a self-test or a play sta
         assert s.job == 9 && !s.checking && s.source_note == "上一个请求还没有结束，请稍候。"
         assert !begin_play(mut s, 0)
         assert s.job == 9 && s.search_note == "上一个请求还没有结束，请稍候。" && s.play_from.is_empty()
+    }
+}
+
+test "a URL that cannot be downloaded starts a download, and the failure is the note" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let s = State {}
+                s.source_path = "http://127.0.0.1:9/none.js"
+                assert begin_import(mut s)
+                assert s.job == 11
+                // The port is closed, so curl refuses at once and the reply comes within a few polls.
+                let rounds: u64 = 0
+                while !poll_sources(mut s) && rounds < 6000 {
+                    playback.sleep_ms(10)
+                    rounds += 1
+                }
+                assert s.job == 0 && s.importing.is_none() && s.sources.is_empty()
+                assert s.source_note.starts_with("下载失败：")
+            }
+        }
+    }
+}
+
+test "a downloaded URL script is copied into the sources folder and imported, and polling waits for its handshake" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-url")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                let file = std.path.join(t.path(), "src.js")
+                std.sys.write_text(file.clone(), "/*!\n * @name 本地副本\n */\nlx.on(lx.EVENT_NAMES.request, function () { return Promise.resolve('http://127.0.0.1/1'); });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });\n")?
+                let p = file.replace("\\", "/")
+                let url = if p.starts_with("/") { "file://${p}" } else { "file:///${p}" }
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.TestControl.set("APPDATA", t.path())
+                    let s = State {}
+                    s.job = 11
+                    assert lxsdk.begin_fetch(url)
+                    let rounds: u64 = 0
+                    while !poll_sources(mut s) && rounds < 6000 {
+                        playback.sleep_ms(10)
+                        rounds += 1
+                    }
+                    assert s.job == 0
+                    match s.importing {
+                        .Some(c) => assert c.source.name == "本地副本"
+                        .None => assert false
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a script name a saved source uses is skipped, even when that source's file is gone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-name")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("APPDATA", t.path())
+            let dir = std.path.join(config_dir(), "sources")
+            let taken = [Source { path: std.path.join(dir.clone(), "url-1.js"), name: "旧", offers: [] }]
+            assert free_script_path(taken) == std.path.join(dir, "url-2.js")
+        }
     }
 }
