@@ -21,6 +21,8 @@ LX_SRC=/path/to/lx-music-desktop app/lxsdk/sdk/build.sh   # regenerates resource
 blood test app/lxsdk
 ```
 
+Windows: `app\lxsdk\build-quickjs.cmd` does the same with Visual Studio 2022 Build Tools and git. Set `QJS_SRC` to reuse a QuickJS checkout.
+
 `LX_SRC` is a checkout of https://github.com/lyswhut/lx-music-desktop at commit 84b4638 (the one this bundle is built from).
 esbuild is installed into `LX_SDK_TOOLS` (default `/tmp/lx-sdk-tools`).
 
