@@ -416,20 +416,30 @@ pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
 /// The whole window. Public so that the offscreen shots in app/bloodlx/shot draw the same pages.
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let c = dark()
+    // The cover's flight: a number that runs from 0 at the bar to 1 at the play page as the page opens. Asked on every draw, so it is not forgotten while the page is shut.
+    let morph = v.spring("cover-morph", if s.now_open { 1.0 } else { 0.0 }, COVER_MORPH)
+    // shortcut: the cover does not fly back into the bar as the page closes, where npMorph runs the flight in reverse (internal/app/ui_nowplaying.go:298-299), upgrade when the page can hold its cover until the flight back lands.
+    // shortcut: the cover always flies, where mygo's GrowFromCover setting turns the flight off (internal/app/ui_nowplaying.go:86), upgrade when the settings page has that switch.
+    // shortcut: under Blood's Reduced preference the cover moves at once, where npFade fades Now Playing in place over 200 ms (internal/app/ui_nowplaying.go:25), upgrade when the page can fade its own enter under Reduced.
+    let flying = s.now_open && cover_flying(morph)
     let root = v.style(ui.Style { bg: .Some(c.bg) })
     let line = v.style(ui.Style { bg: .Some(c.line) })
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        v.row("main", ui.Box { h: .Fill }) { mut v =>
-            sidebar(s, mut v, c)
-            // The line starts below the title bar, as in the reference.
-            v.col("side-line-col", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill }) { mut v =>
-                v.spacer("side-line-gap", .Fixed { pt: 1.0 }, .Fixed { pt: title_bar_inset() })
-                v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            v.row("main", ui.Box { h: .Fill }) { mut v =>
+                sidebar(s, mut v, c)
+                // The line starts below the title bar, as in the reference.
+                v.col("side-line-col", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill }) { mut v =>
+                    v.spacer("side-line-gap", .Fixed { pt: 1.0 }, .Fixed { pt: title_bar_inset() })
+                    v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+                }
+                if s.now_open { now_page(s, mut v, c, flying) } else { page(s, mut v, c) }
             }
-            if s.now_open { now_page(s, mut v, c) } else { page(s, mut v, c) }
+            v.rect("bar-line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+            player_bar(s, mut v, c, flying)
         }
-        v.rect("bar-line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
-        player_bar(s, mut v, c)
+        // Drawn last, over the page and the bar, so the cover flies across both.
+        if flying { cover_flight(s, mut v, c, morph) }
     }
 }
 
@@ -627,14 +637,16 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette) {
+/// `flying`: the cover is still flying from here to the play page (cover_flight), so this one is hidden until it lands.
+priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
     let bar = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
     let title = v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
     let singer_st = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let badge = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0, pad: ui.Insets.xy(7.0, 2.0) })
     let badge_text = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.accent) })
     let has_cover = s.cover is .Some(_)
-    let cover = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0, clip_children: has_cover })
+    // shortcut: the bar's cover returns when the flight lands, where mygo-music hides its mini cover while Now Playing shows (internal/app/ui_player.go:526), upgrade when the play page covers the player bar as Now Playing does.
+    let cover = v.style(ui.Style { bg: .Some(c.fill), radius: BAR_COVER_R, clip_children: has_cover, opacity: if flying { 0.0 } else { 1.0 }, transition: .Snap })
     let cur = s.queue.current()
     let playing_any = cur is .Some(_)
     let (name, singer0) = match cur {

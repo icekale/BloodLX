@@ -35,12 +35,68 @@ pub fn toggle_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, size: 
     }
 }
 
+/// The cover's flight: a spring of 340 ms with no bounce. mygo-music's npSpring sets only the duration (internal/app/ui_nowplaying.go:21).
+pub const COVER_SPRING: motion.Spring = motion.Spring { duration: 0.34, bounce: 0.0 }
+pub const COVER_MORPH: motion.Token = motion.Token { enter: COVER_SPRING, exit: COVER_SPRING }
+/// The spring value at which the flight hands over to the layout's cover.
+// shortcut: the hand-over is at 0.999, so the picture is under a point short of its place, upgrade when the spring can settle exactly at 1 before the layout takes over.
+pub const COVER_LANDED: f32 = 0.999
+/// The corner radii of the cover in the bar (48 pt) and on the play page (300 pt).
+pub const BAR_COVER_R: f32 = 6.0
+pub const PAGE_COVER_R: f32 = 12.0
+
+/// Whether the cover is still on its way from the bar, given the cover's spring `morph`, 0 to 1 as the play page opens.
+pub fn cover_flying(morph: f32) -> bool { morph < COVER_LANDED }
+
+/// The bar's cover in a window `vp_h` points tall: 16 pt in, and centred in the bar, which is BAR_H tall at the foot (player_bar).
+/// mygo-music's npFromRect (internal/app/ui_nowplaying.go:291) puts the same centring; its x is past the sidebar, where this bar spans the window.
+/// shortcut: the bar's cover place is worked out from the bar's constants, where mygo-music measures its mini cover's layout box, upgrade when ui can report a node's rect to draw.
+pub fn bar_cover_rect(vp_h: f32) -> ui.Rect { ui.Rect { x: 16.0, y: vp_h - (BAR_H + 48.0) / 2.0, w: 48.0, h: 48.0 } }
+
+/// The play page's cover at rest, in a window `vp_w` by `vp_h` points with the pane `pane_w` wide, as now_page lays it out: in the column left
+/// of the pane, centred across it, and centred down the body over the controls, which are NOW_CONTROLS_H tall.
+pub fn page_cover_rect(vp_w: f32, vp_h: f32, pane_w: f32) -> ui.Rect {
+    let col_w = vp_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD - NOW_BODY_GAP - pane_w
+    let body_top = PAGE_TOP + title_bar_inset() + NOW_BACK_H + NOW_BACK_GAP
+    let body_h = vp_h - (BAR_H + 1.0) - body_top
+    ui.Rect { x: SIDEBAR_W + 1.0 + PAGE_PAD + (col_w - NOW_COVER) / 2.0, y: body_top + (body_h - NOW_COVER - NOW_COVER_GAP - NOW_CONTROLS_H) / 2.0, w: NOW_COVER, h: NOW_COVER }
+}
+
+/// The cover on its way from `from` (at `t` = 0) to `to` (at 1): each side moves and grows in step, as mygo-music's npMorph scales the cover
+/// from the bar's place to its own (internal/app/ui_nowplaying.go:301).
+pub fn morph_rect(from: ui.Rect, to: ui.Rect, t: f32) -> ui.Rect {
+    ui.Rect { x: lerp(from.x, to.x, t), y: lerp(from.y, to.y, t), w: lerp(from.w, to.w, t), h: lerp(from.h, to.h, t) }
+}
+
+/// The cover's corner radius on the way, from the bar's to the page's, lerped as mygo-music's npRadius lerps it (internal/app/ui_nowplaying.go:332).
+pub fn morph_radius(t: f32) -> f32 { lerp(BAR_COVER_R, PAGE_COVER_R, t) }
+
 /// The song's picture, `size` points square, when the window holds one; otherwise the placeholder note, `icon_pt` points tall, under `icon_key`.
 /// shortcut: the picture is stretched to the square, where mygo-music crops it to fill, upgrade when ui.View.image takes a fit.
 pub fn cover_picture(s: State, mut v: ui.View<Msg>, c: Palette, size: f32, icon_key: str, icon_pt: f32) {
     match s.cover {
         .Some(id) => v.image("cover-picture", ui.Size { w: size, h: size }, id)
         .None => draw_icon(mut v, icon_key, .Note, icon_pt, c.faint)
+    }
+}
+
+/// The cover as it flies: a box as large and as far along as morph_rect puts it, rounded by morph_radius and drawn over the window. It holds the
+/// picture, clipped to the box's corners and stretched as cover_picture stretches it, or else the placeholder, whose note grows from the bar's
+/// 20 pt to the page's 64 pt with the spring. `morph` is the spring, 0 at the bar and 1 at the page.
+/// shortcut: the note grows linearly from 20 to 64 pt, where mygo-music's note is 0.3 of the cover's size (internal/app/ui_cover.go:413), upgrade when the note is sized from the cover's own size.
+priv fn cover_flight(s: State, mut v: ui.View<Msg>, c: Palette, morph: f32) {
+    let vp = v.vp()
+    let at = morph_rect(bar_cover_rect(vp.h), page_cover_rect(vp.w, vp.h, pane_width(s)), morph)
+    let has_cover = s.cover is .Some(_)
+    let bg: Option<ui.Color> = if has_cover { .None } else { .Some(c.fill) }
+    let st = v.style(ui.Style { bg: bg, radius: morph_radius(morph), clip_children: has_cover })
+    v.col("cover-flight", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.col("cover-flight-box", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, align: .Center, justify: .Center, style: st }) { mut v =>
+            match s.cover {
+                .Some(id) => v.image("cover-flight-picture", ui.Size { w: at.w, h: at.h }, id)
+                .None => draw_icon(mut v, "cover-flight-icon", .Note, lerp(20.0, 64.0, morph), c.faint)
+            }
+        }
     }
 }
 

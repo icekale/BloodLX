@@ -13,7 +13,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 没有设置 `BLOOD_CC` 而 `/usr/bin/clang-19` 存在时，脚本使用它。
 每次运行都会先删掉旧的图，失败时不会留下旧图。
 
-## 四张图，外加舞台的两种风格、歌词滑动的三张、在线歌词的两张，以及有封面的一张
+## 四张图，外加舞台的两种风格、歌词滑动的三张、在线歌词的两张、有封面的一张，以及封面飞行和对照的六张
 
 | 输出文件 | 状态 |
 |---|---|
@@ -31,6 +31,12 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-0.png` | 歌词标签，正唱的行从 Gulls 换到 Every（26.8 秒起）的那一刻，窗口还在原处 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-100.png` | 同上，换行后 100 ms，窗口在两个位置之间 |
 | `/tmp/bloodlx-shots/shot/play-lyric-glide-250.png` | 同上，换行后 250 ms，Every 已落在 30% 处 |
+| `/tmp/bloodlx-shots/shot/play-lyric-fly-0.png` | 歌词标签，播放页刚打开（动画时刻 1.000 s）：封面在底栏封面的位置，底栏的封面隐去 |
+| `/tmp/bloodlx-shots/shot/play-lyric-fly-mid.png` | 同上，打开后 91 ms，弹簧走到一半（`FLY_MID_NS`，t ≈ 0.50）：封面在底栏与页面的位置之间，左上角约 165, 402，174 点见方（`morph_rect`） |
+| `/tmp/bloodlx-shots/shot/play-lyric-fly-rest.png` | 同上，打开后 3 s，页面静止；与 `play-lyric.png` 逐字节相同 |
+| `/tmp/bloodlx-shots/shot/play-cover-lyric.png` | 歌词标签，第 4 首 Paper Kites（有封面），静止，作为下一张的对照 |
+| `/tmp/bloodlx-shots/shot/play-cover-fly-mid.png` | 同上，封面（图片）飞行到一半（91 ms）：从底栏飞到页面，左上角约 165, 402，174 点见方，圆角 9 pt（`morph_radius`），图片随矩形放大，不是裁切 |
+| `/tmp/bloodlx-shots/shot/play-cover-fly-rest.png` | 同上，打开后 3 s，页面静止；与 `play-cover-lyric.png` 逐字节相同 |
 
 每张图 1180 × 760，即窗口的 1180 × 760 点，1 点 = 1 像素。尺寸在 `shot.sh` 里写死，必须与 `app/bloodlx/theme.blood` 的 `WINDOW_W`、`WINDOW_H` 一致；`blood test` 里的 `shot's 1180 x 760` 测试会检查这一点。
 

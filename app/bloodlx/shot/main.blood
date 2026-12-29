@@ -45,6 +45,9 @@ pub fn main() -> u8 {
             if !render(mut lyric_shot_state(tracks.clone(), SHOT_NONE_AT, SHOT_POS_MS, bloodlx.OnlineLyric { lines: Vec.new(), note: "酷我没有找到同名同歌手的歌曲。" }), out, "play-lyric-no-match") { return 1u8 }
             if !render(mut online_cover_shot_state(tracks.clone(), fixtures, SHOT_ONLINE_AT, SHOT_ONLINE_AT), out, "play-cover-online") { return 1u8 }
             if !render(mut online_cover_shot_state(tracks.clone(), fixtures, SHOT_NONE_AT, SHOT_ONLINE_AT), out, "play-cover-stale") { return 1u8 }
+            if !render_fly(tracks.clone(), out) { return 1u8 }
+            if !render(mut cover_lyric_state(tracks.clone(), true), out, "play-cover-lyric") { return 1u8 }
+            if !render_fly_cover(tracks.clone(), out) { return 1u8 }
             if !render_glide(tracks, out) { return 1u8 }
             0u8
         }
@@ -169,6 +172,63 @@ priv fn render_glide(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.s
     if !write_frame(mut sh, out, "play-lyric-glide-100") { return false }
     glide_step(mut scene, mut sh, mut after, 1250000000)
     write_frame(mut sh, out, "play-lyric-glide-250")
+}
+
+/// The middle of the cover's flight, 91 ms after the play page opens: the spring (COVER_SPRING, 340 ms, critically damped) is half way there.
+pub const FLY_MID_NS: u64 = 91000000
+
+/// The play page opening on the lyric tab with the cover flying from the bar: drawn as it opens, at the middle of the flight, and at rest, 3 s on, once
+/// the page's own slide has settled.
+/// The rest is the play-lyric shot, pixel for pixel.
+/// shortcut: the clock is set by hand at each picture, as the lyric glide's is, so the pictures are the flight at those moments and not a run of the app, upgrade when a shot can step the app's own clock.
+priv fn render_fly(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so the cover flight is not drawn; see tools/bloodlx-shot/README.md")
+        return false
+    }
+    defer sh.close()
+    let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
+    let shut = shot_state(tracks.clone(), bloodlx.Page.Local, false, 0)
+    let opened = shot_state(tracks, bloodlx.Page.Local, true, 0)
+    glide_step(mut scene, mut sh, mut shut, 1000000000)
+    glide_step(mut scene, mut sh, mut opened, 1000000000)
+    if !write_frame(mut sh, out, "play-lyric-fly-0") { return false }
+    glide_step(mut scene, mut sh, mut opened, 1000000000 + FLY_MID_NS)
+    if !write_frame(mut sh, out, "play-lyric-fly-mid") { return false }
+    glide_step(mut scene, mut sh, mut opened, 3000000000)
+    write_frame(mut sh, out, "play-lyric-fly-rest")
+}
+
+/// The play page on the lyric tab of the song with a picture, Paper Kites, open or shut: the picture is beside the song, and the page's lyric
+/// is the song's own, which has none, so the pane shows its reason.
+priv fn cover_lyric_state(tracks: Vec<bloodlx.Track>, open: bool) -> bloodlx.State needs { std.sys.Fs } {
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_COVER_AT) }, position_ms: SHOT_POS_MS, now_open: open, now_tab: 0 }
+    bloodlx.refresh_lyric(mut s)
+    s
+}
+
+/// The cover of the song with a picture flying from the bar as its play page opens: drawn at the middle of the flight, and at rest, 3 s on.
+/// The rest is the play-cover-lyric shot, pixel for pixel.
+/// shortcut: the clock is set by hand at each picture, as the placeholder's flight is, so the pictures are the flight at those moments and not a run of the app, upgrade when a shot can step the app's own clock.
+priv fn render_fly_cover(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so the picture's flight is not drawn; see tools/bloodlx-shot/README.md")
+        return false
+    }
+    defer sh.close()
+    let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
+    let shut = cover_lyric_state(tracks.clone(), false)
+    let opened = cover_lyric_state(tracks, true)
+    bloodlx.refresh_cover(mut shut, sh.host_handle())
+    bloodlx.refresh_cover(mut opened, sh.host_handle())
+    glide_step(mut scene, mut sh, mut shut, 1000000000)
+    glide_step(mut scene, mut sh, mut opened, 1000000000)
+    glide_step(mut scene, mut sh, mut opened, 1000000000 + FLY_MID_NS)
+    if !write_frame(mut sh, out, "play-cover-fly-mid") { return false }
+    glide_step(mut scene, mut sh, mut opened, 3000000000)
+    write_frame(mut sh, out, "play-cover-fly-rest")
 }
 
 /// Sets the state `s` on the scene at motion time `now` ns, and steps and presents one frame, so the window's pixels are that frame's.
