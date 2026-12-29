@@ -1,0 +1,80 @@
+namespace bloodlx
+
+test "a folder's answer lists its folders and the songs it can play, and leaves out the folder itself and other files" {
+    let xml = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:lp1=\"DAV:\"><D:response><D:href>/music/</D:href><D:propstat><D:prop><lp1:resourcetype><D:collection/></lp1:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/music/Album%20One/</D:href><D:propstat><D:prop><lp1:resourcetype><D:collection/></lp1:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/music/%E9%9F%B3%E4%B9%90.flac</D:href><D:propstat><D:prop><lp1:resourcetype/><lp1:getcontentlength>1234</lp1:getcontentlength></D:prop></D:propstat></D:response><D:response><D:href>/music/notes.txt</D:href><D:propstat><D:prop><lp1:resourcetype/></D:prop></D:propstat></D:response><D:response><D:href>/music/Track.MP3</D:href><D:propstat><D:prop><lp1:resourcetype/></D:prop></D:propstat></D:response><D:response><D:href>/music/Song.m4a</D:href><D:propstat><D:prop><lp1:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>"
+    let list = entries_of(xml, "/music/")
+    assert list.len() == 3
+    assert list[0].name == "Album One" && list[0].dir && list[0].href == "/music/Album%20One/"
+    assert list[1].name == "音乐.flac" && !list[1].dir && list[1].href == "/music/%E9%9F%B3%E4%B9%90.flac"
+    assert list[2].name == "Track.MP3" && !list[2].dir
+}
+
+test "percent-escapes read as their bytes, a broken one stays as it is, and a login's parts are encoded" {
+    assert pct_decode("%E9%9F%B3%E4%B9%90") == "音乐"
+    assert pct_decode("100%25%zz") == "100%%zz"
+    assert pct_encode("p@ss w:/") == "p%40ss%20w%3A%2F"
+    assert pct_encode("alice.-_~") == "alice.-_~"
+}
+
+test "the address of a file carries the login, with its parts percent-encoded, and none without a user" {
+    let w = Webdav { url: "http://example.com:8384/main/", user: "alice", password: "p@ss w:/" }
+    assert url_of(w.clone(), "/main/a%20b.flac") == "http://alice:p%40ss%20w%3A%2F@example.com:8384/main/a%20b.flac"
+    let open = Webdav { url: "https://example.com:8443/x/" }
+    assert url_of(open.clone(), "/x/") == "https://example.com:8443/x/"
+    assert configured(open) && !configured(Webdav {}) && !configured(Webdav { url: "ftp://example.com/" })
+}
+
+test "the folder a server starts in, and the folder above one, stay under the server's folder" {
+    assert root_of("http://example.com:8384/main/") == "/main/"
+    assert root_of("http://example.com:8384") == "/"
+    assert parent_of("/main/a/b/", "/main/") == "/main/a/"
+    assert parent_of("/main/a/", "/main/") == "/main/"
+    assert parent_of("/main/", "/main/") == "/main/"
+}
+
+test "the folder above a path outside the server's folder is the server's folder, and an escaped folder's parent keeps its escapes" {
+    assert parent_of("/other/album/", "/main/") == "/main/"
+    assert parent_of("/main/a%20b/c/", "/main/") == "/main/a%20b/"
+    assert parent_of("/main%2Falbum/", "/main/") == "/main/"
+}
+
+test "an answer's entries are bound to their responses: a lock's href adds nothing, an absolute address is read by its path, and XML entities are read" {
+    let xml = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>http://example.com:8384/music/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/music/Tom%20&amp;%20Jerry/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:lockdiscovery><D:activelock><D:locktoken><D:href>opaquelocktoken:1234</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop></D:propstat></D:response><D:response><D:href>http://example.com:8384/music/Song%20%26%20x.flac</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>"
+    let list = entries_of(xml, "/music/")
+    assert list.len() == 2
+    assert list[0].name == "Tom & Jerry" && list[0].dir && list[0].href == "/music/Tom%20&%20Jerry/"
+    assert list[1].name == "Song & x.flac" && !list[1].dir && list[1].href == "/music/Song%20%26%20x.flac"
+}
+
+test "only a complete multistatus is a listing; a login page, a page that only names one, a cut-off answer, or an empty answer is not" {
+    assert is_listing("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"></D:multistatus>")
+    assert !is_listing("<html><body>Login</body></html>") && !is_listing("")
+    assert !is_listing("<html><body>multistatus unavailable</body></html>") && !is_listing("<D:multistatus xmlns:D=\"DAV:\"><D:response>")
+}
+
+test "an entry with a relative, empty or outside href is left out of the folder's list" {
+    let xml = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>Album/song.mp3</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response><D:response><D:href></D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/other/x.flac</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response><D:response><D:href>/music/ok.mp3</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>"
+    let list = entries_of(xml, "/music/")
+    assert list.len() == 1 && list[0].name == "ok.mp3" && list[0].href == "/music/ok.mp3"
+}
+
+test "a first listing that finds another request running waits for it, and starts nothing" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        s.webdav = Webdav { url: "http://example.com:8384/" }
+        s.job = 5
+        assert !begin_remote(mut s, "/")
+        assert s.remote_wait && s.job == 5 && s.remote.is_empty()
+        assert s.remote_note == "上一个请求还没有结束，列表会在它结束后读取。"
+    }
+}
+
+test "a first listing that finds the same listing running starts nothing and does not wait for a second one" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        s.webdav = Webdav { url: "http://example.com:8384/" }
+        s.job = 16
+        assert !begin_remote(mut s, "/")
+        assert !s.remote_wait && s.job == 16
+    }
+}
