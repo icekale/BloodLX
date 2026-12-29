@@ -91,6 +91,8 @@ const plugin = {
       return { path: shim('request.js') };
     });
     build.onResolve({ filter: /^lx-wy-crypto$/ }, () => ({ path: path.join(sdkRoot, 'wy/utils/crypto.js') }));
+    // Comments are not in BloodLX. The platform index still imports its comment module, so resolve it to nothing.
+    build.onResolve({ filter: /^\.\/comment(\.js)?$/ }, () => ({ path: shim('empty.js') }));
     build.onResolve({ filter: /^@common\/(.*)$/ }, (args) =>
       build.resolve(path.join(lx, 'src/common', args.path.slice('@common/'.length)), { kind: args.kind, resolveDir: args.resolveDir })
     );
