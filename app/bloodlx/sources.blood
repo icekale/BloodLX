@@ -21,14 +21,21 @@ pub struct Candidate {
     pub homepage: str
 }
 
-/// The value of a header field of a script, as `name` for `* @name 星海音乐源 v3.2.23`; "" when it has none.
-/// shortcut: the whole script is searched, so a field written in its code can match; upgrade when only the comment block at the top is read.
+/// The value of a header field of a script, as `name` for `* @name 星海音乐源 v3.2.23`; "" when it has none. Only the comment block at the
+/// top is read, where LX's header is.
 pub fn script_header(text: str, key: str) -> str {
     let mark = "@$key"
     for line in text.lines() {
-        match try line.find(mark) {
+        let t = line.trim()
+        if !(t.is_empty() || t.starts_with("*") || t.starts_with("/")) { break }
+        // Only the comment's own text counts: what follows its end, as in `/* @name x */ const y`, is code.
+        let body = match try line.find("*/") {
+            .Ok(end) => line[0..end].clone()
+            .Err(_) => line.clone()
+        }
+        match try body.find(mark) {
             .Ok(at) => {
-                let after = line[at + mark.len()..line.len()]
+                let after = body[at + mark.len()..body.len()]
                 if after.starts_with(" ") { return after.trim().clone() }
             }
             .Err(_) => {}
@@ -274,12 +281,17 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
             return false
         }
     }
+    // The LX header is the one format: a script without @name is not a source.
     let name = script_header(head.clone(), "name")
+    if name.is_empty() {
+        s.source_note = "这个文件没有 @name 头部，不是 LX 音源脚本，不能导入。"
+        return false
+    }
     if !lxsdk.begin_probe(path.clone()) {
         s.source_note = "上一个请求还没有结束，请稍候。"
         return false
     }
-    let source = Source { path: path, name: if name.is_empty() { "未命名音源" } else { name }, offers: [] }
+    let source = Source { path: path, name: name, offers: [] }
     s.importing = .Some(Candidate { source: source, author: script_header(head.clone(), "author"), version: script_header(head.clone(), "version"), homepage: script_header(head, "homepage") })
     s.job = 8
     s.source_note = "正在校验…"
