@@ -42,6 +42,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-wall-online.png` | 同上，第 3 首 Night Ferry 没有封面，在线封面是 `fixtures/online/cover.jpg`（`SHOT_ONLINE_AT`），它显示在该格上 |
 | `/tmp/bloodlx-shots/shot/charts.png` | 榜单页，三个榜单、流行指数榜的三首歌（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/lists.png` | 推荐页，排序标签和三张歌单卡片（固定数据，不联网） |
+| `/tmp/bloodlx-shots/shot/lists-open.png` | 推荐页，打开一张歌单：歌曲列表，上方是「存成列表」按钮（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/settings.png` | 设置页的通用组：外观和启动页面 |
 | `/tmp/bloodlx-shots/shot/settings-playback.png` | 设置页的播放组：独占输出、优先音质（排序按钮）、默认播放模式、出错后下一首 |
 | `/tmp/bloodlx-shots/shot/settings-lyric.png` | 设置页的歌词组，“显示译文”开关 |
