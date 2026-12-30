@@ -114,6 +114,22 @@ await esbuild.build({
   tsconfigRaw: {},
   logLevel: 'warning',
 });
+// Hand fixes to LX's QQ song lists (commit 3ba492f): a list with no creator or cover must not throw. LX's source has no such checks,
+// so each line is matched once and the build fails if one is not there.
+const qqFixes = [
+  ['id: String(Playlist.basic.tid),', 'id: String(Playlist.basic.tid || ""),'],
+  ['author: decodeName(Playlist.basic.creator.nick),', 'author: decodeName(Playlist.basic.creator?.nick),'],
+  ['img: Playlist.basic.cover.medium_url || Playlist.basic.cover.default_url,', 'img: Playlist.basic.cover?.medium_url || Playlist.basic.cover?.default_url,'],
+  ['id: String(basic.tid),', 'id: String(basic.tid || ""),'],
+  ['author: basic.creator.nick,', 'author: basic.creator?.nick,'],
+  ['img: basic.cover.medium_url || basic.cover.default_url,', 'img: basic.cover?.medium_url || basic.cover?.default_url,'],
+];
+let bundle = fs.readFileSync(path.join(resources, 'lx-sdk.js'), 'utf8');
+for (const [from, to] of qqFixes) {
+  if (bundle.split(from).length !== 2) throw new Error(`QQ song-list fix: expected one match for ${from}`);
+  bundle = bundle.replace(from, to);
+}
+fs.writeFileSync(path.join(resources, 'lx-sdk.js'), bundle);
 // The same bundle as a C array, compiled into the host, so the app does not depend on the working directory.
 const bundleBytes = fs.readFileSync(path.join(resources, 'lx-sdk.js'));
 const hex = [...bundleBytes].map((b, i) => (i % 16 === 0 ? '\n    ' : '') + '0x' + b.toString(16).padStart(2, '0') + ',').join('');
