@@ -227,17 +227,25 @@ static int run_js(JSContext *ctx, const char *code, size_t len, const char *name
     return 0;
 }
 
-/* Writes {"ok":false,"error":msg} into g_out. */
+/* Writes {"ok":false,"error":msg} into g_out. Built here, not by the script: a context that cannot evaluate
+ * anything any more still reports the failure it was given, instead of losing it. */
 static void out_error(JSContext *ctx, const char *msg) {
-    JSValue g = JS_GetGlobalObject(ctx);
-    JS_SetPropertyStr(ctx, g, "__errmsg", JS_NewString(ctx, msg));
-    JS_FreeValue(ctx, g);
-    const char *code = "JSON.stringify({ ok: false, error: __errmsg })";
-    JSValue v = eval_js(ctx, code, strlen(code), "<out>");
-    const char *s = JS_IsException(v) ? NULL : JS_ToCString(ctx, v);
-    snprintf(g_out, sizeof g_out, "%s", s ? s : "{\"ok\":false,\"error\":\"output\"}");
-    if (s) JS_FreeCString(ctx, s);
-    JS_FreeValue(ctx, v);
+    (void)ctx;
+    size_t n = 0;
+    const char *head = "{\"ok\":false,\"error\":\"";
+    while (*head && n + 1 < sizeof g_out) g_out[n++] = *head++;
+    /* Keeps 9 bytes free: a \u00XX escape takes 6, and the closing quote, brace and NUL take 3. */
+    for (const unsigned char *s = (const unsigned char *)msg; *s && n + 9 < sizeof g_out; s++) {
+        if (*s == '"' || *s == '\\') { g_out[n++] = '\\'; g_out[n++] = (char)*s; }
+        else if (*s == '\n') { g_out[n++] = '\\'; g_out[n++] = 'n'; }
+        else if (*s == '\r') { g_out[n++] = '\\'; g_out[n++] = 'r'; }
+        else if (*s == '\t') { g_out[n++] = '\\'; g_out[n++] = 't'; }
+        else if (*s < 0x20) n += (size_t)snprintf(g_out + n, sizeof g_out - n, "\\u%04x", *s);
+        else g_out[n++] = (char)*s;
+    }
+    g_out[n++] = '"';
+    g_out[n++] = '}';
+    g_out[n] = 0;
 }
 
 /* Evaluates an expression and copies its string value into g_out. */
