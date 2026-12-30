@@ -147,8 +147,11 @@ pub enum Msg {
     /// The play panel beside the page, shown or hidden (Ctrl or ⌘ L, or its buttons). The queue icon of the bar shows the queue on it.
     TogglePanel
     ShowQueue
-    /// The table: a row selected by a click or the arrows, a row's "…" menu opened, or closed, and the search field focused (Ctrl or ⌘ F).
+    /// The table: a row selected by a click, or by the arrows with the offset that brings it into view (SelectAt); the offset the wheel scrolls to
+    /// (TableScroll); a row's "…" menu opened, or closed; and the search field focused (Ctrl or ⌘ F).
     SelectRow(u64)
+    SelectAt(u64, f32)
+    TableScroll(f32)
     OpenMenu(u64)
     CloseMenu
     FocusSearch
@@ -317,6 +320,8 @@ pub struct State {
     /// The row of the song table selected by a click or the arrows, and the row whose "…" menu is open. Not kept across runs.
     pub sel: Option<u64> = .None
     pub menu: Option<u64> = .None
+    /// How far the song table is scrolled, in points from its first row. Not kept across runs.
+    pub table_y: f32 = 0.0
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -329,6 +334,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.mine_armed = false
             s.sel = .None
             s.menu = .None
+            s.table_y = 0.0
             s.webdav_pass_edit = false
         }
         .PlayAt(i) => {
@@ -379,8 +385,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         }
         .LoveShelf(i) => {
             s.menu = .None
-            let list = table_list(s)
-            if list.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
+            if table_track(s, i) is .Some(t) { toggle_loved(mut s, t) }
         }
         .Query(q) => s.query = q.clone()
         .PlatformAt(i) => s.platform_id = platform_id_at(i)
@@ -394,8 +399,15 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.now_tab = 2
         }
         .SelectRow(i) => {
-            if i < table_list(s.clone()).len() { s.sel = .Some(i) }
+            if i < table_len(s) { s.sel = .Some(i) }
         }
+        .SelectAt(i, y) => {
+            if i < table_len(s) {
+                s.sel = .Some(i)
+                s.table_y = y
+            }
+        }
+        .TableScroll(y) => s.table_y = y
         .OpenMenu(i) => {
             s.menu = .Some(i)
             s.sel = .Some(i)
@@ -476,7 +488,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .OpenList(i) => open_list(mut s, i)
         .AddRow(i) => {
             s.menu = .None
-            if table_list(s.clone()).get_cloned(i) is .Some(t) { s.adding = .Some(t) }
+            if table_track(s, i) is .Some(t) { s.adding = .Some(t) }
         }
         .AddTo(i) => add_to_list(mut s, i)
         .AddCancel => s.adding = .None
@@ -722,8 +734,9 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
             .Some(i) => { if i + 1 < rows { i + 1 } else { i } }
             .None => 0u64
         }
-        v.key(.Up, plain, .SelectRow(up))
-        v.key(.Down, plain, .SelectRow(down))
+        let win_h = v.vp().h
+        v.key(.Up, plain, .SelectAt(up, reveal_y(s, win_h, up)))
+        v.key(.Down, plain, .SelectAt(down, reveal_y(s, win_h, down)))
         if s.sel is .Some(i) { v.key(ui.KeyIn.Enter, plain, play_row(s, i)) }
     } else {
         v.key(.Up, plain, .VolumeBy(0.05))
@@ -743,7 +756,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
 priv fn table_rows(s: State) -> u64 {
     let shown = s.page == .Local || s.page == .Love || s.page == .Recent || s.page == .Mine
     let open = s.menu is .Some(_)
-    if shown && !s.now_open && !open { table_list(s).len() } else { 0u64 }
+    if shown && !s.now_open && !open { table_len(s) } else { 0u64 }
 }
 
 /// What Enter and a row's number play: the queue's song on the local page, else the page's own list from that song.
@@ -916,6 +929,67 @@ priv fn table_list(s: State) -> Vec<Track> {
     }
 }
 
+/// How many songs the table shows, counted without copying them.
+priv fn table_len(s: State) -> u64 {
+    match s.page {
+        .Love => s.loved.len()
+        .Recent => s.recent.len()
+        .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.len() } else { 0u64 }
+        _ => s.queue.tracks.len()
+    }
+}
+
+/// The song in row `i` of the table, copied alone, so a long table costs only the rows it draws; None past its end.
+priv fn table_track(s: State, i: u64) -> Option<Track> {
+    match s.page {
+        .Love => s.loved.get_cloned(i)
+        .Recent => s.recent.get_cloned(i)
+        .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.get_cloned(i) } else { .None }
+        _ => s.queue.tracks.get_cloned(i)
+    }
+}
+
+/// The height of the list the picker's lists scroll in: a row of 32 pt each, at most 160 pt.
+priv fn picker_list_h(s: State) -> f32 {
+    let rows = s.mine.len().to_f32() * 32.0
+    if rows > 160.0 { 160.0 } else { rows }
+}
+
+/// The picker's height while it is open, measured to within a point: its title row (about 25 pt), a gap, the lists' box, and the 12 pt
+/// under them. With no list, the hint line (16 pt) and its gap stand in for the box.
+priv fn picker_h(s: State) -> f32 {
+    let none = if s.mine.is_empty() { 24.0 } else { 0.0 }
+    25.0 + 8.0 + picker_list_h(s) + 12.0 + none
+}
+
+/// The song table's height: the window less the progress bar, and the page above the table. That is the top bar, the gap, the library's
+/// tabs and their gap, the page's actions (a list's are 56 pt, the others' 50), the picker while it is open, and the column titles.
+/// shortcut: the page's chrome is counted here, not read back from the layout; a page that changes its chrome must change this too,
+/// and the layout test checks each page.
+priv fn table_view_h(s: State, win_h: f32) -> f32 {
+    let tabs = if in_library(s.page) { TABS_H + TABS_GAP } else { 0.0 }
+    let actions = if s.page == .Mine { 56.0 } else { 50.0 }
+    let picker = if s.adding is .Some(_) { picker_h(s) } else { 0.0 }
+    let above = PAGE_TOP + title_bar_inset() + TOP_H + PAGE_GAP + tabs + actions + picker + HEAD_H
+    std.num.max(win_h - 1.0 - BAR_H - above, ROW_H)
+}
+
+/// The table's visible height and how far its rows can scroll (0 when they all fit).
+priv fn table_span(s: State, win_h: f32) -> (f32, f32) {
+    let view = table_view_h(s, win_h)
+    let most = table_len(s).to_f32() * ROW_H - view
+    (view, std.num.max(most, 0.0))
+}
+
+/// The offset that brings row `i` into view with the least scrolling: unchanged when it shows already.
+priv fn reveal_y(s: State, win_h: f32, i: u64) -> f32 {
+    let (view, most) = table_span(s, win_h)
+    let top = std.num.clamp(s.table_y, 0.0, most)
+    let row = i.to_f32() * ROW_H
+    let y = if row < top { row } else if row + ROW_H > top + view { row + ROW_H - view } else { top }
+    std.num.clamp(y, 0.0, most)
+}
+
 /// The name for a new list: 列表 N, with N the first number from the count on that no list has.
 pub fn new_list_name(lists: Vec<UserList>, lang: Lang) -> str {
     let n = lists.len() + 1
@@ -948,6 +1022,7 @@ priv fn new_list(mut s: State) {
     s.now_open = false
     s.adding = .None
     s.mine_armed = false
+    s.table_y = 0.0
 }
 
 /// Opens the list `i` from the sidebar.
@@ -958,6 +1033,7 @@ priv fn open_list(mut s: State, i: u64) {
         s.now_open = false
         s.adding = .None
         s.mine_armed = false
+        s.table_y = 0.0
     }
 }
 
@@ -1000,6 +1076,7 @@ priv fn delete_list(mut s: State) {
     s.mine_armed = false
     s.adding = .None
     s.page = .Local
+    s.table_y = 0.0
 }
 
 /// The page's title: the open list's name on a list page, else the page's own.
@@ -1168,10 +1245,10 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let pane = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP + title_bar_inset(), right: PAGE_PAD, bottom: 0.0, specified: true } })
     v.col("page", ui.Box { w: .Fill, h: .Fill, style: pane }) { mut v =>
         page_top(s, mut v, c)
-        v.spacer("page-top-gap", .Fill, .Fixed { pt: 18.0 })
+        v.spacer("page-top-gap", .Fill, .Fixed { pt: PAGE_GAP })
         if in_library(s.page) {
             library_tabs(s, mut v, c)
-            v.spacer("library-gap", .Fill, .Fixed { pt: 16.0 })
+            v.spacer("library-gap", .Fill, .Fixed { pt: TABS_GAP })
         }
         match s.page {
             .Local => {
@@ -1197,7 +1274,7 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
                     placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it."))
                 } else {
                     table_actions(s, mut v, c, true, false)
-                    track_table(s, s.loved.clone(), true, mut v, c)
+                    track_table(s, mut v, c)
                 }
             }
             .Recent => {
@@ -1205,13 +1282,10 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
                     placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet."))
                 } else {
                     table_actions(s, mut v, c, true, false)
-                    track_table(s, s.recent.clone(), true, mut v, c)
+                    track_table(s, mut v, c)
                 }
             }
-            .Mine => {
-                let tracks = table_list(s)
-                mine_page(s, tracks, mut v, c)
-            }
+            .Mine => mine_page(s, mut v, c)
         }
     }
 }
@@ -1244,6 +1318,11 @@ pub fn search_field_id() -> ui.Id {
     ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("topbar").child("search-field")
 }
 
+/// The song table's list, at the path the window gives it on a library page.
+pub fn tracks_id() -> ui.Id {
+    ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("tracks")
+}
+
 /// The line under a page's title: what the page holds.
 priv fn subtitle_of(s: State) -> str {
     match s.page {
@@ -1251,7 +1330,7 @@ priv fn subtitle_of(s: State) -> str {
         .Love => songs_of(s.loved.len(), s.lang)
         .Recent => songs_of(s.recent.len(), s.lang)
         .Remote => pct_decode(s.remote_path.clone())
-        .Mine => songs_of(table_list(s).len(), s.lang)
+        .Mine => songs_of(table_len(s), s.lang)
         .Discover => discover_sub(s.lang)
         .Charts => discover_sub(s.lang)
         .Search => ""
@@ -1653,15 +1732,16 @@ priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
 }
 
 /// A user list's page: its play-all and delete buttons, then its songs. A row's "…" menu takes a song out of the list.
-priv fn mine_page(s: State, tracks: Vec<Track>, mut v: ui.View<Msg>, c: Palette) {
+priv fn mine_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let accent = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
     let on_accent = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
     let btn = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
     // Deleting is the danger the proposal names, so its words take the danger colour.
     let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.danger) })
     let armed = s.mine_armed
+    let empty = table_len(s) == 0
     v.row("mine-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 16.0, specified: true } }) { mut v =>
-        if !tracks.is_empty() {
+        if !empty {
             v.row("mine-play", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: accent }) { mut v =>
                 v.on_click(.PlayShelf(0))
                 draw_icon(mut v, "mine-play-icon", .PlayOutline, 20.0, c.on_accent)
@@ -1673,10 +1753,10 @@ priv fn mine_page(s: State, tracks: Vec<Track>, mut v: ui.View<Msg>, c: Palette)
             v.text("mine-delete-label", if armed { t(s.lang, "再点一次，删除这个列表", "Tap again to delete this playlist") } else { t(s.lang, "删除列表", "Delete playlist") }, ink)
         }
     }
-    if tracks.is_empty() {
+    if empty {
         placeholder(mut v, c, t(s.lang, "列表还是空的。在别的页面点歌曲右边的「⋯」，选「加入歌单」。", "This playlist is empty. Open the “…” on a song on another page and choose “Add to playlist”."))
     } else {
-        track_table(s, tracks, true, mut v, c)
+        track_table(s, mut v, c)
     }
 }
 
@@ -1686,8 +1766,7 @@ priv fn picker(s: State, song: Track, mut v: ui.View<Msg>, c: Palette) {
     let chip_text = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(c.text) })
     let hint = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
     // The lists stack one per line in a box of at most 160 pt that scrolls, so many lists cannot push the cancel off the page.
-    let rows = s.mine.len().to_f32() * 32.0
-    let list_h = if rows > 160.0 { 160.0 } else { rows }
+    let list_h = picker_list_h(s)
     v.col("picker", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0, specified: true } }) { mut v =>
         v.row("picker-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text("picker-song", t(s.lang, "加入「${song.name}」到", "Add “${song.name}” to"), hint)
@@ -1723,7 +1802,7 @@ priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
 /// The local page: play all and shuffle over the queue, then its songs.
 priv fn list_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     table_actions(s, mut v, c, false, true)
-    track_table(s, s.queue.tracks.clone(), false, mut v, c)
+    track_table(s, mut v, c)
 }
 
 /// The actions over a song table: play all, and shuffle where the table is the queue.
@@ -1749,8 +1828,9 @@ priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, sh
 }
 
 /// A table of songs. A click selects a row; its number plays the song (PlayShelf on the loved, recent and list pages, PlayAt on the queue),
-/// its heart likes it, and its "…" opens the song's menu.
-priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Msg>, c: Palette) {
+/// its heart likes it, and its "…" opens the song's menu. Only the rows in the window are built, and the wheel moves the window (TableScroll).
+priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let shelf = s.page != .Local
     let no = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint) })
     let dim = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let time = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.faint) })
@@ -1771,13 +1851,21 @@ priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Ms
         v.spacer("head-love", .Fixed { pt: LOVE_COL }, .Fixed { pt: 1.0 })
         v.spacer("head-more", .Fixed { pt: MORE_COL }, .Fixed { pt: 1.0 })
     }
-    v.scroll("tracks", ui.Box { h: .Fill }) { mut v =>
+    // The list lays its rows from `first` at `top`, so the rows through the window (and a row or two past its edge) are the only ones built.
+    let n = table_len(s)
+    let win_h = v.vp().h
+    let (_, most) = table_span(s, win_h)
+    let top = std.num.clamp(s.table_y, 0.0, most)
+    let first = (top / ROW_H).to_u64()
+    let end = std.num.min(n, first + (win_h / ROW_H).to_u64() + 3)
+    let at = ui.ListAt { first: first, end: end, anchor: first, top: first.to_f32() * ROW_H - top, sticky: Option<ui.Sticky>.None, count: n }
+    v.list("tracks", ui.Box { h: .Fill }, at) { mut v =>
         let playing = match s.queue.current() {
             .Some(cur) => cur.id
             .None => ""
         }
-        for i in 0..tracks.len() {
-            let tr = tracks[i].clone()
+        for i in first..end {
+            let .Some(tr) = table_track(s, i) else { continue }
             let on = if shelf { tr.id == playing } else { s.queue.at == .Some(i) }
             let picked = s.sel == .Some(i)
             let loved = s.loves(tr)
@@ -1825,11 +1913,21 @@ priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Ms
             }
         }
     }
+    // The wheel moves the window by its points and stops at the first and last row; clicks and keys pass on.
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Wheel { dx: _, dy, precise: _ } => {
+                let next = std.num.clamp(top + dy, 0.0, most)
+                if next == top { .Take } else { .Send(.TableScroll(next)) }
+            }
+            _ => .Pass
+        }
+    })
 }
 
 /// A song's menu, opened by its "…": play, add to a list, like or unlike, and on a list take it out. A click outside the card, or Escape, closes it.
 priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
-    if table_list(s).get_cloned(i) is .Some(tr) {
+    if table_track(s, i) is .Some(tr) {
         let shelf = s.page != .Local
         let scrim_alpha: f32 = if s.is_dark { 0.56 } else { 0.36 }
         let scrim = ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)
