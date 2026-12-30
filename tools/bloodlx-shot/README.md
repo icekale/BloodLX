@@ -50,6 +50,12 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/sources.png` | 音源页：三个示例音源（示例名字），每行有版本、状态、开关、上移下移；上面是默认搜索平台 |
 | `/tmp/bloodlx-shots/shot/sources-import.png` | 音源页导入中：六步进度条停在第 3 步「确认」，示例音源 D 等待安装 |
 | `/tmp/bloodlx-shots/shot/sources-result.png` | 音源页导入结束：六步进度条停在第 6 步「结果」 |
+| `/tmp/bloodlx-shots/shot/library-en.png` | 同 `library.png`，界面语言为 English（`lang` En） |
+| `/tmp/bloodlx-shots/shot/play-lyric-en.png` | 同 `play-lyric.png`，界面语言为 English |
+| `/tmp/bloodlx-shots/shot/charts-en.png` | 同 `charts.png`，界面语言为 English |
+| `/tmp/bloodlx-shots/shot/lists-en.png` | 同 `lists.png`，界面语言为 English |
+| `/tmp/bloodlx-shots/shot/settings-en.png` | 同 `settings.png`，界面语言为 English，通用页的语言行 |
+| `/tmp/bloodlx-shots/shot/sources-import-en.png` | 同 `sources-import.png`，界面语言为 English |
 
 每张图 1180 × 760，即窗口的 1180 × 760 点，1 点 = 1 像素。尺寸在 `shot.sh` 里写死，必须与 `app/bloodlx/theme.blood` 的 `WINDOW_W`、`WINDOW_H` 一致；`blood test` 里的 `shot's 1180 x 760` 测试会检查这一点。
 
