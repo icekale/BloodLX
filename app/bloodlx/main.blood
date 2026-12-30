@@ -80,11 +80,10 @@ pub enum Msg {
     WebdavUser(str)
     WebdavPassword(str)
     WebdavPassEdit(bool)
-    /// Search: the text typed, the platform chip picked, the search started, and a song picked from the results.
+    /// Search: the text typed, the platform chip picked, and the search started.
     Query(str)
     PlatformAt(u64)
     Submit
-    Pick(u64)
     /// A board of the leaderboards, by its row: its songs are asked for.
     BoardAt(u64)
     /// A song of the board shown, by its row: it plays as a search hit does.
@@ -248,8 +247,6 @@ pub struct State {
     pub lists_wait: bool = false
     /// The page the play now under way was started from: its lines go to that page's line, not to the others.
     pub play_page: Page = Page.Search
-    /// The row of the song whose lyric is shown.
-    pub picked: Option<u64> = .None
     /// What the background request is for: 0 none, 1 a search, 2 a lyric, 3 the search for a song's online lyric, 4 that lyric,
     /// 5 the search for a song's picture, 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import,
     /// 9 the link of a search hit to play, 10 its download; and the platform it was started on.
@@ -390,7 +387,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Query(q) => s.query = q.clone()
         .PlatformAt(i) => s.platform_id = platform_id_at(i)
         .Submit => {}
-        .Pick(i) => s.picked = .Some(i)
         .Poll => {}
         .ToggleNow => s.now_open = !s.now_open
         .TogglePanel => s.panel_open = !s.panel_open
@@ -754,14 +750,18 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
 
 /// The rows of the song table that the arrows and Enter act on: none on another page, on the full-screen page, or while a song's menu is open.
 priv fn table_rows(s: State) -> u64 {
-    let shown = s.page == .Local || s.page == .Love || s.page == .Recent || s.page == .Mine
+    let shown = s.page == .Local || s.page == .Love || s.page == .Recent || s.page == .Mine || s.page == .Search
     let open = s.menu is .Some(_)
     if shown && !s.now_open && !open { table_len(s) } else { 0u64 }
 }
 
-/// What Enter and a row's number play: the queue's song on the local page, else the page's own list from that song.
+/// What Enter and a row's number play: the queue's song on the local page, the search's hit, else the page's own list from that song.
 priv fn play_row(s: State, i: u64) -> Msg {
-    if s.page == .Local { .PlayAt(i) } else { .PlayShelf(i) }
+    match s.page {
+        .Local => .PlayAt(i)
+        .Search => .PlayHit(i)
+        _ => .PlayShelf(i)
+    }
 }
 
 /// Moves the loaded song to `ms`.
@@ -921,6 +921,11 @@ priv fn table_list(s: State) -> Vec<Track> {
     match s.page {
         .Love => s.loved.clone()
         .Recent => s.recent.clone()
+        .Search => {
+            let out: Vec<Track> = Vec.new()
+            for h in s.hits.clone() { out.push(track_of_song(h)) }
+            out
+        }
         .Mine => match s.mine.get_cloned(s.mine_open) {
             .Some(l) => l.tracks
             .None => Vec.new()
@@ -934,6 +939,7 @@ priv fn table_len(s: State) -> u64 {
     match s.page {
         .Love => s.loved.len()
         .Recent => s.recent.len()
+        .Search => s.hits.len()
         .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.len() } else { 0u64 }
         _ => s.queue.tracks.len()
     }
@@ -944,6 +950,10 @@ priv fn table_track(s: State, i: u64) -> Option<Track> {
     match s.page {
         .Love => s.loved.get_cloned(i)
         .Recent => s.recent.get_cloned(i)
+        .Search => match s.hits.get_cloned(i) {
+            .Some(h) => .Some(track_of_song(h))
+            .None => .None
+        }
         .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.get_cloned(i) } else { .None }
         _ => s.queue.tracks.get_cloned(i)
     }
@@ -963,12 +973,13 @@ priv fn picker_h(s: State) -> f32 {
 }
 
 /// The song table's height: the window less the progress bar, and the page above the table. That is the top bar, the gap, the library's
-/// tabs and their gap, the page's actions (a list's are 56 pt, the others' 50), the picker while it is open, and the column titles.
+/// tabs and their gap, the page's actions (a list's are 56 pt, the search's are its chips and note, SEARCH_TOP_H, the others' 50),
+/// the picker while it is open, and the column titles.
 /// shortcut: the page's chrome is counted here, not read back from the layout; a page that changes its chrome must change this too,
 /// and the layout test checks each page.
 priv fn table_view_h(s: State, win_h: f32) -> f32 {
     let tabs = if in_library(s.page) { TABS_H + TABS_GAP } else { 0.0 }
-    let actions = if s.page == .Mine { 56.0 } else { 50.0 }
+    let actions = if s.page == .Mine { 56.0 } else if s.page == .Search { SEARCH_TOP_H } else { 50.0 }
     let picker = if s.adding is .Some(_) { picker_h(s) } else { 0.0 }
     let above = PAGE_TOP + title_bar_inset() + TOP_H + PAGE_GAP + tabs + actions + picker + HEAD_H
     std.num.max(win_h - 1.0 - BAR_H - above, ROW_H)
@@ -1827,7 +1838,7 @@ priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, sh
     }
 }
 
-/// A table of songs. A click selects a row; its number plays the song (PlayShelf on the loved, recent and list pages, PlayAt on the queue),
+/// A table of songs. A click selects a row; its number plays the song (play_row),
 /// its heart likes it, and its "…" opens the song's menu. Only the rows in the window are built, and the wheel moves the window (TableScroll).
 priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
     let shelf = s.page != .Local
@@ -1883,7 +1894,7 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.on_click(.SelectRow(i))
                 // The number plays the song: a dot where it is the one playing, an arrow where the row is selected.
                 v.row("no-$i", ui.Box { w: .Fixed { pt: NO_COL }, align: .Center }) { mut v =>
-                    if shelf { v.on_click(.PlayShelf(i)) } else { v.on_click(.PlayAt(i)) }
+                    v.on_click(play_row(s, i))
                     if on {
                         v.rect("dot-$i", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
                     } else if picked {
