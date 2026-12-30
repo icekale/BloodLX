@@ -155,6 +155,8 @@ pub enum Msg {
     SelectRow(u64)
     SelectAt(u64, f32)
     TableScroll(f32)
+    /// The queue pane's wheel: the points it moves by, and the largest offset it can take (QueueScroll).
+    QueueScroll(f32, f32)
     OpenMenu(u64)
     CloseMenu
     FocusSearch
@@ -323,6 +325,8 @@ pub struct State {
     pub menu: Option<u64> = .None
     /// How far the song table is scrolled, in points from its first row. Not kept across runs.
     pub table_y: f32 = 0.0
+    /// How far the queue pane is scrolled, in points from the song playing on. Not kept across runs.
+    pub queue_y: f32 = 0.0
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -408,6 +412,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             }
         }
         .TableScroll(y) => s.table_y = y
+        .QueueScroll(dy, most) => s.queue_y = std.num.clamp(s.queue_y + dy, 0.0, most)
         .OpenMenu(i) => {
             s.menu = .Some(i)
             s.sel = .Some(i)
@@ -1719,16 +1724,16 @@ priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
     let key = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted) })
     let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let acts = [t(s.lang, "播放和暂停", "Play and pause"), t(s.lang, "上一首、下一首", "Previous, next"), t(s.lang, "快退、快进 5 秒", "Back, forward 5 s"), t(s.lang, "音量增大、减小 5%", "Volume up, down 5%")]
-    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "Ctrl/⌘ + ↑ 和 ↓", "Ctrl/⌘ + ↑ and ↓")]
+    let acts = [t(s.lang, "播放和暂停", "Play and pause"), t(s.lang, "上一首、下一首", "Previous, next"), t(s.lang, "快退、快进 5 秒", "Back, forward 5 s"), t(s.lang, "音量增大、减小 5%", "Volume up, down 5%"), t(s.lang, "搜索（正在播放的全屏页里不可用）", "Search (not on the full-screen Now Playing page)"), t(s.lang, "显示或隐藏播放面板", "Show or hide the play panel"), t(s.lang, "列表里选上一行、下一行", "Select the row above or below in a list"), t(s.lang, "播放选中的一行", "Play the selected row"), t(s.lang, "歌单里上移、下移选中的一行", "Move the selected row up or down in a playlist")]
+    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "Ctrl/⌘ + ↑ 和 ↓", "Ctrl/⌘ + ↑ and ↓"), "Ctrl/⌘ + F", "Ctrl/⌘ + L", t(s.lang, "↑ 和 ↓", "↑ and ↓"), "Enter", "Alt/⌥ + ↑ 和 ↓"]
     v.col("settings-keys", ui.Box { gap: 12.0 }) { mut v =>
-        for i in 0u64..4u64 {
+        for i in 0u64..9u64 {
             v.row("key-row-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("key-act-$i", acts[i], row)
                 v.text("key-name-$i", keys[i], key)
             }
         }
-        v.text("keys-note", t(s.lang, "输入框里打字时，空格、方向键和 [ ] 留给输入框，不算快捷键。", "While typing in a text field, Space, the arrow keys and [ ] belong to the field, not the shortcuts."), note)
+        v.text("keys-note", t(s.lang, "输入框里打字时，空格、方向键、Enter 和 [ ] 留给输入框，不算快捷键。没有列表的页面上，↑ 和 ↓ 调音量。", "While typing in a text field, Space, the arrow keys, Enter and [ ] belong to the field, not the shortcuts. Where no list is on the page, ↑ and ↓ change the volume."), note)
     }
 }
 
@@ -2095,6 +2100,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
             // Left: cover, title, heart, singer and badge.
             v.row("now", ui.Box { w: .Fixed { pt: BAR_SIDE_W }, gap: 12.0, align: .Center }) { mut v =>
                 v.on_click(.ToggleNow)
+                v.describe_click_label(t(s.lang, "打开正在播放页", "Open Now Playing"))
                 v.row("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: cover }) { mut v =>
                     cover_picture(s, mut v, c, 48.0, "now-cover-icon", 20.0)
                 }
@@ -2118,9 +2124,9 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
             // Middle: the three buttons, in the middle of the window, as the two sides are as wide. Centre to centre 52 pt.
             v.col("center", ui.Box { w: .Fill, align: .Center }) { mut v =>
                 v.row("controls", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
-                    skip_button(mut v, c, "prev", 32.0, 24.0, false)
+                    skip_button(mut v, c, "prev", 32.0, 24.0, false, t(s.lang, "上一首", "Previous"))
                     toggle_button(s, mut v, c, "toggle", 40.0, 18.0)
-                    skip_button(mut v, c, "next", 32.0, 24.0, true)
+                    skip_button(mut v, c, "next", 32.0, 24.0, true, t(s.lang, "下一首", "Next"))
                 }
             }
             // Right: the time and the length, the volume, the mode and the queue; the queue's centre sits 32 pt from the window's edge.
@@ -2131,10 +2137,12 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
                 // The queue button shows the queue on the panel; the panel button shows or hides the panel.
                 v.row("queue-btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(.ShowQueue)
+                    v.describe_click_label(t(s.lang, "显示待播放", "Show up next"))
                     draw_icon(mut v, "queue-icon", .Queue, 18.0, c.muted)
                 }
                 v.row("panel-btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(.TogglePanel)
+                    v.describe_click_label(t(s.lang, "显示或隐藏播放面板", "Show or hide the play panel"))
                     draw_icon(mut v, "panel-icon", .Panel, 18.0, if s.panel_open { c.text } else { c.muted })
                 }
             }

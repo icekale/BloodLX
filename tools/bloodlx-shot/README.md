@@ -72,6 +72,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/narrow-charts.png` | 发现页的榜单部分，面板收起 |
 | `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的通用组：7 个分组芯片在一行内 |
 | `/tmp/bloodlx-shots/shot/narrow-settings-en.png` | 同上，English |
+| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 快捷键组：9 行快捷键和说明在 900 × 560 内 |
 | `/tmp/bloodlx-shots/shot/narrow-play-lyric.png` | 全屏播放页，歌词：封面缩到 185 点，歌词窗格 400 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-stage.png` | 全屏播放页，舞台：放不下封面，舞台 520 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-up-next.png` | 全屏播放页，待播放 |

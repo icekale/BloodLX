@@ -34,8 +34,6 @@ pub const TR_GAP: f32 = 6.0
 /// enough below that a line coming in at the foot is out of it too (see lyric_pane).
 pub const LYRIC_ABOVE: u64 = 6
 pub const LYRIC_BELOW: u64 = 10
-/// Songs to play next that are built per frame.
-pub const QUEUE_ROWS: u64 = 100
 
 /// The play page's pane starts this far below the top of the window: the title bar, the page's top row with its gap, and the tabs with their gap,
 /// which now_page lays out.
@@ -104,7 +102,7 @@ priv fn now_page(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
                 if s.now_tab == 1 {
                     stage_pane(s, mut v, c)
                 } else if s.now_tab == 2 {
-                    queue_pane(s, mut v, c)
+                    queue_pane(s, mut v, c, pane_height(v.vp().h))
                 } else if s.now_tab == WALL_TAB {
                     wall_pane(s, mut v, c)
                 } else {
@@ -318,9 +316,19 @@ priv fn lyric_hits(mut v: ui.View<Msg>, lrc: [LrcLine], from: u64, tops: [f32], 
     }
 }
 
+/// The rows of the queue pane's window, counted from the song playing on: the first row built and the end after the last, the offset clamped to
+/// the list, and the largest offset it takes. The rows the pane shows, and up to three past its edge, are built; the rest are not.
+pub fn queue_window(count: u64, pane_h: f32, y: f32) -> (u64, u64, f32, f32) {
+    let most = fmax(0.0, count.to_f32() * ROW_H - pane_h)
+    let top = std.num.clamp(y, 0.0, most)
+    let first = (top / ROW_H).to_u64()
+    let end = std.num.min(count, first + (pane_h / ROW_H).to_u64() + 3)
+    (first, end, top, most)
+}
+
 /// The songs to play next, from the one playing on. The one playing has the selected fill and a dot, as in the song lists; a click plays a song.
-/// shortcut: at most QUEUE_ROWS rows are built, so a longer queue is cut short; upgrade when the list is windowed by the scroll offset.
-priv fn queue_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
+/// Only the rows in the pane are built, and the wheel moves the window (QueueScroll), as the song tables do.
+priv fn queue_pane(s: State, mut v: ui.View<Msg>, c: Palette, pane_h: f32) {
     let n = s.queue.tracks.len()
     if n == 0 {
         let st = v.style(ui.Style { font: font(15.0, ui.FACE_REGULAR), color: .Some(c.muted) })
@@ -330,9 +338,11 @@ priv fn queue_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Some(i) => i
             .None => 0
         }
-        let to = if from + QUEUE_ROWS < n { from + QUEUE_ROWS } else { n }
-        v.scroll("now-queue", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            for i in from..to {
+        let (first, end, top, most) = queue_window(n - from, pane_h, s.queue_y)
+        let at = ui.ListAt { first: first, end: end, anchor: first, top: first.to_f32() * ROW_H - top, sticky: Option<ui.Sticky>.None, count: n - from }
+        v.list("now-queue", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for k in first..end {
+                let i = from + k
                 let t = s.queue.tracks[i].clone()
                 let on = s.queue.at == .Some(i)
                 let bg: Option<ui.Color> = if on { .Some(c.selected) } else { .None }
@@ -340,7 +350,7 @@ priv fn queue_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
                 let dot = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0 })
                 let sub_st = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
                 let row = v.style(ui.Style { bg: bg, hover_bg: .Some(if on { c.selected } else { c.hover }), radius: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true } })
-                v.row("now-queue-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: row }) { mut v =>
+                v.row("now-queue-$i", ui.Box { w: .Fill, h: .Fixed { pt: ROW_H }, gap: 8.0, align: .Center, style: row }) { mut v =>
                     v.on_click(.PlayAt(i))
                     // Every row keeps the dot's place, so the names line up.
                     if on {
@@ -355,6 +365,13 @@ priv fn queue_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
                 }
             }
         }
+        // The wheel sends its points, and the state adds them to its offset and clamps it: a burst of notches adds up, where this frame's offset would drop them.
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+            match e.kind {
+                .Wheel { dx: _, dy, precise: _ } => .Send(.QueueScroll(dy, most)),
+                _ => .Pass
+            }
+        })
     }
 }
 
@@ -523,7 +540,7 @@ pub fn side_panel(s: State, mut v: ui.View<Msg>, c: Palette, drawer: bool) {
             panel_head(s, mut v, c)
             v.spacer("panel-head-gap", .Fill, .Fixed { pt: 14.0 })
             if s.now_tab == 2 {
-                queue_pane(s, mut v, c)
+                queue_pane(s, mut v, c, panel_body_height(v.vp().h))
             } else {
                 // The panel's words are the page's, at most 24 points, and 33 pt narrower than the panel: the line and both pads.
                 let size = if s.lyric_size < 24 { s.lyric_size.to_f32() } else { 24.0 }
