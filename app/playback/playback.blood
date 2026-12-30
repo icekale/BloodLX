@@ -100,17 +100,59 @@ pub fn file_info(path: str) -> FileInfo needs { Native } fails { Error } {
     let rate: u32 = 0
     let format: u32 = 0
     let name: Vec<u8> = std.bytes.of_str(path)
+    if is_aac(name) {
+        match try aac.info_of(file_bytes(name)?) {
+            .Ok(info) => return FileInfo { rate: info.rate.to_u32(), format: 1 }
+            .Err(_) => fail Error.Code { code: NOT_DECODED }
+        }
+    }
     check(Native.file_info(name, mut rate, mut format))?
     FileInfo { rate, format }
+}
+
+/// miniaudio's MA_INVALID_FILE: what an AAC song the `aac` package refuses (HE-AAC, say) fails with.
+priv const NOT_DECODED: i32 = -10
+
+/// miniaudio decodes no AAC, so an AAC song is decoded by the `aac` package to a 16-bit WAV in memory and plays from that. True
+/// when the file at `name` starts like one: an MP4 `ftyp` box (M4A), or an ADTS sync word. An MP3 frame's layer bits differ.
+priv fn is_aac(name: Vec<u8>) -> bool needs { Native } {
+    let head: [u8; 8] = [0; 8]
+    let got: u64 = 0
+    if Native.file_read(name, mut head, mut got) != 0 || got < 8 { return false }
+    let ftyp = head[4] == 102 && head[5] == 116 && head[6] == 121 && head[7] == 112
+    let adts = head[0] == 255 && (head[1] & 246) == 240
+    ftyp || adts
+}
+
+/// The whole file at `name`, read by the native side: this package takes no host access of its own.
+priv fn file_bytes(name: Vec<u8>) -> Vec<u8> needs { Native } fails { Error } {
+    let size: u64 = 0
+    check(Native.file_size(name, mut size))?
+    let data: Vec<u8> = Vec.filled(size, 0)
+    let got: u64 = 0
+    check(Native.file_read(name, mut data, mut got))?
+    if got != size { fail Error.Code { code: NOT_DECODED } }
+    data
 }
 
 /// One song, streamed from its file through an engine. It is paused until `play`.
 pub struct Sound { h: u64 }
 
+/// The song at `path` on `e`. An AAC song (see `is_aac`) is decoded whole first.
 pub fn Sound.open(e: Engine, path: str) -> Sound needs { Native } fails { Error } {
     let h: u64 = 0
     let name: Vec<u8> = std.bytes.of_str(path)
-    check(Native.sound_open(e.h, name, mut h))?
+    if is_aac(name) {
+        // shortcut: decoding first stalls the caller (about 0.13 s per minute of song, release build) and holds about 10 MB of WAV a
+        // minute, copied once more while it opens; stream the blocks to the native side if slow machines or long recordings need it.
+        let wav = match try aac.wav_of(file_bytes(name)?) {
+            .Ok(w) => w
+            .Err(_) => fail Error.Code { code: NOT_DECODED }
+        }
+        check(Native.sound_open_mem(e.h, wav, mut h))?
+    } else {
+        check(Native.sound_open(e.h, name, mut h))?
+    }
     Sound { h }
 }
 

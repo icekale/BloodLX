@@ -2,12 +2,13 @@ namespace aac
 
 /// What a stream carries from frame to frame: the Huffman books, each channel's overlap of 1024 values and window shape of the
 /// last frame (up to eight channels), the IMDCT twiddle tables of both lengths, and the noise generator with the random vector
-/// of the last correlated band (`pns_shared`, valid while `pns_have`).
-pub struct Decoder { books: Vec<Book>, sf_book: Book, overlap: Vec<f64>, prev_shape: Vec<u64>, cos_l: Vec<f64>, sin_l: Vec<f64>, cos_s: Vec<f64>, sin_s: Vec<f64>, rng: u64, pns_shared: Vec<f64>, pns_have: bool }
+/// of the last correlated band (`pns_shared`, valid while `pns_have`). `long_half` and `short_half` are the rising window halves
+/// of each shape (0 sine, 1 KBD), made once because the KBD ones are costly.
+pub struct Decoder { books: Vec<Book>, sf_book: Book, overlap: Vec<f64>, prev_shape: Vec<u64>, cos_l: Vec<f64>, sin_l: Vec<f64>, cos_s: Vec<f64>, sin_s: Vec<f64>, rng: u64, pns_shared: Vec<f64>, pns_have: bool, long_half: Vec<Vec<f64>>, short_half: Vec<Vec<f64>> }
 
 /// A decoder with nothing decoded yet. The noise generator starts from FFmpeg's seed 0x1f2e3d4c.
 pub fn Decoder.new() -> Decoder {
-    Decoder { books: books_new(), sf_book: sf_book_new(), overlap: Vec.filled(8192, 0.0), prev_shape: Vec.filled(8, 0), cos_l: cos_of(8192), sin_l: sin_of(8192), cos_s: cos_of(1024), sin_s: sin_of(1024), rng: 523124044, pns_shared: Vec.new(), pns_have: false }
+    Decoder { books: books_new(), sf_book: sf_book_new(), overlap: Vec.filled(8192, 0.0), prev_shape: Vec.filled(8, 0), cos_l: cos_of(8192), sin_l: sin_of(8192), cos_s: cos_of(1024), sin_s: sin_of(1024), rng: 523124044, pns_shared: Vec.new(), pns_have: false, long_half: [half_of(1024, 0), half_of(1024, 1)], short_half: [half_of(128, 0), half_of(128, 1)] }
 }
 
 /// The sampling-frequency index of `rate`. `rate` always comes from `rate_of`, so it is found.
@@ -104,38 +105,110 @@ fn block_pcm(mut b: Bits, mut st: Decoder, fs: u64, channels: u64) -> Vec<f64> f
     out
 }
 
-/// The PCM of an ADTS AAC-LC stream (1 to 8 channels, as channel_configuration 1 to 7 give them), interleaved, 1024 frames per
-/// block, as floats from about -1 to 1.
-pub fn decode_adts(data: Vec<u8>) -> Vec<f64> fails { Error } {
+/// Where each raw data block of a song is in its file (`at`, `len`), the rate and channels they share, and the frames of encoder
+/// priming to drop from the start (`skip`).
+priv struct Blocks { rate: u64, channels: u64, at: Vec<u64>, len: Vec<u64>, skip: u64 }
+
+/// The blocks of an ADTS AAC-LC stream. A stream whose rate or layout changes partway is refused.
+priv fn adts_blocks(data: Vec<u8>) -> Blocks fails { Error } {
     let frames = adts_frames(data)?
-    let st = Decoder.new()
-    let out: Vec<f64> = Vec.new()
+    if frames.len() == 0 { fail .Missing { what: "ADTS frame" } }
+    let bl = Blocks { rate: frames[0].rate, channels: frames[0].channels, at: Vec.new(), len: Vec.new(), skip: 0 }
     for f in frames {
         if f.aot != 2 { fail .Unsupported { what: "AAC object type ${f.aot}" } }
-        let b = Bits.new(move data.slice(f.at + f.head, f.at + f.len))
-        let pcm = block_pcm(mut b, mut st, index_of(f.rate), f.channels)?
-        // The synthesis gives 16-bit PCM units (the standard's scale); the samples out are floats from -1 to 1.
-        for i in 0..pcm.len() { out.push(pcm[i] / 32768.0) }
+        if f.rate != bl.rate || f.channels != bl.channels { fail .Unsupported { what: "an ADTS stream that changes its rate or channels" } }
+        bl.at.push(f.at + f.head)
+        bl.len.push(f.len - f.head)
     }
+    bl
+}
+
+/// The blocks of the first audio track of an M4A file, one per sample; the first edit list's media time is the priming.
+priv fn m4a_blocks(data: Vec<u8>) -> Blocks fails { Error } {
+    let M4aTrack { asc, sizes, offsets, skip } = m4a_audio(data)?
+    if asc.ext_aot != 0 { fail .Unsupported { what: "HE-AAC (SBR or PS) in an M4A track is not decoded yet" } }
+    if asc.frame_len != 1024 { fail .Unsupported { what: "${asc.frame_len}-sample AAC frames" } }
+    if rate_of(index_of(asc.rate)) != asc.rate { fail .Unsupported { what: "the sampling rate ${asc.rate}" } }
+    Blocks { rate: asc.rate, channels: asc.channels, at: offsets, len: sizes, skip: skip }
+}
+
+/// The blocks of an ADTS stream (it starts with a sync word), or else of an M4A file.
+priv fn blocks_of(data: Vec<u8>) -> Blocks fails { Error } {
+    if data.len() >= 2 && data[0] == 255 && (data[1] & 246) == 240 { return adts_blocks(data)? }
+    m4a_blocks(data)?
+}
+
+/// A song's sample rate and channel count.
+@derive(Copy, Show)
+pub struct Info { rate: u64, channels: u64 }
+
+/// The rate and channels of the AAC-LC song in an ADTS stream or an M4A file, from its headers and its first block only. Fails as
+/// `wav_of` would on that much: other object types, layouts past channel_configuration 7, and HE-AAC, which a header may not name
+/// (its SBR data rides in the blocks).
+pub fn info_of(data: Vec<u8>) -> Info fails { Error } {
+    let bl = blocks_of(data)?
+    if bl.at.len() == 0 { fail .Missing { what: "audio block" } }
+    let b = Bits.new(move data.slice(bl.at[0], bl.at[0] + bl.len[0]))
+    let st = Decoder.new()
+    let _ = block_pcm(mut b, mut st, index_of(bl.rate), bl.channels)?
+    Info { rate: bl.rate, channels: bl.channels }
+}
+
+/// The AAC-LC song in an ADTS stream or an M4A file (1 to 8 channels, as channel_configuration 1 to 7 give them) as a 16-bit PCM
+/// WAV file. Channels are interleaved in lavc's default order (see `planes_of`), which is also the WAV default. Samples past full
+/// scale are clipped, as any 16-bit decoder does. An M4A track's priming is dropped; its end is not trimmed.
+pub fn wav_of(data: Vec<u8>) -> Vec<u8> fails { Error } {
+    let bl = blocks_of(data)?
+    let st = Decoder.new()
+    let fs = index_of(bl.rate)
+    let out: Vec<u8> = Vec.filled(44, 0)
+    // The priming is counted in frames; each frame holds one sample per channel.
+    let skip = bl.skip * bl.channels
+    for i in 0..bl.at.len() {
+        let b = Bits.new(move data.slice(bl.at[i], bl.at[i] + bl.len[i]))
+        // The synthesis gives 16-bit PCM units (the standard's scale).
+        let pcm = block_pcm(mut b, mut st, fs, bl.channels)?
+        for j in 0..pcm.len() {
+            if skip > 0 {
+                skip = skip - 1
+            } else {
+                let v = std.f64.round(pcm[j]).to_i64()
+                if v > 32767 { v = 32767 }
+                if v < -32768 { v = -32768 }
+                let u = if v < 0 { (v + 65536).to_u64() } else { v.to_u64() }
+                out.push((u % 256).to_u8())
+                out.push((u / 256).to_u8())
+            }
+        }
+    }
+    wav_head(mut out, bl.rate, bl.channels)
     out
 }
 
-/// The PCM of an M4A AAC-LC track (1 to 8 channels), interleaved: one raw data block per sample, as floats from -1 to 1. The
-/// first edit list's media time is skipped (encoder priming); the end is not trimmed.
-pub fn decode_m4a(data: Vec<u8>) -> Vec<f64> fails { Error } {
-    let t = m4a_audio(data)?
-    if t.asc.aot != 2 { fail .Unsupported { what: "AAC object type ${t.asc.aot} in an M4A track" } }
-    if t.asc.ext_aot != 0 { fail .Unsupported { what: "HE-AAC (SBR or PS) in an M4A track is not decoded yet" } }
-    let st = Decoder.new()
-    let out: Vec<f64> = Vec.new()
-    // The priming is counted in frames; each frame holds one sample per channel.
-    let skip = t.skip * t.asc.channels
-    for i in 0..t.sizes.len() {
-        let b = Bits.new(move data.slice(t.offsets[i], t.offsets[i] + t.sizes[i]))
-        let pcm = block_pcm(mut b, mut st, index_of(t.asc.rate), t.asc.channels)?
-        for j in 0..pcm.len() {
-            if skip > 0 { skip = skip - 1 } else { out.push(pcm[j] / 32768.0) }
-        }
+/// Writes `v` as `n` little-endian bytes at `at` of `out`, and gives the place after them.
+priv fn put_le(mut out: Vec<u8>, at: u64, v: u64, n: u64) -> u64 {
+    let x = v
+    for i in 0..n {
+        out[at + i] = (x % 256).to_u8()
+        x = x / 256
     }
-    out
+    at + n
+}
+
+/// Writes the 44-byte header of a 16-bit PCM WAV file over the start of `out`, whose bytes after it are the samples.
+priv fn wav_head(mut out: Vec<u8>, rate: u64, channels: u64) {
+    let size = out.len() - 44
+    let at = put_le(mut out, 0, 0x46464952, 4) // "RIFF"
+    at = put_le(mut out, at, size + 36, 4)
+    at = put_le(mut out, at, 0x45564157, 4) // "WAVE"
+    at = put_le(mut out, at, 0x20746D66, 4) // "fmt "
+    at = put_le(mut out, at, 16, 4)
+    at = put_le(mut out, at, 1, 2) // integer PCM
+    at = put_le(mut out, at, channels, 2)
+    at = put_le(mut out, at, rate, 4)
+    at = put_le(mut out, at, rate * channels * 2, 4)
+    at = put_le(mut out, at, channels * 2, 2)
+    at = put_le(mut out, at, 16, 2)
+    at = put_le(mut out, at, 0x61746164, 4) // "data"
+    let _ = put_le(mut out, at, size, 4)
 }
