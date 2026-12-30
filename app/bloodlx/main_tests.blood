@@ -785,3 +785,81 @@ test "a search that runs shows the table's titles and six placeholder rows, and 
         assert w2.rect_of(tracks_id()) is .Some(_)
     }
 }
+
+/// The message Enter sends for the state's selection: "hit 1", "at 2", "shelf 0", "other" for any other, "" for none.
+priv fn enter_sends(s0: State) -> str {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let s = s0.clone()
+    let _ = w.step_outline_with(s.clone(), mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+        st.problem = match msg {
+            .PlayHit(i) => "hit $i"
+            .PlayAt(i) => "at $i"
+            .PlayShelf(i) => "shelf $i"
+            _ => "other"
+        }
+        cmds
+    })
+    s.problem.clone()
+}
+
+/// Presses and releases the pointer on the middle of the control `id`, as a click reaches the window.
+priv fn click_id(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) needs { playback.Native } {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    send(mut w, mut s, ui.Input.Move { x: x, y: y })
+    send(mut w, mut s, ui.Input.Down { x: x, y: y })
+    send(mut w, mut s, ui.Input.Up { x: x, y: y })
+}
+
+test "Enter plays the selected row with its own message, and does nothing with no row selected" {
+    assert enter_sends(State { page: .Search, hits: hit_songs(3), sel: .Some(1) }) == "hit 1"
+    assert enter_sends(State { queue: Queue { tracks: many_songs(3) }, sel: .Some(2) }) == "at 2"
+    assert enter_sends(State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }], sel: .Some(0) }) == "shelf 0"
+    assert enter_sends(State { queue: Queue { tracks: many_songs(3) } }) == ""
+}
+
+test "a row's heart likes its song in the library, and takes it out on the loved page" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { queue: Queue { tracks: many_songs(3) } }
+        lay_out(mut w, mut sh, s.clone())
+        click_id(mut w, mut s, tracks_id().child("row-1").child("love-1"))
+        assert s.loves(s.queue.tracks[1])
+        assert !s.loves(s.queue.tracks[0])
+        update(mut s, .Go(.Love))
+        // A fresh scene for the page: the library's scene still binds its rows, so a click there sends the library's message.
+        let w2: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w2, mut sh2, s.clone())
+        click_id(mut w2, mut s, tracks_id().child("row-0").child("love-0"))
+        assert s.loved.is_empty()
+    }
+}
+
+test "every page lays out its content area once it is shown" {
+    provide { playback.Native } {
+        let pages: Vec<Page> = Vec.new()
+        pages.push(.Discover)
+        pages.push(.Charts)
+        pages.push(.Search)
+        pages.push(.Local)
+        pages.push(.Remote)
+        pages.push(.Love)
+        pages.push(.Recent)
+        pages.push(.Mine)
+        pages.push(.Settings)
+        for p in pages.clone() {
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            let s = State {}
+            update(mut s, .Go(p))
+            lay_out(mut w, mut sh, s.clone())
+            assert w.rect_of(ui.Id.root().child("window").child("root").child("main").child("content").child("page")) is .Some(_)
+        }
+    }
+}
+
