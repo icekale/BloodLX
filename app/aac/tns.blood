@@ -1,0 +1,143 @@
+namespace aac
+
+// Temporal noise shaping (ISO/IEC 14496-3 4.4.2.9, 4.6.9), ported from syom 0.10.3. The coefficients are reflection
+// coefficients; the filter runs across the spectrum of each window, from the top band down.
+
+/// The most scalefactor bands TNS covers at each sampling-frequency index, for long windows and for short ones.
+const TNS_BANDS_LONG: [u64; 12] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39]
+const TNS_BANDS_SHORT: [u64; 12] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+/// One TNS filter: the bands it covers, counted down from the band the previous filter ended at, its order, whether it runs
+/// downward, whether its coefficients are compressed, and the coefficients as written.
+pub struct TnsFilter { length: u64, order: u64, down: bool, compress: bool, coef: Vec<u64> }
+
+/// The TNS of one window: whether its coefficients have 4-bit resolution, and its filters, from the top of the spectrum down.
+pub struct TnsWin { res4: bool, filters: Vec<TnsFilter> }
+
+/// `tns_data` (Table 4.54): one entry per window of the channel. A short window has shorter fields, and lower orders.
+pub fn tns_data(mut b: Bits, ics: Ics) -> Vec<TnsWin> fails { Error } {
+    let filt_bits: u64 = 2
+    let len_bits: u64 = 6
+    let order_bits: u64 = 5
+    let max_order: u64 = 12
+    if ics.short {
+        filt_bits = 1
+        len_bits = 4
+        order_bits = 3
+        max_order = 7
+    }
+    let wins: Vec<TnsWin> = Vec.new()
+    for _ in 0..ics.wins {
+        let n_filt = b.bits(filt_bits)?.to_u64()
+        let res4 = false
+        if n_filt > 0 { res4 = b.flag()? }
+        let filters: Vec<TnsFilter> = Vec.new()
+        for _ in 0..n_filt {
+            let length = b.bits(len_bits)?.to_u64()
+            let order = b.bits(order_bits)?.to_u64()
+            if order > max_order { fail .Malformed { at: b.at } }
+            let down = false
+            let compress = false
+            let coef: Vec<u64> = Vec.new()
+            if order > 0 {
+                down = b.flag()?
+                compress = b.flag()?
+                let bits: u64 = 3
+                if res4 { bits = 4 }
+                if compress { bits = bits - 1 }
+                for _ in 0..order { coef.push(b.bits(bits)?.to_u64()) }
+            }
+            filters.push(TnsFilter { length: length, order: order, down: down, compress: compress, coef: coef })
+        }
+        wins.push(TnsWin { res4: res4, filters: filters })
+    }
+    wins
+}
+
+/// The all-pole coefficients `a[0..=order]` of a filter (4.6.9.3): each wire coefficient is a reflection coefficient, and the
+/// step-up recursion turns them into direct form.
+fn tns_lpc(res4: bool, compress: bool, coef: Vec<u64>) -> Vec<f64> {
+    let bits: u64 = 3
+    let top: f64 = 4.0
+    if res4 {
+        bits = 4
+        top = 8.0
+    }
+    let cbits = bits
+    if compress { cbits = cbits - 1 }
+    // A coefficient of `cbits` bits is signed: its top bit set means negative.
+    let half: u64 = 1
+    for _ in 1..cbits { half = half * 2 }
+    let quarter = std.f64.PI / 2.0
+    let iqfac = (top - 0.5) / quarter
+    let iqfac_m = (top + 0.5) / quarter
+    let order = coef.len()
+    let k: Vec<f64> = Vec.new()
+    for i in 0..order {
+        let c = coef[i]
+        let t = if c >= half { c.to_f64() - 2.0 * half.to_f64() } else { c.to_f64() }
+        let ang = if t >= 0.0 { t / iqfac } else { t / iqfac_m }
+        k.push(std.f64.sin(ang))
+    }
+    let a: Vec<f64> = Vec.filled(order + 1, 0.0)
+    a[0] = 1.0
+    for m in 1..(order + 1) {
+        let km = k[m - 1]
+        let next: Vec<f64> = Vec.filled(order + 1, 0.0)
+        for i in 1..m { next[i] = a[i] + km * a[m - i] }
+        for i in 1..m { a[i] = next[i] }
+        a[m] = km
+    }
+    a
+}
+
+/// The all-pole filter run in place over `size` values of the spectrum from `origin`, stepping down when `down` and up
+/// otherwise. Each output is its input less the weighted earlier outputs of this run; values before the run count as zero.
+fn ar_run(mut spec: Vec<f64>, origin: u64, down: bool, size: u64, a: Vec<f64>) {
+    let order = a.len() - 1
+    let idx = origin
+    for n in 0..size {
+        let acc = spec[idx]
+        let taps = if n < order { n } else { order }
+        for i in 1..(taps + 1) {
+            let at = if down { idx + i } else { idx - i }
+            acc = acc - a[i] * spec[at]
+        }
+        spec[idx] = acc
+        if n + 1 < size {
+            if down { idx = idx - 1 } else { idx = idx + 1 }
+        }
+    }
+}
+
+/// Applies each window's TNS filters to its spectrum, after M/S (4.6.9.3). A filter covers bands counted down from the band
+/// the previous one ended at, and only up to the band limit of the sampling rate.
+pub fn tns_apply(mut spec: Vec<f64>, wins: Vec<TnsWin>, ics: Ics, fs: u64) {
+    let num_swb = ics.offs.len() - 1
+    let max_bands = TNS_BANDS_LONG[fs]
+    if ics.short { max_bands = TNS_BANDS_SHORT[fs] }
+    let limit = if max_bands < ics.max_sfb { max_bands } else { ics.max_sfb }
+    for w in 0..wins.len() {
+        let top = num_swb
+        for f in 0..wins[w].filters.len() {
+            let length = wins[w].filters[f].length
+            let bottom = if length > top { 0 } else { top - length }
+            if wins[w].filters[f].order > 0 {
+                let lo = if bottom < limit { bottom } else { limit }
+                let hi = if top < limit { top } else { limit }
+                let start = ics.offs[lo]
+                let end = ics.offs[hi]
+                if end > start {
+                    let a = tns_lpc(wins[w].res4, wins[w].filters[f].compress, wins[w].filters[f].coef)
+                    let base = w * ics.wl
+                    if wins[w].filters[f].down {
+                        ar_run(mut spec, base + end - 1, true, end - start, a)
+                    } else {
+                        ar_run(mut spec, base + start, false, end - start, a)
+                    }
+                }
+            }
+            top = bottom
+        }
+    }
+}

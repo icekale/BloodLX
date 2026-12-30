@@ -1,0 +1,214 @@
+namespace aac
+
+// The inverse MDCT, windows and overlap-add (ISO/IEC 14496-3 4.6.11), ported from syom 0.10.3. The IMDCT is a DCT-IV on a
+// half-size complex FFT, with the fold of its symmetries, so a frame costs O(N log N).
+
+/// `cos(2 pi j / len)` for `j` in `0..len`: the twiddle table of a DCT-IV whose length `m` is `len / 8`.
+pub fn cos_of(len: u64) -> Vec<f64> {
+    let t: Vec<f64> = Vec.new()
+    for j in 0..len { t.push(std.f64.cos(2.0 * std.f64.PI * j.to_f64() / len.to_f64())) }
+    t
+}
+
+/// `sin(2 pi j / len)` for `j` in `0..len`, the companion of `cos_of`.
+pub fn sin_of(len: u64) -> Vec<f64> {
+    let t: Vec<f64> = Vec.new()
+    for j in 0..len { t.push(std.f64.sin(2.0 * std.f64.PI * j.to_f64() / len.to_f64())) }
+    t
+}
+
+/// In-place radix-2 FFT (forward, e^{-2 pi i k / n}) of `re` + i `im`, with the twiddles of a circle table of length `16 n`
+/// (`cos` and `sin` as `cos_of` and `sin_of` give them).
+fn fft(mut re: Vec<f64>, mut im: Vec<f64>, cos: [f64], sin: [f64]) {
+    let n = re.len()
+    // Reorder into bit-reversed order.
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        while bit > 0 && (j / bit) % 2 == 1 {
+            j = j - bit
+            bit = bit / 2
+        }
+        j = j + bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let size: u64 = 2
+    while size <= n {
+        let half = size / 2
+        let step = 16 * n / size
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let a = start + k
+                let b = a + half
+                let wr = cos[k * step]
+                let wi = -sin[k * step]
+                let tr = wr * re[b] - wi * im[b]
+                let ti = wr * im[b] + wi * re[b]
+                re[b] = re[a] - tr
+                im[b] = im[a] - ti
+                re[a] = re[a] + tr
+                im[a] = im[a] + ti
+            }
+            start = start + size
+        }
+        size = size * 2
+    }
+}
+
+/// The DCT-IV of the `m` values `x`, `sum_k x[k] cos(pi / m (p + 1/2)(k + 1/2))` at each `p`, by an `m / 2`-point FFT between
+/// the usual pre- and post-twiddles.
+fn dct4(x: [f64], m: u64, tc: [f64], ts: [f64]) -> Vec<f64> {
+    let l = m / 2
+    let re: Vec<f64> = Vec.filled(l, 0.0)
+    let im: Vec<f64> = Vec.filled(l, 0.0)
+    for n in 0..l {
+        let j = 4 * n + 1
+        let a = x[2 * n]
+        let b = x[m - 1 - 2 * n]
+        re[n] = a * tc[j] + b * ts[j]
+        im[n] = b * tc[j] - a * ts[j]
+    }
+    fft(mut re, mut im, tc, ts)
+    let out: Vec<f64> = Vec.filled(m, 0.0)
+    for k in 0..l {
+        let j = 4 * k
+        let ur = re[k] * tc[j] + im[k] * ts[j]
+        let ui = im[k] * tc[j] - re[k] * ts[j]
+        out[2 * k] = ur
+        out[m - 1 - 2 * k] = -ui
+    }
+    out
+}
+
+/// The `n` outputs of the IMDCT of the `n / 2` values `spec`: `x[i] = 2/n sum_k spec[k] cos(2 pi / n (i + n0)(k + 1/2))` with
+/// `n0 = (n/2 + 1) / 2`. With `m = n / 2`, that is the DCT-IV at `i + m/2`, extended past its first `m` values by its symmetries.
+fn imdct(spec: [f64], n: u64, tc: [f64], ts: [f64]) -> Vec<f64> {
+    let m = n / 2
+    let c = dct4(spec, m, tc, ts)
+    let out: Vec<f64> = Vec.new()
+    for i in 0..n {
+        let p = i + m / 2
+        let v: f64 = 0.0
+        if p < m {
+            v = c[p]
+        } else if p < 2 * m {
+            v = -c[2 * m - 1 - p]
+        } else if p < 3 * m {
+            v = -c[p - 2 * m]
+        } else {
+            v = c[4 * m - 1 - p]
+        }
+        out.push(v / m.to_f64())
+    }
+    out
+}
+
+/// The sine rise `sin(pi (i + 0.5) / (2 half))` of a window half `half` long.
+fn rise(i: u64, half: u64) -> f64 {
+    std.f64.sin(std.f64.PI * (i.to_f64() + 0.5) / (2.0 * half.to_f64()))
+}
+
+/// The modified Bessel function of order 0, by its power series.
+fn bessel_i0(x: f64) -> f64 {
+    let h = x / 2.0
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    for k in 1..200 {
+        let kf = k.to_f64()
+        term = term * (h / kf) * (h / kf)
+        sum = sum + term
+    }
+    sum
+}
+
+/// The rising Kaiser-Bessel-derived half of `half` values with parameter `alpha` (4 for long, 6 for short windows).
+fn kbd_half(half: u64, alpha: f64) -> Vec<f64> {
+    let quarter = half.to_f64() / 2.0
+    let denom = bessel_i0(std.f64.PI * alpha)
+    let kern: Vec<f64> = Vec.new()
+    for n in 0..(half + 1) {
+        let t = (n.to_f64() - quarter) / quarter
+        let rad = 1.0 - t * t
+        if rad < 0.0 { rad = 0.0 }
+        kern.push(bessel_i0(std.f64.PI * alpha * std.f64.sqrt(rad)) / denom)
+    }
+    let total: f64 = 0.0
+    for n in 0..(half + 1) { total = total + kern[n] }
+    let running: f64 = 0.0
+    let out: Vec<f64> = Vec.new()
+    for n in 0..half {
+        running = running + kern[n]
+        out.push(std.f64.sqrt(running / total))
+    }
+    out
+}
+
+/// The rising half of a window of `half` values with `shape` (0 sine, 1 KBD).
+fn half_of(half: u64, shape: u64) -> Vec<f64> {
+    if shape == 1 {
+        if half == 1024 { return kbd_half(1024, 4.0) }
+        return kbd_half(128, 6.0)
+    }
+    let v: Vec<f64> = Vec.new()
+    for i in 0..half { v.push(rise(i, half)) }
+    v
+}
+
+/// The 2048-sample window of a long-type sequence (0 only long, 1 long start, 3 long stop). `lh` and `rh` are the long halves
+/// of the left and right shape, `sl` and `sr` their short halves (a start or stop has a 128-sample slope and flat parts).
+fn long_window(seq: u64, lh: Vec<f64>, rh: Vec<f64>, sl: Vec<f64>, sr: Vec<f64>) -> Vec<f64> {
+    let w: Vec<f64> = Vec.filled(2048, 0.0)
+    for i in 0..1024 {
+        if seq == 3 {
+            if i >= 448 && i < 576 { w[i] = sl[i - 448] }
+            if i >= 576 { w[i] = 1.0 }
+        } else {
+            w[i] = lh[i]
+        }
+    }
+    for i in 0..1024 {
+        if seq == 1 {
+            if i < 448 { w[1024 + i] = 1.0 }
+            if i >= 448 && i < 576 { w[1024 + i] = sr[127 - (i - 448)] }
+        } else {
+            w[1024 + i] = rh[1023 - i]
+        }
+    }
+    w
+}
+
+/// The output of one frame of channel `c`, 1024 samples: that channel's previous overlap plus this frame's first half. The
+/// second half of the windowed block becomes the overlap for the next frame, and this frame's shape the left shape of the next.
+pub fn synth(mut st: Decoder, c: u64, ics: Ics, spec: Vec<f64>) -> Vec<f64> {
+    let buf: Vec<f64> = Vec.filled(2048, 0.0)
+    let prev_short = half_of(128, st.prev_shape[c])
+    let shape_short = half_of(128, ics.shape)
+    if ics.short {
+        for j in 0..8 {
+            let x = imdct(spec.slice(j * 128, j * 128 + 128), 256, st.cos_s, st.sin_s)
+            let lh = if j == 0 { prev_short.clone() } else { shape_short.clone() }
+            let base = 448 + j * 128
+            for n in 0..128 { buf[base + n] = buf[base + n] + x[n] * lh[n] }
+            for n in 0..128 { buf[base + 128 + n] = buf[base + 128 + n] + x[128 + n] * shape_short[127 - n] }
+        }
+    } else {
+        let x = imdct(spec, 2048, st.cos_l, st.sin_l)
+        let win = long_window(ics.seq, half_of(1024, st.prev_shape[c]), half_of(1024, ics.shape), prev_short, shape_short)
+        for n in 0..2048 { buf[n] = x[n] * win[n] }
+    }
+    let out: Vec<f64> = Vec.new()
+    for n in 0..1024 {
+        out.push(st.overlap[c * 1024 + n] + buf[n])
+        st.overlap[c * 1024 + n] = buf[1024 + n]
+    }
+    st.prev_shape[c] = ics.shape
+    out
+}

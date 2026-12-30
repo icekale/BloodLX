@@ -1,0 +1,49 @@
+namespace aac
+
+// Perceptual noise substitution (ISO/IEC 14496-3 4.6.13), ported from syom 0.10.3. A noise band (codebook 13) carries an
+// energy, not values: its lines are random and scaled to that energy. The generator is FFmpeg's (seed 0x1f2e3d4c), so the
+// decode matches libavcodec.
+
+/// The next random line: a linear congruential step mod 2^32, read as a signed 32-bit integer.
+fn next_rand(mut st: Decoder) -> f64 {
+    st.rng = (st.rng * 1664525 + 1013904223) % 4294967296
+    let v = st.rng.to_i64()
+    if v >= 2147483648 { v = v - 4294967296 }
+    v.to_f64()
+}
+
+/// Fills the noise bands of one channel's spectrum `spec`. `cbs` gives each (group, band) codebook and `nrg` its energy (the
+/// scalefactor slot of a noise band). In a common-window pair (`pair`), a band that both channels code as noise and M/S codes
+/// (`used`) takes the same random values in both: the first channel draws them, the second copies them.
+pub fn pns_fill(mut st: Decoder, mut spec: Vec<f64>, ics: Ics, cbs: [u64], nrg: [i64], other: [u64], used: [bool], pair: bool) {
+    let wbase: u64 = 0
+    for g in 0..ics.groups {
+        for sfb in 0..ics.max_sfb {
+            let i = g * ics.max_sfb + sfb
+            if cbs[i] != 13 { continue }
+            let lo = ics.offs[sfb]
+            let width = ics.offs[sfb + 1] - lo
+            if width == 0 { continue }
+            let target = std.f64.exp2(0.25 * nrg[i].to_f64())
+            let correlated = pair && used[i] && other[i] == 13
+            for b in 0..ics.group_len[g] {
+                let base = (wbase + b) * ics.wl + lo
+                if correlated && st.pns_have && st.pns_shared.len() == width {
+                    for k in 0..width { spec[base + k] = st.pns_shared[k] }
+                } else {
+                    for k in 0..width { spec[base + k] = next_rand(mut st) }
+                    if correlated {
+                        st.pns_shared = spec.slice(base, base + width)
+                        st.pns_have = true
+                    }
+                }
+                let energy: f64 = 0.0
+                for k in 0..width { energy = energy + spec[base + k] * spec[base + k] }
+                let scale = if energy > 0.0 { target / std.f64.sqrt(energy) } else { 0.0 }
+                for k in 0..width { spec[base + k] = spec[base + k] * scale }
+            }
+            if pair && !correlated { st.pns_have = false }
+        }
+        wbase = wbase + ics.group_len[g]
+    }
+}

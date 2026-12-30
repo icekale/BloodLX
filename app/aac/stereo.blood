@@ -1,0 +1,92 @@
+namespace aac
+
+// The channel pair element (ISO/IEC 14496-3 4.4.2.8) and joint stereo (4.6.8), ported from syom 0.10.3. The order per pair is
+// M/S, noise filling of each channel, intensity stereo of the right channel from the left, then TNS of each channel.
+
+/// The `ms_used` flag of each (group, band), as `ms_mask_present` says: 0 none, 1 one flag per band, 2 every band. 3 is
+/// reserved. `used[g * max_sfb + sfb]`.
+fn ms_used(mut b: Bits, ics: Ics) -> Vec<bool> fails { Error } {
+    let n = ics.groups * ics.max_sfb
+    let mask = b.bits(2)?.to_u64()
+    if mask == 3 { fail .Malformed { at: b.at } }
+    let used: Vec<bool> = Vec.filled(n, mask == 2)
+    if mask == 1 {
+        for i in 0..n { used[i] = b.flag()? }
+    }
+    used
+}
+
+/// Joint stereo (4.6.8.2): in each band `used` marks, the pair holds mid and side, so left is mid + side and right mid - side.
+/// Noise bands and intensity bands are not M/S coded.
+fn joint_ms(mut l: Vec<f64>, mut r: Vec<f64>, ics: Ics, used: [bool], cbl: [u64], cbr: [u64]) {
+    let w0: u64 = 0
+    for g in 0..ics.groups {
+        for sfb in 0..ics.max_sfb {
+            let i = g * ics.max_sfb + sfb
+            if !used[i] || cbl[i] == 13 || cbr[i] == 13 || cbr[i] == 14 || cbr[i] == 15 { continue }
+            for w in 0..ics.group_len[g] {
+                let base = (w0 + w) * ics.wl
+                for k in ics.offs[sfb]..ics.offs[sfb + 1] {
+                    let m = l[base + k]
+                    let s = r[base + k]
+                    l[base + k] = m + s
+                    r[base + k] = m - s
+                }
+            }
+        }
+        w0 = w0 + ics.group_len[g]
+    }
+}
+
+/// Intensity stereo (4.6.8.2.3): a right band coded as intensity (14 out of phase, 15 in phase) is the left band times its
+/// position's gain, negated when M/S also codes the band. `l` is the left spectrum before TNS.
+fn intensity(l: [f64], mut r: Vec<f64>, ics: Ics, cbs: [u64], pos: [i64], used: [bool]) {
+    let w0: u64 = 0
+    for g in 0..ics.groups {
+        for sfb in 0..ics.max_sfb {
+            let i = g * ics.max_sfb + sfb
+            if cbs[i] != 14 && cbs[i] != 15 { continue }
+            let sign = if cbs[i] == 15 { 1.0 } else { -1.0 }
+            let invert = if used[i] { -1.0 } else { 1.0 }
+            let scale = sign * invert * std.f64.exp2(-0.25 * pos[i].to_f64())
+            for w in 0..ics.group_len[g] {
+                let base = (w0 + w) * ics.wl
+                for k in ics.offs[sfb]..ics.offs[sfb + 1] {
+                    r[base + k] = scale * l[base + k]
+                }
+            }
+        }
+        w0 = w0 + ics.group_len[g]
+    }
+}
+
+/// A channel pair element after its tag: the PCM of channels `base` and `base + 1`, left and right. A shared window
+/// (`common_window`) is one `ics_info` for both channels, with the M/S bits before them. Otherwise each channel has its own
+/// `ics_info`, and neither has intensity bands.
+pub fn pair_pcm(mut b: Bits, mut st: Decoder, fs: u64, base: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    st.pns_have = false
+    if b.flag()? {
+        let ics = ics_info(mut b, fs)?
+        let used = ms_used(mut b, ics)?
+        let gain_l = b.bits(8)?.to_u64()
+        let (spec_l, cbs_l, sfs_l, tns_l) = channel_body(mut b, st.books, st.sf_book, ics, gain_l)?
+        let gain_r = b.bits(8)?.to_u64()
+        let (spec_r, cbs_r, sfs_r, tns_r) = channel_body(mut b, st.books, st.sf_book, ics, gain_r)?
+        if !intensity_free(cbs_l) { fail .Malformed { at: b.at } }
+        joint_ms(mut spec_l, mut spec_r, ics, used, cbs_l, cbs_r)
+        pns_fill(mut st, mut spec_l, ics, cbs_l, sfs_l, cbs_r, used, true)
+        pns_fill(mut st, mut spec_r, ics, cbs_r, sfs_r, cbs_l, used, true)
+        intensity(spec_l, mut spec_r, ics, cbs_r, sfs_r, used)
+        tns_apply(mut spec_l, tns_l, ics, fs)
+        tns_apply(mut spec_r, tns_r, ics, fs)
+        let left = synth(mut st, base, ics, spec_l)
+        let right = synth(mut st, base + 1, ics, spec_r)
+        (left, right)
+    } else {
+        let (ics_l, spec_l) = channel_spectrum(mut b, mut st, fs)?
+        let (ics_r, spec_r) = channel_spectrum(mut b, mut st, fs)?
+        let left = synth(mut st, base, ics_l, spec_l)
+        let right = synth(mut st, base + 1, ics_r, spec_r)
+        (left, right)
+    }
+}
