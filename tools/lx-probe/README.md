@@ -40,7 +40,7 @@ LX_SRC=/path/to/lx-music-desktop ./sdk/build.sh        # 生成 sdk/build/lx-sdk
 | 平台 | 搜索 | 说明 |
 |---|---|---|
 | 酷我 kw | 通过 | 结果带 `types`，flac 按搜索的 `N_MINFO` 判断 |
-| QQ 音乐 tx | 通过，偶发失败 | 6 次里 1 次失败（LX 自己重试 5 次后仍失败）；原因未查明 |
+| QQ 音乐 tx | 通过，偶发失败 | 6 次里 1 次失败（LX 自己重试 5 次后仍失败）；原因：QQ 成团返回内层 code 2001（登录提示），LX 立刻重试。bundle 的重试改为每次多等 1 秒 |
 | 酷狗 kg | 通过 | |
 | 咪咕 mg | 通过 | |
 | 网易云 wy | 通过（`sdk/wy-search.js`，Linux 验证；Mac 上验证过一次） | LX 当前的 `song/list/page` 接口返回“搜索结果空”（400）。改用 `/api/cloudsearch/pc`，加密沿用 LX 的 eapi（AES-ECB 加 MD5，不需要 RSA）。音质和大小按 LX 的 `handleResult` 映射。`kxzjoker/163music_search` 没有许可证，是 PHP 服务，没有采用。 |

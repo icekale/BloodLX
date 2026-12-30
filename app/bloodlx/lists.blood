@@ -3,7 +3,6 @@ namespace bloodlx
 // QQ Music's song lists on the recommended page: the recommended, hottest and newest lists as cards, and the songs of the card opened, each with a
 // play button. Its own line is list_note; a play shows its lines on the page it started from (play_page).
 // shortcut: only the first page of each sort (36 lists), and one page of each list's songs (the SDK's, up to its whole list); upgrade with paging when a sort is longer.
-// shortcut: a card has no cover, where LX shows the list's picture, upgrade when BloodLX loads pictures for cards.
 // shortcut: a list's songs only play, with no lyric panel as search has, as the leaderboards do; upgrade with the leaderboards' lyric panel.
 
 /// The SDK's sort id of the tab at `i`: recommended, hottest, newest.
@@ -133,6 +132,63 @@ pub fn poll_lists(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
+/// Starts the picture of the first list on the page that has one and no bytes kept yet (job 17). Its address is kept in cover_job until
+/// poll_list_cover takes the bytes; the pictures come one after another, as the window's one request does. False when nothing started.
+/// shortcut: a sort's pictures take one request each, so a search or a list asked meanwhile says it is busy until they have come, upgrade when the SDK fetches a picture beside a request.
+pub fn begin_list_cover(mut s: State) -> bool needs { lxsdk.Native } {
+    if s.job != 0 { return false }
+    let next = ""
+    for l in s.lists.clone() {
+        if next.is_empty() && !l.img.is_empty() && !s.list_covers.contains(l.img.clone()) { next = l.img.clone() }
+    }
+    if next.is_empty() || !lxsdk.begin_image(next.clone()) { return false }
+    s.job = 17
+    s.cover_job = next
+    true
+}
+
+/// Keeps the bytes of the picture begin_list_cover asked for, when it has come; empty bytes when it did not. False while it is pending.
+pub fn poll_list_cover(mut s: State) -> bool needs { lxsdk.Native } {
+    match lxsdk.poll_text() {
+        .Pending => return false
+        .Text { text } => { let _ = s.list_covers.insert(s.cover_job.clone(), lxsdk.hex_bytes(text)) }
+        .Failed { message } => { let _ = s.list_covers.insert(s.cover_job.clone(), Vec.new()) }
+    }
+    s.job = 0
+    true
+}
+
+/// Uploads the kept pictures of the lists on the page to the window, and lets go of the pictures of lists no longer there. A picture that
+/// does not decode is kept empty, so it is not tried again. Nothing happens with no window (host 0).
+pub fn refresh_list_pictures(mut s: State, host: u64) needs { ui.WindowHost } {
+    if host == 0 { return }
+    let shown: Set<str> = Set.new()
+    for l in s.lists.clone() { let _ = shown.insert(l.img.clone()) }
+    for url in s.list_pics.keys() {
+        if !shown.contains(url.clone()) {
+            match s.list_pics.remove(url) {
+                .Some(id) => { let _ = ui.WindowHost.release_image(host, id.raw.to_u64()) }
+                .None => {}
+            }
+        }
+    }
+    for url in s.list_covers.keys() {
+        if !shown.contains(url.clone()) { let _ = s.list_covers.remove(url) }
+    }
+    for url in s.list_covers.keys() {
+        if s.list_pics.contains(url.clone()) { continue }
+        let bytes = match s.list_covers.lookup(url.clone()) {
+            .Some(b) => b
+            .None => Vec.new()
+        }
+        if bytes.is_empty() { continue }
+        match upload_picture(host, decode_cover(bytes)) {
+            .Some(id) => { let _ = s.list_pics.insert(url.clone(), id) }
+            .None => { let _ = s.list_covers.insert(url.clone(), Vec.new()) }
+        }
+    }
+}
+
 /// The recommended page: the sort tabs, then the lists of the sort as cards, or the songs of the list opened, each with a play button.
 pub fn lists_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
@@ -142,6 +198,7 @@ pub fn lists_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let chip_on = v.style(ui.Style { bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let card = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.hover), radius: 10.0, pad: ui.Insets.xy(14.0, 8.0) })
+    let pic = v.style(ui.Style { bg: .Some(c.selected), radius: 6.0 })
     v.row("sorts", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
         for i in 0..3 {
             v.row("sort-$i", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: if i == s.list_sort { chip_on } else { chip } }) { mut v =>
@@ -174,10 +231,18 @@ pub fn lists_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             for i in 0..s.lists.len() {
                 let list = s.lists[i].clone()
                 let meta = t(s.lang, "${list.author} · ${list.play_count} 播放", "${list.author} · ${list.play_count} plays")
-                v.col("list-$i", ui.Box { h: .Fixed { pt: 60.0 }, gap: 3.0, style: card }) { mut v =>
+                v.row("list-$i", ui.Box { h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, style: card }) { mut v =>
                     v.on_click(.ListAt(i))
-                    v.text("list-name-$i", list.name.clone(), name_st)
-                    v.text("list-meta-$i", meta, dim)
+                    v.row("list-cover-$i", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: pic }) { mut v =>
+                        match s.list_pics.lookup(list.img.clone()) {
+                            .Some(id) => v.image("list-picture-$i", ui.Size { w: 44.0, h: 44.0 }, id)
+                            .None => draw_icon(mut v, "list-icon-$i", .Note, 18.0, c.faint)
+                        }
+                    }
+                    v.col("list-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.text("list-name-$i", list.name.clone(), name_st)
+                        v.text("list-meta-$i", meta, dim)
+                    }
                 }
             }
         }

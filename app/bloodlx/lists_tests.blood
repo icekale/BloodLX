@@ -17,11 +17,12 @@ test "an open list is saved as a list the user made, once; a closed one or an em
 }
 
 test "a song list answer gives its cards, and an item without an id or a name is left out" {
-    match lxsdk.lists_of("{\"ok\":true,\"value\":{\"list\":[{\"id\":\"9402769600\",\"name\":\"包好听的\",\"author\":\"柳京熙\",\"play_count\":\"358万\"},{\"id\":\"\",\"name\":\"没有编号\"},{\"id\":\"3\"}]}}") {
+    match lxsdk.lists_of("{\"ok\":true,\"value\":{\"list\":[{\"id\":\"9402769600\",\"name\":\"包好听的\",\"author\":\"柳京熙\",\"play_count\":\"358万\",\"img\":\"https://y.gtimg.cn/c.jpg\"},{\"id\":\"\",\"name\":\"没有编号\"},{\"id\":\"3\"}]}}") {
         .Lists { list } => {
             assert list.len() == 1
             assert list[0].id == "9402769600" && list[0].name == "包好听的"
             assert list[0].author == "柳京熙" && list[0].play_count == "358万"
+            assert list[0].img == "https://y.gtimg.cn/c.jpg"
         }
         _ => assert false
     }
@@ -69,7 +70,7 @@ test "a sort tab picked while another request runs changes nothing, and says so"
 test "a card or a song that the page does not have asks nothing" {
     provide { lxsdk.Native } {
         let s = State {}
-        s.lists.push(lxsdk.SongList { id: "9402769600", name: "包好听的", author: "柳京熙", play_count: "358万" })
+        s.lists.push(lxsdk.SongList { id: "9402769600", name: "包好听的", author: "柳京熙", play_count: "358万", img: "" })
         assert !begin_list(mut s, 1)
         assert s.job == 0 && !s.list_open
         assert !begin_list_play(mut s, 0)
@@ -99,5 +100,48 @@ test "a play rejected while another request runs writes to the recommended page 
         assert !begin_list_play(mut s, 0)
         assert s.list_note == "上一个请求还没有结束，请稍候。" && s.note.is_empty()
         assert s.play_page == Page.Search
+    }
+}
+
+test "a list's picture is asked once: a list with no address, or with its bytes kept, asks nothing" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        s.lists.push(lxsdk.SongList { id: "1", name: "a", author: "", play_count: "", img: "" })
+        assert !begin_list_cover(mut s)
+        assert s.job == 0
+        let kept = State {}
+        kept.lists.push(lxsdk.SongList { id: "2", name: "b", author: "", play_count: "", img: "http://x/b.jpg" })
+        let _ = kept.list_covers.insert("http://x/b.jpg", Vec.new())
+        assert !begin_list_cover(mut kept)
+        assert kept.job == 0 && kept.cover_job.is_empty()
+    }
+}
+
+// Live: the first recommended list with a picture, whose picture QQ serves and whose bytes decode.
+@tag("sdk-engine")
+@timeout(ms: 60000)
+test "a recommended list's picture comes from QQ and decodes to a picture" {
+    provide { lxsdk.Native } {
+        let s = State {}
+        assert lxsdk.begin_lists("-1")
+        let reply = lxsdk.poll_lists()
+        while reply is .Pending {
+            reply = lxsdk.poll_lists()
+        }
+        match reply {
+            .Lists { list } => { s.lists = list }
+            _ => assert false
+        }
+        assert begin_list_cover(mut s)
+        let done = poll_list_cover(mut s)
+        while !done {
+            done = poll_list_cover(mut s)
+        }
+        let bytes = match s.list_covers.lookup(s.cover_job.clone()) {
+            .Some(b) => b
+            .None => Vec.new()
+        }
+        assert !bytes.is_empty()
+        assert is_some(decode_cover(bytes))
     }
 }

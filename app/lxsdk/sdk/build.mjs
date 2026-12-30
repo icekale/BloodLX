@@ -114,9 +114,11 @@ await esbuild.build({
   tsconfigRaw: {},
   logLevel: 'warning',
 });
-// Hand fixes to LX's QQ song lists (commit 3ba492f): a list with no creator or cover must not throw. LX's source has no such checks,
-// so each line is matched once and the build fails if one is not there.
+// Hand fixes to LX's QQ code, each line matched once (the build fails if one is not there). The song lists (commit 3ba492f): a list with
+// no creator or cover must not throw, which LX's source does not check. The search: QQ's code 2001 comes in bursts, so a try that fails
+// waits one second more than the last before the next, where LX tries at once. shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them.
 const qqFixes = [
+  ['return this.musicSearch(str, page, limit, ++retryNum);', 'return new Promise((r) => setTimeout(r, 1000 * ++retryNum)).then(() => this.musicSearch(str, page, limit, retryNum));'],
   ['id: String(Playlist.basic.tid),', 'id: String(Playlist.basic.tid || ""),'],
   ['author: decodeName(Playlist.basic.creator.nick),', 'author: decodeName(Playlist.basic.creator?.nick),'],
   ['img: Playlist.basic.cover.medium_url || Playlist.basic.cover.default_url,', 'img: Playlist.basic.cover?.medium_url || Playlist.basic.cover?.default_url,'],

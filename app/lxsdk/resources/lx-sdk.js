@@ -114,7 +114,7 @@
     const promise = new Promise((resolve2, reject) => {
       const stop = lx.request(
         url,
-        { method: String(o.method || "GET").toUpperCase(), headers, body, timeout: o.timeout || 20e3 },
+        { method: String(o.method || "GET").toUpperCase(), headers, body, timeout: o.timeout || 2e4 },
         (err, resp, body2) => {
           if (err) return reject(err);
           let parsed = body2;
@@ -267,18 +267,6 @@
     if (num > 1e8) return `${Math.trunc(num / 1e7) / 10}\u4EBF`;
     if (num > 1e4) return `${Math.trunc(num / 1e3) / 10}\u4E07`;
     return String(num);
-  };
-  var dateFormat2 = (time) => {
-    let differ = Math.trunc((Date.now() - time) / 1e3);
-    if (differ < 60) {
-      return window.i18n.t("date_format_second", { num: differ });
-    } else if (differ < 3600) {
-      return window.i18n.t("date_format_minute", { num: Math.trunc(differ / 60) });
-    } else if (differ < 86400) {
-      return window.i18n.t("date_format_hour", { num: Math.trunc(differ / 3600) });
-    } else {
-      return dateFormat(time);
-    }
   };
   var dom_title2 = document.getElementsByTagName("title")[0];
   var decodeName = (str = "") => {
@@ -809,7 +797,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       return searchRequest.then(({ body }) => {
         const req = body?.["music.search.SearchCgiService"] ?? body?.req;
         if (!req || body.code != this.successCode || req.code != this.successCode) {
-          return this.musicSearch(str, page, limit, ++retryNum);
+          return new Promise((r) => setTimeout(r, 1000 * ++retryNum)).then(() => this.musicSearch(str, page, limit, retryNum));
         }
         return req.data;
       });
@@ -2712,6 +2700,9 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
+  // shims/empty.js
+  var empty_default = void 0;
+
   // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/index.js
   var tx = {
     // tipSearch,
@@ -2719,6 +2710,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     songList: songList_default,
     musicSearch: musicSearch_default2,
     hotSearch: hotSearch_default,
+    comment: empty_default,
     getMusicUrl(songInfo, type) {
       return apis("tx").getMusicUrl(songInfo, type);
     },
@@ -3543,7 +3535,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   };
 
   // shims/mg-pic.js
-  var pic_default3 = {
+  var mg_pic_default = {
     async getPic(songInfo) {
       const resp = await httpFetch("https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceType=2", { method: "POST", form: { resourceId: songInfo.songmid } }).promise;
       return resp.body?.resource?.[0]?.albumImgs?.[0]?.img || null;
@@ -3650,7 +3642,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
     tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default },
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
-    mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: pic_default3 },
+    mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: mg_pic_default },
     wy: { musicSearch: wy_search_default },
     image: { fetch: image_default },
     webdav: { folder: webdav_default }
