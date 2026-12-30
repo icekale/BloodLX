@@ -2,22 +2,13 @@ namespace bloodlx
 
 /// The loved songs of an LX backup (a .lxmc file: gzip of JSON, with the list "love" under `playList`), as tracks. None when the file is not
 /// such a backup, or its love list has no song array. A song keeps its platform, id, name, singer and album; a local or unknown source is left out.
-/// shortcut: a song keeps no link data (hash, song id, lyric addresses) and no length, so it plays only where a search gives it back; upgrade when imported songs replay from their link.
+/// shortcut: a song keeps no link data (hash, song id, lyric addresses) and no length, so a kg, tx or mg song may not replay from its ids; upgrade when imported songs get that data from a search.
 /// shortcut: the id is LX's id after its first underscore, which may differ from the id a search gives for a kg song; upgrade when kg search ids are checked.
 /// shortcut: the whole file is read into memory with no size limit (the output is capped at 64 MiB); upgrade with a file size check if backups grow.
 pub fn lxmc_loved(path: str) -> Option<Vec<Track>> needs { std.sys.Fs } {
-    let raw: Option<Vec<u8>> = try std.sys.Fs.read(path)
-    let bytes = match raw {
-        .Some(b) => b
+    let doc = match lxmc_doc(path) {
+        .Some(d) => d
         .None => return .None
-    }
-    let json = match try std.compress.gzip.decompress(bytes, 67108864) {
-        .Ok(j) => j
-        .Err(_) => return .None
-    }
-    let doc = match try std.json.decode_value_bytes(json, 64) {
-        .Ok(d) => d
-        .Err(_) => return .None
     }
     let lists = match list_of(doc, "playList") {
         .Some(l) => l
@@ -44,6 +35,58 @@ pub fn lxmc_loved(path: str) -> Option<Vec<Track>> needs { std.sys.Fs } {
         }
     }
     if found { .Some(out) } else { .None }
+}
+
+/// The user lists of an LX backup, as named lists of tracks: every list under `playList` except LX's own "love" (loved songs, see lxmc_loved)
+/// and "temp" (its temporary play list). A list with no name is left out. None when the file is not such a backup.
+/// shortcut: a list keeps only the songs lx_track keeps, so its songs replay only where a search gives them back; upgrade with the link data.
+pub fn lxmc_lists(path: str) -> Option<Vec<UserList>> needs { std.sys.Fs } {
+    let doc = match lxmc_doc(path) {
+        .Some(d) => d
+        .None => return .None
+    }
+    let lists = match list_of(doc, "playList") {
+        .Some(l) => l
+        .None => return .None
+    }
+    let out: Vec<UserList> = Vec.new()
+    for item in items_of(lists) {
+        let id = lxsdk.text_of(item.clone(), "id")
+        let name = lxsdk.text_of(item.clone(), "name")
+        if id != "love" && id != "temp" && !name.is_empty() {
+            match list_of(item, "list") {
+                .Some(songs) => {
+                    let tracks: Vec<Track> = Vec.new()
+                    for song in items_of(songs) {
+                        match lx_track(song) {
+                            .Some(t) => tracks.push(t)
+                            .None => {}
+                        }
+                    }
+                    out.push(UserList { name: name, tracks: tracks })
+                }
+                .None => {}
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// The JSON document of an LX backup: the file is read, unzipped and decoded. None when it is not such a backup.
+priv fn lxmc_doc(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let bytes = match raw {
+        .Some(b) => b
+        .None => return .None
+    }
+    let json = match try std.compress.gzip.decompress(bytes, 67108864) {
+        .Ok(j) => j
+        .Err(_) => return .None
+    }
+    match try std.json.decode_value_bytes(json, 64) {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
 }
 
 /// The array under `key` of an object; None when there is no such array.

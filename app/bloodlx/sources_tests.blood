@@ -422,3 +422,35 @@ test "a saved source with no version, from before versions were kept, loads with
     }
 }
 
+test "a saved platform song is rebuilt from the ids it kept, and only a platform song with no file needs its link" {
+    let track = Track { id: "tx:0042", name: "T", source: "tx", tiers: "128k", hash: "h", song_id: "42", copyright_id: "6001" }
+    let song = song_of_track(track.clone())
+    assert song.platform == "tx" && song.songmid == "0042" && song.tiers == "128k" && song.song_id == "42" && song.copyright_id == "6001"
+    assert needs_link(track.clone()) && !needs_link(Track { id: "tx:1", name: "T", source: "tx", path: "a.mp3" })
+    assert !needs_link(Track { id: "webdav:/a", name: "W", source: "webdav" }) && !needs_link(Track { id: "local:x", name: "X" })
+}
+
+@tag("sdk-engine")
+test "a saved platform song that waits for its link asks for it, and starts nothing when no source offers it" {
+    provide { lxsdk.Native } {
+        let s = State { queue: Queue { tracks: [Track { id: "kw:1", name: "K", source: "kw" }], at: .Some(0) } }
+        s.replay_wait = .Some(0)
+        assert !begin_replay(mut s) && s.replay_wait.is_none() && s.replay.is_none() && s.job == 0
+        // The reason reaches the player bar, which every page shows.
+        assert s.problem.starts_with("没有启用的音源提供")
+    }
+}
+
+@tag("sdk-engine")
+test "a downloaded file of a saved song is kept on its own track, and nothing plays when the song has left the queue" {
+    provide { playback.Native } {
+        provide { lxsdk.Native } {
+            let s = State { queue: Queue { tracks: [Track { id: "kw:1", name: "K", source: "kw" }, Track { id: "wy:2", name: "B", source: "wy" }], at: .Some(1) } }
+            keep_replay(mut s, 0, song_of_track(s.queue.tracks[0].clone()), "/nonexistent/kept.wav")
+            assert s.queue.tracks[0].path == "/nonexistent/kept.wav" && s.queue.at == .Some(1) && !s.playing
+            keep_replay(mut s, 0, song_of_track(s.queue.tracks[1].clone()), "/nonexistent/left.wav")
+            assert s.queue.tracks[1].path.is_empty() && s.queue.tracks[0].path == "/nonexistent/kept.wav"
+        }
+    }
+}
+

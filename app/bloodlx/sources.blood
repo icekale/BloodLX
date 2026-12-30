@@ -327,7 +327,7 @@ pub fn cancel_import(mut s: State) {
 }
 
 /// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy;
-/// an LX backup (.lxmc) adds its loved songs at once.
+/// an LX backup (.lxmc) adds its loved songs and playlists at once.
 /// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     if s.job != 0 {
@@ -361,32 +361,56 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     start_import(mut s, move path)
 }
 
-/// Adds the loved songs of an LX backup to the loved shelf at once, skipping songs already there. False when the file is not a backup.
+/// Adds the loved songs of an LX backup to the loved shelf, and its playlists to the user's lists, at once, skipping songs and same-name lists
+/// already there. False when the file is not a backup.
 /// shortcut: each song checks the whole loved list, so a backup of thousands of songs stalls the window; upgrade with an id set when that happens.
 priv fn import_backup(mut s: State, path: str) -> bool needs { std.sys.Fs } {
     s.import_step = 6
-    match lxmc_loved(path) {
-        .None => {
-            s.source_note = t(s.lang, "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。", "This is not an LX backup, or it has no usable “My Favorites” list.")
-            false
-        }
+    let loved = lxmc_loved(path.clone())
+    let lists = lxmc_lists(path)
+    if loved.is_none() && lists.is_none() {
+        s.source_note = t(s.lang, "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。", "This is not an LX backup, or it has no usable “My Favorites” list.")
+        return false
+    }
+    let added: u64 = 0
+    match loved {
         .Some(list) => {
-            let added: u64 = 0
-            for t in list {
-                if !s.loves(t.clone()) {
-                    s.loved.push(t.clone())
+            for song in list {
+                if !s.loves(song.clone()) {
+                    s.loved.push(song.clone())
                     added += 1
                 }
             }
-            if added == 0 {
-                s.source_note = t(s.lang, "LX「我的喜欢」里没有可导入的新歌。", "There are no new songs to import from the LX “My Favorites” list.")
-            } else {
-                s.config_dirty = true
-                s.source_note = t(s.lang, "已导入 $added 首收藏歌曲（LX「我的喜欢」）。", "Imported ${songs_of(added, .En)} to Liked songs (LX “My Favorites”).")
-            }
-            true
         }
+        .None => {}
     }
+    let made: u64 = 0
+    match lists {
+        .Some(all) => {
+            for l in all {
+                let taken = false
+                for m in s.mine.clone() {
+                    if m.name == l.name { taken = true }
+                }
+                if !taken {
+                    s.mine.push(l.clone())
+                    made += 1
+                }
+            }
+        }
+        .None => {}
+    }
+    if added > 0 || made > 0 { s.config_dirty = true }
+    s.source_note = if added == 0 && made == 0 {
+        t(s.lang, "LX 备份里没有可导入的新歌或新列表。", "The LX backup has no new songs or playlists to import.")
+    } else if made == 0 {
+        t(s.lang, "已导入 $added 首收藏歌曲（LX「我的喜欢」）。", "Imported ${songs_of(added, .En)} to Liked songs (LX “My Favorites”).")
+    } else if added == 0 {
+        t(s.lang, "已导入 $made 个列表（LX「我的列表」）。", "Imported $made playlists (LX “My Playlists”).")
+    } else {
+        t(s.lang, "已导入 $added 首收藏歌曲（LX「我的喜欢」）和 $made 个列表（LX「我的列表」）。", "Imported ${songs_of(added, .En)} to Liked songs and $made playlists (LX “My Playlists”).")
+    }
+    true
 }
 
 /// Imports the script at `path`: its name is read from the file, and its handshake runs in the background (poll_import).
@@ -619,7 +643,48 @@ pub fn track_of_song(song: lxsdk.Song) -> Track {
     Track { id: "${song.platform}:${song.songmid}", name: song.name.clone(), singer: song.singer.clone(), album: song.album.clone(), source: song.platform.clone(), path: "", tiers: song.tiers.clone(), hash: song.hash.clone(), song_id: song.song_id.clone(), copyright_id: song.copyright_id.clone() }
 }
 
-/// Adds the downloaded file to the queue as the song's track, and plays it.
+/// The song a saved platform track came from, rebuilt from the ids it kept, so its link can be asked again.
+pub fn song_of_track(track: Track) -> lxsdk.Song {
+    let songmid = match try track.id.find(":") {
+        .Ok(at) => track.id[at + 1..track.id.len()].clone()
+        .Err(_) => ""
+    }
+    lxsdk.Song { platform: track.source.clone(), songmid: songmid, name: track.name.clone(), singer: track.singer.clone(), album: track.album.clone(), interval: "", tiers: track.tiers.clone(), hash: track.hash.clone(), song_id: track.song_id.clone(), copyright_id: track.copyright_id.clone(), lrc_url: "", mrc_url: "", trc_url: "" }
+}
+
+/// Starts the link of the saved platform song that waits for it (start_track set replay_wait). Its file is downloaded and kept on that track
+/// (add_and_play), and it plays once it is the current one. False when nothing started; the player bar says why.
+// shortcut: while another request runs, play_song refuses, so the replay is dropped and the player bar says so; press play again, upgrade to retry on the next frame.
+pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native } {
+    match s.replay_wait.take() {
+        .Some(at) => {
+            if at >= s.queue.tracks.len() { return false }
+            let track = s.queue.tracks[at].clone()
+            if !play_song(mut s, song_of_track(track)) {
+                // play_song wrote why on the line of this page, which only some pages draw; the player bar shows it on every page.
+                s.problem = note_of(s, s.page)
+                return false
+            }
+            s.replay = .Some(at)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Keeps the downloaded file on the saved song at queue place `at`, if that song is still there; it plays when it is the current one.
+/// Otherwise the file is deleted, since nothing will play it.
+pub fn keep_replay(mut s: State, at: u64, song: lxsdk.Song, path: str) needs { playback.Native, lxsdk.Native } {
+    if at >= s.queue.tracks.len() || s.queue.tracks[at].id != "${song.platform}:${song.songmid}" {
+        // shortcut: a file of a song that left the queue during its download is deleted without a note; upgrade when the note can say it.
+        let _ = lxsdk.delete_file(path.clone())
+        return
+    }
+    s.queue.tracks[at].path = path.clone()
+    if s.queue.at == .Some(at) { start_current(mut s) }
+}
+
+/// Adds the downloaded file to the queue as the song's track, and plays it. A saved song asked again for its link keeps the file on its track.
 priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, lxsdk.Native } {
     if s.checking {
         let ok = check_decoded(mut s, path)
@@ -638,11 +703,16 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
     }
     match s.play_hit.take() {
         .Some(song) => {
-            let track = track_of_song(song)
-            track.path = path.clone()
-            s.queue.tracks.push(track)
-            s.queue.at = .Some(s.queue.tracks.len() - 1)
-            start_current(mut s)
+            match s.replay.take() {
+                .Some(at) => keep_replay(mut s, at, song, path.clone())
+                .None => {
+                    let track = track_of_song(song)
+                    track.path = path.clone()
+                    s.queue.tracks.push(track)
+                    s.queue.at = .Some(s.queue.tracks.len() - 1)
+                    start_current(mut s)
+                }
+            }
         }
         .None => {}
     }
@@ -666,6 +736,16 @@ priv fn write_note(mut s: State, p: Page, text: str) {
     }
 }
 
+/// The line of page `p`, where write_note writes.
+priv fn note_of(s: State, p: Page) -> str {
+    match p {
+        .Charts => s.board_note.clone()
+        .Discover => s.list_note.clone()
+        .Remote => s.remote_note.clone()
+        _ => s.note.clone()
+    }
+}
+
 /// Shows a step of a play or a self-test on its page: the sources page for a self-test, else the page the play started on.
 priv fn progress(mut s: State, note: str) {
     if s.checking { s.source_note = note.clone() } else { set_note(mut s, note.clone()) }
@@ -673,9 +753,12 @@ priv fn progress(mut s: State, note: str) {
 
 /// Ends a play or a self-test, leaving `note` on the page it was started from: the sources page for a self-test, else the page the play started on.
 priv fn play_done(mut s: State, note: str) -> bool {
+    // A failed replay of the current song says why in the player bar too, since its page line may not be drawn (a finished one took s.replay).
+    if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { s.problem = note.clone() }
     s.job = 0
     s.play_hit = .None
     s.play_from = ""
+    s.replay = .None
     if s.checking { s.source_note = note.clone(); s.import_step = 6 } else { set_note(mut s, note.clone()) }
     s.checking = false
     true

@@ -41,12 +41,12 @@ test "importing a backup adds its loved songs once, and says so" {
             let s = State {}
             s.source_path = file.clone()
             assert begin_import(mut s)
-            assert s.loved.len() == 1 && s.config_dirty
-            assert s.source_note == "已导入 1 首收藏歌曲（LX「我的喜欢」）。"
+            assert s.loved.len() == 1 && s.mine.len() == 1 && s.config_dirty
+            assert s.source_note == "已导入 1 首收藏歌曲（LX「我的喜欢」）和 1 个列表（LX「我的列表」）。"
             s.source_path = file.clone()
             assert begin_import(mut s)
-            assert s.loved.len() == 1
-            assert s.source_note == "LX「我的喜欢」里没有可导入的新歌。"
+            assert s.loved.len() == 1 && s.mine.len() == 1
+            assert s.source_note == "LX 备份里没有可导入的新歌或新列表。"
             assert s.importing.is_none() && s.sources.is_empty() && s.job == 0
         }
     }
@@ -83,7 +83,7 @@ test "importing a backup with nothing new says so and leaves the config alone; a
             s.source_path = empty.clone()
             assert begin_import(mut s)
             assert s.loved.len() == 0 && !s.config_dirty
-            assert s.source_note == "LX「我的喜欢」里没有可导入的新歌。"
+            assert s.source_note == "LX 备份里没有可导入的新歌或新列表。"
             let plain = std.path.join(t.path(), "plain.lxmc")
             std.sys.write_text(plain.clone(), "console.log(1)\n")?
             s.source_path = plain.clone()
@@ -93,3 +93,36 @@ test "importing a backup with nothing new says so and leaves the config alone; a
         }
     }
 }
+
+// A synthetic LX backup with an empty love list, LX's temporary list, a list "夜跑" with one song, and a nameless list.
+priv fn backup_lists_hex() -> str { "1f8b08006592346b02ffab562ac849acf4c92c2e51b25288ae56ca4c01d24a39f965a94a3a0a4a7989b9a920feb38e89cf67b53c9d36e7d99a4520f11ca8fad85a1d05989e94d4b4c4d29c12646d2f77cf78b16ec9d38ee92f16ae40d606d3925d1e6f8862cdcc2d4f97ac04891467e6a5a71681c49e4e5cf16cee86277b968185f34b8b9253215a41fcdcd4924420af5a293127a934d70f6accd3fe6dcf9a173cdfd7a7545b8becc292d4dc0264eb5eac9ffa74c21adcce2baf8cb744561f82eab2605417955722bb08d5e65c146f3e5d32e7c5f689386c344256e98466a3110956a21884c332636435ce68961913b22cb61600aad781a43e020000" }
+
+@tag("sdk-engine")
+test "an LX backup's own lists come in by name, without the love, temp and nameless ones, and once" {
+    provide { lxsdk.Native } {
+        provide { std.sys.Host } {
+            let t = std.r#test.TempDir.with_prefix("bloodlx-lxmc-lists")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let file = std.path.join(t.path(), "lists.lxmc")
+            std.sys.Fs.write(file.clone(), lxsdk.hex_bytes(backup_lists_hex()))?
+            match lxmc_lists(file.clone()) {
+                .Some(lists) => {
+                    assert lists.len() == 2
+                    assert lists[0].name == "默认列表" && lists[0].tracks.len() == 1 && lists[0].tracks[0].id == "kw:1"
+                    assert lists[1].name == "夜跑" && lists[1].tracks[0].id == "wy:2"
+                }
+                .None => assert false
+            }
+            let s = State {}
+            s.source_path = file.clone()
+            assert begin_import(mut s)
+            assert s.mine.len() == 2 && s.config_dirty
+            assert s.source_note == "已导入 2 个列表（LX「我的列表」）。"
+            s.source_path = file.clone()
+            assert begin_import(mut s)
+            assert s.mine.len() == 2
+            assert s.source_note == "LX 备份里没有可导入的新歌或新列表。"
+        }
+    }
+}
+
