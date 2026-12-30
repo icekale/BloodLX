@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -50,6 +51,7 @@ static double bl_pb_weight(double d, double cut) {
 typedef struct {
     ma_data_source_base base; /* must stay first: miniaudio hands this struct back to us */
     ma_decoder decoder;
+    void *mem;          /* the whole file, when the decoder reads it from memory (a WAV that Blood decoded); else NULL */
     uint32_t in_rate;
     uint32_t out_rate;
     double step;        /* input frames per output frame */
@@ -184,17 +186,30 @@ static ma_data_source_vtable bl_pb_source_vtable = {
     bl_pb_src_read, bl_pb_src_seek, bl_pb_src_format, bl_pb_src_cursor, bl_pb_src_length, NULL, 0,
 };
 
-/* Opens `path` as a source at `out_rate`. Only the first frames are read now; the rest is decoded as it is asked for. */
-static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, uint32_t out_rate) {
+/* Opens `path`, or the `size` bytes of a whole file at `data` (copied) when `data` is not NULL, as a source at `out_rate`. Only
+ * the first frames are read now; the rest is decoded as it is asked for. */
+static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint8_t *data, size_t size, uint32_t out_rate) {
     memset(s, 0, sizeof *s);
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, BL_PB_CHANNELS, 0);
-    ma_result r = ma_decoder_init_file(path, &cfg, &s->decoder);
-    if (r != MA_SUCCESS) return r;
+    ma_result r;
+    if (data != NULL) {
+        s->mem = malloc(size);
+        if (s->mem == NULL) return MA_OUT_OF_MEMORY;
+        memcpy(s->mem, data, size);
+        r = ma_decoder_init_memory(s->mem, size, &cfg, &s->decoder);
+    } else {
+        r = ma_decoder_init_file(path, &cfg, &s->decoder);
+    }
+    if (r != MA_SUCCESS) {
+        free(s->mem);
+        return r;
+    }
     ma_data_source_config base = ma_data_source_config_init();
     base.vtable = &bl_pb_source_vtable;
     r = ma_data_source_init(&base, &s->base);
     if (r != MA_SUCCESS) {
         ma_decoder_uninit(&s->decoder);
+        free(s->mem);
         return r;
     }
     s->in_rate = s->decoder.outputSampleRate;
@@ -213,6 +228,7 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, uint32_t o
         free(s->buf);
         ma_data_source_uninit(&s->base);
         ma_decoder_uninit(&s->decoder);
+        free(s->mem);
         return MA_OUT_OF_MEMORY;
     }
     for (int p = 0; p <= BL_PB_PHASES; p++) {
@@ -229,6 +245,7 @@ static void bl_pb_source_close(bl_pb_source *s) {
     ma_decoder_uninit(&s->decoder);
     free(s->table);
     free(s->buf);
+    free(s->mem);
 }
 
 /* ---- handles -------------------------------------------------------------- */
@@ -590,19 +607,13 @@ int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
 
 /* ---- sound: one song, resampled as it is read ------------------------------ */
 
-int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, uint64_t *out) {
-    if (path_len == 0) return MA_INVALID_ARGS;
+/* A sound of the file at `path`, or of the whole file in memory at `data` (see bl_pb_source_open). */
+static int32_t bl_pb_sound_make(uint64_t engine, const char *path, const uint8_t *data, size_t len, uint64_t *out) {
     ma_engine *e = &bl_pb_engine_of(engine)->engine;
-    char *p = bl_pb_cpath(path, path_len);
-    if (p == NULL) return MA_OUT_OF_MEMORY;
     bl_pb_sound *s = (bl_pb_sound *)calloc(1, sizeof *s);
-    if (s == NULL) {
-        free(p);
-        return MA_OUT_OF_MEMORY;
-    }
+    if (s == NULL) return MA_OUT_OF_MEMORY;
     uint32_t rate = ma_engine_get_sample_rate(e);
-    ma_result r = bl_pb_source_open(&s->source, p, rate);
-    free(p);
+    ma_result r = bl_pb_source_open(&s->source, path, data, len, rate);
     if (r != MA_SUCCESS) {
         free(s);
         return r;
@@ -618,6 +629,21 @@ int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, 
     s->rate = rate;
     *out = (uint64_t)(uintptr_t)s;
     return MA_SUCCESS;
+}
+
+int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, uint64_t *out) {
+    if (path_len == 0) return MA_INVALID_ARGS;
+    char *p = bl_pb_cpath(path, path_len);
+    if (p == NULL) return MA_OUT_OF_MEMORY;
+    int32_t r = bl_pb_sound_make(engine, p, NULL, 0, out);
+    free(p);
+    return r;
+}
+
+/* A song given as a whole file in memory, such as the WAV that Blood decodes an AAC song to. The bytes are copied. */
+int32_t bl_pb_sound_open_mem(uint64_t engine, const uint8_t *data, size_t len, uint64_t *out) {
+    if (len == 0) return MA_INVALID_ARGS;
+    return bl_pb_sound_make(engine, NULL, data, len, out);
 }
 
 void bl_pb_sound_close(uint64_t h) {
@@ -728,6 +754,40 @@ int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, ui
     *rate = d.outputSampleRate;
     *format = bl_pb_code_of(d.outputFormat);
     ma_decoder_uninit(&d);
+    return MA_SUCCESS;
+}
+
+/* The size in bytes of the file at `path`. ma_fopen takes UTF-8 paths on Windows too. */
+int32_t bl_pb_file_size(const uint8_t *path, size_t path_len, uint64_t *size) {
+    if (path_len == 0) return MA_INVALID_ARGS;
+    char *p = bl_pb_cpath(path, path_len);
+    if (p == NULL) return MA_OUT_OF_MEMORY;
+    FILE *f = NULL;
+    ma_result r = ma_fopen(&f, p, "rb");
+    free(p);
+    if (r != MA_SUCCESS) return r;
+    long n = -1;
+    if (fseek(f, 0, SEEK_END) == 0) n = ftell(f);
+    fclose(f);
+    if (n < 0) return MA_IO_ERROR;
+    *size = (uint64_t)n;
+    return MA_SUCCESS;
+}
+
+/* Reads the start of the file at `path` into `out`, up to its `cap` bytes; `got` is how many were read. */
+int32_t bl_pb_file_read(const uint8_t *path, size_t path_len, uint8_t *out, size_t cap, uint64_t *got) {
+    if (path_len == 0) return MA_INVALID_ARGS;
+    char *p = bl_pb_cpath(path, path_len);
+    if (p == NULL) return MA_OUT_OF_MEMORY;
+    FILE *f = NULL;
+    ma_result r = ma_fopen(&f, p, "rb");
+    free(p);
+    if (r != MA_SUCCESS) return r;
+    size_t n = fread(out, 1, cap, f);
+    int bad = ferror(f);
+    fclose(f);
+    if (bad) return MA_IO_ERROR;
+    *got = (uint64_t)n;
     return MA_SUCCESS;
 }
 

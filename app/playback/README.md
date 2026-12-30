@@ -98,7 +98,9 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 
 - Windows（WASAPI）的真实出声还没有验证；CI 只证明它能编译、链接和通过测试。
 - macOS 上重采样后的听感还没有确认。
-- AAC、ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。
+- ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。AAC-LC（M4A 或 ADTS）由 `aac` 包整首解成内存中的
+  16 位 WAV，再交给 miniaudio 播放（`Sound.open`、`file_info`）。4 分钟的歌在 release 构建下打开约 0.5 秒（实测），
+  解成的 WAV 约 42 MB，开歌时 C 侧还会复制一份；HE-AAC 会报错。
 - 标签、封面、EQ 还没有接到 Blood 里。
 - `pause`、`seek_ms`、`set_volume` 还没有被界面调用，lint 会提示 `unwired_export`，接入界面后消失。
 - 只测了 1 秒和 10 秒的素材，长歌的跳转精度和首尾边界没有专门测。

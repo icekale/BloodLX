@@ -70,16 +70,19 @@ test "an AudioSpecificConfig of an object type this decoder does not have yet is
     }
 }
 
-/// The worst difference, in 16-bit steps, between `pcm` (floats, possibly past full scale) and the little-endian s16 bytes `gold`.
-/// A 16-bit writer clips past full scale, so each sample is clipped to the s16 range before it is compared.
-fn worst_step(pcm: Vec<f64>, gold: Vec<u8>) -> i64 {
+/// The 16-bit sample at byte `at` of `b`, little-endian.
+fn s16_at(b: Vec<u8>, at: u64) -> i64 {
+    let u = b[at].to_u64() + b[at + 1].to_u64() * 256
+    if u >= 32768 { u.to_i64() - 65536 } else { u.to_i64() }
+}
+
+/// The worst difference, in 16-bit steps, between the samples of the WAV file `wav` (after its 44-byte header) and the
+/// little-endian s16 bytes `gold`. Both writers clip past full scale.
+fn worst_step(wav: Vec<u8>, gold: Vec<u8>) -> i64 {
     let worst: i64 = 0
-    for i in 0..pcm.len() {
-        let v = std.f64.round(pcm[i] * 32768.0).to_i64()
-        if v > 32767 { v = 32767 }
-        if v < -32768 { v = -32768 }
-        let u = gold[2 * i].to_u64() + gold[2 * i + 1].to_u64() * 256
-        let g = if u >= 32768 { u.to_i64() - 65536 } else { u.to_i64() }
+    for i in 0..gold.len() / 2 {
+        let v = s16_at(wav, 44 + 2 * i)
+        let g = s16_at(gold, 2 * i)
         let d = if v > g { v - g } else { g - v }
         if d > worst { worst = d }
     }
@@ -90,9 +93,9 @@ test "the AAC-LC sine stream decodes to the golden PCM, within one 16-bit step" 
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("sine48.adts"))?
         let gold = std.sys.Fs.read(testdata("sine48_48k.s16"))?
-        let pcm = decode_adts(bytes)?
-        assert pcm.len() * 2 == gold.len()
-        assert worst_step(pcm, gold) <= 1
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
 
@@ -100,9 +103,9 @@ test "an M4A AAC-LC mono track decodes to its golden PCM, within one 16-bit step
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("sine441.m4a"))?
         let gold = std.sys.Fs.read(testdata("sine441_44k.s16"))?
-        let pcm = decode_m4a(bytes)?
-        assert pcm.len() * 2 == gold.len()
-        assert worst_step(pcm, gold) <= 1
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
 
@@ -110,9 +113,9 @@ test "an ADTS AAC-LC stereo stream decodes to its golden PCM, left and right int
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("enc48.adts"))?
         let gold = std.sys.Fs.read(testdata("enc48.lavc.s16"))?
-        let pcm = decode_adts(bytes)?
-        assert pcm.len() * 2 == gold.len()
-        assert worst_step(pcm, gold) <= 1
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
 
@@ -120,9 +123,9 @@ test "an M4A AAC-LC stereo track skips its priming and decodes to its golden PCM
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("enc48m.m4a"))?
         let gold = std.sys.Fs.read(testdata("enc48m.lavc.s16"))?
-        let pcm = decode_m4a(bytes)?
-        assert pcm.len() * 2 == gold.len()
-        assert worst_step(pcm, gold) <= 1
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
 
@@ -130,9 +133,9 @@ test "a mono AAC-LC stream with noise-filled bands decodes to its lavc golden PC
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("pns48.adts"))?
         let gold = std.sys.Fs.read(testdata("pns48.s16"))?
-        let pcm = decode_adts(bytes)?
-        assert pcm.len() * 2 == gold.len()
-        assert worst_step(pcm, gold) <= 1
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
 
@@ -140,9 +143,9 @@ test "a 5.1 ADTS stream decodes to its lavc golden, in the front-left, front-rig
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("mc51.adts"))?
         let gold = std.sys.Fs.read(testdata("mc51.s16"))?
-        let pcm = decode_adts(bytes)?
-        assert pcm.len() * 2 == gold.len()
-        assert worst_step(pcm, gold) <= 1
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
 
@@ -150,16 +153,45 @@ test "a 7.1 ADTS stream decodes to its lavc golden, with the side pair after the
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("mc71.adts"))?
         let gold = std.sys.Fs.read(testdata("mc71.s16"))?
-        let pcm = decode_adts(bytes)?
-        assert pcm.len() * 2 == gold.len()
-        assert worst_step(pcm, gold) <= 1
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
 
 test "an HE-AAC M4A track is refused, not decoded as its half-rate core" {
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("he48.m4a"))?
-        match try decode_m4a(bytes) {
+        match try wav_of(bytes.clone()) {
+            .Ok(_) => { assert false }
+            .Err(_) => { assert true }
+        }
+        match try info_of(bytes) {
+            .Ok(_) => { assert false }
+            .Err(_) => { assert true }
+        }
+    }
+}
+
+test "info_of reads a song's rate and channels from its headers, and wav_of writes them in the WAV header" {
+    provide { std.sys.Host } {
+        let m4a = std.sys.Fs.read(testdata("sine441.m4a"))?
+        let info = info_of(m4a.clone())?
+        assert info.rate == 44100 && info.channels == 1
+        let wav = wav_of(m4a)?
+        assert wav[0] == 82 && wav[8] == 87 && wav[36] == 100
+        assert s16_at(wav, 22) == 1 && s16_at(wav, 34) == 16
+        assert wav[24].to_u64() + wav[25].to_u64() * 256 + wav[26].to_u64() * 65536 == 44100
+        assert wav[40].to_u64() + wav[41].to_u64() * 256 + wav[42].to_u64() * 65536 + 44 == wav.len()
+        let six = info_of(std.sys.Fs.read(testdata("mc51.adts"))?)?
+        assert six.channels == 6
+    }
+}
+
+test "bytes that are neither ADTS nor M4A are refused" {
+    provide { std.sys.Host } {
+        let wav = std.sys.Fs.read(testdata("sine48_48k.s16"))?
+        match try wav_of(wav) {
             .Ok(_) => { assert false }
             .Err(_) => { assert true }
         }
