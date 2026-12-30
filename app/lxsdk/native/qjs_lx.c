@@ -995,14 +995,16 @@ static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 #define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
 #endif
 
-static int job_busy;     /* a thread is running or its answer has not been taken */
+static int job_busy;     /* a thread is running; cleared with job_done, under the same lock */
 static int job_done;     /* the answer is ready */
 static char *job_answer; /* the answer, until the next start */
 
+/* Publishes the answer and frees the slot in one step. The thread must not clear job_busy after this: a new job may have started. */
 static void job_finish(char *answer) {
     JOB_LOCK();
     job_answer = answer;
     job_done = 1;
+    job_busy = 0;
     JOB_UNLOCK();
 }
 
@@ -1024,27 +1026,32 @@ static const char *run_job(int op, const char *a, const char *b) {
     }
 }
 
+static void job_free(struct job *j) {
+    free(j->a);
+    free(j->b);
+    free(j);
+}
+
+/* A job that could not start: the slot it took is freed here, since no thread ever will. */
 static void job_refused(struct job *j) {
     JOB_LOCK();
     job_busy = 0;
     JOB_UNLOCK();
-    free(j->a);
-    free(j->b);
-    free(j);
+    job_free(j);
 }
 
 #if defined(_WIN32)
 static DWORD WINAPI job_main(LPVOID arg) {
     struct job *j = (struct job *)arg;
     job_finish(strdup(run_job(j->op, j->a, j->b)));
-    job_refused(j);
+    job_free(j);
     return 0;
 }
 #else
 static void *job_main(void *arg) {
     struct job *j = (struct job *)arg;
     job_finish(strdup(run_job(j->op, j->a, j->b)));
-    job_refused(j);
+    job_free(j);
     return NULL;
 }
 #endif
@@ -1106,11 +1113,10 @@ int32_t lx_sdk_poll(void) {
     return done;
 }
 
-/* The answer of the finished request, and the job is free to start again. Valid until the next start. */
+/* The answer of the finished request. Valid until the next start. */
 const char *lx_sdk_take(void) {
     JOB_LOCK();
     const char *answer = job_answer ? job_answer : "";
-    job_busy = 0;
     JOB_UNLOCK();
     return answer;
 }
