@@ -3542,11 +3542,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/pic.js
+  // shims/mg-pic.js
   var pic_default3 = {
     async getPic(songInfo) {
-      const info = await getMusicInfo(songInfo.songmid);
-      return info.img;
+      const resp = await httpFetch("https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceType=2", { method: "POST", form: { resourceId: songInfo.songmid } }).promise;
+      return resp.body?.resource?.[0]?.albumImgs?.[0]?.img || null;
     }
   };
 
