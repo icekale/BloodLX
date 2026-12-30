@@ -622,7 +622,13 @@ pub fn seek_target(pos: u64, len: u64, delta: i64) -> u64 {
     if to <= 0 { 0 } else if to.to_u64() > len { len } else { to.to_u64() }
 }
 
+/// The hotkey ids of the media keys on Windows: play or pause, the next song, the one before. The tray menu posts the same ids (app/tray/native/tray.c).
+pub const MEDIA_PLAY: u32 = 1
+pub const MEDIA_NEXT: u32 = 2
+pub const MEDIA_PREV: u32 = 3
+
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓ move the volume 5%.
+/// The media keys (registered in `main`) play or pause, skip on and skip back, with the window hidden too.
 /// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut.
 /// shortcut: a focused button or switch gets Space only after the window's keys, so Space plays or pauses there (Enter still presses it);
 /// upgrade when the toolkit lets a focused control keep Space first.
@@ -635,6 +641,9 @@ priv fn shortcuts(mut v: ui.View<Msg>) {
     v.key(.Right, plain, .SeekBy(5000))
     v.key(.Up, plain, .VolumeBy(0.05))
     v.key(.Down, plain, .VolumeBy(-0.05))
+    v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
+    v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
+    v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
 }
 
 /// Moves the loaded song to `ms`.
@@ -1645,11 +1654,22 @@ pub fn main() -> u8 {
     provide { ui.WindowHost } {
         provide { playback.Native } {
         provide { lxsdk.Native } {
+        provide { tray.Native } {
             // The window is opened here, not by ui.run, so the callback has its handle: pictures are uploaded to this window.
             let sh = ui.Window.open(WINDOW_W, WINDOW_H, app_name(), if s.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }, ui.SurfaceMode.Standard {})
             if !sh.is_open() { return 2u8 }
             defer sh.close()
             let host = sh.host_handle()
+            // The media keys are for the whole system, so they work with the window hidden. Other systems have no such keys here.
+            // shortcut: a key another program already holds fails without a word (the result is dropped), upgrade when the window can show a note.
+            if std.os.target() is .Windows {
+                let _ = ui.Window.register_hotkey(mut sh, MEDIA_PLAY, 0xB3u32, ui.Mods {})
+                let _ = ui.Window.register_hotkey(mut sh, MEDIA_NEXT, 0xB0u32, ui.Mods {})
+                let _ = ui.Window.register_hotkey(mut sh, MEDIA_PREV, 0xB1u32, ui.Mods {})
+            }
+            // The tray icon's close button hides the window to it, so the icon is the way back: it is taken off on the way out.
+            let _ = tray.add(s.lang is .En)
+            defer tray.remove()
             let scene: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
             ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                 let was = st.playing
@@ -1663,6 +1683,10 @@ pub fn main() -> u8 {
                 }
                 if stale { return cmds }
                 if saves_config(msg.clone()) { st.config_dirty = true }
+                match msg.clone() {
+                    .SetLang(l) => tray.set_english(l is .En)
+                    _ => {}
+                }
                 let c = cmds
                 match msg.clone() {
                     .Go(p) => {
@@ -1799,6 +1823,7 @@ pub fn main() -> u8 {
                 c
             })
             0u8
+        }
         }
         }
     }
