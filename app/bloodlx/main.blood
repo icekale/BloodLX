@@ -138,6 +138,10 @@ pub enum Msg {
     AddTo(u64)
     AddCancel
     RemoveRow(u64)
+    /// The song of the row plays next: a copy goes after the song playing.
+    PlayNext(u64)
+    /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
+    MoveRow(u64, u64, f32)
     DeleteList
     /// Remote: a folder opened by its row, a song played by its row, or the folder above the open one.
     OpenRemote(u64)
@@ -492,6 +496,20 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.menu = .None
             remove_row(mut s, i)
         }
+        .PlayNext(i) => {
+            s.menu = .None
+            if table_track(s, i) is .Some(tr) {
+                s.queue.play_next(tr)
+                s.problem = t(s.lang, "已加入下一首。", "Added to play next.")
+            }
+        }
+        .MoveRow(from, to, y) => {
+            s.menu = .None
+            if move_row(mut s, from, to) {
+                s.sel = .Some(to)
+                s.table_y = y
+            }
+        }
         .DeleteList => delete_list(mut s)
     }
 }
@@ -734,6 +752,14 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         v.key(.Up, plain, .SelectAt(up, reveal_y(s, win_h, up)))
         v.key(.Down, plain, .SelectAt(down, reveal_y(s, win_h, down)))
         if s.sel is .Some(i) { v.key(ui.KeyIn.Enter, plain, play_row(s, i)) }
+        // On a playlist, Alt+↑/↓ moves the selected row one place, and the table follows it.
+        let alt = ui.Mods { opt: true }
+        if s.page == .Mine {
+            if s.sel is .Some(i) {
+                if i > 0 { v.key(.Up, alt, .MoveRow(i, i - 1, reveal_y(s, win_h, i - 1))) }
+                if i + 1 < rows { v.key(.Down, alt, .MoveRow(i, i + 1, reveal_y(s, win_h, i + 1))) }
+            }
+        }
     } else {
         v.key(.Up, plain, .VolumeBy(0.05))
         v.key(.Down, plain, .VolumeBy(-0.05))
@@ -1070,6 +1096,24 @@ priv fn remove_row(mut s: State, i: u64) {
         if j != i { kept.push(s.mine[open].tracks[j].clone()) }
     }
     s.mine[open].tracks = kept
+}
+
+/// Swaps the rows `from` and `to` of the open playlist, which are beside each other; false when they are not rows of it. The list is rebuilt
+/// with pushes, as Vec has no swap.
+priv fn move_row(mut s: State, from: u64, to: u64) -> bool {
+    if s.page != .Mine || s.mine_open >= s.mine.len() { return false }
+    let open = s.mine_open
+    let n = s.mine[open].tracks.len()
+    if from >= n || to >= n || from == to { return false }
+    let lo = std.num.min(from, to)
+    let hi = std.num.max(from, to)
+    let moved: Vec<Track> = Vec.new()
+    for k in 0..n {
+        let src = if k == lo { hi } else if k == hi { lo } else { k }
+        moved.push(s.mine[open].tracks[src].clone())
+    }
+    s.mine[open].tracks = moved
+    true
 }
 
 /// Deletes the open list. The first press only asks again; the second deletes it, and the local page shows.
@@ -1962,6 +2006,10 @@ priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
                         v.on_click(play_row(s, i))
                         v.text("menu-play-label", t(s.lang, "播放", "Play"), item_text)
                     }
+                    v.row("menu-next", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                        v.on_click(.PlayNext(i))
+                        v.text("menu-next-label", t(s.lang, "加入下一首", "Play next"), item_text)
+                    }
                     v.row("menu-add", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
                         v.on_click(.AddRow(i))
                         v.text("menu-add-label", t(s.lang, "加入歌单", "Add to playlist"), item_text)
@@ -1971,6 +2019,18 @@ priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
                         v.text("menu-like-label", like_label, item_text)
                     }
                     if s.page == .Mine {
+                        if i > 0 {
+                            v.row("menu-up", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                                v.on_click(.MoveRow(i, i - 1, reveal_y(s, v.vp().h, i - 1)))
+                                v.text("menu-up-label", t(s.lang, "上移", "Move up"), item_text)
+                            }
+                        }
+                        if i + 1 < table_len(s) {
+                            v.row("menu-down", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                                v.on_click(.MoveRow(i, i + 1, reveal_y(s, v.vp().h, i + 1)))
+                                v.text("menu-down-label", t(s.lang, "下移", "Move down"), item_text)
+                            }
+                        }
                         v.row("menu-remove", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
                             v.on_click(.RemoveRow(i))
                             v.text("menu-remove-label", t(s.lang, "从歌单移除", "Remove from playlist"), item_text)
