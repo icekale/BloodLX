@@ -1,0 +1,56 @@
+namespace aac
+
+/// The sampling rate at `index` (ISO/IEC 14496-3, Table 1.18). Callers check that the index is below 13 first.
+pub fn rate_of(index: u64) -> u64 {
+    let rates: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    rates[index]
+}
+
+/// The channel count of a channel configuration (ISO/IEC 14496-3, Table 1.19). Callers check that the configuration is not 0 first.
+pub fn channels_of(config: u64) -> u64 {
+    let counts: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 8]
+    counts[config]
+}
+
+/// What decoding needs from an AudioSpecificConfig: the core object type, its rate and channels, the extension (SBR or PS) it names,
+/// and the frame length. `ext_aot` and `ext_rate` are 0 when the config names no extension.
+@derive(Copy, Show)
+pub struct Asc { aot: u64, rate: u64, channels: u64, ext_aot: u64, ext_rate: u64, frame_len: u64 }
+
+/// Reads an AudioSpecificConfig, as an M4A `esds` box holds it. Fails on an object type or channel layout this decoder does not have yet.
+pub fn asc_of(move data: Vec<u8>) -> Asc fails { Error } {
+    let b = Bits.new(move data)
+    let aot = object_type(mut b)?
+    let rate = rate_at(mut b)?
+    let config = b.bits(4)?.to_u64()
+    let ext_aot: u64 = 0
+    let ext_rate: u64 = 0
+    if aot == 5 || aot == 29 {
+        ext_aot = aot
+        ext_rate = rate_at(mut b)?
+        aot = object_type(mut b)?
+    }
+    if aot != 2 { fail .Unsupported { what: "audio object type ${aot}" } }
+    if config == 0 { fail .Unsupported { what: "channel layout written in the stream" } }
+    // GASpecificConfig: the frame length flag, the core coder delay when its flag is set, then the extension flag.
+    let frame_len: u64 = 1024
+    if b.flag()? { frame_len = 960 }
+    if b.flag()? { b.skip(14)? }
+    b.skip(1)?
+    Asc { aot: aot, rate: rate, channels: channels_of(config), ext_aot: ext_aot, ext_rate: ext_rate, frame_len: frame_len }
+}
+
+/// An object type: 5 bits, or 31 and 6 more bits for the types from 32 on.
+priv fn object_type(mut b: Bits) -> u64 fails { Error } {
+    let t = b.bits(5)?.to_u64()
+    if t == 31 { return 32 + b.bits(6)?.to_u64() }
+    t
+}
+
+/// A sampling rate: 4 bits of index, or the index 15 and 24 bits that hold the rate itself.
+priv fn rate_at(mut b: Bits) -> u64 fails { Error } {
+    let index = b.bits(4)?.to_u64()
+    if index == 15 { return b.bits(24)?.to_u64() }
+    if index >= 13 { fail .Malformed { at: b.at } }
+    rate_of(index)
+}

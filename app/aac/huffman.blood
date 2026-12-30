@@ -1,0 +1,121 @@
+namespace aac
+
+// Spectral Huffman codebooks (ISO/IEC 14496-3 4.6.3, Tables 4.A.2-4.A.12), ported from syom 0.10.3.
+
+/// A spectral codebook. `next` is its code tree: `next[2 * node + bit]` is the child node (above 0), or `-(s + 1)` at the leaf of
+/// symbol `s`, or 0 where no code goes. `vals` holds `width` values per symbol. Unsigned books carry a sign bit per nonzero value.
+/// Book 11 carries escapes for magnitudes of 16.
+pub struct Book { width: u64, sign_bits: bool, escape: bool, next: Vec<i64>, vals: Vec<i64> }
+
+/// The values of each symbol: `width` digits of `s` in base `dim`, most significant first, each less `offset`.
+fn values_of(count: u64, width: u64, dim: u64, offset: i64) -> Vec<i64> {
+    let vals: Vec<i64> = Vec.new()
+    for s in 0..count {
+        for j in 0..width {
+            let place: u64 = 1
+            for _ in 0..(width - 1 - j) { place = place * dim }
+            vals.push(((s / place) % dim).to_i64() - offset)
+        }
+    }
+    vals
+}
+
+/// The code tree of a book, built from the length and the code of each symbol (most significant bit first).
+fn tree_of(len: [u8], code: [u32]) -> Vec<i64> {
+    let next: Vec<i64> = Vec.filled(2, 0)
+    for s in 0..len.len() {
+        let node: u64 = 0
+        let l = len[s].to_u64()
+        for j in 0..l {
+            let bit = ((code[s] >> (l - 1 - j).to_u32()) & 1).to_u64()
+            let at = node * 2 + bit
+            if j + 1 == l {
+                next[at] = -((s + 1).to_i64())
+            } else {
+                if next[at] == 0 {
+                    next.push(0)
+                    next.push(0)
+                    next[at] = (next.len() / 2 - 1).to_i64()
+                }
+                node = next[at].to_u64()
+            }
+        }
+    }
+    next
+}
+
+/// The book with `len` and `code` tables, whose symbols expand by `values_of`.
+fn book_of(len: [u8], code: [u32], width: u64, dim: u64, offset: i64, sign_bits: bool, escape: bool) -> Book {
+    Book {
+        width: width,
+        sign_bits: sign_bits,
+        escape: escape,
+        next: tree_of(len, code),
+        vals: values_of(len.len(), width, dim, offset),
+    }
+}
+
+/// The 11 spectral books, in codebook order (index `cb - 1`).
+pub fn books_new() -> Vec<Book> {
+    let books: Vec<Book> = Vec.new()
+    books.push(book_of(H1_LEN, H1_CODE, 4, 3, 1, false, false))
+    books.push(book_of(H2_LEN, H2_CODE, 4, 3, 1, false, false))
+    books.push(book_of(H3_LEN, H3_CODE, 4, 3, 0, true, false))
+    books.push(book_of(H4_LEN, H4_CODE, 4, 3, 0, true, false))
+    books.push(book_of(H5_LEN, H5_CODE, 2, 9, 4, false, false))
+    books.push(book_of(H6_LEN, H6_CODE, 2, 9, 4, false, false))
+    books.push(book_of(H7_LEN, H7_CODE, 2, 8, 0, true, false))
+    books.push(book_of(H8_LEN, H8_CODE, 2, 8, 0, true, false))
+    books.push(book_of(H9_LEN, H9_CODE, 2, 13, 0, true, false))
+    books.push(book_of(H10_LEN, H10_CODE, 2, 13, 0, true, false))
+    books.push(book_of(H11_LEN, H11_CODE, 2, 17, 0, true, true))
+    books
+}
+
+/// The scalefactor-delta book: symbol `s` is the delta `s - 60`.
+pub fn sf_book_new() -> Book {
+    book_of(SF_LEN, SF_CODE, 1, 121, 60, false, false)
+}
+
+/// The symbol of the next codeword of `book`. Fails when the bits are no codeword.
+fn symbol_of(mut b: Bits, book: Book) -> u64 fails { Error } {
+    let node: u64 = 0
+    loop {
+        let bit = b.bits(1)?.to_u64()
+        let next = book.next[node * 2 + bit]
+        if next == 0 { fail .Malformed { at: b.at } }
+        if next < 0 { return (-next - 1).to_u64() }
+        node = next.to_u64()
+    }
+}
+
+/// An escape magnitude (4.6.3.3): a run of 1s, then 0, sets the bit count `n` (from 4), and `n` bits follow.
+fn escaped(mut b: Bits, v: i64) -> i64 fails { Error } {
+    let n: u64 = 4
+    while b.flag()? {
+        n = n + 1
+        if n > 21 { fail .Malformed { at: b.at } }
+    }
+    let mag = (1 << n).to_i64() + b.bits(n)?.to_i64()
+    if v < 0 { -mag } else { mag }
+}
+
+/// The next tuple of `book`: its values, with the sign bits and escapes read. Unused slots are 0.
+pub fn tuple_of(mut b: Bits, book: Book) -> [i64; 4] fails { Error } {
+    let s = symbol_of(mut b, book)?
+    let v: [i64; 4] = [0, 0, 0, 0]
+    for i in 0..book.width {
+        v[i] = book.vals[s * book.width + i]
+    }
+    if book.sign_bits {
+        for i in 0..book.width {
+            if v[i] != 0 && b.flag()? { v[i] = -v[i] }
+        }
+    }
+    if book.escape {
+        for i in 0..book.width {
+            if v[i] == 16 || v[i] == -16 { v[i] = escaped(mut b, v[i])? }
+        }
+    }
+    v
+}

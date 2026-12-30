@@ -1,0 +1,141 @@
+namespace aac
+
+/// What a stream carries from frame to frame: the Huffman books, each channel's overlap of 1024 values and window shape of the
+/// last frame (up to eight channels), the IMDCT twiddle tables of both lengths, and the noise generator with the random vector
+/// of the last correlated band (`pns_shared`, valid while `pns_have`).
+pub struct Decoder { books: Vec<Book>, sf_book: Book, overlap: Vec<f64>, prev_shape: Vec<u64>, cos_l: Vec<f64>, sin_l: Vec<f64>, cos_s: Vec<f64>, sin_s: Vec<f64>, rng: u64, pns_shared: Vec<f64>, pns_have: bool }
+
+/// A decoder with nothing decoded yet. The noise generator starts from FFmpeg's seed 0x1f2e3d4c.
+pub fn Decoder.new() -> Decoder {
+    Decoder { books: books_new(), sf_book: sf_book_new(), overlap: Vec.filled(8192, 0.0), prev_shape: Vec.filled(8, 0), cos_l: cos_of(8192), sin_l: sin_of(8192), cos_s: cos_of(1024), sin_s: sin_of(1024), rng: 523124044, pns_shared: Vec.new(), pns_have: false }
+}
+
+/// The sampling-frequency index of `rate`. `rate` always comes from `rate_of`, so it is found.
+fn index_of(rate: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..13 {
+        if rate_of(i) == rate { found = i }
+    }
+    found
+}
+
+/// Copies `ids` into a Vec.
+fn seq(ids: [u64]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    for i in 0..ids.len() { v.push(ids[i]) }
+    v
+}
+
+/// The elements of a stream of `channels` channels in bitstream order: 0 a single channel, 1 a channel pair, 3 an LFE. These are
+/// the layouts of channel_configuration 1 to 7 (ISO/IEC 14496-3 Table 1.19). A program config element (configuration 0) is not
+/// decoded yet.
+fn elems_of(channels: u64) -> Vec<u64> fails { Error } {
+    if channels == 1 { return seq([0]) }
+    if channels == 2 { return seq([1]) }
+    if channels == 3 { return seq([0, 1]) }
+    if channels == 4 { return seq([0, 1, 0]) }
+    if channels == 5 { return seq([0, 1, 1]) }
+    if channels == 6 { return seq([0, 1, 1, 3]) }
+    if channels == 8 { return seq([0, 1, 1, 1, 3]) }
+    fail .Unsupported { what: "a ${channels}-channel layout (only channel_configuration 1 to 7 is decoded)" }
+}
+
+/// The output plane of each channel of such a stream, in bitstream order. The planes come in lavc's default order: front left,
+/// front right, front centre, LFE, back (or side) left and right.
+fn planes_of(channels: u64) -> Vec<u64> fails { Error } {
+    if channels == 1 { return seq([0]) }
+    if channels == 2 { return seq([0, 1]) }
+    if channels == 3 { return seq([2, 0, 1]) }
+    if channels == 4 { return seq([2, 0, 1, 3]) }
+    if channels == 5 { return seq([2, 0, 1, 4, 5]) }
+    if channels == 6 { return seq([2, 0, 1, 4, 5, 3]) }
+    if channels == 8 { return seq([2, 0, 1, 6, 7, 4, 5, 3]) }
+    fail .Unsupported { what: "a ${channels}-channel layout" }
+}
+
+/// The PCM of one raw data block of a `channels`-channel stream: its elements in layout order, as 1024 interleaved frames in
+/// the plane order. Fill, data-stream and end elements are skipped. An HE-AAC fill element (SBR) is refused.
+fn block_pcm(mut b: Bits, mut st: Decoder, fs: u64, channels: u64) -> Vec<f64> fails { Error } {
+    let elems = elems_of(channels)?
+    let planes = planes_of(channels)?
+    let out: Vec<f64> = Vec.filled(channels * 1024, 0.0)
+    let e: u64 = 0
+    let k: u64 = 0
+    loop {
+        let id = b.bits(3)?.to_u64()
+        if id == 7 { break }
+        if id == 0 || id == 1 || id == 3 {
+            if e >= elems.len() || elems[e] != id { fail .Malformed { at: b.at } }
+            e = e + 1
+            b.skip(4)?
+            if id == 1 {
+                let (l, r) = pair_pcm(mut b, mut st, fs, k)?
+                for n in 0..1024 {
+                    out[n * channels + planes[k]] = l[n]
+                    out[n * channels + planes[k + 1]] = r[n]
+                }
+                k = k + 2
+            } else {
+                let (ics, spec) = channel_spectrum(mut b, mut st, fs)?
+                let pcm = synth(mut st, k, ics, spec)
+                for n in 0..1024 { out[n * channels + planes[k]] = pcm[n] }
+                k = k + 1
+            }
+        } else if id == 4 {
+            b.skip(4)?
+            let align = b.flag()?
+            let count = b.bits(8)?.to_u64()
+            if count == 255 { count = count + b.bits(8)?.to_u64() }
+            if align { b.align()? }
+            b.skip(count * 8)?
+        } else if id == 6 {
+            let count = b.bits(4)?.to_u64()
+            if count == 15 { count = count + b.bits(8)?.to_u64() - 1 }
+            if count > 0 {
+                let ext = b.bits(4)?.to_u64()
+                if ext == 13 || ext == 14 { fail .Unsupported { what: "HE-AAC (SBR) in a fill element is not decoded yet" } }
+                b.skip(count * 8 - 4)?
+            }
+        } else {
+            fail .Unsupported { what: "AAC element ${id} (coupling channels and program config elements are not decoded yet)" }
+        }
+    }
+    if e != elems.len() { fail .Malformed { at: b.at } }
+    out
+}
+
+/// The PCM of an ADTS AAC-LC stream (1 to 8 channels, as channel_configuration 1 to 7 give them), interleaved, 1024 frames per
+/// block, as floats from about -1 to 1.
+pub fn decode_adts(data: Vec<u8>) -> Vec<f64> fails { Error } {
+    let frames = adts_frames(data)?
+    let st = Decoder.new()
+    let out: Vec<f64> = Vec.new()
+    for f in frames {
+        if f.aot != 2 { fail .Unsupported { what: "AAC object type ${f.aot}" } }
+        let b = Bits.new(move data.slice(f.at + f.head, f.at + f.len))
+        let pcm = block_pcm(mut b, mut st, index_of(f.rate), f.channels)?
+        // The synthesis gives 16-bit PCM units (the standard's scale); the samples out are floats from -1 to 1.
+        for i in 0..pcm.len() { out.push(pcm[i] / 32768.0) }
+    }
+    out
+}
+
+/// The PCM of an M4A AAC-LC track (1 to 8 channels), interleaved: one raw data block per sample, as floats from -1 to 1. The
+/// first edit list's media time is skipped (encoder priming); the end is not trimmed.
+pub fn decode_m4a(data: Vec<u8>) -> Vec<f64> fails { Error } {
+    let t = m4a_audio(data)?
+    if t.asc.aot != 2 { fail .Unsupported { what: "AAC object type ${t.asc.aot} in an M4A track" } }
+    if t.asc.ext_aot != 0 { fail .Unsupported { what: "HE-AAC (SBR or PS) in an M4A track is not decoded yet" } }
+    let st = Decoder.new()
+    let out: Vec<f64> = Vec.new()
+    // The priming is counted in frames; each frame holds one sample per channel.
+    let skip = t.skip * t.asc.channels
+    for i in 0..t.sizes.len() {
+        let b = Bits.new(move data.slice(t.offsets[i], t.offsets[i] + t.sizes[i]))
+        let pcm = block_pcm(mut b, mut st, index_of(t.asc.rate), t.asc.channels)?
+        for j in 0..pcm.len() {
+            if skip > 0 { skip = skip - 1 } else { out.push(pcm[j] / 32768.0) }
+        }
+    }
+    out
+}

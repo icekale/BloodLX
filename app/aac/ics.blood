@@ -1,0 +1,237 @@
+namespace aac
+
+// The individual channel stream of AAC-LC (ISO/IEC 14496-3 4.4.2.7, 4.6.1-4.6.3), ported from syom 0.10.3. The noise and
+// intensity bands are read as scalefactor slots here and filled in pns.blood and stereo.blood. Gain control is not decoded:
+// it fails as Malformed rather than guessing.
+
+/// A channel's `ics_info`: its window sequence (0 only long, 1 long start, 2 eight short, 3 long stop) and shape (0 sine,
+/// 1 KBD), the window groups (`group_len` windows each), and the scalefactor band offsets (`offs`) of its window length `wl`.
+pub struct Ics { seq: u64, shape: u64, short: bool, max_sfb: u64, groups: u64, group_len: Vec<u64>, wins: u64, wl: u64, offs: Vec<u64> }
+
+/// Copies `n` scalefactor-band offsets of `table` from `at`.
+fn copy_offsets(table: [u16], at: u64, n: u64) -> Vec<u64> {
+    let offs: Vec<u64> = Vec.new()
+    for i in 0..n { offs.push(table[at + i].to_u64()) }
+    offs
+}
+
+/// The scalefactor-band offsets of a sampling-frequency index, for long or short windows.
+fn offsets_of(fs: u64, short: bool) -> Vec<u64> fails { Error } {
+    if fs >= 12 { fail .Unsupported { what: "sampling frequency index ${fs}" } }
+    if short { return copy_offsets(SWB_SHORT, SWB_SHORT_AT[fs], SWB_SHORT_LEN[fs]) }
+    copy_offsets(SWB_LONG, SWB_LONG_AT[fs], SWB_LONG_LEN[fs])
+}
+
+/// The `ics_info` of a channel at sampling-frequency index `fs` (4.5.2.1). Only AAC-LC: a predictor is refused.
+pub fn ics_info(mut b: Bits, fs: u64) -> Ics fails { Error } {
+    b.skip(1)?
+    let seq = b.bits(2)?.to_u64()
+    let shape = b.bits(1)?.to_u64()
+    let short = seq == 2
+    let max_sfb: u64 = 0
+    let grouping: u64 = 0
+    if short {
+        max_sfb = b.bits(4)?.to_u64()
+        grouping = b.bits(7)?.to_u64()
+    } else {
+        max_sfb = b.bits(6)?.to_u64()
+        if b.flag()? { fail .Malformed { at: b.at } }
+    }
+    // A short window's grouping bits say which windows join the group before them (bit 6 for window 1 down to bit 0 for window 7).
+    let group_len: Vec<u64> = Vec.new()
+    group_len.push(1)
+    if short {
+        for i in 1..8 {
+            if ((grouping >> (7 - i)) & 1) == 1 {
+                let last = group_len.len() - 1
+                group_len[last] = group_len[last] + 1
+            } else {
+                group_len.push(1)
+            }
+        }
+    }
+    let offs = offsets_of(fs, short)?
+    if max_sfb + 1 > offs.len() { fail .Malformed { at: b.at } }
+    let wl: u64 = 1024
+    let wins: u64 = 1
+    if short {
+        wl = 128
+        wins = 8
+    }
+    let groups = group_len.len()
+    Ics { seq: seq, shape: shape, short: short, max_sfb: max_sfb, groups: groups, group_len: group_len, wins: wins, wl: wl, offs: offs }
+}
+
+/// The codebook of each (group, band), as the section data gives them: `cbs[g * max_sfb + sfb]`.
+fn section_data(mut b: Bits, ics: Ics) -> Vec<u64> fails { Error } {
+    let bits: u64 = 5
+    if ics.short { bits = 3 }
+    let esc: u64 = (1 << bits) - 1
+    let cbs: Vec<u64> = Vec.filled(ics.groups * ics.max_sfb, 0)
+    for g in 0..ics.groups {
+        let k: u64 = 0
+        while k < ics.max_sfb {
+            let cb = b.bits(4)?.to_u64()
+            if cb == 12 { fail .Malformed { at: b.at } }
+            let len: u64 = 0
+            loop {
+                let incr = b.bits(bits)?.to_u64()
+                len = len + incr
+                if incr != esc { break }
+            }
+            if len == 0 || k + len > ics.max_sfb { fail .Malformed { at: b.at } }
+            for sfb in k..(k + len) { cbs[g * ics.max_sfb + sfb] = cb }
+            k = k + len
+        }
+    }
+    cbs
+}
+
+/// The value of each (group, band) with a codebook, from the global gain and running deltas (4.6.2, 4.6.13.3): a spectral band's
+/// scalefactor, a noise band's energy (its first is 9 raw bits) or an intensity band's position. Zero bands get none.
+fn scale_factors(mut b: Bits, ics: Ics, cbs: [u64], global_gain: u64, sf_book: Book) -> Vec<i64> fails { Error } {
+    let sfs: Vec<i64> = Vec.filled(ics.groups * ics.max_sfb, 0)
+    let last: i64 = global_gain.to_i64()
+    let pos: i64 = 0
+    let nrg: i64 = global_gain.to_i64() - 90 - 256
+    let first_nrg = true
+    for g in 0..ics.groups {
+        for sfb in 0..ics.max_sfb {
+            let i = g * ics.max_sfb + sfb
+            let cb = cbs[i]
+            if cb == 0 { continue }
+            if cb == 14 || cb == 15 {
+                let d = tuple_of(mut b, sf_book)?[0]
+                pos = pos + d
+                sfs[i] = pos
+            } else if cb == 13 {
+                if first_nrg {
+                    first_nrg = false
+                    nrg = nrg + b.bits(9)?.to_i64()
+                } else {
+                    let d = tuple_of(mut b, sf_book)?[0]
+                    nrg = nrg + d
+                }
+                sfs[i] = nrg
+            } else {
+                let d = tuple_of(mut b, sf_book)?[0]
+                last = last + d
+                sfs[i] = last
+            }
+        }
+    }
+    sfs
+}
+
+/// `q` as the magnitude `|q|^(4/3)` with its sign (4.6.2.3.2).
+fn invquant(q: i64) -> f64 {
+    let a = if q < 0 { (-q).to_f64() } else { q.to_f64() }
+    let m = a * std.f64.cbrt(a)
+    if q < 0 { -m } else { m }
+}
+
+/// The gain of a scalefactor: `2^((sf - 100) / 4)`, so 100 is unit gain (4.6.2.3.3).
+fn sf_gain(sf: i64) -> f64 {
+    std.f64.exp2((sf - 100).to_f64() / 4.0)
+}
+
+/// Whether no band of `cbs` is intensity coded: only a common-window pair may code one.
+pub fn intensity_free(cbs: [u64]) -> bool {
+    for i in 0..cbs.len() {
+        if cbs[i] == 14 || cbs[i] == 15 { return false }
+    }
+    true
+}
+
+/// The quantized values of every window, `wins` windows of `wl` each, read band by band (4.6.3). Each band's codebook decodes
+/// tuples until the band is full. A tuple's surplus values past the band's end are read and dropped. Noise and intensity bands
+/// have no values.
+fn spectral_data(mut b: Bits, ics: Ics, cbs: [u64], books: Vec<Book>) -> Vec<i64> fails { Error } {
+    let q: Vec<i64> = Vec.filled(ics.wins * ics.wl, 0)
+    let w0: u64 = 0
+    for g in 0..ics.groups {
+        for sfb in 0..ics.max_sfb {
+            let cb = cbs[g * ics.max_sfb + sfb]
+            if cb == 0 || cb >= 13 { continue }
+            let lo = ics.offs[sfb]
+            let hi = ics.offs[sfb + 1]
+            let book = books[cb - 1]
+            for w in 0..ics.group_len[g] {
+                let base = (w0 + w) * ics.wl
+                let i = lo
+                while i < hi {
+                    let t = tuple_of(mut b, book)?
+                    for j in 0..book.width {
+                        if i + j < hi { q[base + i + j] = t[j] }
+                    }
+                    i = i + book.width
+                }
+            }
+        }
+        w0 = w0 + ics.group_len[g]
+    }
+    q
+}
+
+/// One individual channel stream (4.4.2.7) with its own `ics_info`, read from its global gain on: the channel's `Ics` and its
+/// dequantized spectrum, `wins` windows of `wl` values each, with noise filled and TNS applied. A channel outside a pair has no
+/// intensity bands, so one fails as Malformed.
+pub fn channel_spectrum(mut b: Bits, mut st: Decoder, fs: u64) -> (Ics, Vec<f64>) fails { Error } {
+    let global_gain = b.bits(8)?.to_u64()
+    let ics = ics_info(mut b, fs)?
+    let (spec, cbs, sfs, tns) = channel_body(mut b, st.books, st.sf_book, ics, global_gain)?
+    if !intensity_free(cbs) { fail .Malformed { at: b.at } }
+    let none: Vec<bool> = Vec.filled(ics.groups * ics.max_sfb, false)
+    pns_fill(mut st, mut spec, ics, cbs, sfs, cbs, none, false)
+    tns_apply(mut spec, tns, ics, fs)
+    (ics, spec)
+}
+
+/// An individual channel stream once its `ics` and global gain are read (4.4.2.7): its dequantized spectrum, codebooks, values
+/// (`sfs`, see `scale_factors`) and TNS windows. Noise and intensity bands keep zeros here, for pns.blood and stereo.blood to
+/// fill. TNS is not applied yet: M/S comes first.
+pub fn channel_body(mut b: Bits, books: Vec<Book>, sf_book: Book, ics: Ics, global_gain: u64) -> (Vec<f64>, Vec<u64>, Vec<i64>, Vec<TnsWin>) fails { Error } {
+    let cbs = section_data(mut b, ics)?
+    let sfs = scale_factors(mut b, ics, cbs, global_gain, sf_book)?
+    // Pulse data: up to four offsets and amplitudes added to the quantized values of a long window (4.6.4).
+    let pulse_at: Vec<u64> = Vec.new()
+    let pulse_amp: Vec<i64> = Vec.new()
+    if b.flag()? {
+        if ics.short { fail .Malformed { at: b.at } }
+        let n = b.bits(2)?.to_u64() + 1
+        let start = b.bits(6)?.to_u64()
+        if start >= ics.offs.len() - 1 { fail .Malformed { at: b.at } }
+        let k = ics.offs[start]
+        for _ in 0..n {
+            k = k + b.bits(5)?.to_u64()
+            if k >= ics.wl { fail .Malformed { at: b.at } }
+            pulse_at.push(k)
+            pulse_amp.push(b.bits(4)?.to_i64())
+        }
+    }
+    let tns: Vec<TnsWin> = Vec.new()
+    if b.flag()? { tns = tns_data(mut b, ics)? }
+    if b.flag()? { fail .Malformed { at: b.at } }
+    let q = spectral_data(mut b, ics, cbs, books)?
+    for i in 0..pulse_at.len() {
+        let at = pulse_at[i]
+        if q[at] > 0 { q[at] = q[at] + pulse_amp[i] } else { q[at] = q[at] - pulse_amp[i] }
+    }
+    let spec: Vec<f64> = Vec.filled(ics.wins * ics.wl, 0.0)
+    let w0: u64 = 0
+    for g in 0..ics.groups {
+        for sfb in 0..ics.max_sfb {
+            let i = g * ics.max_sfb + sfb
+            if cbs[i] == 0 || cbs[i] >= 13 { continue }
+            let gain = sf_gain(sfs[i])
+            for w in 0..ics.group_len[g] {
+                let base = (w0 + w) * ics.wl
+                for k in ics.offs[sfb]..ics.offs[sfb + 1] {
+                    spec[base + k] = invquant(q[base + k]) * gain
+                }
+            }
+        }
+        w0 = w0 + ics.group_len[g]
+    }
+    (spec, cbs, sfs, tns)
+}

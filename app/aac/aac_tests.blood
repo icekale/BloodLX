@@ -1,0 +1,204 @@
+namespace aac
+
+priv fn testdata(name: str) -> str { "app/aac/testdata/$name" }
+
+test "bits are read most significant first, and a read past the end fails" {
+    let b = Bits.new(move [0xF0, 0x0F])
+    assert b.bits(4)? == 15 && b.bits(8)? == 0 && b.bits(4)? == 15 && b.left() == 0
+    match try b.bits(1) {
+        .Ok(_) => { assert false }
+        .Err(_) => { assert true }
+    }
+}
+
+test "an ADTS file splits into its frames, each with the layout its header names" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("sine48.adts"))?
+        let frames = adts_frames(bytes)?
+        assert frames.len() == 13
+        let first = frames[0]
+        assert first.at == 0 && first.len == 421 && first.head == 7
+        assert first.aot == 2 && first.rate == 48000 && first.channels == 1
+        let last = frames[12]
+        assert last.at + last.len == 4452
+    }
+}
+
+test "an ADTS file cut inside a frame is refused" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("sine48.adts"))?
+        match try adts_frames(bytes.slice(0, 300)) {
+            .Ok(_) => { assert false }
+            .Err(_) => { assert true }
+        }
+    }
+}
+
+test "an M4A file gives its AAC setup and where each sample is" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("he48.m4a"))?
+        let t = m4a_audio(bytes)?
+        assert t.asc.aot == 2 && t.asc.rate == 24000 && t.asc.channels == 1 && t.asc.ext_aot == 0
+        assert t.sizes.len() == 9 && t.offsets.len() == 9
+        assert t.sizes[0] == 16 && t.sizes[1] == 170 && t.sizes[2] == 93
+        assert t.offsets[0] == 44 && t.offsets[1] == 60
+        let total: u64 = 0
+        for s in t.sizes { total = total + s }
+        assert total == 769
+    }
+}
+
+test "a 5.1 M4A file keeps its six channels, and every sample lies inside the file" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("mc51.m4a"))?
+        let t = m4a_audio(bytes.clone())?
+        assert t.asc.rate == 48000 && t.asc.channels == 6 && t.sizes.len() == 20
+        let total: u64 = 0
+        for i in 0..20 {
+            assert t.offsets[i] + t.sizes[i] <= bytes.len()
+            total = total + t.sizes[i]
+        }
+        assert total == 13154
+    }
+}
+
+test "an AudioSpecificConfig of an object type this decoder does not have yet is refused" {
+    let raw: Vec<u8> = [0x20, 0x08]
+    match try asc_of(move raw) {
+        .Ok(_) => { assert false }
+        .Err(_) => { assert true }
+    }
+}
+
+/// The worst difference, in 16-bit steps, between `pcm` (floats, possibly past full scale) and the little-endian s16 bytes `gold`.
+/// A 16-bit writer clips past full scale, so each sample is clipped to the s16 range before it is compared.
+fn worst_step(pcm: Vec<f64>, gold: Vec<u8>) -> i64 {
+    let worst: i64 = 0
+    for i in 0..pcm.len() {
+        let v = std.f64.round(pcm[i] * 32768.0).to_i64()
+        if v > 32767 { v = 32767 }
+        if v < -32768 { v = -32768 }
+        let u = gold[2 * i].to_u64() + gold[2 * i + 1].to_u64() * 256
+        let g = if u >= 32768 { u.to_i64() - 65536 } else { u.to_i64() }
+        let d = if v > g { v - g } else { g - v }
+        if d > worst { worst = d }
+    }
+    worst
+}
+
+test "the AAC-LC sine stream decodes to the golden PCM, within one 16-bit step" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("sine48.adts"))?
+        let gold = std.sys.Fs.read(testdata("sine48_48k.s16"))?
+        let pcm = decode_adts(bytes)?
+        assert pcm.len() * 2 == gold.len()
+        assert worst_step(pcm, gold) <= 1
+    }
+}
+
+test "an M4A AAC-LC mono track decodes to its golden PCM, within one 16-bit step" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("sine441.m4a"))?
+        let gold = std.sys.Fs.read(testdata("sine441_44k.s16"))?
+        let pcm = decode_m4a(bytes)?
+        assert pcm.len() * 2 == gold.len()
+        assert worst_step(pcm, gold) <= 1
+    }
+}
+
+test "an ADTS AAC-LC stereo stream decodes to its golden PCM, left and right interleaved" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("enc48.adts"))?
+        let gold = std.sys.Fs.read(testdata("enc48.lavc.s16"))?
+        let pcm = decode_adts(bytes)?
+        assert pcm.len() * 2 == gold.len()
+        assert worst_step(pcm, gold) <= 1
+    }
+}
+
+test "an M4A AAC-LC stereo track skips its priming and decodes to its golden PCM" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("enc48m.m4a"))?
+        let gold = std.sys.Fs.read(testdata("enc48m.lavc.s16"))?
+        let pcm = decode_m4a(bytes)?
+        assert pcm.len() * 2 == gold.len()
+        assert worst_step(pcm, gold) <= 1
+    }
+}
+
+test "a mono AAC-LC stream with noise-filled bands decodes to its lavc golden PCM" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("pns48.adts"))?
+        let gold = std.sys.Fs.read(testdata("pns48.s16"))?
+        let pcm = decode_adts(bytes)?
+        assert pcm.len() * 2 == gold.len()
+        assert worst_step(pcm, gold) <= 1
+    }
+}
+
+test "a 5.1 ADTS stream decodes to its lavc golden, in the front-left, front-right, centre, LFE, back order" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("mc51.adts"))?
+        let gold = std.sys.Fs.read(testdata("mc51.s16"))?
+        let pcm = decode_adts(bytes)?
+        assert pcm.len() * 2 == gold.len()
+        assert worst_step(pcm, gold) <= 1
+    }
+}
+
+test "a 7.1 ADTS stream decodes to its lavc golden, with the side pair after the back pair" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("mc71.adts"))?
+        let gold = std.sys.Fs.read(testdata("mc71.s16"))?
+        let pcm = decode_adts(bytes)?
+        assert pcm.len() * 2 == gold.len()
+        assert worst_step(pcm, gold) <= 1
+    }
+}
+
+test "an HE-AAC M4A track is refused, not decoded as its half-rate core" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("he48.m4a"))?
+        match try decode_m4a(bytes) {
+            .Ok(_) => { assert false }
+            .Err(_) => { assert true }
+        }
+    }
+}
+
+/// The IMDCT of `spec` by its definition, to check the fast one against.
+fn direct_imdct(spec: [f64], n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let n0 = (n.to_f64() / 2.0 + 1.0) / 2.0
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for k in 0..(n / 2) {
+            acc = acc + spec[k] * std.f64.cos(2.0 * std.f64.PI / n.to_f64() * (i.to_f64() + n0) * (k.to_f64() + 0.5))
+        }
+        out.push(2.0 / n.to_f64() * acc)
+    }
+    out
+}
+
+test "the fast IMDCT agrees with the direct cosine sum, for long and short windows" {
+    let spec: Vec<f64> = Vec.new()
+    for k in 0..1024 { spec.push(std.f64.sin(k.to_f64() * 0.37) * 1000.0) }
+    let fast = imdct(spec.clone(), 2048, cos_of(8192), sin_of(8192))
+    let direct = direct_imdct(spec, 2048)
+    let worst: f64 = 0.0
+    for i in 0..2048 {
+        let d = std.f64.abs(fast[i] - direct[i])
+        if d > worst { worst = d }
+    }
+    assert worst < 1e-6
+    let short: Vec<f64> = Vec.new()
+    for k in 0..128 { short.push(std.f64.cos(k.to_f64() * 0.11) * 500.0) }
+    let fast_s = imdct(short.clone(), 256, cos_of(1024), sin_of(1024))
+    let direct_s = direct_imdct(short, 256)
+    let worst_s: f64 = 0.0
+    for i in 0..256 {
+        let d = std.f64.abs(fast_s[i] - direct_s[i])
+        if d > worst_s { worst_s = d }
+    }
+    assert worst_s < 1e-6
+}

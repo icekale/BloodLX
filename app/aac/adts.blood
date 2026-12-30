@@ -1,0 +1,42 @@
+namespace aac
+
+/// One ADTS frame: where its header starts in the stream, its length with the header, the header's length, and the layout the header names.
+@derive(Copy, Show)
+pub struct Adts { at: u64, len: u64, head: u64, aot: u64, rate: u64, channels: u64 }
+
+/// The ADTS frame that starts at byte `at` of `data`. Fails when there is no whole frame there.
+pub fn adts_at(data: Vec<u8>, at: u64) -> Adts fails { Error } {
+    if at + 7 > data.len() { fail .Malformed { at: at } }
+    let b = Bits.new(move data.slice(at, at + 7))
+    if b.bits(12)? != 0xFFF { fail .Malformed { at: at } }
+    b.skip(1)?
+    if b.bits(2)? != 0 { fail .Malformed { at: at } }
+    let crc = !b.flag()?
+    let aot = b.bits(2)?.to_u64() + 1
+    let index = b.bits(4)?.to_u64()
+    if index >= 13 { fail .Malformed { at: at } }
+    b.skip(1)?
+    let config = b.bits(3)?.to_u64()
+    b.skip(4)?
+    let len = b.bits(13)?.to_u64()
+    b.skip(11)?
+    let blocks = b.bits(2)?.to_u64() + 1
+    if config == 0 { fail .Unsupported { what: "ADTS channel layout written in the stream" } }
+    if blocks != 1 { fail .Unsupported { what: "ADTS frame with ${blocks} raw data blocks" } }
+    let head: u64 = 7
+    if crc { head = 9 }
+    if len < head || len > data.len() - at { fail .Malformed { at: at } }
+    Adts { at: at, len: len, head: head, aot: aot, rate: rate_of(index), channels: channels_of(config) }
+}
+
+/// Every ADTS frame of `data`, in order. Fails when a frame does not parse, or the data ends inside one.
+pub fn adts_frames(data: Vec<u8>) -> Vec<Adts> fails { Error } {
+    let frames: Vec<Adts> = Vec.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let f = adts_at(data, at)?
+        at = at + f.len
+        frames.push(f)
+    }
+    frames
+}
