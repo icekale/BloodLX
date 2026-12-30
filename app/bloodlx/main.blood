@@ -4,18 +4,18 @@ namespace bloodlx
 @derive(Copy, Eq)
 pub enum Page { Discover, Charts, Sources, Search, Local, Remote, Love, Recent, Mine, Settings }
 
-pub fn Page.title(p: Page) -> str {
+pub fn Page.title(p: Page, lang: Lang) -> str {
     match p {
-        .Discover => "推荐"
-        .Charts => "榜单"
-        .Sources => "音源"
-        .Search => "搜索"
-        .Local => "本地音乐"
-        .Remote => "远程列表"
-        .Love => "我喜欢的音乐"
-        .Recent => "最近播放"
-        .Mine => "我的列表"
-        .Settings => "设置"
+        .Discover => t(lang, "推荐", "Discover")
+        .Charts => t(lang, "榜单", "Charts")
+        .Sources => t(lang, "音源", "Sources")
+        .Search => t(lang, "搜索", "Search")
+        .Local => t(lang, "本地音乐", "Local music")
+        .Remote => t(lang, "远程列表", "Remote library")
+        .Love => t(lang, "我喜欢的音乐", "Liked songs")
+        .Recent => t(lang, "最近播放", "Recently played")
+        .Mine => t(lang, "我的列表", "My playlists")
+        .Settings => t(lang, "设置", "Settings")
     }
 }
 
@@ -66,6 +66,8 @@ pub enum Msg {
     ToggleExclusive
     /// Settings: the look picked. It shows at the next start.
     SetTheme(ThemeMode)
+    /// Settings: the interface language picked. It shows at once.
+    SetLang(Lang)
     /// Settings: the group shown, the start page picked, the play mode picked, and the move on after a song that will not play switched.
     SettingsGroup(u64)
     SetStartPage(u64)
@@ -182,6 +184,8 @@ pub struct State {
     /// The look the settings choose, and whether the window is drawn dark. The look is read once at start, so a change shows at the next start.
     pub theme: ThemeMode = .System
     pub is_dark: bool = true
+    /// The interface language, shown at once when changed, and kept.
+    pub lang: Lang = .Zh
     /// The qualities checked in the settings, in the order a play tries them: a play takes the first one that its source offers.
     pub play_qualitys: Vec<str> = ["flac24bit", "flac", "320k"]
     /// The page a start opens: 0 the recommended, 1 the local music, 2 the page last open.
@@ -325,7 +329,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             } else if s.queue.tracks.is_empty() {
                 no_song(mut s)
             } else {
-                s.problem = "已是最后一首。"
+                s.problem = t(s.lang, "已是最后一首。", "This is the last song.")
             }
         }
         .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
@@ -383,6 +387,16 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .SetTheme(m) => s.theme = m
+        .SetLang(l) => {
+            s.lang = l
+            // The lines on the screen were written in the other language: they go, and the next action writes them again.
+            s.problem = ""
+            s.note = ""
+            s.remote_note = ""
+            s.board_note = ""
+            s.list_note = ""
+            s.source_note = ""
+        }
         .SettingsGroup(g) => s.settings_group = g
         .SetStartPage(k) => s.start_page = k
         .SetMode(m) => s.queue.mode = m
@@ -421,12 +435,12 @@ priv fn loaded(s: State) -> bool { s.song is .Some(_) }
 /// Shows a playback failure on the status line; the song stops.
 priv fn report(mut s: State, err: playback.Error) {
     s.playing = false
-    s.problem = "这首歌无法播放，或者输出设备打不开。"
+    s.problem = t(s.lang, "这首歌无法播放，或者输出设备打不开。", "This song will not play, or the output device could not be opened.")
 }
 
 /// A play button was pressed with no song to start: the status line says so.
 priv fn no_song(mut s: State) {
-    s.problem = "队列里没有可播放的歌，请先选一首歌。"
+    s.problem = t(s.lang, "队列里没有可播放的歌，请先选一首歌。", "Nothing in the queue to play. Pick a song first.")
 }
 
 /// The WebDAV login or address changed: the listing shown is from the old server, so the remote page reads the root again when it opens.
@@ -490,9 +504,9 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
 }
 
 /// The tag on a list row: the file's format, or "本地" when the file has no extension.
-pub fn tag_label(path: str) -> str {
+pub fn tag_label(path: str, lang: Lang) -> str {
     let f = format_tag(path)
-    if f.is_empty() { "本地" } else { f }
+    if f.is_empty() { t(lang, "本地", "Local") } else { f }
 }
 
 /// Puts the loaded song's length on its place in the queue, so the list shows it from then on.
@@ -522,7 +536,7 @@ pub fn start_current(mut s: State) needs { playback.Native } {
     let was = s.queue.at
     if !(s.queue.next(false) is .Some(_)) || s.queue.at == was { return }
     start_track(mut s)
-    if loaded(s) { s.problem = "这首歌无法播放，已跳到下一首。" }
+    if loaded(s) { s.problem = t(s.lang, "这首歌无法播放，已跳到下一首。", "This song will not play. Skipped to the next one.") }
 }
 
 /// Plays the song at the queue's place, after closing the one before it.
@@ -749,7 +763,7 @@ priv fn toggle_exclusive(mut s: State) needs { playback.Native } {
         .Some(e) => e.close()
         .None => {}
     }
-    s.problem = "输出模式已更改，请重新播放。"
+    s.problem = t(s.lang, "输出模式已更改，请重新播放。", "The output mode changed. Play the song again.")
 }
 
 /// shortcut: a scan of the loved songs for each row drawn, upgrade to a set kept beside the list when a few thousand songs are loved and the lists lag.
@@ -788,10 +802,11 @@ priv fn table_list(s: State) -> Vec<Track> {
 }
 
 /// The name for a new list: 列表 N, with N the first number from the count on that no list has.
-pub fn new_list_name(lists: Vec<UserList>) -> str {
+pub fn new_list_name(lists: Vec<UserList>, lang: Lang) -> str {
     let n = lists.len() + 1
-    while named(lists.clone(), "列表 $n") { n += 1 }
-    "列表 $n"
+    let word = t(lang, "列表", "List")
+    while named(lists.clone(), "$word $n") { n += 1 }
+    "$word $n"
 }
 
 priv fn named(lists: Vec<UserList>, name: str) -> bool {
@@ -811,7 +826,7 @@ priv fn has_id(list: Vec<Track>, id: str) -> bool {
 
 /// A new list at the end, named by new_list_name, and its page opened.
 priv fn new_list(mut s: State) {
-    let name = new_list_name(s.mine.clone())
+    let name = new_list_name(s.mine.clone(), s.lang)
     s.mine.push(UserList { name: name })
     s.mine_open = s.mine.len() - 1
     s.page = .Mine
@@ -875,7 +890,7 @@ priv fn delete_list(mut s: State) {
 
 /// The page's title: the open list's name on a list page, else the page's own.
 priv fn title_of(s: State) -> str {
-    if s.page == .Mine && s.mine_open < s.mine.len() { s.mine[s.mine_open].name.clone() } else { s.page.title() }
+    if s.page == .Mine && s.mine_open < s.mine.len() { s.mine[s.mine_open].name.clone() } else { s.page.title(s.lang) }
 }
 
 /// The recent songs with `t` first, an older copy of it dropped, and at most 100 kept.
@@ -955,7 +970,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
         nav(s, mut v, c, .Charts)
         nav(s, mut v, c, .Sources)
         nav(s, mut v, c, .Search)
-        v.text("my-music", "我的音乐", group)
+        v.text("my-music", t(s.lang, "我的音乐", "My music"), group)
         nav(s, mut v, c, .Local)
         nav(s, mut v, c, .Love)
         nav(s, mut v, c, .Recent)
@@ -964,7 +979,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.scroll("mine-scroll", ui.Box { h: .Fill }) { mut v =>
             v.col("mine-list", ui.Box { gap: NAV_GAP }) { mut v =>
                 for i in 0..s.mine.len() { mine_nav(s, mut v, c, i) }
-                new_list_nav(mut v, c)
+                new_list_nav(s.clone(), mut v, c)
             }
         }
         nav(s, mut v, c, .Settings)
@@ -981,10 +996,11 @@ priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page) {
         hover_bg: .Some(if on { c.selected } else { c.hover })
     })
     let label = v.style(ui.Style { font: font(13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(ink) })
-    v.row("nav-${p.title()}", ui.Box { h: .Fixed { pt: NAV_H }, gap: 12.0, align: .Center, style: box }) { mut v =>
+    let key = p.title(.Zh)
+    v.row("nav-$key", ui.Box { h: .Fixed { pt: NAV_H }, gap: 12.0, align: .Center, style: box }) { mut v =>
         v.on_click(.Go(p))
-        draw_icon(mut v, "nav-icon-${p.title()}", p.icon(), 17.0, if on { c.accent } else { c.muted })
-        v.text("nav-label-${p.title()}", p.title(), label)
+        draw_icon(mut v, "nav-icon-$key", p.icon(), 17.0, if on { c.accent } else { c.muted })
+        v.text("nav-label-$key", p.title(s.lang), label)
     }
 }
 
@@ -1007,14 +1023,14 @@ priv fn mine_nav(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
 }
 
 /// The last entry of the sidebar: a new list, made and opened.
-priv fn new_list_nav(mut v: ui.View<Msg>, c: Palette) {
+priv fn new_list_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
     let box = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), radius: 8.0, hover_bg: .Some(c.hover) })
     let plus = v.style(ui.Style { font: font(16.0, ui.FACE_REGULAR), color: .Some(c.faint) })
     let label = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.faint) })
     v.row("mine-new", ui.Box { h: .Fixed { pt: NAV_H }, gap: 12.0, align: .Center, style: box }) { mut v =>
         v.on_click(.NewList)
         v.text_box("mine-new-plus", "+", .Fixed { pt: 17.0 }, .Hug, plus)
-        v.text("mine-new-label", "新建列表", label)
+        v.text("mine-new-label", t(s.lang, "新建列表", "New playlist"), label)
     }
 }
 
@@ -1027,22 +1043,22 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.text("page-title", title_of(s.clone()), title)
         v.spacer("page-title-gap", .Fill, .Fixed { pt: TITLE_SUB_GAP })
         let subtitle = match s.page {
-            .Local => "$count 首"
-            .Sources => "导入、校验、启用和停用音源"
+            .Local => songs_of(count, s.lang)
+            .Sources => t(s.lang, "导入、校验、启用和停用音源", "Import, test, enable and disable sources")
             .Search => ""
             .Remote => pct_decode(s.remote_path.clone())
-            .Charts => "QQ 音乐"
-            .Discover => "QQ 音乐"
+            .Charts => t(s.lang, "QQ 音乐", "QQ Music")
+            .Discover => t(s.lang, "QQ 音乐", "QQ Music")
             .Settings => ""
-            .Love => "${s.loved.len()} 首"
-            .Recent => "${s.recent.len()} 首"
-            .Mine => "${table_list(s.clone()).len()} 首"
+            .Love => songs_of(s.loved.len(), s.lang)
+            .Recent => songs_of(s.recent.len(), s.lang)
+            .Mine => songs_of(table_list(s.clone()).len(), s.lang)
         }
         v.text("page-sub", subtitle, sub)
         v.spacer("page-sub-gap", .Fill, .Fixed { pt: ROW_GAP })
         match s.page {
             .Local => {
-                if count == 0 { empty(mut v, c) } else { list_page(s, mut v, c) }
+                if count == 0 { empty(s.clone(), mut v, c) } else { list_page(s, mut v, c) }
             }
             .Sources => {
                 sources_page(s, mut v, c)
@@ -1063,10 +1079,10 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
                 settings(s, mut v, c)
             }
             .Love => {
-                if s.loved.is_empty() { placeholder(mut v, c, "还没有喜欢的歌。点歌曲前面的心形就收藏它。") } else { track_table(s, s.loved.clone(), true, mut v, c) }
+                if s.loved.is_empty() { placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲前面的心形就收藏它。", "No liked songs yet. Tap the heart in front of a song to save it.")) } else { track_table(s, s.loved.clone(), true, mut v, c) }
             }
             .Recent => {
-                if s.recent.is_empty() { placeholder(mut v, c, "还没有播放过歌曲。") } else { track_table(s, s.recent.clone(), true, mut v, c) }
+                if s.recent.is_empty() { placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet.")) } else { track_table(s, s.recent.clone(), true, mut v, c) }
             }
             .Mine => {
                 let tracks = table_list(s.clone())
@@ -1080,11 +1096,11 @@ priv fn theme_at(i: u64) -> ThemeMode {
     if i == 0 { .System } else if i == 1 { .Light } else { .Dark }
 }
 
-priv fn theme_label(mode: ThemeMode) -> str {
+priv fn theme_label(mode: ThemeMode, lang: Lang) -> str {
     match mode {
-        .System => "跟随系统"
-        .Light => "浅色"
-        .Dark => "深色"
+        .System => t(lang, "跟随系统", "System")
+        .Light => t(lang, "浅色", "Light")
+        .Dark => t(lang, "深色", "Dark")
     }
 }
 
@@ -1102,7 +1118,7 @@ priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             } else if s.settings_group == 3 {
                 remote_settings(s.clone(), mut v, c)
             } else if s.settings_group == 4 {
-                key_settings(mut v, c)
+                key_settings(s.clone(), mut v, c)
             } else {
                 eq_settings(s.clone(), mut v, c)
             }
@@ -1110,8 +1126,8 @@ priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-priv fn settings_group_label(i: u64) -> str {
-    if i == 0 { "通用" } else if i == 1 { "播放" } else if i == 2 { "歌词" } else if i == 3 { "远程与数据" } else if i == 4 { "快捷键" } else { "均衡器" }
+priv fn settings_group_label(i: u64, lang: Lang) -> str {
+    if i == 0 { t(lang, "通用", "General") } else if i == 1 { t(lang, "播放", "Playback") } else if i == 2 { t(lang, "歌词", "Lyrics") } else if i == 3 { t(lang, "远程与数据", "Remote & data") } else if i == 4 { t(lang, "快捷键", "Shortcuts") } else { t(lang, "均衡器", "Equalizer") }
 }
 
 /// The groups of the settings at the left; the one shown is filled.
@@ -1123,7 +1139,7 @@ priv fn settings_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
         for g in 0..6 {
             v.row("settings-group-$g", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: if s.settings_group == g { picked } else { plain } }) { mut v =>
                 v.on_click(.SettingsGroup(g))
-                v.text("settings-group-name-$g", settings_group_label(g), row)
+                v.text("settings-group-name-$g", settings_group_label(g, s.lang), row)
             }
         }
     }
@@ -1138,16 +1154,16 @@ pub fn switch_control(mut v: ui.View<Msg>, c: Palette, key: str, on: bool) {
     }
 }
 
-priv fn start_label(i: u64) -> str {
-    if i == 0 { "推荐" } else if i == 1 { "本地音乐" } else { "上次打开的页面" }
+priv fn start_label(i: u64, lang: Lang) -> str {
+    if i == 0 { t(lang, "推荐", "Discover") } else if i == 1 { t(lang, "本地音乐", "Local music") } else { t(lang, "上次打开的页面", "Last page opened") }
 }
 
 priv fn mode_at(i: u64) -> PlayMode {
     if i == 0 { .Sequence } else if i == 1 { .SingleLoop } else if i == 2 { .ListLoop } else { .Random }
 }
 
-priv fn quality_label(i: u64) -> str {
-    if i == 0 { "128K" } else if i == 1 { "320K" } else if i == 2 { "FLAC" } else { "FLAC 24 位" }
+priv fn quality_label(i: u64, lang: Lang) -> str {
+    if i == 0 { "128K" } else if i == 1 { "320K" } else if i == 2 { "FLAC" } else { t(lang, "FLAC 24 位", "FLAC 24-bit") }
 }
 
 /// The look and the start page.
@@ -1157,27 +1173,37 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let pill = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let picked = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     v.col("settings-general", ui.Box { gap: 12.0 }) { mut v =>
-        v.text("theme-label", "外观", row)
+        v.text("theme-label", t(s.lang, "外观", "Appearance"), row)
         v.row("theme-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             for i in 0..3 {
                 let mode = theme_at(i)
                 v.row("theme-$i", ui.Box { w: .Hug, align: .Center, style: if mode == s.theme { picked } else { pill } }) { mut v =>
                     v.on_click(.SetTheme(mode))
-                    v.text("theme-name-$i", theme_label(mode), row)
+                    v.text("theme-name-$i", theme_label(mode, s.lang), row)
                 }
             }
         }
-        v.text("theme-note", "外观在启动时确定，改动后重启 BloodLX 生效。跟随系统时，启动时读取一次系统设置。", note)
-        v.text("start-label", "启动页面", row)
+        v.text("theme-note", t(s.lang, "外观在启动时确定，改动后重启 BloodLX 生效。跟随系统时，启动时读取一次系统设置。", "Appearance is set at start; restart BloodLX after changing it. System reads the system setting once at start."), note)
+        v.text("lang-label", t(s.lang, "语言", "Language"), row)
+        v.row("lang-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..2u64 {
+                let l: Lang = if i == 0 { .Zh } else { .En }
+                v.row("lang-$i", ui.Box { w: .Hug, align: .Center, style: if l == s.lang { picked } else { pill } }) { mut v =>
+                    v.on_click(.SetLang(l))
+                    v.text("lang-name-$i", if i == 0 { "中文" } else { "English" }, row)
+                }
+            }
+        }
+        v.text("start-label", t(s.lang, "启动页面", "Start page"), row)
         v.row("start-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             for i in 0..3 {
                 v.row("start-$i", ui.Box { w: .Hug, align: .Center, style: if i == s.start_page { picked } else { pill } }) { mut v =>
                     v.on_click(.SetStartPage(i))
-                    v.text("start-name-$i", start_label(i), row)
+                    v.text("start-name-$i", start_label(i, s.lang), row)
                 }
             }
         }
-        v.text("start-note", "下次启动时打开这里选的页面。", note)
+        v.text("start-note", t(s.lang, "下次启动时打开这里选的页面。", "The next start opens the page chosen here."), note)
     }
 }
 
@@ -1191,17 +1217,17 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.col("settings-playback", ui.Box { gap: 12.0 }) { mut v =>
         if std.os.target() is .Windows {
             v.row("exclusive-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.text("exclusive-label", "独占输出", row)
+                v.text("exclusive-label", t(s.lang, "独占输出", "Exclusive output"), row)
                 v.row("exclusive-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
                     v.on_click(.ToggleExclusive)
                     switch_control(mut v, c, "exclusive", s.exclusive)
                 }
             }
-            v.text("exclusive-note", "开启后，每首歌按自己的采样率和位深独占输出，切歌时有短暂间隔。", note)
+            v.text("exclusive-note", t(s.lang, "开启后，每首歌按自己的采样率和位深独占输出，切歌时有短暂间隔。", "When on, each song takes the output exclusively at its own rate and bit depth, with a short gap between songs."), note)
         } else {
-            v.text("exclusive-note", "独占输出目前只在 Windows 上可用。", note)
+            v.text("exclusive-note", t(s.lang, "独占输出目前只在 Windows 上可用。", "Exclusive output is available on Windows only."), note)
         }
-        v.text("quality-label", "优先音质", row)
+        v.text("quality-label", t(s.lang, "优先音质", "Preferred quality"), row)
         v.col("qualitys", ui.Box { gap: 8.0 }) { mut v =>
             for k in 0..4 {
                 let i = rows[k]
@@ -1212,14 +1238,14 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                         switch_control(mut v, c, "quality-$k", on)
                     }
                     v.row("quality-name-$k", ui.Box { w: .Fixed { pt: 120.0 }, align: .Center }) { mut v =>
-                        v.text("quality-text-$k", quality_label(i), row)
+                        v.text("quality-text-$k", quality_label(i, s.lang), row)
                     }
                     // Each arrow keeps its slot, so the names line up; the first and last qualities have no arrow past them.
                     v.row("quality-up-slot-$k", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
                         if on && k > 0 {
                             v.row("quality-up-$k", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
                                 v.on_click(.QualityUp(i))
-                                v.text("quality-up-name-$k", "上移", row)
+                                v.text("quality-up-name-$k", t(s.lang, "上移", "Up"), row)
                             }
                         }
                     }
@@ -1227,33 +1253,33 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                         if on && k + 1 < s.play_qualitys.len() {
                             v.row("quality-down-$k", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
                                 v.on_click(.QualityDown(i))
-                                v.text("quality-down-name-$k", "下移", row)
+                                v.text("quality-down-name-$k", t(s.lang, "下移", "Down"), row)
                             }
                         }
                     }
                 }
             }
         }
-        v.text("quality-note", "排在前面的先取：音源有这一档就用它。都没有的音源不能播放。", note)
-        v.text("mode-label", "默认播放模式", row)
+        v.text("quality-note", t(s.lang, "排在前面的先取：音源有这一档就用它。都没有的音源不能播放。", "The first one is tried first: a source with that tier uses it. A source with none of them cannot play."), note)
+        v.text("mode-label", t(s.lang, "默认播放模式", "Default play mode"), row)
         v.row("mode-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             for i in 0..4 {
                 let mode = mode_at(i)
                 v.row("mode-$i", ui.Box { w: .Hug, align: .Center, style: if mode == s.queue.mode { picked } else { pill } }) { mut v =>
                     v.on_click(.SetMode(mode))
-                    v.text("mode-name-$i", PlayMode.label(mode), row)
+                    v.text("mode-name-$i", PlayMode.label(mode, s.lang), row)
                 }
             }
         }
-        v.text("mode-note", "选择后会记住，下次启动仍是这个模式。顺序播放会在最后一首后停止。", note)
+        v.text("mode-note", t(s.lang, "选择后会记住，下次启动仍是这个模式。顺序播放会在最后一首后停止。", "The choice is kept for the next start. In order stops after the last song."), note)
         v.row("next-error-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.text("next-error-label", "出错后下一首", row)
+            v.text("next-error-label", t(s.lang, "出错后下一首", "Next song on error"), row)
             v.row("next-error-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
                 v.on_click(.ToggleNextOnError)
                 switch_control(mut v, c, "next-error", s.next_on_error)
             }
         }
-        v.text("next-error-note", "一首歌无法播放时，播放下一首，并在状态栏说明。", note)
+        v.text("next-error-note", t(s.lang, "一首歌无法播放时，播放下一首，并在状态栏说明。", "When a song will not play, play the next one and say so on the status line."), note)
     }
 }
 
@@ -1263,13 +1289,13 @@ priv fn lyric_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     v.col("settings-lyric", ui.Box { gap: 12.0 }) { mut v =>
         v.row("translation-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.text("translation-label", "显示译文", row)
+            v.text("translation-label", t(s.lang, "显示译文", "Show translation"), row)
             v.row("translation-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
                 v.on_click(.ToggleTranslation)
                 switch_control(mut v, c, "translation", s.show_translation)
             }
         }
-        v.text("translation-note", "有译文时显示在歌词下面，歌词和舞台标签都按这里。歌词字号在播放页的标签旁边调整。", note)
+        v.text("translation-note", t(s.lang, "有译文时显示在歌词下面，歌词和舞台标签都按这里。歌词字号在播放页的标签旁边调整。", "Shows a translation under the lyric when there is one, on the lyrics and stage tabs. Lyric size is set beside the tabs on the play page."), note)
     }
 }
 
@@ -1281,10 +1307,10 @@ priv fn eq_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let names = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"]
     v.col("settings-eq", ui.Box { gap: 12.0 }) { mut v =>
         v.row("eq-head", ui.Box { w: .Fill, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.text("eq-title", "10 段均衡器", row)
+            v.text("eq-title", t(s.lang, "10 段均衡器", "10-band equalizer"), row)
             v.row("eq-reset", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
                 v.on_click(.ResetEq)
-                v.text("eq-reset-name", "全部归零", row)
+                v.text("eq-reset-name", t(s.lang, "全部归零", "Reset all"), row)
             }
         }
         for b in 0..EQ_BANDS {
@@ -1298,17 +1324,17 @@ priv fn eq_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                 }
             }
         }
-        v.text("eq-note", "每段 −12 到 +12 dB，中间是 0.0，不动。改动能听到，切歌后保持，也会记住。", note)
+        v.text("eq-note", t(s.lang, "每段 −12 到 +12 dB，中间是 0.0，不动。改动能听到，切歌后保持，也会记住。", "Each band runs −12 to +12 dB; the middle, 0.0, leaves it alone. Changes are heard at once, kept across songs and saved."), note)
     }
 }
 
 /// The window's keys, as shortcuts binds them.
-priv fn key_settings(mut v: ui.View<Msg>, c: Palette) {
+priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
     let key = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted) })
     let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let acts = ["播放和暂停", "上一首、下一首", "快退、快进 5 秒", "音量增大、减小 5%"]
-    let keys = ["空格", "[ 和 ]", "← 和 →", "↑ 和 ↓"]
+    let acts = [t(s.lang, "播放和暂停", "Play and pause"), t(s.lang, "上一首、下一首", "Previous, next"), t(s.lang, "快退、快进 5 秒", "Back, forward 5 s"), t(s.lang, "音量增大、减小 5%", "Volume up, down 5%")]
+    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "↑ 和 ↓", "↑ and ↓")]
     v.col("settings-keys", ui.Box { gap: 12.0 }) { mut v =>
         for i in 0u64..4u64 {
             v.row("key-row-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
@@ -1316,7 +1342,7 @@ priv fn key_settings(mut v: ui.View<Msg>, c: Palette) {
                 v.text("key-name-$i", keys[i], key)
             }
         }
-        v.text("keys-note", "输入框里打字时，空格、方向键和 [ ] 留给输入框，不算快捷键。", note)
+        v.text("keys-note", t(s.lang, "输入框里打字时，空格、方向键和 [ ] 留给输入框，不算快捷键。", "While typing in a text field, Space, the arrow keys and [ ] belong to the field, not the shortcuts."), note)
     }
 }
 
@@ -1325,24 +1351,24 @@ priv fn remote_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
     let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     v.col("settings-remote", ui.Box { gap: 12.0 }) { mut v =>
-        v.text("webdav-label", "远程列表（WebDAV）", row)
+        v.text("webdav-label", t(s.lang, "远程列表（WebDAV）", "Remote library (WebDAV)"), row)
         v.col("webdav-url", ui.Box { gap: 6.0 }) { mut v =>
-            v.text("webdav-url-label", "地址", note)
+            v.text("webdav-url-label", t(s.lang, "地址", "Address"), note)
             v.field("webdav-url-field", "", s.webdav.url.clone(), ui.FieldSpec {}, |move u: str| -> Msg { .WebdavUrl(u) })
             keep_arrows(mut v)
         }
         v.col("webdav-user", ui.Box { gap: 6.0 }) { mut v =>
-            v.text("webdav-user-label", "账号", note)
+            v.text("webdav-user-label", t(s.lang, "账号", "User"), note)
             v.field("webdav-user-field", "", s.webdav.user.clone(), ui.FieldSpec {}, |move u: str| -> Msg { .WebdavUser(u) })
             keep_arrows(mut v)
         }
         // shortcut: the password shows as typed, since the field has no hidden mode; upgrade when ui.FieldSpec gets one.
         v.col("webdav-password", ui.Box { gap: 6.0 }) { mut v =>
-            v.text("webdav-password-label", "密码", note)
+            v.text("webdav-password-label", t(s.lang, "密码", "Password"), note)
             v.field("webdav-password-field", "", s.webdav.password.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .WebdavPassword(p) })
             keep_arrows(mut v)
         }
-        v.text("webdav-note", "地址以 http:// 或 https:// 开头，可以带文件夹。账号和密码明文保存在 config.json 里，改动后立即生效。", note)
+        v.text("webdav-note", t(s.lang, "地址以 http:// 或 https:// 开头，可以带文件夹。账号和密码明文保存在 config.json 里，改动后立即生效。", "The address starts with http:// or https:// and may include a folder. The user and password are saved as plain text in config.json and take effect at once."), note)
     }
 }
 
@@ -1363,23 +1389,23 @@ priv fn mine_page(s: State, tracks: Vec<Track>, mut v: ui.View<Msg>, c: Palette)
             v.row("mine-play", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: accent }) { mut v =>
                 v.on_click(.PlayShelf(0))
                 draw_icon(mut v, "mine-play-icon", .PlayOutline, 20.0, c.on_accent)
-                v.text("mine-play-label", "播放全部", on_accent)
+                v.text("mine-play-label", t(s.lang, "播放全部", "Play all"), on_accent)
             }
         }
         v.row("mine-delete", ui.Box { w: .Hug, align: .Center, style: btn }) { mut v =>
             v.on_click(.DeleteList)
-            v.text("mine-delete-label", if armed { "再点一次，删除这个列表" } else { "删除列表" }, ink)
+            v.text("mine-delete-label", if armed { t(s.lang, "再点一次，删除这个列表", "Tap again to delete this playlist") } else { t(s.lang, "删除列表", "Delete playlist") }, ink)
         }
     }
     if tracks.is_empty() {
-        placeholder(mut v, c, "列表还是空的。在别的页面点歌曲右边的「+」加入这里。")
+        placeholder(mut v, c, t(s.lang, "列表还是空的。在别的页面点歌曲右边的「+」加入这里。", "This playlist is empty. Tap the “+” on the right of a song on another page to add it here."))
     } else {
         track_table(s, tracks, true, mut v, c)
     }
 }
 
 /// The lists offered for the song whose "+" was pressed: its name, a cancel, and a chip for each list. Drawn above the songs until one is picked.
-priv fn picker(s: State, t: Track, mut v: ui.View<Msg>, c: Palette) {
+priv fn picker(s: State, song: Track, mut v: ui.View<Msg>, c: Palette) {
     let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(11.0, 5.0) })
     let chip_text = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(c.text) })
     let hint = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
@@ -1388,13 +1414,13 @@ priv fn picker(s: State, t: Track, mut v: ui.View<Msg>, c: Palette) {
     let list_h = if rows > 160.0 { 160.0 } else { rows }
     v.col("picker", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0, specified: true } }) { mut v =>
         v.row("picker-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("picker-song", "加入「${t.name}」到", hint)
+            v.text("picker-song", t(s.lang, "加入「${song.name}」到", "Add “${song.name}” to"), hint)
             v.row("pick-cancel", ui.Box { w: .Hug, align: .Center, style: chip }) { mut v =>
                 v.on_click(.AddCancel)
-                v.text("pick-cancel-label", "取消", chip_text)
+                v.text("pick-cancel-label", t(s.lang, "取消", "Cancel"), chip_text)
             }
         }
-        if s.mine.is_empty() { v.text("picker-none", "还没有列表，先在侧栏点「新建列表」", hint) }
+        if s.mine.is_empty() { v.text("picker-none", t(s.lang, "还没有列表，先在侧栏点「新建列表」", "No playlists yet. Tap “New playlist” in the sidebar first."), hint) }
         v.scroll("picker-lists", ui.Box { h: .Fixed { pt: list_h } }) { mut v =>
             v.col("picker-col", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
                 for i in 0..s.mine.len() {
@@ -1408,13 +1434,13 @@ priv fn picker(s: State, t: Track, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-priv fn empty(mut v: ui.View<Msg>, c: Palette) {
+priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
     let big = v.style(ui.Style { font: font(15.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
     let small = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
     v.col("empty", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
         draw_icon(mut v, "empty-icon", .Note, 40.0, c.faint)
-        v.text("empty-title", "还没有本地音乐", big)
-        v.text("empty-hint", "启动时传入一个文件夹：bloodlx <文件夹>", small)
+        v.text("empty-title", t(s.lang, "还没有本地音乐", "No local music yet"), big)
+        v.text("empty-hint", t(s.lang, "启动时传入一个文件夹：bloodlx <文件夹>", "Pass a folder at start: bloodlx <folder>"), small)
     }
 }
 
@@ -1436,15 +1462,15 @@ priv fn list_page(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.col("hero-text", ui.Box { pad: ui.Insets { left: 0.0, top: HERO_TEXT_TOP, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
             v.text("hero-kind", "PLAYLIST", kind)
             v.spacer("hero-gap-1", .Fill, .Fixed { pt: HERO_KIND_GAP })
-            v.text("hero-title", s.page.title(), big)
+            v.text("hero-title", s.page.title(s.lang), big)
             v.spacer("hero-gap-2", .Fill, .Fixed { pt: HERO_TITLE_GAP })
-            v.text("hero-meta", "$count 首 · ${total_length(s.queue.tracks)}", meta)
+            v.text("hero-meta", "${songs_of(count, s.lang)} · ${total_length(s.queue.tracks)}", meta)
             v.spacer("hero-gap-3", .Fill, .Fixed { pt: HERO_META_GAP })
             v.row("hero-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.row("play-all", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: play_all }) { mut v =>
                     v.on_click(.PlayAll)
                     draw_icon(mut v, "play-all-icon", .PlayOutline, 20.0, c.on_accent)
-                    v.text("play-all-label", "播放全部", play_label)
+                    v.text("play-all-label", t(s.lang, "播放全部", "Play all"), play_label)
                 }
                 v.row("shuffle-all", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: round }) { mut v =>
                     v.on_click(.Shuffle)
@@ -1486,7 +1512,7 @@ priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Ms
                 hover_bg: .Some(if on { c.selected } else { c.hover })
             })
             let name = v.style(ui.Style { font: font(14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(c.text) })
-            let singer = if tr.singer.is_empty() { "本地文件" } else { tr.singer.clone() }
+            let singer = if tr.singer.is_empty() { t(s.lang, "本地文件", "Local file") } else { tr.singer.clone() }
             v.row("row-$i", ui.Box { h: .Fixed { pt: ROW_H }, gap: ROW_GAP, align: .Center, style: row }) { mut v =>
                 if shelf { v.on_click(.PlayShelf(i)) } else { v.on_click(.PlayAt(i)) }
                 // The song playing has a dot where its number was.
@@ -1513,7 +1539,7 @@ priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Ms
                 v.row("tag-col-$i", ui.Box { w: .Fixed { pt: TAG_COL }, align: .Center }) { mut v =>
                     if tr.source == "local" {
                         v.row("tag-$i", ui.Box { w: .Hug, style: tag }) { mut v =>
-                            v.text("tag-text-$i", tag_label(tr.path), tag_text)
+                            v.text("tag-text-$i", tag_label(tr.path, s.lang), tag_text)
                         }
                     }
                 }
@@ -1540,12 +1566,12 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
     let playing_any = cur is .Some(_)
     // A song from a source is badged with its platform; a local file with 本地.
     let badge_label = match s.queue.current() {
-        .Some(tr) => if tr.source == "local" { "本地" } else { lxsdk.platform_name(tr.source.clone()) }
-        .None => "本地"
+        .Some(tr) => if tr.source == "local" { t(s.lang, "本地", "Local") } else { platform_label(tr.source.clone(), s.lang) }
+        .None => t(s.lang, "本地", "Local")
     }
     let (name, singer0) = match cur {
-        .Some(tr) => (tr.name.clone(), if tr.singer.is_empty() { "本地文件" } else { tr.singer.clone() })
-        .None => ("未在播放", "选择一首歌开始")
+        .Some(tr) => (tr.name.clone(), if tr.singer.is_empty() { t(s.lang, "本地文件", "Local file") } else { tr.singer.clone() })
+        .None => (t(s.lang, "未在播放", "Not playing"), t(s.lang, "选择一首歌开始", "Pick a song to start"))
     }
     let singer = if s.problem.is_empty() { singer0 } else { s.problem.clone() }
     let window_w = v.width()
