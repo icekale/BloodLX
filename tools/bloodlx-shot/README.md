@@ -20,6 +20,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/library.png` | 本地音乐页，全屏播放页关闭，右侧歌词面板开着，正在播放第 2 首 |
 | `/tmp/bloodlx-shots/shot/love.png` | 我喜欢页，右侧面板开着（固定数据） |
 | `/tmp/bloodlx-shots/shot/search.png` | 搜索页，平台芯片选中酷我，备注「找到 5 首。」，5 首示例结果是 7 列的歌曲表（固定数据），右侧面板开着 |
+| `/tmp/bloodlx-shots/shot/search-loading.png` | 搜索页，搜索进行中：备注「正在搜索…」，表头和 6 行占位（骨架），没有结果（固定数据） |
 | `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0），播放位置 23.275 秒，正唱的 Gulls 一行停在窗格高度的 30% 处 |
 | `/tmp/bloodlx-shots/shot/play-lyric-large.png` | 同 `play-lyric.png`，歌词字号 38 点（`lyric_size`），译文关闭（`show_translation` false），标签右侧的字号滑块在对应位置 |
 | `/tmp/bloodlx-shots/shot/play-stage.png` | 播放页，舞台标签（`now_tab` 1），流光风格（`stage_style` 0，默认），播放位置 23.275 秒，停在 counting 一词中间 |
