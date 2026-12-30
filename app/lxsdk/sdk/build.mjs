@@ -33,7 +33,8 @@ const modules = {
   kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js'), pic: path.join(sdkRoot, 'kw/pic.js') },
   tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), leaderboard: path.join(sdkRoot, 'tx/leaderboard.js'), songList: path.join(sdkRoot, 'tx/songList.js') },
   kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js'), lyric: path.join(sdkRoot, 'kg/lyric.js'), pic: path.join(sdkRoot, 'kg/pic.js') },
-  mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(sdkRoot, 'mg/pic.js') },
+  // mg's pic is ours (shims/mg-pic.js): LX's own fails, see that file.
+  mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(here, 'shims', 'mg-pic.js') },
   wy: { musicSearch: path.join(here, 'wy-search.js') },
   image: { fetch: path.join(here, 'shims', 'image.js') },
   webdav: { folder: path.join(here, 'shims', 'webdav.js') },
