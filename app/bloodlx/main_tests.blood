@@ -503,10 +503,13 @@ priv fn key_sends(key: ui.KeyIn) -> str { key_sends_on(.Local, false, key) }
 
 /// What the window sends for `key` pressed on `page`, named in one word; "" when it sends nothing. With `in_field`, Tab first moves
 /// the focus to the page's first text field.
-priv fn key_sends_on(page: Page, in_field: bool, key: ui.KeyIn) -> str {
+priv fn key_sends_on(page: Page, in_field: bool, key: ui.KeyIn) -> str { key_sends_from(State { page: page }, in_field, key) }
+
+/// What the window sends for `key` pressed in the state `s0`, as `key_sends_on` names it.
+priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
     let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-    let s = State { page: page }
+    let s = s0.clone()
     w.input_with(mut s, ui.Input.Tick { now_ns: 1000000000 }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
     let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
     let tabs: u64 = 0
@@ -524,6 +527,8 @@ priv fn key_sends_on(page: Page, in_field: bool, key: ui.KeyIn) -> str {
             .SeekBy(ms) => "seek $ms"
             .VolumeBy(d) => if d > 0.0 { "louder" } else { "quieter" }
             .Stay => ""
+            .PlayHit(i) => "hit $i"
+            .Submit => "submit"
             _ => "other"
         }
         cmds
@@ -549,6 +554,12 @@ test "the search field with focus keeps Space, the arrows and brackets, so typin
     assert key_sends_on(.Search, true, .Right) == ""
     assert key_sends_on(.Search, true, .Space) == "other"
     assert key_sends_on(.Search, true, .Char { ch: '[' }) == "other"
+}
+
+test "Enter in the search field with focus submits the search, and does not play the selected hit" {
+    let hits = State { page: .Search, hits: hit_songs(3), sel: .Some(1) }
+    assert key_sends_from(hits.clone(), false, ui.KeyIn.Enter) == "hit 1"
+    assert key_sends_from(hits.clone(), true, ui.KeyIn.Enter) == "submit"
 }
 
 test "a saved platform song with no file waits for its link, and the next song does not start in its place" {
@@ -863,3 +874,20 @@ test "every page lays out its content area once it is shown" {
     }
 }
 
+
+test "wheel notches with a frame between them each move the queue by one notch" {
+    provide { playback.Native } {
+        let s = State { queue: Queue { tracks: many_songs(300) }, now_tab: 2 }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s.clone())
+        for _ in 0u64..100u64 {
+            w.input_with(mut s, ui.Input.Wheel { x: 1030.0, y: 400.0, dy: 24.0 }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                update(mut st, msg)
+                cmds
+            })
+            lay_out(mut w, mut sh, s.clone())
+        }
+        assert s.queue_y == 2400.0
+    }
+}
