@@ -1,0 +1,105 @@
+/// `blood run bloodlx_shot.bench.main -- [COUNT]`: the time of one frame while the Local page's list is scrolled through COUNT tracks (10,000 by default), drawn offscreen as the shots are.
+/// It prints the first frame, then the median, 95th percentile and worst of the scroll frames, and fails when the wheel did not move the list.
+/// shortcut: the frames are the software renderer's on this machine and no window present is in them, so the numbers are this machine's floor; upgrade when a bench must match the on-screen renderer.
+namespace bloodlx_shot.bench
+
+/// The tracks the list holds, and the scroll the benchmark makes through them.
+pub const BENCH_TRACKS: u64 = 10000
+/// Scroll ticks drawn before timing starts, so the first ticks' one-time work is not counted.
+pub const BENCH_WARMUP: u64 = 5
+/// Scroll ticks timed.
+pub const BENCH_FRAMES: u64 = 60
+/// The wheel's move per tick, in points. Here a positive dy scrolls the list down: at the top, -40 left it where it was (the guard below catches that).
+pub const BENCH_STEP: f32 = 40.0
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost } {
+            let arg = (std.sys.Env.arg(0)) ?? ""
+            let parsed: Option<u64> = try std.num.parse_u64(arg.trim())
+            provide { playback.Native } { bench_scroll(parsed ?? BENCH_TRACKS) }
+        }
+    }
+}
+
+priv fn bench_scroll(count: u64) -> u8 needs { std.sys.Stdio, ui.WindowHost, playback.Native } {
+    let w = bloodlx.WINDOW_W
+    let h = bloodlx.WINDOW_H
+    let sh = ui.Window.open(w, h, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so the benchmark did not run")
+        return 1u8
+    }
+    defer sh.close()
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: bench_tracks(count), at: .None } }
+    let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(w, h)
+    scene.prefer(ui.MotionPref.Instant)
+    let first = static_frame(mut scene, mut sh, s)
+    let before = checksum(sh)
+    for _ in 0u64..BENCH_WARMUP {
+        let _ = scroll_frame(mut scene, mut sh, mut s, BENCH_STEP)
+    }
+    let times: Vec<u64> = Vec.new()
+    for _ in 0u64..BENCH_FRAMES {
+        times.push(scroll_frame(mut scene, mut sh, mut s, BENCH_STEP))
+    }
+    let moved = checksum(sh) != before
+    times.sort()
+    let n = times.len()
+    std.sys.Stdio.eprintln("bloodlx_shot: ${count} tracks, first frame ${ms(first)} ms; ${n} scroll frames after ${BENCH_WARMUP} warm-up: median ${ms(times[n / 2])} ms, 95th ${ms(times[(n * 95) / 100])} ms, worst ${ms(times[n - 1])} ms")
+    if !moved {
+        std.sys.Stdio.eprintln("bloodlx_shot: the wheel did not move the list, so these frames are not a scroll")
+        return 1u8
+    }
+    0u8
+}
+
+/// The Local page with `n` tracks, as a library of that size lists them. Only the list's rows and their text differ from a real library.
+priv fn bench_tracks(n: u64) -> Vec<bloodlx.Track> {
+    let out: Vec<bloodlx.Track> = Vec.new()
+    for i in 0u64..n {
+        out.push(bloodlx.Track { id: "bench-${i}", name: "Song ${i}", singer: "Singer ${i % 50}", album: "Album ${i % 300}", interval_ms: 180000 + i, path: "/bench/${i}.flac" })
+    }
+    out
+}
+
+/// The first frame, drawn with nothing scrolled: its time is what the list costs to build cold.
+priv fn static_frame(mut scene: ui.Scene<bloodlx.Msg>, mut sh: ui.Window, s: bloodlx.State) -> u64 needs { ui.WindowHost } {
+    let t0 = std.perf.now_ns()
+    let kind = scene.step_host_with(s, mut sh, bloodlx.draw)
+    let _ = sh.present_offscreen(mut scene, kind, true)
+    std.perf.now_ns() - t0
+}
+
+/// One scroll tick: the wheel moves the list by `dy` over it, then the page is built and presented, as the app does on each tick. Returns the time it took, in ns.
+priv fn scroll_frame(mut scene: ui.Scene<bloodlx.Msg>, mut sh: ui.Window, mut s: bloodlx.State, dy: f32) -> u64 needs { ui.WindowHost, playback.Native } {
+    let t0 = std.perf.now_ns()
+    scene.invalidate()
+    scene.input_with(mut s, ui.Input.Wheel { x: 500.0, y: 400.0, dy: dy }, bloodlx.draw, |mut st: bloodlx.State, move msg: bloodlx.Msg, move cmds: ui.Cmds<bloodlx.Msg>| -> ui.Cmds<bloodlx.Msg> {
+        bloodlx.update(mut st, msg)
+        cmds
+    })
+    let kind = scene.step_host_with(s, mut sh, bloodlx.draw)
+    let _ = sh.present_offscreen(mut scene, kind, true)
+    std.perf.now_ns() - t0
+}
+
+/// A sum of every 61st byte of the pixels the window presented last: a moved list changes it, so the benchmark can tell a scroll from idle frames.
+priv fn checksum(sh: ui.Window) -> u64 needs { ui.WindowHost } {
+    let size = sh.pixel_size()
+    let n = size.w.to_u64() * size.h.to_u64() * 4u64
+    let px: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = sh.read_pixels(mut px)
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        sum += px[i].to_u64()
+        i += 61
+    }
+    sum
+}
+
+/// A time in ns, as milliseconds to one decimal place.
+priv fn ms(ns: u64) -> str {
+    "${ns / 1000000}.${(ns / 100000) % 10}"
+}

@@ -2,18 +2,19 @@
 namespace bloodlx
 
 @derive(Copy, Eq)
-pub enum Page { Discover, Charts, Sources, Search, Local, Remote, Love, Recent, Mine, Settings }
+pub enum Page { Discover, Charts, Search, Local, Remote, Love, Recent, Mine, Settings }
 
 pub fn Page.title(p: Page, lang: Lang) -> str {
     match p {
-        .Discover => t(lang, "推荐", "Discover")
+        .Discover => t(lang, "发现", "Discover")
+        // Charts is no page of its own any more: the leaderboards are on Discover, and the key keeps their notes apart.
         .Charts => t(lang, "榜单", "Charts")
-        .Sources => t(lang, "音源", "Sources")
         .Search => t(lang, "搜索", "Search")
-        .Local => t(lang, "本地音乐", "Local music")
-        .Remote => t(lang, "远程列表", "Remote library")
-        .Love => t(lang, "我喜欢的音乐", "Liked songs")
-        .Recent => t(lang, "最近播放", "Recently played")
+        // The library's four pages share one title; their tabs say which is shown.
+        .Local => t(lang, "音乐库", "Library")
+        .Remote => t(lang, "音乐库", "Library")
+        .Love => t(lang, "音乐库", "Library")
+        .Recent => t(lang, "音乐库", "Library")
         .Mine => t(lang, "我的列表", "My playlists")
         .Settings => t(lang, "设置", "Settings")
     }
@@ -23,7 +24,6 @@ priv fn Page.icon(p: Page) -> Icon {
     match p {
         .Discover => .Home
         .Charts => .Radio
-        .Sources => .Plug
         .Search => .Search
         .Local => .Note
         .Remote => .Queue
@@ -70,6 +70,8 @@ pub enum Msg {
     SetLang(Lang)
     /// Settings: the group shown, the start page picked, the play mode picked, and the move on after a song that will not play switched.
     SettingsGroup(u64)
+    /// The discover page's button to Settings › Sources: opens the settings page on its sources group.
+    OpenSources
     SetStartPage(u64)
     SetMode(PlayMode)
     ToggleNextOnError
@@ -77,11 +79,11 @@ pub enum Msg {
     WebdavUrl(str)
     WebdavUser(str)
     WebdavPassword(str)
-    /// Search: the text typed, the platform chip picked, the search started, and a song picked from the results.
+    WebdavPassEdit(bool)
+    /// Search: the text typed, the platform chip picked, and the search started.
     Query(str)
     PlatformAt(u64)
     Submit
-    Pick(u64)
     /// A board of the leaderboards, by its row: its songs are asked for.
     BoardAt(u64)
     /// A song of the board shown, by its row: it plays as a search hit does.
@@ -136,11 +138,26 @@ pub enum Msg {
     AddTo(u64)
     AddCancel
     RemoveRow(u64)
+    /// The song of the row plays next: a copy goes after the song playing.
+    PlayNext(u64)
+    /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
+    MoveRow(u64, u64, f32)
     DeleteList
     /// Remote: a folder opened by its row, a song played by its row, or the folder above the open one.
     OpenRemote(u64)
     PlayRemote(u64)
     RemoteUp
+    /// The play panel beside the page, shown or hidden (Ctrl or ⌘ L, or its buttons). The queue icon of the bar shows the queue on it.
+    TogglePanel
+    ShowQueue
+    /// The table: a row selected by a click, or by the arrows with the offset that brings it into view (SelectAt); the offset the wheel scrolls to
+    /// (TableScroll); a row's "…" menu opened, or closed; and the search field focused (Ctrl or ⌘ F).
+    SelectRow(u64)
+    SelectAt(u64, f32)
+    TableScroll(f32)
+    OpenMenu(u64)
+    CloseMenu
+    FocusSearch
 }
 
 /// A list the user made: its name, and its songs in the order added.
@@ -199,6 +216,7 @@ pub struct State {
     /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set by the slider on the play page.
     pub lyric_size: u64 = 30
     /// The ten equalizer bands' gains in dB, EQ_MIN to EQ_MAX; 0 leaves a band alone.
+    pub webdav_pass_edit: bool = false
     pub eq: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     /// The settings group shown: 0 general, 1 playback, 2 lyric, 3 remote, 4 keys, 5 equalizer. Not kept across runs.
     pub settings_group: u64 = 0
@@ -233,10 +251,6 @@ pub struct State {
     pub lists_wait: bool = false
     /// The page the play now under way was started from: its lines go to that page's line, not to the others.
     pub play_page: Page = Page.Search
-    pub lyric_title: str = ""
-    pub lyric_lines: Vec<str> = Vec.new()
-    /// The row of the song whose lyric is shown.
-    pub picked: Option<u64> = .None
     /// What the background request is for: 0 none, 1 a search, 2 a lyric, 3 the search for a song's online lyric, 4 that lyric,
     /// 5 the search for a song's picture, 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import,
     /// 9 the link of a search hit to play, 10 its download; and the platform it was started on.
@@ -302,6 +316,13 @@ pub struct State {
     pub import_step: u64 = 0
     /// Whether the settings changed since they were saved; the window loop saves them.
     pub config_dirty: bool = false
+    /// The play panel beside the page on a wide window, or a drawer over it on a narrow one. Not kept across runs.
+    pub panel_open: bool = true
+    /// The row of the song table selected by a click or the arrows, and the row whose "…" menu is open. Not kept across runs.
+    pub sel: Option<u64> = .None
+    pub menu: Option<u64> = .None
+    /// How far the song table is scrolled, in points from its first row. Not kept across runs.
+    pub table_y: f32 = 0.0
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -312,8 +333,15 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.now_open = false
             s.adding = .None
             s.mine_armed = false
+            s.sel = .None
+            s.menu = .None
+            s.table_y = 0.0
+            s.webdav_pass_edit = false
         }
-        .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
+        .PlayAt(i) => {
+            s.menu = .None
+            if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
+        }
         .PlayAll => {
             s.queue.mode = if s.queue.mode == .Random { .ListLoop } else { s.queue.mode }
             if s.queue.play_at(0) is .Some(_) { start_current(mut s) } else { no_song(mut s) }
@@ -344,9 +372,11 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
         .Mode => s.queue.mode = s.queue.mode.next_mode()
         .Love(i) => {
+            s.menu = .None
             if s.queue.tracks.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
         }
         .PlayShelf(i) => {
+            s.menu = .None
             let list = table_list(s)
             if i < list.len() {
                 s.queue.tracks = list
@@ -355,15 +385,36 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             }
         }
         .LoveShelf(i) => {
-            let list = table_list(s)
-            if list.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
+            s.menu = .None
+            if table_track(s, i) is .Some(t) { toggle_loved(mut s, t) }
         }
         .Query(q) => s.query = q.clone()
         .PlatformAt(i) => s.platform_id = platform_id_at(i)
         .Submit => {}
-        .Pick(_) => {}
         .Poll => {}
         .ToggleNow => s.now_open = !s.now_open
+        .TogglePanel => s.panel_open = !s.panel_open
+        .ShowQueue => {
+            s.panel_open = true
+            s.now_tab = 2
+        }
+        .SelectRow(i) => {
+            if i < table_len(s) { s.sel = .Some(i) }
+        }
+        .SelectAt(i, y) => {
+            if i < table_len(s) {
+                s.sel = .Some(i)
+                s.table_y = y
+            }
+        }
+        .TableScroll(y) => s.table_y = y
+        .OpenMenu(i) => {
+            s.menu = .Some(i)
+            s.sel = .Some(i)
+        }
+        .CloseMenu => s.menu = .None
+        // The focus moves in the window loop, which holds the commands.
+        .FocusSearch => {}
         .NowTab(t) => s.now_tab = t
         .StageStyle(k) => s.stage_style = k
         .Wall => s.wall_timer = false
@@ -380,6 +431,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.webdav.password = p.clone()
             forget_remote(mut s)
         }
+        .WebdavPassEdit(on) => s.webdav_pass_edit = on
         .Import => {}
         .ToggleSource(i) => toggle_source(mut s, i)
         .SourceUp(i) => move_source(mut s, i, true)
@@ -407,6 +459,10 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.source_note = ""
         }
         .SettingsGroup(g) => s.settings_group = g
+        .OpenSources => {
+            update(mut s, .Go(.Settings))
+            s.settings_group = 1
+        }
         .SetStartPage(k) => s.start_page = k
         .SetMode(m) => s.queue.mode = m
         .ToggleNextOnError => s.next_on_error = !s.next_on_error
@@ -431,11 +487,29 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .NewList => new_list(mut s)
         .OpenList(i) => open_list(mut s, i)
         .AddRow(i) => {
-            if table_list(s.clone()).get_cloned(i) is .Some(t) { s.adding = .Some(t) }
+            s.menu = .None
+            if table_track(s, i) is .Some(t) { s.adding = .Some(t) }
         }
         .AddTo(i) => add_to_list(mut s, i)
         .AddCancel => s.adding = .None
-        .RemoveRow(i) => remove_row(mut s, i)
+        .RemoveRow(i) => {
+            s.menu = .None
+            remove_row(mut s, i)
+        }
+        .PlayNext(i) => {
+            s.menu = .None
+            if table_track(s, i) is .Some(tr) {
+                s.queue.play_next(tr)
+                s.problem = t(s.lang, "已加入下一首。", "Added to play next.")
+            }
+        }
+        .MoveRow(from, to, y) => {
+            s.menu = .None
+            if move_row(mut s, from, to) {
+                s.sel = .Some(to)
+                s.table_y = y
+            }
+        }
         .DeleteList => delete_list(mut s)
     }
 }
@@ -646,23 +720,74 @@ pub const MEDIA_PLAY: u32 = 1
 pub const MEDIA_NEXT: u32 = 2
 pub const MEDIA_PREV: u32 = 3
 
-/// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓ move the volume 5%.
+/// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, and ↑ and ↓ move the volume 5%.
+/// With a song table shown, ↑ and ↓ move its selection instead, Enter plays the selected row, and Escape closes a song's menu.
+/// Ctrl (⌘ on macOS) with ↑ or ↓ moves the volume, with L shows or hides the play panel, and with F goes to the search field.
 /// The media keys (registered in `main`) play or pause, skip on and skip back, with the window hidden too.
 /// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut.
 /// shortcut: a focused button or switch gets Space only after the window's keys, so Space plays or pauses there (Enter still presses it);
 /// upgrade when the toolkit lets a focused control keep Space first.
-priv fn shortcuts(mut v: ui.View<Msg>) {
+/// shortcut: while a row is selected, Enter plays the row before a focused button gets it, so a focused button takes Enter only with no row selected;
+/// upgrade when the toolkit lets a focused control keep Enter first.
+priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     let plain = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
     v.key(.Space, plain, .Toggle)
     v.key(.Char { ch: '[' }, plain, .Prev)
     v.key(.Char { ch: ']' }, plain, .Next)
     v.key(.Left, plain, .SeekBy(-5000))
     v.key(.Right, plain, .SeekBy(5000))
-    v.key(.Up, plain, .VolumeBy(0.05))
-    v.key(.Down, plain, .VolumeBy(-0.05))
+    // A song table takes the arrows for its selection; with none shown they move the volume.
+    let rows = table_rows(s)
+    if rows > 0 {
+        let up = match s.sel {
+            .Some(i) => { if i > 0 { i - 1 } else { 0u64 } }
+            .None => rows - 1
+        }
+        let down = match s.sel {
+            .Some(i) => { if i + 1 < rows { i + 1 } else { i } }
+            .None => 0u64
+        }
+        let win_h = v.vp().h
+        v.key(.Up, plain, .SelectAt(up, reveal_y(s, win_h, up)))
+        v.key(.Down, plain, .SelectAt(down, reveal_y(s, win_h, down)))
+        if s.sel is .Some(i) { v.key(ui.KeyIn.Enter, plain, play_row(s, i)) }
+        // On a playlist, Alt+↑/↓ moves the selected row one place, and the table follows it.
+        let alt = ui.Mods { opt: true }
+        if s.page == .Mine {
+            if s.sel is .Some(i) {
+                if i > 0 { v.key(.Up, alt, .MoveRow(i, i - 1, reveal_y(s, win_h, i - 1))) }
+                if i + 1 < rows { v.key(.Down, alt, .MoveRow(i, i + 1, reveal_y(s, win_h, i + 1))) }
+            }
+        }
+    } else {
+        v.key(.Up, plain, .VolumeBy(0.05))
+        v.key(.Down, plain, .VolumeBy(-0.05))
+    }
+    v.key(.Up, cmd, .VolumeBy(0.05))
+    v.key(.Down, cmd, .VolumeBy(-0.05))
+    v.key(.Char { ch: 'l' }, cmd, .TogglePanel)
+    if !s.now_open { v.key(.Char { ch: 'f' }, cmd, .FocusSearch) }
+    if s.menu is .Some(_) { v.key(.Escape, plain, .CloseMenu) }
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
+}
+
+/// The rows of the song table that the arrows and Enter act on: none on another page, on the full-screen page, or while a song's menu is open.
+priv fn table_rows(s: State) -> u64 {
+    let shown = s.page == .Local || s.page == .Love || s.page == .Recent || s.page == .Mine || s.page == .Search
+    let open = s.menu is .Some(_)
+    if shown && !s.now_open && !open { table_len(s) } else { 0u64 }
+}
+
+/// What Enter and a row's number play: the queue's song on the local page, the search's hit, else the page's own list from that song.
+priv fn play_row(s: State, i: u64) -> Msg {
+    match s.page {
+        .Local => .PlayAt(i)
+        .Search => .PlayHit(i)
+        _ => .PlayShelf(i)
+    }
 }
 
 /// Moves the loaded song to `ms`.
@@ -679,10 +804,11 @@ priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
     }
 }
 
-/// How often the window ticks: as often as the play page's words need while it shows them, otherwise a quarter second. The songs to play
-/// next and the wall show no words, and the progress line on the page still moves.
+/// How often the window ticks: as often as the words on the page or in the panel need while they show, otherwise a quarter second.
+/// The queue and the wall show no words, and the progress line on the page still moves.
 priv fn tick_ms(s: State) -> i64 {
-    if !s.now_open || s.now_tab >= 2 { 250 } else { stage_wait(s.lrc, shown_ms(s), stage_lead(s.stage_style)).to_i64() }
+    let words = if s.now_open { s.now_tab < 2 } else { s.panel_open && s.now_tab != 2 }
+    if !words { 250 } else { stage_wait(s.lrc, shown_ms(s), stage_lead(s.stage_style)).to_i64() }
 }
 
 /// The master volume: kept in the state, and applied to the output when there is one.
@@ -821,12 +947,84 @@ priv fn table_list(s: State) -> Vec<Track> {
     match s.page {
         .Love => s.loved.clone()
         .Recent => s.recent.clone()
+        .Search => {
+            let out: Vec<Track> = Vec.new()
+            for h in s.hits.clone() { out.push(track_of_song(h)) }
+            out
+        }
         .Mine => match s.mine.get_cloned(s.mine_open) {
             .Some(l) => l.tracks
             .None => Vec.new()
         }
         _ => s.queue.tracks.clone()
     }
+}
+
+/// How many songs the table shows, counted without copying them.
+priv fn table_len(s: State) -> u64 {
+    match s.page {
+        .Love => s.loved.len()
+        .Recent => s.recent.len()
+        .Search => s.hits.len()
+        .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.len() } else { 0u64 }
+        _ => s.queue.tracks.len()
+    }
+}
+
+/// The song in row `i` of the table, copied alone, so a long table costs only the rows it draws; None past its end.
+priv fn table_track(s: State, i: u64) -> Option<Track> {
+    match s.page {
+        .Love => s.loved.get_cloned(i)
+        .Recent => s.recent.get_cloned(i)
+        .Search => match s.hits.get_cloned(i) {
+            .Some(h) => .Some(track_of_song(h))
+            .None => .None
+        }
+        .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.get_cloned(i) } else { .None }
+        _ => s.queue.tracks.get_cloned(i)
+    }
+}
+
+/// The height of the list the picker's lists scroll in: a row of 32 pt each, at most 160 pt.
+priv fn picker_list_h(s: State) -> f32 {
+    let rows = s.mine.len().to_f32() * 32.0
+    if rows > 160.0 { 160.0 } else { rows }
+}
+
+/// The picker's height while it is open, measured to within a point: its title row (about 25 pt), a gap, the lists' box, and the 12 pt
+/// under them. With no list, the hint line (16 pt) and its gap stand in for the box.
+priv fn picker_h(s: State) -> f32 {
+    let none = if s.mine.is_empty() { 24.0 } else { 0.0 }
+    25.0 + 8.0 + picker_list_h(s) + 12.0 + none
+}
+
+/// The song table's height: the window less the progress bar, and the page above the table. That is the top bar, the gap, the library's
+/// tabs and their gap, the page's actions (a list's are 56 pt, the search's are its chips and note, SEARCH_TOP_H, the others' 50),
+/// the picker while it is open, and the column titles.
+/// shortcut: the page's chrome is counted here, not read back from the layout; a page that changes its chrome must change this too,
+/// and the layout test checks each page.
+priv fn table_view_h(s: State, win_h: f32) -> f32 {
+    let tabs = if in_library(s.page) { TABS_H + TABS_GAP } else { 0.0 }
+    let actions = if s.page == .Mine { 56.0 } else if s.page == .Search { SEARCH_TOP_H } else { 50.0 }
+    let picker = if s.adding is .Some(_) { picker_h(s) } else { 0.0 }
+    let above = PAGE_TOP + title_bar_inset() + TOP_H + PAGE_GAP + tabs + actions + picker + HEAD_H
+    std.num.max(win_h - 1.0 - BAR_H - above, ROW_H)
+}
+
+/// The table's visible height and how far its rows can scroll (0 when they all fit).
+priv fn table_span(s: State, win_h: f32) -> (f32, f32) {
+    let view = table_view_h(s, win_h)
+    let most = table_len(s).to_f32() * ROW_H - view
+    (view, std.num.max(most, 0.0))
+}
+
+/// The offset that brings row `i` into view with the least scrolling: unchanged when it shows already.
+priv fn reveal_y(s: State, win_h: f32, i: u64) -> f32 {
+    let (view, most) = table_span(s, win_h)
+    let top = std.num.clamp(s.table_y, 0.0, most)
+    let row = i.to_f32() * ROW_H
+    let y = if row < top { row } else if row + ROW_H > top + view { row + ROW_H - view } else { top }
+    std.num.clamp(y, 0.0, most)
 }
 
 /// The name for a new list: 列表 N, with N the first number from the count on that no list has.
@@ -861,6 +1059,7 @@ priv fn new_list(mut s: State) {
     s.now_open = false
     s.adding = .None
     s.mine_armed = false
+    s.table_y = 0.0
 }
 
 /// Opens the list `i` from the sidebar.
@@ -871,6 +1070,7 @@ priv fn open_list(mut s: State, i: u64) {
         s.now_open = false
         s.adding = .None
         s.mine_armed = false
+        s.table_y = 0.0
     }
 }
 
@@ -898,6 +1098,24 @@ priv fn remove_row(mut s: State, i: u64) {
     s.mine[open].tracks = kept
 }
 
+/// Swaps the rows `from` and `to` of the open playlist, which are beside each other; false when they are not rows of it. The list is rebuilt
+/// with pushes, as Vec has no swap.
+priv fn move_row(mut s: State, from: u64, to: u64) -> bool {
+    if s.page != .Mine || s.mine_open >= s.mine.len() { return false }
+    let open = s.mine_open
+    let n = s.mine[open].tracks.len()
+    if from >= n || to >= n || from == to { return false }
+    let lo = std.num.min(from, to)
+    let hi = std.num.max(from, to)
+    let moved: Vec<Track> = Vec.new()
+    for k in 0..n {
+        let src = if k == lo { hi } else if k == hi { lo } else { k }
+        moved.push(s.mine[open].tracks[src].clone())
+    }
+    s.mine[open].tracks = moved
+    true
+}
+
 /// Deletes the open list. The first press only asks again; the second deletes it, and the local page shows.
 priv fn delete_list(mut s: State) {
     if s.page != .Mine || s.mine_open >= s.mine.len() { return }
@@ -913,6 +1131,7 @@ priv fn delete_list(mut s: State) {
     s.mine_armed = false
     s.adding = .None
     s.page = .Local
+    s.table_y = 0.0
 }
 
 /// The page's title: the open list's name on a list page, else the page's own.
@@ -950,9 +1169,8 @@ pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
     State { queue: Queue { tracks } }
 }
 
-/// The whole window. Public so that the offscreen shots in app/bloodlx/shot draw the same pages.
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    shortcuts(mut v)
+    shortcuts(mut v, s)
     let c = palette(s.is_dark)
     // The cover's flight: a number that runs from 0 at the bar to 1 at the play page as the page opens. Asked on every draw, so it is not forgotten while the page is shut.
     let morph = v.spring("cover-morph", if s.now_open { 1.0 } else { 0.0 }, COVER_MORPH)
@@ -960,6 +1178,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     // shortcut: the cover always flies, where mygo's GrowFromCover setting turns the flight off (internal/app/ui_nowplaying.go:86), upgrade when the settings page has that switch.
     // shortcut: under Blood's Reduced preference the cover moves at once, where npFade fades Now Playing in place over 200 ms (internal/app/ui_nowplaying.go:25), upgrade when the page can fade its own enter under Reduced.
     let flying = s.now_open && cover_flying(morph)
+    // The play panel sits beside the page from PANEL_BREAK on; narrower, it lies over the page as a drawer.
+    let wide = v.width() >= PANEL_BREAK
     let root = v.style(ui.Style { bg: .Some(c.bg) })
     let line = v.style(ui.Style { bg: .Some(c.line) })
     v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -971,13 +1191,28 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     v.spacer("side-line-gap", .Fixed { pt: 1.0 }, .Fixed { pt: title_bar_inset() })
                     v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
                 }
-                if s.now_open { now_page(s, mut v, c, flying) } else { page(s, mut v, c) }
+                if s.now_open {
+                    now_page(s, mut v, c, flying)
+                } else if s.panel_open && wide {
+                    v.row("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        page(s, mut v, c)
+                        side_panel(s, mut v, c, false)
+                    }
+                } else {
+                    // Narrower than PANEL_BREAK the panel is a drawer over the page; it is shut unless it is open.
+                    v.stack("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        page(s, mut v, c)
+                        if s.panel_open { drawer(s, mut v, c) }
+                    }
+                }
             }
             v.rect("bar-line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
             player_bar(s, mut v, c, flying)
         }
         // Drawn last, over the page and the bar, so the cover flies across both.
         if flying { cover_flight(s, mut v, c, morph) }
+        // A song's menu lies over all of it, as a dialog does.
+        if s.menu is .Some(i) { song_menu(s, i, mut v, c) }
     }
 }
 
@@ -985,28 +1220,23 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
     let side = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 25.0 + title_bar_inset(), right: 12.0, bottom: 11.0, specified: true } })
     let brand = v.style(ui.Style { font: font(17.0, ui.FACE_BOLD), color: .Some(c.text) })
     let group = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint), pad: ui.Insets { left: 12.0, top: 19.0, right: 0.0, bottom: 10.5, specified: true } })
-    let mark = v.style(ui.Style { bg: .Some(c.accent), radius: 8.0 })
+    // The brand mark is the one filled square of the sidebar, in the text colour: accent stays for the play button and the progress.
+    let mark = v.style(ui.Style { bg: .Some(c.text), radius: 8.0 })
     v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: NAV_GAP, style: side }) { mut v =>
         v.row("brand-row", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 13.0, specified: true } }) { mut v =>
             v.row("brand-mark", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: mark }) { mut v =>
-                draw_icon(mut v, "brand-note", .Note, 19.0, c.on_accent)
+                draw_icon(mut v, "brand-note", .Note, 19.0, c.bg)
             }
             v.text("brand", "BloodLX", brand)
         }
         nav(s, mut v, c, .Discover)
-        nav(s, mut v, c, .Charts)
-        nav(s, mut v, c, .Sources)
-        nav(s, mut v, c, .Search)
-        v.text("my-music", t(s.lang, "我的音乐", "My music"), group)
         nav(s, mut v, c, .Local)
-        nav(s, mut v, c, .Love)
-        nav(s, mut v, c, .Recent)
-        nav(s, mut v, c, .Remote)
+        v.text("playlists-group", t(s.lang, "歌单", "Playlists"), group)
         // The lists scroll, so many of them cannot push Settings off the window.
         v.scroll("mine-scroll", ui.Box { h: .Fill }) { mut v =>
             v.col("mine-list", ui.Box { gap: NAV_GAP }) { mut v =>
                 for i in 0..s.mine.len() { mine_nav(s, mut v, c, i) }
-                new_list_nav(s.clone(), mut v, c)
+                new_list_nav(s, mut v, c)
             }
         }
         nav(s, mut v, c, .Settings)
@@ -1014,7 +1244,8 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
 }
 
 priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page) {
-    let on = s.page == p
+    // The library's four pages light its one entry, and Discover lights for its leaderboards' page too.
+    let on = if p == .Local { in_library(s.page) } else if p == .Discover { s.page == .Discover || s.page == .Charts } else { s.page == p }
     let ink = if on { c.text } else { c.muted }
     let box = v.style(ui.Style {
         pad: ui.Insets.xy(12.0, 0.0)
@@ -1026,12 +1257,12 @@ priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page) {
     let key = p.title(.Zh)
     v.row("nav-$key", ui.Box { h: .Fixed { pt: NAV_H }, gap: 12.0, align: .Center, style: box }) { mut v =>
         v.on_click(.Go(p))
-        draw_icon(mut v, "nav-icon-$key", p.icon(), 17.0, if on { c.accent } else { c.muted })
+        draw_icon(mut v, "nav-icon-$key", p.icon(), 17.0, ink)
         v.text("nav-label-$key", p.title(s.lang), label)
     }
 }
 
-/// A user list in the sidebar: the one open is lit, and a click opens it.
+/// A user list in the sidebar: the one open is lit, its song count sits at the right, and a click opens it.
 priv fn mine_nav(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
     let on = s.page == .Mine && s.mine_open == i
     let ink = if on { c.text } else { c.muted }
@@ -1042,10 +1273,14 @@ priv fn mine_nav(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
         hover_bg: .Some(if on { c.selected } else { c.hover })
     })
     let label = v.style(ui.Style { font: font(15.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(ink) })
+    let count = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint) })
+    let n = s.mine[i].tracks.len()
     v.row("mine-nav-$i", ui.Box { h: .Fixed { pt: NAV_H }, gap: 12.0, align: .Center, style: box }) { mut v =>
         v.on_click(.OpenList(i))
-        draw_icon(mut v, "mine-nav-icon-$i", .Note, 17.0, if on { c.accent } else { c.muted })
+        draw_icon(mut v, "mine-nav-icon-$i", .Note, 17.0, ink)
         v.text("mine-nav-label-$i", s.mine[i].name.clone(), label)
+        v.spacer("mine-nav-gap-$i", .Fill, .Fixed { pt: 0.0 })
+        v.text("mine-nav-count-$i", "${n}", count)
     }
 }
 
@@ -1063,64 +1298,168 @@ priv fn new_list_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
 
 priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let pane = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP + title_bar_inset(), right: PAGE_PAD, bottom: 0.0, specified: true } })
-    let title = v.style(ui.Style { font: font(24.0, ui.FACE_BOLD), color: .Some(c.text) })
-    let sub = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let count = s.queue.tracks.len()
-    v.col("page", ui.Box { h: .Fill, style: pane }) { mut v =>
-        // The local page's header carries its own title and count once it has songs.
-        let hero_titled = s.page == .Local && count > 0
-        if !hero_titled {
-            v.text("page-title", title_of(s.clone()), title)
-            v.spacer("page-title-gap", .Fill, .Fixed { pt: TITLE_SUB_GAP })
-        }
-        let subtitle = match s.page {
-            .Local => songs_of(count, s.lang)
-            .Sources => t(s.lang, "导入、校验、启用和停用音源", "Import, test, enable and disable sources")
-            .Search => ""
-            .Remote => pct_decode(s.remote_path.clone())
-            .Charts => t(s.lang, "QQ 音乐", "QQ Music")
-            .Discover => t(s.lang, "QQ 音乐", "QQ Music")
-            .Settings => ""
-            .Love => songs_of(s.loved.len(), s.lang)
-            .Recent => songs_of(s.recent.len(), s.lang)
-            .Mine => songs_of(table_list(s.clone()).len(), s.lang)
-        }
-        if !hero_titled {
-            v.text("page-sub", subtitle, sub)
-            v.spacer("page-sub-gap", .Fill, .Fixed { pt: ROW_GAP })
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: pane }) { mut v =>
+        page_top(s, mut v, c)
+        v.spacer("page-top-gap", .Fill, .Fixed { pt: PAGE_GAP })
+        if in_library(s.page) {
+            library_tabs(s, mut v, c)
+            v.spacer("library-gap", .Fill, .Fixed { pt: TABS_GAP })
         }
         match s.page {
             .Local => {
-                if count == 0 { empty(s.clone(), mut v, c) } else { list_page(s, mut v, c) }
-            }
-            .Sources => {
-                sources_page(s, mut v, c)
-            }
-            .Search => {
-                search_page(s, mut v, c)
+                if s.queue.tracks.is_empty() { empty(s, mut v, c) } else { list_page(s, mut v, c) }
             }
             .Remote => {
                 remote_page(s, mut v, c)
             }
-            .Charts => {
-                charts_page(s, mut v, c)
+            .Search => {
+                search_page(s, mut v, c)
             }
             .Discover => {
-                lists_page(s, mut v, c)
+                discover(s, mut v, c)
+            }
+            .Charts => {
+                discover(s, mut v, c)
             }
             .Settings => {
                 settings(s, mut v, c)
             }
             .Love => {
-                if s.loved.is_empty() { placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲前面的心形就收藏它。", "No liked songs yet. Tap the heart in front of a song to save it.")) } else { track_table(s, s.loved.clone(), true, mut v, c) }
+                if s.loved.is_empty() {
+                    placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it."))
+                } else {
+                    table_actions(s, mut v, c, true, false)
+                    track_table(s, mut v, c)
+                }
             }
             .Recent => {
-                if s.recent.is_empty() { placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet.")) } else { track_table(s, s.recent.clone(), true, mut v, c) }
+                if s.recent.is_empty() {
+                    placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet."))
+                } else {
+                    table_actions(s, mut v, c, true, false)
+                    track_table(s, mut v, c)
+                }
             }
-            .Mine => {
-                let tracks = table_list(s.clone())
-                mine_page(s, tracks, mut v, c)
+            .Mine => mine_page(s, mut v, c)
+        }
+    }
+}
+
+/// The page's top bar: its title and what it holds on the left, and the search field on the right, which searches on Enter or its button.
+priv fn page_top(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let title = v.style(ui.Style { font: font(22.0, ui.FACE_BOLD), color: .Some(c.text) })
+    let sub = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let pill = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(13.0, 0.0) })
+    let pill_text = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let field_w = if v.width() < PANEL_BREAK { SEARCH_NARROW_W } else { SEARCH_W }
+    v.row("topbar", ui.Box { h: .Fixed { pt: TOP_H }, gap: 12.0, align: .Center }) { mut v =>
+        v.col("topbar-text", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text("page-title", title_of(s), title)
+            v.text("page-sub", subtitle_of(s), sub)
+        }
+        // The field's label is the hint it shows while it is empty.
+        v.field("search-field", t(s.lang, "搜索歌曲", "Search songs"), s.query.clone(), ui.FieldSpec { w: .Fixed { pt: field_w } }, |move q: str| -> Msg { .Query(q) })
+        keep_arrows(mut v)
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Submit)
+        v.row("search-go", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, style: pill }) { mut v =>
+            v.on_click(.Submit)
+            v.text("search-go-label", t(s.lang, "搜索", "Search"), pill_text)
+        }
+    }
+}
+
+/// The search field of the top bar, which Ctrl+F focuses. The path is the one the window gives the top bar.
+pub fn search_field_id() -> ui.Id {
+    ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("topbar").child("search-field")
+}
+
+/// The song table's list, at the path the window gives it on a library page.
+pub fn tracks_id() -> ui.Id {
+    ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("tracks")
+}
+
+/// The line under a page's title: what the page holds.
+priv fn subtitle_of(s: State) -> str {
+    match s.page {
+        .Local => "${songs_of(s.queue.tracks.len(), s.lang)} · ${total_length(s.queue.tracks.clone())}"
+        .Love => songs_of(s.loved.len(), s.lang)
+        .Recent => songs_of(s.recent.len(), s.lang)
+        .Remote => pct_decode(s.remote_path.clone())
+        .Mine => songs_of(table_len(s), s.lang)
+        .Discover => discover_sub(s.lang)
+        .Charts => discover_sub(s.lang)
+        .Search => ""
+        .Settings => ""
+    }
+}
+
+/// Discover's line: the lists and leaderboards come from QQ Music.
+priv fn discover_sub(lang: Lang) -> str {
+    let head = t(lang, "推荐歌单与排行榜 · 数据来自 ", "Lists and charts · from ")
+    let source = platform_label("tx", lang)
+    "${head}${source}"
+}
+
+/// The pages of the library: the local songs, the liked, the recent and the remote ones, under one entry of the sidebar.
+priv fn in_library(p: Page) -> bool {
+    p == .Local || p == .Love || p == .Recent || p == .Remote
+}
+
+/// The library's pages, in the order of its tabs.
+priv fn library_at(i: u64) -> Page {
+    if i == 0 { .Local } else if i == 1 { .Love } else if i == 2 { .Recent } else { .Remote }
+}
+
+priv fn library_label(p: Page, lang: Lang) -> str {
+    match p {
+        .Love => t(lang, "我喜欢", "Liked")
+        .Recent => t(lang, "最近播放", "Recent")
+        .Remote => t(lang, "远程", "Remote")
+        _ => t(lang, "本地", "Local")
+    }
+}
+
+/// The library's four pages as a segmented control: the page shown is lit.
+priv fn library_tabs(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let track = v.style(ui.Style { bg: .Some(c.fill), radius: 10.0, pad: ui.Insets.all(3.0) })
+    let lit = v.style(ui.Style { bg: .Some(c.segment), radius: 8.0 })
+    let plain = v.style(ui.Style { hover_bg: .Some(c.hover), radius: 8.0 })
+    let word = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let word_lit = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    v.row("library-tabs", ui.Box { gap: 2.0, align: .Center, style: track }) { mut v =>
+        for k in 0u64..4u64 {
+            let p = library_at(k)
+            let on = s.page == p
+            v.row("library-tab-$k", ui.Box { h: .Fixed { pt: 28.0 }, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: if on { lit } else { plain } }) { mut v =>
+                v.on_click(.Go(p))
+                v.text("library-tab-label-$k", library_label(p, s.lang), if on { word_lit } else { word })
             }
+        }
+    }
+}
+
+/// Discover: the recommended lists, then the leaderboards, in one scroll.
+priv fn discover(s: State, mut v: ui.View<Msg>, c: Palette) {
+    v.scroll("discover", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if !any_source_ready(s.sources.clone()) {
+            no_source_entry(s, mut v, c)
+            v.spacer("discover-entry-gap", .Fill, .Fixed { pt: 20.0 })
+        }
+        lists_page(s, mut v, c)
+        v.spacer("discover-gap", .Fill, .Fixed { pt: 28.0 })
+        charts_page(s, mut v, c)
+    }
+}
+
+/// On the discover page while no source is ready: the lists still load, but a song plays only through a ready source. The button opens Settings › Sources.
+priv fn no_source_entry(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let word = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let button = v.style(ui.Style { bg: .Some(c.selected), hover_bg: .Some(c.raised), radius: 999.0, pad: ui.Insets.xy(14.0, 0.0) })
+    v.row("discover-no-source", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.text("discover-no-source-text", t(s.lang, "还没有可用的音源", "No source is ready yet"), word)
+        v.row("discover-to-sources", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: button }) { mut v =>
+            v.on_click(.OpenSources)
+            v.text("discover-to-sources-text", t(s.lang, "去设置 › 音源", "Settings › Sources"), word)
         }
     }
 }
@@ -1137,42 +1476,45 @@ priv fn theme_label(mode: ThemeMode, lang: Lang) -> str {
     }
 }
 
-/// The settings: the groups at the left, and the chosen group's settings at the right.
 priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    v.row("settings", ui.Box { h: .Fill, gap: 28.0, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        settings_nav(s.clone(), mut v, c)
-        v.scroll("settings-body", ui.Box { w: .Fixed { pt: 560.0 }, h: .Fill }) { mut v =>
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: ROW_GAP }) { mut v =>
+        settings_nav(s, mut v, c)
+        v.scroll("settings-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if s.settings_group == 0 {
-                general_settings(s.clone(), mut v, c)
+                general_settings(s, mut v, c)
             } else if s.settings_group == 1 {
-                playback_settings(s.clone(), mut v, c)
+                sources_page(s, mut v, c)
             } else if s.settings_group == 2 {
-                lyric_settings(s.clone(), mut v, c)
+                playback_settings(s, mut v, c)
             } else if s.settings_group == 3 {
-                remote_settings(s.clone(), mut v, c)
+                lyric_settings(s, mut v, c)
             } else if s.settings_group == 4 {
-                key_settings(s.clone(), mut v, c)
+                remote_settings(s, mut v, c)
+            } else if s.settings_group == 5 {
+                key_settings(s, mut v, c)
             } else {
-                eq_settings(s.clone(), mut v, c)
+                eq_settings(s, mut v, c)
             }
         }
     }
 }
 
 priv fn settings_group_label(i: u64, lang: Lang) -> str {
-    if i == 0 { t(lang, "通用", "General") } else if i == 1 { t(lang, "播放", "Playback") } else if i == 2 { t(lang, "歌词", "Lyrics") } else if i == 3 { t(lang, "远程与数据", "Remote & data") } else if i == 4 { t(lang, "快捷键", "Shortcuts") } else { t(lang, "均衡器", "Equalizer") }
+    if i == 0 { t(lang, "通用", "General") } else if i == 1 { t(lang, "音源", "Sources") } else if i == 2 { t(lang, "播放", "Playback") } else if i == 3 { t(lang, "歌词", "Lyrics") } else if i == 4 { t(lang, "远程", "Remote") } else if i == 5 { t(lang, "快捷键", "Shortcuts") } else { t(lang, "均衡器", "Equalizer") }
 }
 
-/// The groups of the settings at the left; the one shown is filled.
+/// The groups of the settings as a row of chips: the one shown is filled.
 priv fn settings_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let row = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text) })
-    let picked = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text), bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 8.0 })
-    let plain = v.style(ui.Style { font: font(13.5, ui.FACE_REGULAR), color: .Some(c.text), hover_bg: .Some(c.hover), radius: 8.0 })
-    v.col("settings-nav", ui.Box { w: .Fixed { pt: 150.0 }, gap: 4.0 }) { mut v =>
-        for g in 0..6 {
-            v.row("settings-group-$g", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: if s.settings_group == g { picked } else { plain } }) { mut v =>
+    let word_on = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let word = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let picked = v.style(ui.Style { bg: .Some(c.selected), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let plain = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("settings-nav", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center }) { mut v =>
+        for g in 0u64..7u64 {
+            let on = s.settings_group == g
+            v.row("settings-group-$g", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, style: if on { picked } else { plain } }) { mut v =>
                 v.on_click(.SettingsGroup(g))
-                v.text("settings-group-name-$g", settings_group_label(g, s.lang), row)
+                v.text("settings-group-name-$g", settings_group_label(g, s.lang), if on { word_on } else { word })
             }
         }
     }
@@ -1186,8 +1528,8 @@ priv fn settings_rule(mut v: ui.View<Msg>, key: str, c: Palette) {
 
 /// An on or off switch, 40 by 22 pt, its knob at the right when on. The caller puts the click on it.
 pub fn switch_control(mut v: ui.View<Msg>, c: Palette, key: str, on: bool) {
-    let track = v.style(ui.Style { bg: .Some(if on { c.accent } else { c.track }), radius: 999.0 })
-    let knob = v.style(ui.Style { bg: .Some(if on { c.on_accent } else { c.muted }), radius: 999.0 })
+    let track = v.style(ui.Style { bg: .Some(if on { c.text } else { c.track }), radius: 999.0 })
+    let knob = v.style(ui.Style { bg: .Some(if on { c.bg } else { c.muted }), radius: 999.0 })
     v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: if on { ui.Justify.End } else { ui.Justify.Start }, pad: ui.Insets.xy(3.0, 0.0), style: track }) { mut v =>
         v.rect("${key}-knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
     }
@@ -1378,7 +1720,7 @@ priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let key = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted) })
     let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let acts = [t(s.lang, "播放和暂停", "Play and pause"), t(s.lang, "上一首、下一首", "Previous, next"), t(s.lang, "快退、快进 5 秒", "Back, forward 5 s"), t(s.lang, "音量增大、减小 5%", "Volume up, down 5%")]
-    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "↑ 和 ↓", "↑ and ↓")]
+    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "Ctrl/⌘ + ↑ 和 ↓", "Ctrl/⌘ + ↑ and ↓")]
     v.col("settings-keys", ui.Box { gap: 12.0 }) { mut v =>
         for i in 0u64..4u64 {
             v.row("key-row-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
@@ -1406,13 +1748,36 @@ priv fn remote_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.field("webdav-user-field", "", s.webdav.user.clone(), ui.FieldSpec {}, |move u: str| -> Msg { .WebdavUser(u) })
             keep_arrows(mut v)
         }
-        // shortcut: the password shows as typed, since the field has no hidden mode; upgrade when ui.FieldSpec gets one.
+        // shortcut: the password shows as dots until Change is pressed, since the field has no hidden mode; upgrade when ui.FieldSpec gets one.
         v.col("webdav-password", ui.Box { gap: 6.0 }) { mut v =>
             v.text("webdav-password-label", t(s.lang, "密码", "Password"), note)
-            v.field("webdav-password-field", "", s.webdav.password.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .WebdavPassword(p) })
-            keep_arrows(mut v)
+            if s.webdav_pass_edit {
+                v.field("webdav-password-field", "", s.webdav.password.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .WebdavPassword(p) })
+                keep_arrows(mut v)
+                pill_button(mut v, c, "webdav-password-done", t(s.lang, "完成", "Done"), .WebdavPassEdit(false))
+            } else {
+                v.row("webdav-password-shown", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 12.0, align: .Center }) { mut v =>
+                    v.text("webdav-password-dots", webdav_pass_mask(s.webdav.password.clone(), s.lang), row)
+                    pill_button(mut v, c, "webdav-password-change", t(s.lang, "修改", "Change"), .WebdavPassEdit(true))
+                }
+            }
         }
         v.text("webdav-note", t(s.lang, "地址以 http:// 或 https:// 开头，可以带文件夹。账号和密码明文保存在 config.json 里，改动后立即生效。", "The address starts with http:// or https:// and may include a folder. The user and password are saved as plain text in config.json and take effect at once."), note)
+    }
+}
+
+/// The password row's text while it is not edited: dots, which show neither the password nor its length. Empty reads as "Not set".
+pub fn webdav_pass_mask(typed: str, lang: Lang) -> str {
+    if typed.is_empty() { t(lang, "未设置", "Not set") } else { "••••••••" }
+}
+
+/// A pill button in a row that sends `msg` on a click, as the discover page's button to Settings does.
+priv fn pill_button(mut v: ui.View<Msg>, c: Palette, key: str, words: str, move msg: Msg) {
+    let button = v.style(ui.Style { bg: .Some(c.selected), hover_bg: .Some(c.raised), radius: 999.0, pad: ui.Insets.xy(14.0, 0.0) })
+    let word = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: button }) { mut v =>
+        v.on_click(msg)
+        v.text("${key}-text", words, word)
     }
 }
 
@@ -1421,15 +1786,17 @@ priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
     v.text("placeholder", words, st)
 }
 
-/// A user list's page: its play-all and delete buttons, then its songs. A row plays from its place, and its "×" takes the song out.
-priv fn mine_page(s: State, tracks: Vec<Track>, mut v: ui.View<Msg>, c: Palette) {
+/// A user list's page: its play-all and delete buttons, then its songs. A row's "…" menu takes a song out of the list.
+priv fn mine_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let accent = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
     let on_accent = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
     let btn = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
-    let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    // Deleting is the danger the proposal names, so its words take the danger colour.
+    let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.danger) })
     let armed = s.mine_armed
+    let empty = table_len(s) == 0
     v.row("mine-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 16.0, specified: true } }) { mut v =>
-        if !tracks.is_empty() {
+        if !empty {
             v.row("mine-play", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: accent }) { mut v =>
                 v.on_click(.PlayShelf(0))
                 draw_icon(mut v, "mine-play-icon", .PlayOutline, 20.0, c.on_accent)
@@ -1441,10 +1808,10 @@ priv fn mine_page(s: State, tracks: Vec<Track>, mut v: ui.View<Msg>, c: Palette)
             v.text("mine-delete-label", if armed { t(s.lang, "再点一次，删除这个列表", "Tap again to delete this playlist") } else { t(s.lang, "删除列表", "Delete playlist") }, ink)
         }
     }
-    if tracks.is_empty() {
-        placeholder(mut v, c, t(s.lang, "列表还是空的。在别的页面点歌曲右边的「+」加入这里。", "This playlist is empty. Tap the “+” on the right of a song on another page to add it here."))
+    if empty {
+        placeholder(mut v, c, t(s.lang, "列表还是空的。在别的页面点歌曲右边的「⋯」，选「加入歌单」。", "This playlist is empty. Open the “…” on a song on another page and choose “Add to playlist”."))
     } else {
-        track_table(s, tracks, true, mut v, c)
+        track_table(s, mut v, c)
     }
 }
 
@@ -1454,8 +1821,7 @@ priv fn picker(s: State, song: Track, mut v: ui.View<Msg>, c: Palette) {
     let chip_text = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(c.text) })
     let hint = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
     // The lists stack one per line in a box of at most 160 pt that scrolls, so many lists cannot push the cancel off the page.
-    let rows = s.mine.len().to_f32() * 32.0
-    let list_h = if rows > 160.0 { 160.0 } else { rows }
+    let list_h = picker_list_h(s)
     v.col("picker", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0, specified: true } }) { mut v =>
         v.row("picker-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text("picker-song", t(s.lang, "加入「${song.name}」到", "Add “${song.name}” to"), hint)
@@ -1488,122 +1854,212 @@ priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-/// The header with cover, title and the two buttons, then the songs.
+/// The local page: play all and shuffle over the queue, then its songs.
 priv fn list_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let cover = v.style(ui.Style { bg: .Some(c.fill), radius: 10.0 })
-    let kind = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.faint) })
-    let big = v.style(ui.Style { font: font(34.0, ui.FACE_BOLD), color: .Some(c.text) })
-    let meta = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let play_all = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
-    let play_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
-    let round = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0 })
-    let count = s.queue.tracks.len()
-    v.row("hero", ui.Box { gap: 24.0, align: .Start, pad: ui.Insets { left: 8.0, top: HERO_TOP, right: 0.0, bottom: HERO_AFTER, specified: true } }) { mut v =>
-        // shortcut: the header keeps the placeholder, where mygo-music shows the picture of the playlist's first track that has one; upgrade when the header loads a picture of its own.
-        v.row("hero-cover", ui.Box { w: .Fixed { pt: HERO_COVER }, h: .Fixed { pt: HERO_COVER }, align: .Center, justify: .Center, style: cover }) { mut v =>
-            draw_icon(mut v, "hero-note", .Note, 56.0, c.faint)
+    table_actions(s, mut v, c, false, true)
+    track_table(s, mut v, c)
+}
+
+/// The actions over a song table: play all, and shuffle where the table is the queue.
+priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, shuffle: bool) {
+    let accent = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
+    let on_accent = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
+    let btn = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
+    let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    v.row("table-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0, specified: true } }) { mut v =>
+        v.row("play-all", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: accent }) { mut v =>
+            if shelf { v.on_click(.PlayShelf(0)) } else { v.on_click(.PlayAll) }
+            draw_icon(mut v, "play-all-icon", .PlayOutline, 20.0, c.on_accent)
+            v.text("play-all-label", t(s.lang, "播放全部", "Play all"), on_accent)
         }
-        v.col("hero-text", ui.Box { pad: ui.Insets { left: 0.0, top: HERO_TEXT_TOP, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-            v.text("hero-kind", "PLAYLIST", kind)
-            v.spacer("hero-gap-1", .Fill, .Fixed { pt: HERO_KIND_GAP })
-            v.text("hero-title", s.page.title(s.lang), big)
-            v.spacer("hero-gap-2", .Fill, .Fixed { pt: HERO_TITLE_GAP })
-            v.text("hero-meta", "${songs_of(count, s.lang)} · ${total_length(s.queue.tracks)}", meta)
-            v.spacer("hero-gap-3", .Fill, .Fixed { pt: HERO_META_GAP })
-            v.row("hero-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.row("play-all", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: play_all }) { mut v =>
-                    v.on_click(.PlayAll)
-                    draw_icon(mut v, "play-all-icon", .PlayOutline, 20.0, c.on_accent)
-                    v.text("play-all-label", t(s.lang, "播放全部", "Play all"), play_label)
-                }
-                v.row("shuffle-all", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: round }) { mut v =>
-                    v.on_click(.Shuffle)
-                    draw_icon(mut v, "shuffle-all-icon", .Shuffle, 17.0, c.text)
+        if shuffle {
+            v.row("shuffle-all", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: btn }) { mut v =>
+                v.on_click(.Shuffle)
+                draw_icon(mut v, "shuffle-all-icon", .Shuffle, 17.0, c.text)
+                v.text("shuffle-all-label", t(s.lang, "随机播放", "Shuffle"), ink)
+            }
+        }
+    }
+}
+
+/// The column titles of a song table, over its rows: the same row as the table's, so a table that is loading keeps its place.
+priv fn track_head(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let head = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.faint) })
+    let head_time = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Right), color: .Some(c.faint) })
+    // The titles share the rows' gap and left padding, so each sits over its column.
+    v.row("track-head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: ROW_GAP, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.text_box("head-no", "#", .Fixed { pt: NO_COL }, .Hug, head)
+        v.spacer("head-cover", .Fixed { pt: ROW_COVER }, .Fixed { pt: 1.0 })
+        v.text_box("head-name", t(s.lang, "标题", "Title"), .Fill, .Hug, head)
+        v.text_box("head-format", t(s.lang, "格式", "Format"), .Fixed { pt: FORMAT_COL }, .Hug, head)
+        v.text_box("head-time", t(s.lang, "时长", "Time"), .Fixed { pt: TIME_COL }, .Hug, head_time)
+        v.spacer("head-love", .Fixed { pt: LOVE_COL }, .Fixed { pt: 1.0 })
+        v.spacer("head-more", .Fixed { pt: MORE_COL }, .Fixed { pt: 1.0 })
+    }
+}
+
+/// `n` placeholder rows of `h` points, `gap` apart, while a request runs: a cover block and two bars where a song's name and singer go.
+/// shortcut: the bars stay still, and the grids (the boards, the recommended lists) keep their text while loading, upgrade when a grid needs placeholders too.
+priv fn skeleton_rows(mut v: ui.View<Msg>, c: Palette, n: u64, h: f32, gap: f32) {
+    let block = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0 })
+    let bar = v.style(ui.Style { bg: .Some(c.fill), radius: 4.0 })
+    v.col("skeleton", ui.Box { w: .Fill, gap: gap }) { mut v =>
+        for i in 0..n {
+            v.row("skel-$i", ui.Box { h: .Fixed { pt: h }, gap: 12.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.rect("skel-cover-$i", ui.Box { w: .Fixed { pt: ROW_COVER }, h: .Fixed { pt: ROW_COVER }, style: block })
+                v.col("skel-text-$i", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    v.rect("skel-name-$i", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 12.0 }, style: bar })
+                    v.rect("skel-sub-$i", ui.Box { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 10.0 }, style: bar })
                 }
             }
         }
     }
-    track_table(s, s.queue.tracks.clone(), false, mut v, c)
 }
 
-/// A table of songs: a row plays it (PlayAt on the queue, PlayShelf on the loved or recent page) and its heart toggles it.
-priv fn track_table(s: State, tracks: Vec<Track>, shelf: bool, mut v: ui.View<Msg>, c: Palette) {
+/// A table of songs. A click selects a row; its number plays the song (play_row),
+/// its heart likes it, and its "…" opens the song's menu. Only the rows in the window are built, and the wheel moves the window (TableScroll).
+priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let shelf = s.page != .Local
     let no = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint) })
     let dim = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let time = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.faint) })
     // Faint text is too dim on the selected fill, so the playing row's time is muted.
     let time_on = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.muted) })
     let cover = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0 })
-    let tag = v.style(ui.Style { bg: .Some(c.tag), radius: 999.0, pad: ui.Insets.xy(6.5, 3.5) })
-    let tag_text = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.accent) })
     let dot = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0 })
-    let plus = v.style(ui.Style { font: font(18.0, ui.FACE_REGULAR), color: .Some(c.faint) })
-    let on_mine = s.page == .Mine
-    if s.adding is .Some(t) { picker(s.clone(), t, mut v, c) }
-    let head = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.faint) })
-    let head_time = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Right), color: .Some(c.faint) })
-    // The titles share the rows' gap and left padding, so each sits over its column.
-    v.row("track-head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: ROW_GAP, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        v.spacer("head-no", .Fixed { pt: NO_COL }, .Fixed { pt: 1.0 })
-        v.spacer("head-love", .Fixed { pt: LOVE_COL }, .Fixed { pt: 1.0 })
-        v.spacer("head-add", .Fixed { pt: LOVE_COL }, .Fixed { pt: 1.0 })
-        v.spacer("head-cover", .Fixed { pt: ROW_COVER }, .Fixed { pt: 1.0 })
-        v.text_box("head-name", t(s.lang, "歌曲", "Title"), .Fixed { pt: TITLE_COL }, .Hug, head)
-        v.spacer("head-tag", .Fixed { pt: TAG_COL }, .Fixed { pt: 1.0 })
-        v.text_box("head-singer", t(s.lang, "歌手", "Artist"), .Fixed { pt: SINGER_COL }, .Hug, head)
-        v.text_box("head-album", t(s.lang, "专辑", "Album"), .Fill, .Hug, head)
-        v.text_box("head-time", t(s.lang, "时长", "Time"), .Fixed { pt: TIME_COL }, .Hug, head_time)
-    }
-    v.scroll("tracks", ui.Box { h: .Fill }) { mut v =>
+    if s.adding is .Some(t) { picker(s, t, mut v, c) }
+    track_head(s, mut v, c)
+    // The list lays its rows from `first` at `top`, so the rows through the window (and a row or two past its edge) are the only ones built.
+    let n = table_len(s)
+    let win_h = v.vp().h
+    let (_, most) = table_span(s, win_h)
+    let top = std.num.clamp(s.table_y, 0.0, most)
+    let first = (top / ROW_H).to_u64()
+    let end = std.num.min(n, first + (win_h / ROW_H).to_u64() + 3)
+    let at = ui.ListAt { first: first, end: end, anchor: first, top: first.to_f32() * ROW_H - top, sticky: Option<ui.Sticky>.None, count: n }
+    v.list("tracks", ui.Box { h: .Fill }, at) { mut v =>
         let playing = match s.queue.current() {
-            .Some(c) => c.id
+            .Some(cur) => cur.id
             .None => ""
         }
-        for i in 0..tracks.len() {
-            let tr = tracks[i].clone()
+        for i in first..end {
+            let .Some(tr) = table_track(s, i) else { continue }
             let on = if shelf { tr.id == playing } else { s.queue.at == .Some(i) }
+            let picked = s.sel == .Some(i)
             let loved = s.loves(tr)
             let row = v.style(ui.Style {
                 pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }
                 radius: 8.0
-                bg: if on { .Some(c.selected) } else { .None }
-                hover_bg: .Some(if on { c.selected } else { c.hover })
+                bg: if picked { .Some(c.selected) } else { .None }
+                hover_bg: .Some(if picked { c.selected } else { c.hover })
             })
             let name = v.style(ui.Style { font: font(14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(c.text) })
             let singer = if tr.singer.is_empty() { t(s.lang, "本地文件", "Local file") } else { tr.singer.clone() }
+            let sub = if tr.album.is_empty() { singer.clone() } else { "${singer} · ${tr.album}" }
+            let fmt_text = if tr.source == "local" { tag_label(tr.path.clone(), s.lang) } else { "" }
             v.row("row-$i", ui.Box { h: .Fixed { pt: ROW_H }, gap: ROW_GAP, align: .Center, style: row }) { mut v =>
-                if shelf { v.on_click(.PlayShelf(i)) } else { v.on_click(.PlayAt(i)) }
-                // The song playing has a dot where its number was.
-                if on {
-                    v.row("no-$i", ui.Box { w: .Fixed { pt: NO_COL }, align: .Center }) { mut v =>
+                v.on_click(.SelectRow(i))
+                // The number plays the song: a dot where it is the one playing, an arrow where the row is selected.
+                v.row("no-$i", ui.Box { w: .Fixed { pt: NO_COL }, align: .Center }) { mut v =>
+                    v.on_click(play_row(s, i))
+                    if on {
                         v.rect("dot-$i", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+                    } else if picked {
+                        draw_icon(mut v, "play-icon-$i", .Play, 14.0, c.text)
+                    } else {
+                        v.text("no-text-$i", "${i + 1}", no)
                     }
-                } else {
-                    v.text_box("no-$i", "${i + 1}", .Fixed { pt: NO_COL }, .Hug, no)
-                }
-                v.row("love-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-                    if shelf { v.on_click(.LoveShelf(i)) } else { v.on_click(.Love(i)) }
-                    draw_icon(mut v, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
-                }
-                v.row("add-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-                    if on_mine { v.on_click(.RemoveRow(i)) } else { v.on_click(.AddRow(i)) }
-                    v.text("add-text-$i", if on_mine { "×" } else { "+" }, plus)
                 }
                 // shortcut: each row keeps the placeholder, as only the song that plays has its picture in the window, where mygo-music shows each song's picture; upgrade when every row can hold its picture.
                 v.row("cover-$i", ui.Box { w: .Fixed { pt: ROW_COVER }, h: .Fixed { pt: ROW_COVER }, align: .Center, justify: .Center, style: cover }) { mut v =>
                     draw_icon(mut v, "cover-icon-$i", .Note, 18.0, c.faint)
                 }
-                v.text_box("name-$i", tr.name, .Fixed { pt: TITLE_COL }, .Hug, name)
-                v.row("tag-col-$i", ui.Box { w: .Fixed { pt: TAG_COL }, align: .Center }) { mut v =>
-                    if tr.source == "local" {
-                        v.row("tag-$i", ui.Box { w: .Hug, style: tag }) { mut v =>
-                            v.text("tag-text-$i", tag_label(tr.path, s.lang), tag_text)
+                v.col("name-col-$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("name-$i", tr.name.clone(), name)
+                    v.text("sub-$i", sub, dim)
+                }
+                v.text_box("format-$i", fmt_text, .Fixed { pt: FORMAT_COL }, .Hug, dim)
+                v.text_box("time-$i", format_interval(tr.interval_ms), .Fixed { pt: TIME_COL }, .Hug, if on { time_on } else { time })
+                v.row("love-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+                    if shelf { v.on_click(.LoveShelf(i)) } else { v.on_click(.Love(i)) }
+                    draw_icon(mut v, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
+                }
+                v.row("more-$i", ui.Box { w: .Fixed { pt: MORE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.OpenMenu(i))
+                    draw_icon(mut v, "more-icon-$i", .More, 16.0, c.muted)
+                }
+            }
+        }
+    }
+    // The wheel moves the window by its points and stops at the first and last row; clicks and keys pass on.
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Wheel { dx: _, dy, precise: _ } => {
+                let next = std.num.clamp(top + dy, 0.0, most)
+                if next == top { .Take } else { .Send(.TableScroll(next)) }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+/// A song's menu, opened by its "…": play, add to a list, like or unlike, and on a list take it out. A click outside the card, or Escape, closes it.
+priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
+    if table_track(s, i) is .Some(tr) {
+        let shelf = s.page != .Local
+        let scrim_alpha: f32 = if s.is_dark { 0.56 } else { 0.36 }
+        let scrim = ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)
+        let stack_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) })
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let card_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), radius: 12.0, pad: ui.Insets.all(8.0) })
+        let title_st = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted), pad: ui.Insets.xy(10.0, 6.0) })
+        let item_row = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(10.0, 0.0) })
+        let item_text = v.style(ui.Style { font: font(14.0, ui.FACE_REGULAR), color: .Some(c.text) })
+        let liked = s.loves(tr.clone())
+        let like_label = if liked { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
+        let like_msg: Msg = if shelf { .LoveShelf(i) } else { .Love(i) }
+        v.stack("song-menu", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+            v.rect("menu-backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+            v.on_click(.CloseMenu)
+            v.decorative()
+            v.col("menu-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.col("menu-card", ui.Box { w: .Fixed { pt: 280.0 }, gap: 2.0, style: card_st }) { mut v =>
+                    v.text("menu-title", tr.name.clone(), title_st)
+                    v.row("menu-play", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                        v.on_click(play_row(s, i))
+                        v.text("menu-play-label", t(s.lang, "播放", "Play"), item_text)
+                    }
+                    v.row("menu-next", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                        v.on_click(.PlayNext(i))
+                        v.text("menu-next-label", t(s.lang, "加入下一首", "Play next"), item_text)
+                    }
+                    v.row("menu-add", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                        v.on_click(.AddRow(i))
+                        v.text("menu-add-label", t(s.lang, "加入歌单", "Add to playlist"), item_text)
+                    }
+                    v.row("menu-like", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                        v.on_click(like_msg)
+                        v.text("menu-like-label", like_label, item_text)
+                    }
+                    if s.page == .Mine {
+                        if i > 0 {
+                            v.row("menu-up", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                                v.on_click(.MoveRow(i, i - 1, reveal_y(s, v.vp().h, i - 1)))
+                                v.text("menu-up-label", t(s.lang, "上移", "Move up"), item_text)
+                            }
+                        }
+                        if i + 1 < table_len(s) {
+                            v.row("menu-down", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                                v.on_click(.MoveRow(i, i + 1, reveal_y(s, v.vp().h, i + 1)))
+                                v.text("menu-down-label", t(s.lang, "下移", "Move down"), item_text)
+                            }
+                        }
+                        v.row("menu-remove", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
+                            v.on_click(.RemoveRow(i))
+                            v.text("menu-remove-label", t(s.lang, "从歌单移除", "Remove from playlist"), item_text)
                         }
                     }
                 }
-                v.text_box("singer-$i", singer, .Fixed { pt: SINGER_COL }, .Hug, dim)
-                v.text_box("album-$i", tr.album.clone(), .Fill, .Hug, dim)
-                v.text_box("time-$i", format_interval(tr.interval_ms), .Fixed { pt: TIME_COL }, .Hug, if on { time_on } else { time })
             }
         }
     }
@@ -1616,7 +2072,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
     let singer_st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let time_st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.faint) })
     let badge = v.style(ui.Style { bg: .Some(c.fill), radius: 6.0, pad: ui.Insets.xy(7.0, 2.0) })
-    let badge_text = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.accent) })
+    let badge_text = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.muted) })
     let has_cover = s.cover is .Some(_)
     // shortcut: the bar's cover returns when the flight lands, where mygo-music hides its mini cover while Now Playing shows (internal/app/ui_player.go:526), upgrade when the play page covers the player bar as Now Playing does.
     let cover = v.style(ui.Style { bg: .Some(c.fill), radius: BAR_COVER_R, clip_children: has_cover, opacity: if flying { 0.0 } else { 1.0 }, transition: .Snap })
@@ -1668,11 +2124,19 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
                 }
             }
             // Right: the time and the length, the volume, the mode and the queue; the queue's centre sits 32 pt from the window's edge.
-            v.row("extra", ui.Box { w: .Fixed { pt: BAR_SIDE_W }, gap: 14.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 7.0, bottom: 0.0, specified: true } }) { mut v =>
-                v.text("times", "${clock(shown_ms(s))} / ${clock(s.length_ms)}", time_st)
+            v.row("extra", ui.Box { w: .Fixed { pt: BAR_SIDE_W }, gap: 10.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 7.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.text("times", "${clock(shown_ms(s))} / ${length_text(s.length_ms)}", time_st)
                 volume_control(s, mut v, c, "volume", VOLUME_W)
                 mode_button(s, mut v, c, "mode", 30.0, 18.0)
-                draw_icon(mut v, "queue-icon", .Queue, 18.0, c.muted)
+                // The queue button shows the queue on the panel; the panel button shows or hides the panel.
+                v.row("queue-btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.ShowQueue)
+                    draw_icon(mut v, "queue-icon", .Queue, 18.0, c.muted)
+                }
+                v.row("panel-btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.TogglePanel)
+                    draw_icon(mut v, "panel-icon", .Panel, 18.0, if s.panel_open { c.text } else { c.muted })
+                }
             }
         }
         // A 10 pt strip to press on, the line at its top.
@@ -1686,6 +2150,11 @@ pub fn clock(ms: u64) -> str {
     let sec = total % 60
     let pad = if sec < 10 { "0" } else { "" }
     "${total / 60}:$pad$sec"
+}
+
+/// The length as the bar and the table show it: `--:--` while the length is not known.
+pub fn length_text(ms: u64) -> str {
+    if ms == 0 { "--:--" } else { clock(ms) }
 }
 
 pub fn app_name() -> str {
@@ -1708,6 +2177,8 @@ pub fn main() -> u8 {
             let sh = ui.Window.open(WINDOW_W, WINDOW_H, app_name(), if s.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }, ui.SurfaceMode.Standard {})
             if !sh.is_open() { return 2u8 }
             defer sh.close()
+            // The smallest size the window can be dragged to: the layouts are drawn for it (theme.blood).
+            let _ = ui.Window.set_min_size(mut sh, WIN_MIN_W, WIN_MIN_H)
             let host = sh.host_handle()
             // The media keys are for the whole system, so they work with the window hidden. Other systems have no such keys here.
             // shortcut: a key another program already holds fails without a word (the result is dropped), upgrade when the window can show a note.
@@ -1740,10 +2211,10 @@ pub fn main() -> u8 {
                 match msg.clone() {
                     .Go(p) => {
                         update(mut st, .Go(p))
-                        if p == .Charts && begin_boards(mut st) {
+                        if p == .Discover && begin_lists(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         }
-                        if p == .Discover && begin_lists(mut st) {
+                        if p == .Discover && begin_boards(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         }
                         if p == .Remote && st.remote_path.is_empty() {
@@ -1778,15 +2249,15 @@ pub fn main() -> u8 {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
+                    // The search field is on every page, so its Enter and its button open the search page.
                     .Submit => {
+                        update(mut st, .Go(.Search))
                         if begin_search(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
-                    .Pick(i) => {
-                        if begin_lyric(mut st, i) {
-                            c.after(std.time.millis(50), .Poll)
-                        }
+                    .FocusSearch => {
+                        c.focus(search_field_id())
                     }
                     .PlayHit(i) => {
                         if begin_play(mut st, i) {
@@ -1825,7 +2296,7 @@ pub fn main() -> u8 {
                     .Poll => {
                         if !provide { std.sys.Host } { poll_reply(mut st) } {
                             c.after(std.time.millis(50), .Poll)
-                        } else if st.boards_wait && st.page == .Charts && begin_boards(mut st) {
+                        } else if st.boards_wait && st.page == .Discover && begin_boards(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         } else if st.lists_wait && st.page == .Discover && begin_lists(mut st) {
                             c.after(std.time.millis(50), .Poll)
@@ -1839,8 +2310,8 @@ pub fn main() -> u8 {
                 // shortcut: a window nobody clicks stays blank until its first click, upgrade when the window has a start message.
                 if !st.booted {
                     st.booted = true
-                    if st.job == 0 && st.page == .Discover && begin_lists(mut st) { c.after(std.time.millis(50), .Poll) }
-                    if st.job == 0 && st.page == .Charts && begin_boards(mut st) { c.after(std.time.millis(50), .Poll) }
+                    if st.page == .Discover && begin_lists(mut st) { c.after(std.time.millis(50), .Poll) }
+                    if st.page == .Discover && begin_boards(mut st) { c.after(std.time.millis(50), .Poll) }
                     if st.job == 0 && st.page == .Remote && st.remote_path.is_empty() && begin_remote(mut st, root_of(st.webdav.url.clone())) { c.after(std.time.millis(50), .Poll) }
                 }
                 if st.sources_dirty {

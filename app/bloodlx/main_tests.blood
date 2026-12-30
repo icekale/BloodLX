@@ -112,9 +112,26 @@ test "mode button cycles play modes" {
 test "pages switch" {
     provide { playback.Native } {
         let s = State {}
-        update(mut s, .Go(.Sources))
-        assert s.page == .Sources
-        assert s.page.title(.Zh) == "音源"
+        update(mut s, .Go(.Settings))
+        assert s.page == .Settings
+        assert s.page.title(.Zh) == "设置"
+    }
+}
+
+test "a row picked stays on its page, and a page change clears the pick and the open menu" {
+    provide { playback.Native } {
+        let s = with_two()?
+        s.page = .Local
+        update(mut s, .SelectRow(1))
+        assert s.sel == .Some(1)
+        update(mut s, .SelectRow(5))
+        assert s.sel == .Some(1)
+        update(mut s, .OpenMenu(1))
+        assert s.menu == .Some(1) && s.sel == .Some(1)
+        update(mut s, .CloseMenu)
+        assert s.menu == .None && s.sel == .Some(1)
+        update(mut s, .Go(.Settings))
+        assert s.sel == .None && s.menu == .None
     }
 }
 
@@ -207,6 +224,11 @@ test "total length reads as m:ss or h:mm:ss" {
     assert total_length([]) == "0:00"
     assert total_length([Track { id: "a", name: "A", interval_ms: 200_000 }, Track { id: "b", name: "B", interval_ms: 5_000 }]) == "3:25"
     assert total_length([Track { id: "a", name: "A", interval_ms: 3_725_000 }]) == "1:02:05"
+}
+
+test "a length of none reads as dashes, else as the clock" {
+    assert length_text(0) == "--:--"
+    assert length_text(235_000) == "3:55"
 }
 
 test "no folder starts empty" {
@@ -536,6 +558,308 @@ test "a saved platform song with no file waits for its link, and the next song d
         update(mut s, .PlayAt(0))
         assert s.queue.at == .Some(0) && !s.playing && s.replay_wait == .Some(0)
         assert s.queue.tracks[0].path.is_empty()
+    }
+}
+
+
+test "a page change keeps the play panel open, and leaves the full-screen page" {
+    provide { playback.Native } {
+        let s = State { now_open: true, panel_open: true }
+        update(mut s, .Go(.Settings))
+        assert s.panel_open && !s.now_open
+    }
+}
+
+test "the discover page's source button opens Settings on the sources group" {
+    provide { playback.Native } {
+        let s = State { page: Page.Discover }
+        update(mut s, .OpenSources)
+        assert s.page == Page.Settings && s.settings_group == 1
+    }
+}
+
+test "the password shows as dots, or as not set when empty" {
+    assert webdav_pass_mask("pw", .En) == "••••••••"
+    assert webdav_pass_mask("", .En) == "Not set"
+}
+
+test "Change opens the password field, and leaving the page shuts it" {
+    provide { playback.Native } {
+        let s = State { page: Page.Settings }
+        update(mut s, .WebdavPassEdit(true))
+        assert s.webdav_pass_edit
+        update(mut s, .Go(.Settings))
+        assert !s.webdav_pass_edit
+    }
+}
+
+/// `n` songs with real files, in order.
+priv fn many_songs(n: u64) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for i in 0u64..n {
+        out.push(Track { id: "t${i}", name: "T${i}", path: song() })
+    }
+    out
+}
+
+/// `n` search hits from Kuwo, in order.
+priv fn hit_songs(n: u64) -> Vec<lxsdk.Song> {
+    let out: Vec<lxsdk.Song> = Vec.new()
+    for i in 0u64..n {
+        out.push(lxsdk.Song { platform: "kw", songmid: "m${i}", name: "S${i}", singer: "Singer", album: "Album", interval: "03:00", tiers: "128k 320k", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+    }
+    out
+}
+/// Draws the window once for `s`, as it does after a message, so the rows it shows are built.
+priv fn lay_out(mut w: ui.Scene<Msg>, mut sh: ui.Window, s: State) {
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+/// Sends `ev` to the window, and applies the message it sends back, as the window loop does.
+priv fn send(mut w: ui.Scene<Msg>, mut s: State, ev: ui.Input) needs { playback.Native } {
+    w.input_with(mut s, ev, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+        update(mut st, msg)
+        cmds
+    })
+}
+
+test "the arrows bring a row into view with the least scrolling, and leave a row that shows where it is" {
+    let win = WINDOW_H
+    let s = State { queue: Queue { tracks: many_songs(100) } }
+    let view = table_view_h(s.clone(), win)
+    assert reveal_y(s.clone(), win, 0) == 0.0
+    // Row 20 is below the table's bottom: it moves to the bottom edge.
+    assert reveal_y(s.clone(), win, 20) == 21.0 * ROW_H - view
+    let at_bottom = State { queue: Queue { tracks: many_songs(100) }, table_y: 21.0 * ROW_H - view }
+    assert reveal_y(at_bottom.clone(), win, 20) == at_bottom.table_y
+    assert reveal_y(at_bottom.clone(), win, 19) == at_bottom.table_y
+    // Row 5 is above it: it moves to the top edge.
+    assert reveal_y(at_bottom, win, 5) == 5.0 * ROW_H
+}
+
+test "each page's song table fills what is left of the window, under its own chrome and titles" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let songs = many_songs(30)
+        let pages = [
+            State { queue: Queue { tracks: songs.clone() } }
+            State { page: .Love, loved: songs.clone() }
+            State { page: .Recent, recent: songs.clone() }
+            State { page: .Mine, mine: [UserList { name: "L", tracks: songs.clone() }] }
+            State { queue: Queue { tracks: songs.clone() }, mine: [UserList { name: "L", tracks: songs.clone() }], adding: Option<Track>.Some(songs[0].clone()) }
+            State { page: .Search, hits: hit_songs(30), note: "找到 30 首。" }
+        ]
+        for s in pages {
+            // A scene that drew another page keeps the list's old height, so each page is laid out in a scene of its own.
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            lay_out(mut w, mut sh, s.clone())
+            let .Some(r) = w.rect_of(tracks_id()) else { assert false; return }
+            assert (r.h - table_view_h(s, WINDOW_H)).abs() < 0.5
+        }
+    }
+}
+
+test "the wheel moves the song table by its points, stops at its first and last rows, and builds only the rows in its window" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { queue: Queue { tracks: many_songs(100) } }
+        lay_out(mut w, mut sh, s.clone())
+        assert w.rect_of(tracks_id().child("row-0")) is .Some(_)
+        send(mut w, mut s, ui.Input.Wheel { x: 500.0, y: 400.0, dy: 100.0 })
+        assert s.table_y == 100.0
+        lay_out(mut w, mut sh, s.clone())
+        assert w.rect_of(tracks_id().child("row-0")) is .None
+        assert w.rect_of(tracks_id().child("row-1")) is .Some(_)
+        // Past the end, the wheel stops where the last row sits on the table's bottom edge, and takes no more.
+        send(mut w, mut s, ui.Input.Wheel { x: 500.0, y: 400.0, dy: 1.0e6 })
+        let most = table_span(s.clone(), WINDOW_H).1
+        assert s.table_y == most
+        send(mut w, mut s, ui.Input.Wheel { x: 500.0, y: 400.0, dy: 10.0 })
+        assert s.table_y == most
+        lay_out(mut w, mut sh, s.clone())
+        let .Some(list) = w.rect_of(tracks_id()) else { assert false; return }
+        let .Some(last) = w.rect_of(tracks_id().child("row-99")) else { assert false; return }
+        assert (last.y + last.h - (list.y + list.h)).abs() < 0.5
+    }
+}
+
+test "a click on a row selects it, and the arrows move the selection and scroll it into view" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { queue: Queue { tracks: many_songs(100) } }
+        lay_out(mut w, mut sh, s.clone())
+        let .Some(r) = w.rect_of(tracks_id().child("row-2")) else { assert false; return }
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        send(mut w, mut s, ui.Input.Move { x: x, y: y })
+        send(mut w, mut s, ui.Input.Down { x: x, y: y })
+        send(mut w, mut s, ui.Input.Up { x: x, y: y })
+        assert s.sel == .Some(2)
+        for _ in 0u64..9u64 {
+            lay_out(mut w, mut sh, s.clone())
+            send(mut w, mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} })
+        }
+        assert s.sel == .Some(11)
+        assert s.table_y == 12.0 * ROW_H - table_view_h(s.clone(), WINDOW_H)
+    }
+}
+
+test "a search hit is a row of the song table: its number and Enter play the hit, and its length reads m:ss" {
+    let s = State { page: .Search, hits: hit_songs(3) }
+    assert table_rows(s.clone()) == 3u64
+    let .Some(t) = table_track(s.clone(), 1) else { assert false; return }
+    assert t.id == "kw:m1"
+    assert t.interval_ms == 180000u64
+    match play_row(s, 1) {
+        .PlayHit(i) => { assert i == 1u64 }
+        _ => { assert false }
+    }
+}
+
+test "a song's length reads m:ss, and text with no colon counts as 0" {
+    assert interval_ms_of("04:29") == 269000u64
+    assert interval_ms_of("0:05") == 5000u64
+    assert interval_ms_of("") == 0u64
+    assert interval_ms_of("3min") == 0u64
+}
+
+test "play next puts a copy of the row after the song playing, and says so on the status line" {
+    provide { playback.Native } {
+        let s = State { queue: Queue { tracks: many_songs(3) } }
+        s.queue.play_at(0)
+        update(mut s, .PlayNext(2))
+        assert s.queue.tracks.len() == 4u64
+        assert s.queue.tracks[1].id == "t2"
+        assert s.queue.at == .Some(0)
+        assert !s.problem.is_empty()
+    }
+}
+
+test "a playlist's rows swap with the row beside them, and only a playlist has rows to swap" {
+    provide { playback.Native } {
+        let s = State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }] }
+        update(mut s, .MoveRow(2, 1, 0.0))
+        assert s.mine[0].tracks[1].id == "t2"
+        assert s.mine[0].tracks[2].id == "t1"
+        assert s.sel == .Some(1)
+        assert !move_row(mut s, 0, 5)
+        let q = State { queue: Queue { tracks: many_songs(3) } }
+        assert !move_row(mut q, 0, 1)
+    }
+}
+
+test "Alt+arrows move the selected row of a playlist, and the selection goes with it" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(30) }], sel: .Some(2) }
+        lay_out(mut w, mut sh, s.clone())
+        send(mut w, mut s, ui.Input.Key { key: .Down, mods: ui.Mods { opt: true } })
+        assert s.sel == .Some(3)
+        assert s.mine[0].tracks[2].id == "t3"
+        assert s.mine[0].tracks[3].id == "t2"
+        lay_out(mut w, mut sh, s.clone())
+        send(mut w, mut s, ui.Input.Key { key: .Up, mods: ui.Mods { opt: true } })
+        assert s.sel == .Some(2)
+        assert s.mine[0].tracks[2].id == "t2"
+    }
+}
+
+test "a search that runs shows the table's titles and six placeholder rows, and the hits take their place" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let pg = ui.Id.root().child("window").child("root").child("main").child("content").child("page")
+        lay_out(mut w, mut sh, State { page: .Search, job: 1 })
+        assert w.rect_of(pg.child("track-head")) is .Some(_)
+        assert w.rect_of(pg.child("skeleton").child("skel-5")) is .Some(_)
+        assert w.rect_of(tracks_id()) is .None
+        let w2: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w2, mut sh2, State { page: .Search, hits: hit_songs(3) })
+        assert w2.rect_of(pg.child("skeleton")) is .None
+        assert w2.rect_of(tracks_id()) is .Some(_)
+    }
+}
+
+/// The message Enter sends for the state's selection: "hit 1", "at 2", "shelf 0", "other" for any other, "" for none.
+priv fn enter_sends(s0: State) -> str {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let s = s0.clone()
+    let _ = w.step_outline_with(s.clone(), mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+        st.problem = match msg {
+            .PlayHit(i) => "hit $i"
+            .PlayAt(i) => "at $i"
+            .PlayShelf(i) => "shelf $i"
+            _ => "other"
+        }
+        cmds
+    })
+    s.problem.clone()
+}
+
+/// Presses and releases the pointer on the middle of the control `id`, as a click reaches the window.
+priv fn click_id(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) needs { playback.Native } {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    send(mut w, mut s, ui.Input.Move { x: x, y: y })
+    send(mut w, mut s, ui.Input.Down { x: x, y: y })
+    send(mut w, mut s, ui.Input.Up { x: x, y: y })
+}
+
+test "Enter plays the selected row with its own message, and does nothing with no row selected" {
+    assert enter_sends(State { page: .Search, hits: hit_songs(3), sel: .Some(1) }) == "hit 1"
+    assert enter_sends(State { queue: Queue { tracks: many_songs(3) }, sel: .Some(2) }) == "at 2"
+    assert enter_sends(State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }], sel: .Some(0) }) == "shelf 0"
+    assert enter_sends(State { queue: Queue { tracks: many_songs(3) } }) == ""
+}
+
+test "a row's heart likes its song in the library, and takes it out on the loved page" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { queue: Queue { tracks: many_songs(3) } }
+        lay_out(mut w, mut sh, s.clone())
+        click_id(mut w, mut s, tracks_id().child("row-1").child("love-1"))
+        assert s.loves(s.queue.tracks[1])
+        assert !s.loves(s.queue.tracks[0])
+        update(mut s, .Go(.Love))
+        // A fresh scene for the page: the library's scene still binds its rows, so a click there sends the library's message.
+        let w2: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w2, mut sh2, s.clone())
+        click_id(mut w2, mut s, tracks_id().child("row-0").child("love-0"))
+        assert s.loved.is_empty()
+    }
+}
+
+test "every page lays out its content area once it is shown" {
+    provide { playback.Native } {
+        let pages: Vec<Page> = Vec.new()
+        pages.push(.Discover)
+        pages.push(.Charts)
+        pages.push(.Search)
+        pages.push(.Local)
+        pages.push(.Remote)
+        pages.push(.Love)
+        pages.push(.Recent)
+        pages.push(.Mine)
+        pages.push(.Settings)
+        for p in pages.clone() {
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            let s = State {}
+            update(mut s, .Go(p))
+            lay_out(mut w, mut sh, s.clone())
+            assert w.rect_of(ui.Id.root().child("window").child("root").child("main").child("content").child("page")) is .Some(_)
+        }
     }
 }
 

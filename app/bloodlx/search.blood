@@ -7,57 +7,6 @@ pub fn platform_id_at(i: u64) -> str {
     if i == 0 { "kw" } else if i == 1 { "tx" } else if i == 2 { "kg" } else if i == 3 { "mg" } else { "wy" }
 }
 
-/// One lyric line without its time tag ([00:12.34]), without its word tags (<1120,-1120>), and "" for metadata
-/// lines like [ti:...].
-priv fn plain_line(line: [u8]) -> str {
-    let out: Vec<u8> = Vec.new()
-    let n = line.len()
-    let i: u64 = 0
-    if n > 1 && line[0] == 91 {
-        let j: u64 = 1
-        while j < n && line[j] != 93 {
-            j += 1
-        }
-        if line[1] >= 48 && line[1] <= 57 {
-            i = j + 1
-        } else {
-            return ""
-        }
-    }
-    while i < n {
-        if line[i] == 60 {
-            while i < n && line[i] != 62 {
-                i += 1
-            }
-        } else {
-            out.push(line[i])
-        }
-        i += 1
-    }
-    std.text.from_utf8_lossy(out).clone()
-}
-
-/// The lines of a lyric for the panel, in order, without the tags and without the empty ones.
-pub fn split_lyric(text: str) -> Vec<str> {
-    let all = std.bytes.of_str(text)
-    let out: Vec<str> = Vec.new()
-    let n = all.len()
-    let start: u64 = 0
-    let i: u64 = 0
-    while i <= n {
-        if i == n || all[i] == 10 {
-            let stop = if i > start && all[i - 1] == 13 { i - 1 } else { i }
-            let s = plain_line(all[start..stop])
-            if !s.is_empty() {
-                out.push(s)
-            }
-            start = i + 1
-        }
-        i += 1
-    }
-    out
-}
-
 /// Starts the search for the typed words on the chosen platform, in the background. False when it did not start.
 pub fn begin_search(mut s: State) -> bool needs { lxsdk.Native } {
     // A finished request is kept until it is polled: a new one would replace its answer.
@@ -77,40 +26,8 @@ pub fn begin_search(mut s: State) -> bool needs { lxsdk.Native } {
     s.job_platform = s.platform_id.clone()
     s.note = t(s.lang, "正在搜索…", "Searching…")
     s.hits = Vec.new()
-    s.picked = .None
-    s.lyric_title = ""
-    s.lyric_lines = Vec.new()
-    true
-}
-
-/// Starts the lyric of the song at `i` of the results, in the background. False when it did not start.
-pub fn begin_lyric(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
-    if s.job != 0 {
-        s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
-        return false
-    }
-    if i >= s.hits.len() {
-        return false
-    }
-    let h = s.hits[i].clone()
-    if h.platform == "wy" {
-        // No lyric module for Netease: the panel says so, and the row is still the one picked.
-        s.picked = .Some(i)
-        s.lyric_title = "${h.name} · ${h.singer}"
-        s.lyric_lines = [t(s.lang, "这个平台暂时没有歌词。", "This platform has no lyrics.")]
-        s.note = ""
-        return false
-    }
-    if !lxsdk.begin_lyric(h) {
-        s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
-        return false
-    }
-    s.job = 2
-    s.job_platform = h.platform.clone()
-    s.picked = .Some(i)
-    s.lyric_title = "${h.name} · ${h.singer}"
-    s.lyric_lines = Vec.new()
-    s.note = t(s.lang, "正在取歌词…", "Fetching lyrics…")
+    s.sel = .None
+    s.table_y = 0.0
     true
 }
 
@@ -188,17 +105,11 @@ pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
             s.note = if list.is_empty() { t(s.lang, "没有找到。", "No results.") } else { t(s.lang, "找到 ${list.len()} 首。", "Found ${songs_of(list.len(), .En)}.") }
             s.hits = list
         }
-        .Lyrics { lyric } => {
-            s.lyric_lines = split_lyric(lyric.text)
-            if s.lyric_lines.is_empty() {
-                s.note = t(s.lang, "这首歌暂时没有歌词。", "No lyrics for this song yet.")
-            } else {
-                s.note = ""
-            }
-        }
         .Failed { message } => {
-            s.note = if s.job == 1 { t(s.lang, "搜索失败：${message}", "Search failed: ${message}") } else { t(s.lang, "歌词：${message}", "Lyric: ${message}") }
+            s.note = t(s.lang, "搜索失败：${message}", "Search failed: ${message}")
         }
+        // Only the search asks here now: the lyric replies of the removed panel never come.
+        _ => {}
     }
     s.job = 0
     true
@@ -293,71 +204,28 @@ priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
-/// The search page: the field and the button, the platform chips, the songs found, and the lyric panel.
+/// The search page: the platform chips and the note, then the songs found as a song table (a row's number or Enter plays it).
+/// The field and its button are in the top bar.
 pub fn search_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
     let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let chip_on = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let lyric_st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    v.row("search-bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
-        v.field("search-field", "", s.query.clone(), ui.FieldSpec {}, |move q: str| -> Msg { .Query(q) })
-        keep_arrows(mut v)
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Submit)
-        v.row("search-go", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: chip_on }) { mut v =>
-            v.on_click(.Submit)
-            v.text("search-go-text", t(s.lang, "搜索", "Search"), on_label)
-        }
-    }
-    v.spacer("gap-bar", .Fill, .Fixed { pt: 12.0 })
     platform_chips(s.platform_id.clone(), s.lang, mut v, c)
     v.spacer("gap-chips", .Fill, .Fixed { pt: 12.0 })
     v.text("search-note", s.note.clone(), note)
     v.spacer("gap-note", .Fill, .Fixed { pt: 10.0 })
-    v.row("search-body", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
-        v.scroll("hits", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            for i in 0..s.hits.len() {
-                let h = s.hits[i].clone()
-                let on = match s.picked {
-                    .Some(p) => p == i,
-                    .None => false
-                }
-                let row_here = v.style(ui.Style { radius: 8.0, hover_bg: .Some(if on { c.selected } else { c.hover }), bg: if on { .Some(c.selected) } else { .None }, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true } })
-                v.row("hit-$i", ui.Box { h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: row_here }) { mut v =>
-                    v.on_click(.Pick(i))
-                    v.col("hit-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                        v.text("hit-name-$i", h.name.clone(), name_st)
-                        let meta = if h.album.is_empty() { "${h.singer} · ${h.interval}" } else { "${h.singer} · ${h.album} · ${h.interval}" }
-                        v.text("hit-meta-$i", meta, dim)
-                    }
-                    v.text("hit-tiers-$i", "${platform_label(h.platform.clone(), s.lang)} · ${h.tiers}", dim)
-                    v.row("hit-play-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
-                        v.on_click(.PlayHit(i))
-                        v.text("hit-play-text-$i", t(s.lang, "播放", "Play"), label)
-                    }
-                }
-            }
-        }
-        v.col("lyric-panel", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fill, gap: 6.0 }) { mut v =>
-            v.text("lyric-title", s.lyric_title.clone(), name_st)
-            v.scroll("lyric", ui.Box { h: .Fill }) { mut v =>
-                for i in 0..s.lyric_lines.len() {
-                    v.text("lyric-$i", s.lyric_lines[i].clone(), lyric_st)
-                }
-            }
-        }
+    if !s.hits.is_empty() {
+        track_table(s, mut v, c)
+    } else if s.job == 1 {
+        track_head(s, mut v, c)
+        skeleton_rows(mut v, c, 6, ROW_H, 0.0)
     }
 }
 
 /// The platform buttons: the one picked is the default search platform. The search and sources pages share it.
 pub fn platform_chips(picked: str, lang: Lang, mut v: ui.View<Msg>, c: Palette) {
     let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
+    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
     let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let chip_on = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let chip_on = v.style(ui.Style { bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     v.row("platform-chips", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
         for i in 0..5 {
             let id = platform_id_at(i)

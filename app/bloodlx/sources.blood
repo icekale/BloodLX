@@ -134,6 +134,14 @@ priv fn quality_on(offers: [lxsdk.Offer], platform: str, prefs: [str]) -> str {
     ""
 }
 
+/// True when a source is enabled and has no error: the sources the discover page counts as ready.
+pub fn any_source_ready(sources: [Source]) -> bool {
+    for i in 0..sources.len() {
+        if sources[i].enabled && sources[i].last_error.is_empty() { return true }
+    }
+    false
+}
+
 /// The first enabled source, by its place in the list, that offers the platform at a checked quality; None when there is none.
 pub fn source_offering(sources: [Source], platform: str, prefs: [str]) -> Option<u64> {
     for i in 0..sources.len() {
@@ -506,22 +514,22 @@ priv fn check_decoded(mut s: State, path: str) -> bool needs { playback.Native }
 pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
     if i >= s.hits.len() { return false }
     let song = s.hits[i].clone()
-    play_song(mut s, song)
+    play_song(mut s, song, s.page)
 }
 
-/// Starts the link of `song` (a search hit or a leaderboard song), as begin_play does. False when nothing started.
-pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+/// Starts the link of `song` (a search hit, a leaderboard song or a list's song), as begin_play does. `shown` is the page it was clicked on, whose
+/// line shows its steps. False when nothing started.
+pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lxsdk.Native } {
     // A rejected play writes its line to the page it was clicked on; only a play that starts takes over the line of its page.
     if s.job != 0 {
-        let p = s.page
-        write_note(mut s, p, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
+        write_note(mut s, shown, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
         return false
     }
-    s.play_page = s.page
+    s.play_page = shown
     let k = match source_offering(s.sources, song.platform.clone(), s.play_qualitys.clone()) {
         .Some(k) => k
         .None => {
-            set_note(mut s, t(s.lang, "没有启用的音源提供${platform_label(song.platform.clone(), s.lang)}的所选音质，请先在音源页导入或启用，或在设置中调整音质。", "No enabled source offers the chosen qualities for ${platform_label(song.platform.clone(), s.lang)}. Import or enable one on the Sources page, or change the qualities in Settings."))
+            set_note(mut s, t(s.lang, "没有启用的音源提供${platform_label(song.platform.clone(), s.lang)}的所选音质，请先在设置 › 音源中导入或启用，或调整音质。", "No enabled source offers the chosen qualities for ${platform_label(song.platform.clone(), s.lang)}. Import or enable one in Settings › Sources, or change the quality."))
             return false
         }
     }
@@ -640,7 +648,19 @@ priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
 
 /// The track of a song from a source: what its link needs is kept, so a saved copy can ask the link again. Its path is set once downloaded.
 pub fn track_of_song(song: lxsdk.Song) -> Track {
-    Track { id: "${song.platform}:${song.songmid}", name: song.name.clone(), singer: song.singer.clone(), album: song.album.clone(), source: song.platform.clone(), path: "", tiers: song.tiers.clone(), hash: song.hash.clone(), song_id: song.song_id.clone(), copyright_id: song.copyright_id.clone() }
+    Track { id: "${song.platform}:${song.songmid}", name: song.name.clone(), singer: song.singer.clone(), album: song.album.clone(), source: song.platform.clone(), interval_ms: interval_ms_of(song.interval.clone()), path: "", tiers: song.tiers.clone(), hash: song.hash.clone(), song_id: song.song_id.clone(), copyright_id: song.copyright_id.clone() }
+}
+
+/// A song's length from its "m:ss" text, in ms; 0 when the text has no colon.
+/// shortcut: only "m:ss" is read, the form the platforms send; another form counts as 0 until a platform sends one.
+pub fn interval_ms_of(text: str) -> u64 {
+    let colon = match try text.find(":") {
+        .Ok(at) => at
+        .Err(_) => { return 0u64 }
+    }
+    let m: Option<u64> = try std.num.parse_u64(text[0..colon].trim())
+    let sec: Option<u64> = try std.num.parse_u64(text[colon + 1..text.len()].trim())
+    ((m ?? 0u64) * 60u64 + (sec ?? 0u64)) * 1000u64
 }
 
 /// The song a saved platform track came from, rebuilt from the ids it kept, so its link can be asked again.
@@ -660,7 +680,7 @@ pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native } {
         .Some(at) => {
             if at >= s.queue.tracks.len() { return false }
             let track = s.queue.tracks[at].clone()
-            if !play_song(mut s, song_of_track(track)) {
+            if !play_song(mut s, song_of_track(track), s.page) {
                 // play_song wrote why on the line of this page, which only some pages draw; the player bar shows it on every page.
                 s.problem = note_of(s, s.page)
                 return false
@@ -792,15 +812,17 @@ priv fn platforms_text(offers: [lxsdk.Offer], lang: Lang) -> str {
     out
 }
 
-/// The sources page: the path field and the import button, the note, then each source imported with its platforms and its switch.
+/// The sources, in the settings' Sources group: the path field and the import button, the note, the import's steps and card, the default platform, then each
+/// source with its switch and its place in the order.
 pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
+    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
     let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let chip_on = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let chip_on = v.style(ui.Style { bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
     let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let danger = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.danger) })
     let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(12.0, 9.0) })
     v.row("source-bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
         v.field("source-path", "", s.source_path.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .SourcePath(p) })
@@ -855,9 +877,9 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.spacer("gap-platform", .Fill, .Fixed { pt: 6.0 })
     platform_chips(s.platform_id.clone(), s.lang, mut v, c)
     v.spacer("gap-platform-chips", .Fill, .Fixed { pt: 12.0 })
-    v.text("sources-rule", t(s.lang, "播放时按列表顺序取第一个启用、且有所选音质的音源。脚本的单次请求 20 秒没有返回就算失败。", "A play asks the first enabled source in list order that has a chosen quality. A script request that has not returned in 20 seconds fails."), note)
+    v.text("sources-rule", t(s.lang, "播放时按列表顺序取第一个启用、且有所选音质的音源。", "A play asks the first enabled source in list order that has a chosen quality."), note)
     v.spacer("gap-sources-rule", .Fill, .Fixed { pt: 10.0 })
-    v.scroll("sources", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.col("sources", ui.Box { w: .Fill }) { mut v =>
         for i in 0..s.sources.len() {
             let src = s.sources[i].clone()
             let ok = src.enabled && src.last_error.is_empty()
@@ -867,6 +889,7 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
                     v.text("source-meta-$i", if src.version.is_empty() { "${platforms_text(src.offers.clone(), s.lang)} · ${src.path}" } else { t(s.lang, "版本 ${src.version} · ${platforms_text(src.offers.clone(), s.lang)} · ${src.path}", "Version ${src.version} · ${platforms_text(src.offers.clone(), s.lang)} · ${src.path}") }, dim)
                     if !src.last_error.is_empty() {
                         v.text("source-error-$i", t(s.lang, "上次失败：${src.last_error}", "Last failure: ${src.last_error}"), dim)
+                        v.text("source-error-hint-$i", t(s.lang, "脚本的单次请求 20 秒没有返回就算失败。", "A script request that has not returned in 20 seconds fails."), dim)
                     }
                 }
                 v.row("source-status-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if ok { chip_on } else { chip } }) { mut v =>
@@ -876,25 +899,25 @@ pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
                     v.on_click(.ToggleSource(i))
                     switch_control(mut v, c, "source-switch-$i", src.enabled)
                 }
-                v.row("source-up-slot-$i", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
+                v.row("source-up-slot-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
                     if i > 0 {
-                        v.row("source-up-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+                        v.row("source-up-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
                             v.on_click(.SourceUp(i))
-                            v.text("source-up-text-$i", t(s.lang, "上移", "Up"), label)
+                            draw_icon(mut v, "source-up-icon-$i", .Up, 12.0, c.text)
                         }
                     }
                 }
-                v.row("source-down-slot-$i", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
+                v.row("source-down-slot-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
                     if i + 1 < s.sources.len() {
-                        v.row("source-down-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
+                        v.row("source-down-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
                             v.on_click(.SourceDown(i))
-                            v.text("source-down-text-$i", t(s.lang, "下移", "Down"), label)
+                            draw_icon(mut v, "source-down-icon-$i", .Down, 12.0, c.text)
                         }
                     }
                 }
                 v.row("source-delete-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
                     v.on_click(.DeleteSource(i))
-                    v.text("source-delete-text-$i", t(s.lang, "删除", "Delete"), label)
+                    v.text("source-delete-text-$i", t(s.lang, "删除", "Delete"), danger)
                 }
             }
         }
