@@ -95,12 +95,16 @@ pub fn refresh_cover(mut s: State, host: u64) needs { std.sys.Fs, ui.WindowHost 
         }
         let path = playing_path(s)
         s.cover_path = path.clone()
-        s.cover = if path.is_empty() || host == 0 { .None } else { upload_picture(host, read_cover(path)) }
+        let pic: Option<image.Image> = if path.is_empty() || host == 0 { .None } else { read_cover(path) }
+        s.cover = upload_picture(host, pic)
+        s.cover_tint = if s.cover.is_none() { .None } else { tint_of(pic) }
     }
     if s.cover.is_none() && host != 0 {
         let bytes = online_cover(s)
         if !bytes.is_empty() {
-            s.cover = upload_picture(host, decode_cover(bytes))
+            let pic = decode_cover(bytes)
+            s.cover = upload_picture(host, pic)
+            s.cover_tint = if s.cover.is_none() { .None } else { tint_of(pic) }
             // A picture that does not decode, or that the window keeps none of, is kept as none, so it is not tried again.
             if s.cover.is_none() {
                 let path = playing_path(s)
@@ -116,6 +120,58 @@ pub fn online_cover(s: State) -> Vec<u8> {
     match s.online_covers.lookup(playing_path(s)) {
         .Some(bytes) => bytes
         .None => Vec.new()
+    }
+}
+
+/// The colour a picture is most made of, as 0xRRGGBB: the most common of its saturated pixels, each channel in one of 16 steps, or the
+/// average of all its pixels when none is saturated. Pixels are RGBA8; a picture over 65,536 pixels is sampled, not read whole.
+/// shortcut: the colour is the most common 16-step bin, where mygo-music reads a palette of its own, upgrade when a cover's colour must match it.
+pub fn picture_tint(pixels: Vec<u8>) -> u32 {
+    let total = pixels.len() / 4
+    let every = if total > 65536 { (total + 65535) / 65536 } else { 1 }
+    let counts: Vec<u64> = Vec.filled(4096, 0)
+    let n: u64 = 0
+    let sum_r: u64 = 0
+    let sum_g: u64 = 0
+    let sum_b: u64 = 0
+    let p: u64 = 0
+    while p < total {
+        let r = pixels[p * 4].to_u64()
+        let g = pixels[p * 4 + 1].to_u64()
+        let b = pixels[p * 4 + 2].to_u64()
+        let hi = if r > g { if r > b { r } else { b } } else { if g > b { g } else { b } }
+        let lo = if r < g { if r < b { r } else { b } } else { if g < b { g } else { b } }
+        if hi - lo >= 40 {
+            let bin = (r / 16) * 256 + (g / 16) * 16 + b / 16
+            counts[bin] += 1
+        }
+        n += 1
+        sum_r += r
+        sum_g += g
+        sum_b += b
+        p += every
+    }
+    let best: u64 = 0
+    let best_count: u64 = 0
+    for bin in 0..4096u64 {
+        if counts[bin] > best_count {
+            best = bin
+            best_count = counts[bin]
+        }
+    }
+    let average = if n == 0 { 0u64 } else { (sum_r / n) * 65536 + (sum_g / n) * 256 + sum_b / n }
+    let r = (best / 256) * 16 + 8
+    let g = ((best / 16) % 16) * 16 + 8
+    let b = (best % 16) * 16 + 8
+    let packed = if best_count == 0 { average } else { r * 65536 + g * 256 + b }
+    packed.to_u32()
+}
+
+/// The play page's wash colour for a decoded picture; None when there is no picture.
+priv fn tint_of(pic: Option<image.Image>) -> Option<ui.Color> {
+    match pic {
+        .Some(img) => .Some(ui.Color.from_rgb(picture_tint(img.pixels), 1.0))
+        .None => .None
     }
 }
 
