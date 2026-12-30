@@ -31,7 +31,7 @@ esbuild is installed into `LX_SDK_TOOLS` (default `/tmp/lx-sdk-tools`).
 | Platform | Search | Lyric | Checked |
 |---|---|---|---|
 | 酷我 kw | yes | yes | Linux, probe; app on Mac |
-| QQ音乐 tx | yes (intermittent failure, about 1 in 6 runs) | yes | Linux, probe |
+| QQ音乐 tx | yes (intermittent failure before the retry wait: about 1 in 6 runs, QQ code 2001; the bundle now waits 1 s more per retry) | yes | Linux, probe |
 | 酷狗 kg | yes | yes | Linux, probe |
 | 咪咕 mg | yes | yes | Linux, probe |
 | 网易云 wy | yes (cloudsearch over eapi) | no lyric module | Linux; Mac once |
