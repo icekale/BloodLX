@@ -1,13 +1,14 @@
-/// The covers of rows, cards and the play page. Each pass of the window's loop names the covers the page shows, the most important first, and takes
-/// their next step (pics_tick); the page draws those that are there (picture_of). A cover comes from the folder of covers beside config.json, else
-/// from the network, 32 to a batch. A thread of its own reads and shrinks the files (pics_work): a large one takes longer than a frame has.
+/// The covers of rows, cards and the play page. Each pass of the window's loop names the covers the page shows, the most important first (covers_shown),
+/// and takes their next step (pics_tick); the page draws those that are there (picture_of). A cover comes from the folder of covers beside
+/// config.json, else from the network, 32 to a batch; that of a file on this computer lies beside the file. A thread of its own reads and shrinks
+/// the pictures (pics_work): a large one takes longer than a frame has.
 namespace bloodlx
 
 /// How a cover is shown: in a row, on a card, on the play page, or as the backdrop of that page, which is made from it blurred (backdrop.blood).
 @derive(Copy, Eq, Hash)
 pub enum PicSize { Row, Card, Large, Backdrop }
 
-/// A cover to show: its address as the platform's list gave it, and how large.
+/// A cover to show: its address as the platform's list gave it, or `file:` and the path of the song it lies beside (cover_of), and how large.
 @derive(Eq, Hash)
 pub struct Wanted {
     pub img: str
@@ -33,7 +34,7 @@ priv enum PicStep {
 
 priv struct Pic {
     step: PicStep = .Look
-    /// The address it is downloaded from, and the name of its file in the folder.
+    /// The address it is downloaded from, and the name of its file in the folder. Without an address it is not downloaded: `file:` and a song's path.
     url: str
     file: str
     /// The pixels of a cover for the backdrop, which the window does not hold.
@@ -51,11 +52,9 @@ pub struct Pics {
     priv pass: u64 = 0
     /// Whether a batch was running when the pass began.
     priv batch: bool = false
-    /// Whether a Pics tick is on its way: its message sets this back.
-    pub timer: bool = false
 }
 
-/// A question for the thread: the picture in this file of the folder.
+/// A question for the thread: the picture in this file of the folder, or beside the song after `file:`.
 pub struct PicAsk {
     key: Wanted
     file: str
@@ -138,6 +137,11 @@ priv fn is_pic_file(name: str) -> bool {
     name.len() == 68 && name.ends_with(".pic") && std.enc.is_lower_hex(name[0..64])
 }
 
+/// What a song's cover is asked for by: its address, else the song's own file; "" when it has neither.
+pub fn cover_of(t: Track) -> str {
+    if !t.img.is_empty() { t.img.clone() } else if !t.path.is_empty() { "file:${t.path}" } else { "" }
+}
+
 /// The window's picture of a cover, or none (0) while it is not there.
 pub fn picture_of(p: Pics, img: str, size: PicSize) -> ui.ImageId {
     match p.held.get_view(Wanted { img: img.clone(), size: size }) {
@@ -157,14 +161,14 @@ pub fn soft_of(p: Pics, img: str) -> Vec<u8> {
     }
 }
 
-/// Whether that cover is on its way.
+/// Whether that cover is on its way, or not asked for yet.
 pub fn soft_comes(p: Pics, img: str) -> bool {
     match p.held.get_view(Wanted { img: img.clone(), size: .Backdrop }) {
         .Some(e) => match e.step {
             .Ready(_, _) | .Failed(_) => false
             _ => true
         }
-        .None => false
+        .None => !img.is_empty()
     }
 }
 
@@ -185,8 +189,9 @@ priv fn pics_want(mut p: Pics, wanted: [Wanted], now: u64) -> Vec<Wanted> {
         if w.img.is_empty() { continue }
         if list.len() == PICS_HELD { break }
         if !p.held.contains(w) {
-            let url = pic_address(w.img, w.size)
-            p.held.insert(w.clone(), Pic { url: url.clone(), file: pic_file(url) })
+            let own = w.img.starts_with("file:")
+            let url = if own { "" } else { pic_address(w.img, w.size) }
+            p.held.insert(w.clone(), Pic { url: url.clone(), file: if own { w.img.clone() } else { pic_file(url) } })
         }
         let pass = p.pass
         let first = false
@@ -246,7 +251,9 @@ priv fn pics_batch(mut p: Pics, list: [Wanted]) -> Vec<lxsdk.PictureFile> {
 priv fn pic_missing(mut p: Pics, key: Wanted, now: u64) {
     let _ = p.held.modify(key, |mut e| {
         e.asked = false
-        if e.step == .Look {
+        if e.url.is_empty() {
+            e.step = .Failed(now + PIC_AGAIN_NS)
+        } else if e.step == .Look {
             e.step = .Fetch
         } else if e.step == .Came {
             if e.url == key.img {
@@ -301,14 +308,15 @@ pub fn pics_upload(mut p: Pics, host: u64, pic: Option<image.Image>) -> Option<u
     id
 }
 
-/// Takes the pictures the thread has ready into the window, for some milliseconds at most: the graphics card is waited for at each.
-priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u64) needs { std.sys.Clock, ui.WindowHost } {
+/// Takes the pictures the thread has ready into the window, for some milliseconds at most: the graphics card is waited for at each. Whether one came.
+priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u64) -> bool needs { std.sys.Clock, ui.WindowHost } {
     let start = std.time.Timer.start()
+    let came = false
     while pics_open(p) > 0 && start.elapsed_ms() < 6 {
         // Waiting for a moment, not only looking, lets the thread run on a computer with one processor.
         let answer = match got.recv_timeout(100_000) {
             .Ok(a) => a
-            .Err(_) => return
+            .Err(_) => return came
         }
         let key = answer.key
         match answer.pic {
@@ -331,6 +339,7 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
                             .None => .Failed(now + PIC_AGAIN_NS)
                         }
                     }
+                    came = came || step is .Ready(_, _)
                 }
                 let _ = p.held.modify(key, |mut e| {
                     e.asked = false
@@ -340,17 +349,18 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
             }
         }
     }
+    came
 }
 
 /// One pass of the window's loop: takes the pictures that are ready, asks the thread for the next ones, and starts the next batch into the folder
-/// `dir`. `wanted` is what the page shows, the most important first. True when a Pics tick must be started, so that the next pass comes soon.
+/// `dir`. `wanted` is what the page shows, the most important first. True when a cover has come, so that the page must be drawn anew.
 /// shortcut: one batch runs at a time, so the covers of a server that does not answer hold up the next batch, for five seconds per eight of them, upgrade when a server is seen to hang.
 pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
     let now = std.sys.Clock.now()
     let running = lxsdk.pictures_running()
     p.batch = running
     let list = pics_want(mut p, wanted, now)
-    pics_take(mut p, got, now, host)
+    let came = pics_take(mut p, got, now, host)
     // A batch waits for the answers that are open, so that it is a full one.
     let start = !running && pics_open(p) == 0
     for ask in move pics_ask(mut p, list, running) { let _ = asks.try_send(ask) }
@@ -358,24 +368,17 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
         let batch = pics_batch(mut p, list)
         if !batch.is_empty() { let _ = lxsdk.begin_pictures(dir, batch) }
     }
-    let pass = p.pass
-    let busy = false
-    let coming = false
-    for e in p.held.values_view() {
-        match e.step {
-            .Ready(_, _) | .Failed(_) => {}
-            _ => busy = true
+    if running {
+        let pass = p.pass
+        let coming = false
+        for e in p.held.values_view() { if e.step == .Coming && e.seen == pass { coming = true } }
+        // The page has left all that the batch still brings. If it comes back, the folder is looked in again: a stop is no failure.
+        if !coming {
+            lxsdk.stop_pictures()
+            p.held.for_each_mut(|_, mut e| { if e.step == .Coming { e.step = .Look } })
         }
-        if e.step == .Coming && e.seen == pass { coming = true }
     }
-    // The page has left all that the batch still brings. If it comes back, the folder is looked in again: a stop is no failure.
-    if running && !coming {
-        lxsdk.stop_pictures()
-        p.held.for_each_mut(|_, mut e| { if e.step == .Coming { e.step = .Look } })
-    }
-    if !busy || p.timer { return false }
-    p.timer = true
-    true
+    came
 }
 
 /// Ends the batch and the questions when the window has closed; pics_work returns then.
@@ -408,9 +411,14 @@ priv fn square_of(move pic: image.Image, px: u32) -> Option<image.Image> {
     }
 }
 
+/// The path of a picture the thread is asked for; "" when a song has none beside it.
+priv fn pic_path(dir: str, file: str) -> str needs { std.sys.Fs } {
+    if file.starts_with("file:") { cover_file(file[5..].clone()) } else { std.path.join(dir, file) }
+}
+
 /// The cover in the file at `path` as it is shown; None when there is none, or only a part of one.
 priv fn read_pic(path: str, size: PicSize) -> Option<image.Image> needs { std.sys.Fs } {
-    match try std.sys.Fs.read_regular_bounded(path, 8 * 1024 * 1024) {
+    match try std.sys.Fs.read_regular_bounded(path, 32 * 1024 * 1024) {
         .Ok(bytes) => match decode_cover(bytes) {
             .Some(pic) => match square_of(pic, pic_px(size).to_u32()) {
                 .Some(square) => if size == .Backdrop { soft_pic(square) } else { .Some(square) }
@@ -476,7 +484,7 @@ pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel
             }
         }
         if asks.is_closed() { return }
-        let pic = read_pic(std.path.join(dir, ask.file), ask.key.size)
+        let pic = read_pic(pic_path(dir, ask.file), ask.key.size)
         if pic is .Some(_) { read += 1 }
         let _ = got.try_send(PicGot { key: ask.key, pic: pic })
     }
