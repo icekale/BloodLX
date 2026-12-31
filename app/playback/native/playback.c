@@ -469,8 +469,13 @@ int32_t bl_pb_exclusive_error(void) { return bl_pb_exclusive_last; }
 /* device = 1 opens the computer's sound output. exclusive = 1 asks for exclusive mode at `rate` in `format`; the
  * device may refuse, and then the output is shared at the device's own rate and flags bit 1 is set.
  * flags bit 0 = exclusive in use. device = 0 renders only when asked (`engine_read`), at `rate`. */
+/* Test only: while on, every open of a sound output fails, so a caller's failure path can be checked on any machine. */
+static int bl_pb_fail_device = 0;
+void bl_pb_test_fail_device(uint32_t on) { bl_pb_fail_device = on != 0; }
+
 int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, uint32_t format, uint64_t *out, uint32_t *flags) {
     *flags = 0;
+    if (device && bl_pb_fail_device) return MA_NO_DEVICE;
     bl_pb_engine *e = (bl_pb_engine *)calloc(1, sizeof *e);
     if (e == NULL) return MA_OUT_OF_MEMORY;
     if (!device) {
