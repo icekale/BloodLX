@@ -536,6 +536,9 @@ priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
             .OpenMenu(i) => "menu $i"
             .MenuPick(k) => "pick $k"
             .CloseMenu => "close"
+            .AddTo(i) => "add $i"
+            .AddCancel => "cancel"
+            .PickerPick(k) => "picker $k"
             .Submit => "submit"
             _ => "other"
         }
@@ -785,6 +788,96 @@ test "the progress bar and the volume slider have the names a screen reader says
         let bar = ui.Id.root().child("window").child("root").child("bar-stack")
         assert w.a11y.speak(bar.child("progress-track")).contains("Playback position")
         assert w.a11y.speak(bar.child("bar").child("extra").child("volume").child("volume-track")).contains("Volume")
+    }
+}
+
+test "an open list picker takes the arrows and Enter for its lists, Escape cancels it, and the table's keys wait" {
+    let songs = many_songs(3)
+    let lists: Vec<UserList> = [UserList { name: "甲" }, UserList { name: "乙" }]
+    let open = State { queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()) }
+    assert key_sends_from(open.clone(), false, .Down) == "picker 1"
+    assert key_sends_from(open.clone(), false, .Up) == ""
+    assert key_sends_from(open.clone(), false, .Enter) == "add 0"
+    assert key_sends_from(open.clone(), false, .Escape) == "cancel"
+    assert key_sends_from(open.clone(), false, .Space) == "toggle"
+    // The table's keys wait while the picker is open: L and M do nothing.
+    assert key_sends_from(open.clone(), false, .Char { ch: 'l' }) == ""
+    assert key_sends_from(open, false, .Char { ch: 'm' }) == ""
+    let last = State { queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()), picker_pick: 1 }
+    assert key_sends_from(last.clone(), false, .Down) == ""
+    assert key_sends_from(last.clone(), false, .Up) == "picker 0"
+    assert key_sends_from(last, false, .Enter) == "add 1"
+    // With no list made there is nothing to pick: Enter adds nothing, and Escape still cancels.
+    let none = State { queue: Queue { tracks: songs.clone() }, sel: .Some(1), adding: Option<Track>.Some(songs[1].clone()) }
+    assert key_sends_from(none.clone(), false, .Enter) == ""
+    assert key_sends_from(none, false, .Escape) == "cancel"
+}
+
+test "a list picker opens on its first list, and PickerPick moves its pick" {
+    provide { playback.Native } {
+        let s = State { queue: Queue { tracks: many_songs(3) }, mine: [UserList { name: "甲" }, UserList { name: "乙" }], picker_pick: 1 }
+        update(mut s, .AddRow(1))
+        let picking = s.adding is .Some(_)
+        assert picking && s.picker_pick == 0
+        update(mut s, .PickerPick(1))
+        assert s.picker_pick == 1
+    }
+}
+
+test "the icon-only buttons and the song rows' buttons have the names a screen reader says" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        // `speak` keeps ASCII only, so the names are checked in English.
+        let s = State { queue: Queue { tracks: many_songs(3), at: .Some(0) }, lang: .En }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let bar = ui.Id.root().child("window").child("root").child("bar-stack").child("bar")
+        assert w.a11y.speak(bar.child("center").child("controls").child("prev")).contains("Previous")
+        assert w.a11y.speak(bar.child("center").child("controls").child("next")).contains("Next")
+        assert w.a11y.speak(bar.child("center").child("controls").child("toggle")).contains("Play")
+        assert w.a11y.speak(bar.child("extra").child("mode")).contains("Change play mode")
+        assert w.a11y.speak(bar.child("extra").child("queue-btn")).contains("Show up next")
+        assert w.a11y.speak(bar.child("extra").child("panel-btn")).contains("Show or hide the play panel")
+        assert w.a11y.speak(bar.child("now").child("now-text").child("now-line1").child("now-heart")).contains("Like")
+        let row = tracks_id().child("row-0")
+        assert w.a11y.speak(row.child("love-0")).contains("Like T0")
+        assert w.a11y.speak(row.child("more-0")).contains("Open the menu for T0")
+        assert w.a11y.speak(row.child("no-0")).contains("Play T0")
+    }
+}
+
+test "the settings switches say their names and whether they are on" {
+    provide { playback.Native } {
+        // The page is taller than the window, so its rows are laid out in full.
+        let tall: f32 = 1600.0
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, tall)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let body = ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("settings").child("settings-body")
+        let playback_page = State { page: Page.Settings, settings_group: 2, lang: .En, next_on_error: true }
+        let _ = w.step_with(playback_page, mut sh, ui.OutlineText {}, draw)
+        assert w.a11y.speak(body.child("settings-playback").child("next-error-row").child("next-error-toggle")).contains("Next song on error, checked")
+        assert w.a11y.speak(body.child("settings-playback").child("qualitys").child("quality-0").child("quality-toggle-0")).contains("Prefer")
+        let lyric = State { page: Page.Settings, settings_group: 3, lang: .En, show_translation: true }
+        // The page changes with no input, so the scene is told to rebuild before the step.
+        w.invalidate()
+        let _ = w.step_with(lyric, mut sh, ui.OutlineText {}, draw)
+        assert w.a11y.speak(body.child("settings-lyric").child("translation-row").child("translation-toggle")).contains("Show translation, checked")
+    }
+}
+
+test "the sources' switches and arrows say their names and whether they are on" {
+    provide { playback.Native } {
+        let tall: f32 = 1600.0
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, tall)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { page: Page.Settings, settings_group: 1, lang: .En, sources: [Source { path: "s0", name: "S0" }, Source { path: "s1", name: "S1", enabled: false }] }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let sources = ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("settings").child("settings-body").child("sources")
+        assert w.a11y.speak(sources.child("source-0").child("source-toggle-0")).contains("Enable S0, checked")
+        let off = w.a11y.speak(sources.child("source-1").child("source-toggle-1"))
+        assert off.contains("Enable S1") && !off.contains("checked")
+        assert w.a11y.speak(sources.child("source-1").child("source-up-slot-1").child("source-up-1")).contains("Move S1 up")
+        assert w.a11y.speak(sources.child("source-0").child("source-down-slot-0").child("source-down-0")).contains("Move S0 down")
     }
 }
 

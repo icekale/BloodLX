@@ -137,6 +137,8 @@ pub enum Msg {
     AddRow(u64)
     AddTo(u64)
     AddCancel
+    /// The list the picker's keys are on, counted from the top (↑ and ↓).
+    PickerPick(u64)
     RemoveRow(u64)
     /// The song of the row plays next: a copy goes after the song playing.
     PlayNext(u64)
@@ -183,6 +185,8 @@ pub struct State {
     pub mine_open: u64 = 0
     /// The song whose "+" was pressed: the lists are offered for it until one is picked or the offer cancelled.
     pub adding: Option<Track> = .None
+    /// The list the picker's keys are on (↑ and ↓): the first one when it opens.
+    pub picker_pick: u64 = 0
     /// Whether the open list's delete was pressed once: the next press deletes it.
     pub mine_armed: bool = false
     /// The WebDAV server from the config, its listing (the folder shown, "" until one is read, and the folder being read), and the page's note.
@@ -499,10 +503,12 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .OpenList(i) => open_list(mut s, i)
         .AddRow(i) => {
             s.menu = .None
+            s.picker_pick = 0
             if table_track(s, i) is .Some(t) { s.adding = .Some(t) }
         }
         .AddTo(i) => add_to_list(mut s, i)
         .AddCancel => s.adding = .None
+        .PickerPick(k) => s.picker_pick = k
         .RemoveRow(i) => {
             s.menu = .None
             remove_row(mut s, i)
@@ -750,10 +756,20 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(.Left, plain, .SeekBy(-5000))
     v.key(.Right, plain, .SeekBy(5000))
     // A song table takes the arrows for its selection; with none shown, they move the volume. A song's menu takes its own keys
-    // in its overlay (`song_menu`), since the window's keys sit behind its backdrop.
+    // in its overlay (`song_menu`), since the window's keys sit behind its backdrop. An open list picker takes the arrows and Enter
+    // for its lists, and Escape cancels it, so the table's keys wait while it is open.
     let rows = table_rows(s)
     let win_h = v.vp().h
-    if rows > 0 {
+    let picking = s.adding is .Some(_)
+    if rows > 0 && picking {
+        let last = s.mine.len()
+        if last > 0 {
+            if s.picker_pick > 0 { v.key(.Up, plain, .PickerPick(s.picker_pick - 1)) }
+            if s.picker_pick + 1 < last { v.key(.Down, plain, .PickerPick(s.picker_pick + 1)) }
+            v.key(ui.KeyIn.Enter, plain, .AddTo(s.picker_pick))
+        }
+        v.key(.Escape, plain, .AddCancel)
+    } else if rows > 0 {
         let up = match s.sel {
             .Some(i) => { if i > 0 { i - 1 } else { 0u64 } }
             .None => rows - 1
@@ -1686,6 +1702,7 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text("exclusive-label", t(s.lang, "独占输出", "Exclusive output"), row)
                 v.row("exclusive-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
                     v.on_click(.ToggleExclusive)
+                    v.describe(if s.exclusive { ui.CHECKED } else { 0u8 }, t(s.lang, "独占输出", "Exclusive output"))
                     switch_control(mut v, c, "exclusive", s.exclusive)
                 }
             }
@@ -1702,6 +1719,7 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.row("quality-$k", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
                     v.row("quality-toggle-$k", ui.Box { w: .Hug, align: .Center }) { mut v =>
                         v.on_click(.ToggleQuality(i))
+                        v.describe(if on { ui.CHECKED } else { 0u8 }, t(s.lang, "优先 ${quality_label(i, s.lang)}", "Prefer ${quality_label(i, s.lang)}"))
                         switch_control(mut v, c, "quality-$k", on)
                     }
                     v.row("quality-name-$k", ui.Box { w: .Fixed { pt: 120.0 }, align: .Center }) { mut v =>
@@ -1745,6 +1763,7 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.text("next-error-label", t(s.lang, "出错后下一首", "Next song on error"), row)
             v.row("next-error-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
                 v.on_click(.ToggleNextOnError)
+                v.describe(if s.next_on_error { ui.CHECKED } else { 0u8 }, t(s.lang, "出错后下一首", "Next song on error"))
                 switch_control(mut v, c, "next-error", s.next_on_error)
             }
         }
@@ -1761,6 +1780,7 @@ priv fn lyric_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.text("translation-label", t(s.lang, "显示译文", "Show translation"), row)
             v.row("translation-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
                 v.on_click(.ToggleTranslation)
+                v.describe(if s.show_translation { ui.CHECKED } else { 0u8 }, t(s.lang, "显示译文", "Show translation"))
                 switch_control(mut v, c, "translation", s.show_translation)
             }
         }
@@ -1903,6 +1923,8 @@ priv fn picker(s: State, song: Track, mut v: ui.View<Msg>, c: Palette) {
     let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(11.0, 5.0) })
     let chip_text = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(c.text) })
     let hint = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+    // The list the keys are on is filled as a hovered one is.
+    let chip_on = v.style(ui.Style { bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(11.0, 5.0) })
     // The lists stack one per line in a box of at most 160 pt that scrolls, so many lists cannot push the cancel off the page.
     let list_h = picker_list_h(s)
     v.col("picker", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0, specified: true } }) { mut v =>
@@ -1917,7 +1939,7 @@ priv fn picker(s: State, song: Track, mut v: ui.View<Msg>, c: Palette) {
         v.scroll("picker-lists", ui.Box { h: .Fixed { pt: list_h } }) { mut v =>
             v.col("picker-col", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
                 for i in 0..s.mine.len() {
-                    v.row("pick-$i", ui.Box { w: .Hug, align: .Center, style: chip }) { mut v =>
+                    v.row("pick-$i", ui.Box { w: .Hug, align: .Center, style: if s.picker_pick == i { chip_on } else { chip } }) { mut v =>
                         v.on_click(.AddTo(i))
                         v.text("pick-name-$i", s.mine[i].name.clone(), chip_text)
                     }
@@ -2045,6 +2067,7 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
                 // The number plays the song: a dot where it is the one playing, an arrow where the row is selected.
                 v.row("no-$i", ui.Box { w: .Fixed { pt: NO_COL }, align: .Center }) { mut v =>
                     v.on_click(play_row(s, i))
+                    v.describe(0u8, t(s.lang, "播放 ${tr.name}", "Play ${tr.name}"))
                     if on {
                         v.rect("dot-$i", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
                     } else if picked {
@@ -2065,10 +2088,12 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text_box("time-$i", format_interval(tr.interval_ms), .Fixed { pt: TIME_COL }, .Hug, if on { time_on } else { time })
                 v.row("love-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(like_msg(s, i))
+                    v.describe(0u8, if loved { t(s.lang, "取消喜欢 ${tr.name}", "Unlike ${tr.name}") } else { t(s.lang, "喜欢 ${tr.name}", "Like ${tr.name}") })
                     draw_icon(mut v, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
                 }
                 v.row("more-$i", ui.Box { w: .Fixed { pt: MORE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(.OpenMenu(i))
+                    v.describe(0u8, t(s.lang, "打开 ${tr.name} 的菜单", "Open the menu for ${tr.name}"))
                     draw_icon(mut v, "more-icon-$i", .More, 16.0, c.muted)
                 }
             }
@@ -2158,7 +2183,6 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
             // Left: cover, title, heart, singer and badge.
             v.row("now", ui.Box { w: .Fixed { pt: BAR_SIDE_W }, gap: 12.0, align: .Center }) { mut v =>
                 v.on_click(.ToggleNow)
-                v.describe_click_label(t(s.lang, "打开正在播放页", "Open Now Playing"))
                 v.row("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: cover }) { mut v =>
                     cover_picture(s, mut v, c, 48.0, "now-cover-icon", 20.0)
                 }
@@ -2195,12 +2219,12 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
                 // The queue button shows the queue on the panel; the panel button shows or hides the panel.
                 v.row("queue-btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(.ShowQueue)
-                    v.describe_click_label(t(s.lang, "显示待播放", "Show up next"))
+                    v.describe(0u8, t(s.lang, "显示待播放", "Show up next"))
                     draw_icon(mut v, "queue-icon", .Queue, 18.0, c.muted)
                 }
                 v.row("panel-btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(.TogglePanel)
-                    v.describe_click_label(t(s.lang, "显示或隐藏播放面板", "Show or hide the play panel"))
+                    v.describe(0u8, t(s.lang, "显示或隐藏播放面板", "Show or hide the play panel"))
                     draw_icon(mut v, "panel-icon", .Panel, 18.0, if s.panel_open { c.text } else { c.muted })
                 }
             }
