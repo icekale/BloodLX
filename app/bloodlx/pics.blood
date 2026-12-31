@@ -53,6 +53,9 @@ pub struct Pics {
     priv pass: u64 = 0
     /// Whether a batch was running when the pass began.
     priv batch: bool = false
+    /// A tile of the grain (backdrop.blood), which is no cover but lives as long as they do, and the pixels it is across.
+    pub grain: Option<ui.ImageId> = .None
+    priv grain_px: u32 = 0
 }
 
 /// A question for the thread: the picture in this file of the folder, or beside the song after `file:`.
@@ -373,12 +376,13 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
 }
 
 /// One pass of the window's loop: takes the pictures that are ready, asks the thread for the next ones, and starts the next batch into the folder
-/// `dir`. `wanted` is what the page shows, the most important first. True when a cover has come, so that the page must be drawn anew.
+/// `dir`. `wanted` is what the page shows, the most important first. True when a picture has come, so that the page must be drawn anew.
 /// shortcut: one batch runs at a time, so the covers of a server that does not answer hold up the next batch, for five seconds per eight of them, upgrade when a server is seen to hang.
 pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
     let now = std.sys.Clock.now()
     let running = lxsdk.pictures_running()
     p.batch = running
+    let grained = keep_grain(mut p, host)
     let list = pics_want(mut p, wanted, now)
     let came = pics_take(mut p, got, now, host)
     // A batch waits for the answers that are open, so that it is a full one.
@@ -398,7 +402,21 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
             p.held.for_each_mut(|_, mut e| { if e.step == .Coming { e.step = .Look } })
         }
     }
-    came
+    came || grained
+}
+
+/// Holds a tile of the grain whose pixels are as large as the screen's; the window may have been moved to another screen. True when it is a new one.
+pub fn keep_grain(mut p: Pics, host: u64) -> bool needs { ui.WindowHost } {
+    if host == 0 { return false }
+    let screen: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    // A window without a screen is drawn into a picture twice its size.
+    let scale: f32 = if ui.WindowHost.window_display(host, mut screen) == 1 { screen[0].scale } else { 2.0 }
+    let px = (GRAIN_SIDE * scale).round().to_u32()
+    if px == p.grain_px { return false }
+    p.grain_px = px
+    if p.grain is .Some(old) { release_picture(host, old) }
+    p.grain = pics_upload(mut p, host, .Some(grain_tile(px)))
+    p.grain is .Some(_)
 }
 
 /// Ends the batch and the questions when the window has closed; pics_work returns then.

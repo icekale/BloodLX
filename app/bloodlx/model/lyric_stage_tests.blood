@@ -20,6 +20,25 @@ test "a line ends at the next line or six seconds on" {
     assert line_end(lines, 2) == 15000
 }
 
+test "the stage shows the line that is sung, the one before it for a moment, and dots over a long pause" {
+    // The third line has no words and only ends the second one; the last comes 13 seconds later.
+    let lines = [LrcLine { start: 3000, text: "a" }, LrcLine { start: 5000, text: "b" }, LrcLine { start: 7000, text: "" }, LrcLine { start: 20000, text: "c" }]
+    assert stage_at(lines, 2999) == StageAt { pause: .Some((0, 3000)), next: .Some(0) }
+    assert stage_at(lines, 3000) == StageAt { line: .Some(0), next: .Some(1) }
+    let early = stage_at(lines, 5100)
+    assert early.line == .Some(1) && early.next == .Some(3) && early.gone is .Some(g) && g.0 == 0 && near(g.1, 0.42, 0.01)
+    assert stage_at(lines, 5400).gone is .None && stage_at(lines, 8000).line == .Some(1)
+    assert stage_at(lines, 8001) == StageAt { pause: .Some((7000, 20000)), next: .Some(3) }
+    // The line before the pause comes back for a moment, as in Lilt.
+    assert stage_at(lines, 20000) == StageAt { line: .Some(3), gone: .Some((1, 1.0)) }
+    assert stage_at(lines, 900000) == StageAt { line: .Some(3) }
+    assert stage_at([], 5) == StageAt {} && stage_at([LrcLine { start: 0, text: "" }], 5) == StageAt {}
+}
+
+test "a word is drawn letter by letter where its letters stand by themselves, and as a whole where they join" {
+    assert letters_apart("learns") && letters_apart("格") && letters_apart("한") && letters_apart("поёт") && !letters_apart("سلام") && !letters_apart("नमस्ते")
+}
+
 test "spring settles on its target and rests at zero" {
     assert spring_step(0.0) == 0.0
     let settled = spring_step(1.0)
@@ -28,16 +47,36 @@ test "spring settles on its target and rests at zero" {
     assert ease_out_cubic(1.0) == 1.0
 }
 
-test "a word is hidden before its time and settles once sung" {
-    let sh = WordShape { x: 0.0, y: 0.0, scale: 1.2, margin: 0.0 }
-    let w = StageWord { text: "a", start: 1000, end: 1200, space: false }
-    let before = word_look(w, sh, 0)
-    assert before.opacity == 0.0
-    assert before.scale == 0.5
-    let after = word_look(w, sh, 5000)
-    assert after.scale > 1.19 && after.scale < 1.21
-    assert after.opacity > 0.81 && after.opacity < 0.83
-    assert after.glow == 0.0
+/// The line Lilt's numbers are given for, and the time it is sung in.
+priv fn paper_line() -> Vec<StageWord> { spread_words("Paper learns to lean on air", 44600, 50600) }
+
+test "the words of a line stand, turn and drift as Lilt's do" {
+    let words = paper_line()
+    let shapes = word_shapes(44600, [100.0, 100.0, 100.0, 100.0, 100.0, 100.0], 52.83)
+    // Each word's start in ms, and its shape: x, y, turn, scale, drift.
+    for (i, start, want) in [
+        (0u64, 44600u64, [-1.59f32, -5.13, 0.95, 1.294, -2.21])
+        (1, 45759, [-5.13, 3.42, 4.70, 1.156, -2.26])
+        (2, 47150, [3.42, 16.91, -2.21, 1.155, -2.25])
+        (3, 47613, [16.91, -7.96, -2.26, 1.155, 4.83])
+        (4, 48540, [-7.96, -8.13, -2.25, 1.297, -4.29])
+        (5, 49004, [-8.13, -8.10, 4.83, 1.114, 3.54])
+    ] {
+        let sh = shapes[i]
+        assert words[i].start == start
+        for (is, it) in [(sh.x, want[0]), (sh.y, want[1]), (sh.turn, want[2]), (sh.scale, want[3]), (sh.drift, want[4])] { assert near(is, it, 0.006) }
+    }
+}
+
+test "a word comes in from aside, small and blurred, glows as it is sung, and then settles and dims" {
+    let words = paper_line()
+    let shapes = word_shapes(44600, [100.0, 100.0, 100.0, 100.0, 100.0, 100.0], 52.83)
+    // At 47 seconds the first word is over by 1.2 seconds, the second is sung, and the third is still to come: it keeps its room out of sight.
+    let (over, sung, next) = (word_look(words[0], shapes[0], 47000), word_look(words[1], shapes[1], 47000), word_look(words[2], shapes[2], 47000))
+    assert near(over.scale, 1.294, 0.001) && near(over.turn, 0.40, 0.01) && near(over.opacity, 0.82, 0.001) && near(over.ink, 0.5, 0.001) && over.glow == 0.0
+    assert near(sung.scale, 1.618, 0.001) && near(sung.turn, 4.70, 0.01) && near(sung.ink, 0.975, 0.003) && sung.glow == 1.0 && sung.blur == 0.0
+    assert next.opacity == 0.0 && next.scale == 0.5 && next.blur == 10.0 && near(next.turn, 17.79, 0.01)
+    assert near(next.x, -89.9, 0.1) && near(next.y, -31.2, 0.1)
 }
 
 test "word shapes are the same for the same line and keep room after each word" {
@@ -55,26 +94,8 @@ test "words wrap into rows within the pane and centre along the line" {
     assert places[0].x > 9.9 && places[0].x < 10.1
     assert places[1].x > 19.9 && places[1].x < 20.1
     assert places[0].y > 14.9 && places[0].y < 15.1
-}
-
-test "the line sung rests at 30% of the pane, and a song's first lines stay at the top" {
-    let h: [f32] = [60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0]
-    let tops = lyric_rest_tops(h, 6, 500.0)
-    assert tops[6] == 150.0
-    assert tops[0] == 150.0 - 6.0 * 66.0
-    assert tops[7] == 216.0
-    let early = lyric_rest_tops(h, 2, 500.0)
-    assert early[0] == 0.0
-    assert early[2] == 132.0
-}
-
-test "a line that leaves the top of the window is out of the pane, and the line that comes in at the foot is under it" {
-    // The window of the pane: six lines above the line sung and ten below it, 60 pt lines in a 500 pt pane.
-    let h: Vec<f32> = Vec.new()
-    for k in 0..17 { h.push(60.0) }
-    let tops = lyric_rest_tops(h, 6, 500.0)
-    assert tops[0] + h[0] + LYRIC_GAP <= 0.0
-    assert tops[16] >= 500.0
+    // Moved down by points, not by a share of the pane.
+    assert place_words([10.0, 10.0], 10.0, 80.0, 40.0, 10.0, 0.0, 12.0)[0].y == 27.0
 }
 
 test "CJK characters are recognised, and the break dots light in turn" {
@@ -82,11 +103,4 @@ test "CJK characters are recognised, and the break dots light in turn" {
     assert cjk_char(0x4e2du32)
     assert dot_alpha(0, 0, 1000, 0) < 0.25
     assert dot_alpha(1000, 0, 1000, 2) > 0.85
-}
-
-test "the stage asks for a frame while a word rises, and waits otherwise" {
-    let lines = [LrcLine { start: 1000, text: "a b" }]
-    assert stage_wait(lines, 0, WORD_LEAD_MS) == 100
-    assert stage_wait(lines, 1000, WORD_LEAD_MS) == 33
-    assert stage_wait(lines, 7500, WORD_LEAD_MS) == 100
 }

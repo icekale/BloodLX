@@ -13,13 +13,19 @@ pub struct Now {
     pub pane: NowPane = .Lyrics
     /// The share of the song the pointer is at, on a progress bar.
     pub peek: Option<f32> = .None
-    /// Whether the popover of the header is open: the size of the lyrics, or the styles of the stage.
+    /// Whether the popover of the header is open: the size of the lyrics, or the styles of the stage; the row of the styles that is lit; and whether the
+    /// press that opened them still lasts.
     pub pop: bool = false
-    /// When the song that plays was liked last, in nanoseconds: the sparks fly from then on. 1 until the window's clock has told the time.
-    pub liked: u64 = 0
+    pub mark: Option<u64> = .None
+    pub down: bool = false
+    /// Whether the words of the stage throw sparks as they are sung.
+    pub sparks: bool = false
+    /// The stage was used later than the lyrics, so the page opens on it at the next start.
+    pub on_stage: bool = false
     /// How far the lyrics are scrolled while the user looks around in them. None while they follow the song.
     pub browse: Option<f32> = .None
-    /// The song the page shows, and whether it is new here: its lyrics start at their top and then glide to where the song is.
+    /// The song the page shows, and whether no picture has shown it yet (now_shown): its lyrics start at their top and then glide to where the song is,
+    /// and its cover slides in.
     pub song: str = ""
     pub fresh: bool = false
     /// The queue is to scroll until the song that plays is in sight.
@@ -79,8 +85,12 @@ pub enum NowMsg {
     Follow
     /// The popover of the header opens or closes.
     Pop(bool)
-    /// The heart of a row of the queue.
-    Love(u64)
+    /// The popover with the styles of the stage opens as its button goes down, or opens with that row lit, or lights another of its rows or none.
+    Press
+    Styles(u64)
+    Mark(Option<u64>)
+    /// The words of the stage throw sparks, or do not any more.
+    Sparks
     /// The speaker: silence, or back to the volume before it, half of it at least.
     Mute
     /// The pointer goes down on a part of the page, there down or across the window at that time, moves there with it, and lets it go. The size is
@@ -102,12 +112,13 @@ pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
         }
         .Browse(by, y, most) => s.now.browse = .Some(std.num.clamp((s.now.browse ?? y) + by, 0.0, most))
         .Follow => s.now.browse = .None
-        .Pop(open) => s.now.pop = open
-        .Love(i) => {
-            if s.queue.tracks.get_cloned(i) is .Some(tr) {
-                toggle_loved(mut s, tr.clone())
-                s.now.liked = if s.loves(tr) { 1u64 } else { 0u64 }
-            }
+        .Pop(open) => s.now.show_pop(open)
+        .Press => s.now.show_pop(true, .None, true)
+        .Styles(i) => s.now.show_pop(true, .Some(i))
+        .Mark(i) => s.now.mark = i
+        .Sparks => {
+            s.now.sparks = !s.now.sparks
+            s.now.show_pop(false)
         }
         .Mute => {
             let was = s.volume
@@ -122,6 +133,13 @@ pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
             if h.swipe { s.now.held = .Some(Held { by: h.by + by, at_ns: now, ..h }) }
         }
     }
+}
+
+/// Opens or closes the popover of the header, with that row lit.
+pub fn Now.show_pop(mut n: Now, open: bool, mark: Option<u64> = .None, down: bool = false) {
+    n.pop = open
+    n.mark = mark
+    n.down = down
 }
 
 /// How long two fingers rest before the cover they push goes on by itself.
@@ -176,14 +194,15 @@ pub fn toggle_now(mut s: State) {
 
 priv fn show_pane(mut s: State, pane: NowPane) {
     s.now.pane = pane
-    s.now.pop = false
+    if pane is .Lyrics | .Stage { s.now.on_stage = pane is .Stage }
+    s.now.show_pop(false)
     s.now.peek = .None
 }
 
 /// What the tab of a pane sends in a window `w` by `h` points large: the queue opens with the song that plays at its top.
 pub fn pane_msg(s: State, w: f32, h: f32, p: NowPane) -> Msg {
     if !(p is .Queue) { return .Now(.Pane(p)) }
-    let (y, most) = songs_span(s, h - NOW_HEAD, now_places(w, h).head())
+    let (y, most) = songs_span(s, h - NOW_BODY, now_places(w, h).head())
     .Now(.Songs(y, most))
 }
 
@@ -198,6 +217,8 @@ pub fn sounds(s: State) -> bool { s.playing || buffers(s) }
 
 /// The height of the header, which is also the room the window's caption buttons take.
 pub const NOW_HEAD: f32 = 46.0
+/// Where the cover's column and the panes begin. The user's picture of the page was made on a Mac, whose strip is this high.
+pub const NOW_BODY: f32 = 54.0
 
 /// Where the cover and the panes lie in a window: `cover` is its side, at `x`, `y`; the column under it is `side` wide; the pane beside it
 /// starts at `pane_x` and is `pane_w` wide, down to the window's foot.
@@ -211,17 +232,17 @@ pub struct NowPlaces {
     pub pane_w: f32
 }
 
-/// The parts under the cover take 254.26 points: 36, the title 53.26, 18, the bar 16, the times 16, 14, the buttons 51, 18 and the volume 32.
+/// The parts under the cover take 249.5 points: 36, the title 48.5, 18, the bar 16, the times 16, 14, the buttons 51, 18 and the volume 32.
 pub fn now_places(w: f32, h: f32) -> NowPlaces {
     let cover = std.num.max(std.num.min(0.36 * w, std.num.min(440.0, h - 436.0)), 48.0)
     let side = std.num.max(cover, 280.0)
     let x = std.num.max((w - 1280.0) / 2.0, 72.0)
     let pane_x = x + side + 72.0
-    NowPlaces { cover, side, x, y: NOW_HEAD + (h - 78.0 - cover - 254.26) / 2.0, pane_x, pane_w: w - pane_x - x }
+    NowPlaces { cover, side, x, y: NOW_BODY + (h - NOW_BODY - 32.0 - cover - 249.5) / 2.0, pane_x, pane_w: w - pane_x - x }
 }
 
-/// How far below the header the lists of the panes begin: level with the cover's top.
-pub fn NowPlaces.head(p: NowPlaces) -> f32 { std.num.max(p.y - NOW_HEAD, 16.0) }
+/// How far down in their pane the lists begin: level with the cover's top.
+pub fn NowPlaces.head(p: NowPlaces) -> f32 { std.num.max(p.y - NOW_BODY, 16.0) }
 
 /// How far a part has come in while the page is `p` of its way up. The header (`n` 0) comes first, then the title, the bar with the pane, the
 /// buttons and the volume.
@@ -232,13 +253,17 @@ pub fn rise(p: f32, n: u64) -> f32 {
 
 // ---- What the window does for the page ----
 
-/// How long the sparks of the heart fly, in nanoseconds.
-pub const SPARKS_NS: u64 = 750_000_000
-
-/// Whether the page moves without the song: the backdrop waits for a cover, comes to rest or fades from one song's to the next, a light runs over the
-/// waiting lines, or the heart's sparks fly.
+/// Whether the page moves without the song: the backdrop waits for a cover, comes to rest or fades from one song's to the next, or a light runs over the
+/// place of the words that are still to come.
 pub fn now_busy(s: State) -> bool {
-    s.now_open && (s.now.flow.busy() || s.now.fresh || s.now.flow_for != s.now.song || s.now.liked != 0 || s.now.pane is .Lyrics && waits_for_words(s))
+    s.now_open && (s.now.flow.busy() || s.now.flow_for != s.now.song || s.now.pane is .Lyrics | .Stage && waits_for_words(s))
+}
+
+/// A picture has shown the page: what it shows is not new any more. True when the next picture is to follow at once, as what moves in starts there.
+pub fn now_shown(mut s: State) -> bool {
+    let was = s.now.fresh
+    s.now.fresh = false
+    was
 }
 
 /// From now on the page has the colours of the cover of `song`, or none.
@@ -262,23 +287,24 @@ pub fn Now.take_tones(mut n: Now, song: str, of: Option<Tones>) {
 pub fn now_tick(mut s: State, host: u64, now: u64) needs { ui.WindowHost } {
     // The last song of the queue is gone, and with it the page.
     if s.queue.at is .None { s.now_open = false }
+    let opens = s.now_open && !s.now.dark
     if s.now_open != s.now.dark {
         s.now.dark = s.now_open
         if host != 0 { let _ = ui.WindowHost.set_theme(host, if s.now_open || s.is_dark { 0u64 } else { 1u64 }) }
     }
     if !s.now_open { return }
-    if s.now.liked == 1 { s.now.liked = now } else if now - std.num.min(s.now.liked, now) > SPARKS_NS { s.now.liked = 0 }
     let song = match s.queue.current() { .Some(tr) => tr.id.clone(), .None => "" }
     let (thrown, place, n) = (s.now.thrown, s.queue.at ?? 0, s.queue.tracks.len())
     s.now.thrown = .None
-    s.now.fresh = s.now.song != song
-    if s.now.fresh {
+    if s.now.song != song {
         s.now.song = song.clone()
+        s.now.fresh = true
         s.now.browse = .None
         s.now.reveal = true
-        // The new cover comes from the side the songs come from; one song of a random order leads on to any place.
+        if s.now.held is .Some(h) && h.part is .Cover { s.now.held = .None }
+        // The new cover comes from the side the songs come from; one song of a random order leads on to any place. As the page opens it flies from the bar.
         let on = if s.queue.mode is .Random { if place + 1 == s.now.place { -1.0 } else { 1.0 } } else { step_dir(s.now.place, place, n) }
-        let way = match thrown { .Some(to) => if to < 0.0 { 1.5 } else { -1.5 }, .None => 0.5 * on }
+        let way = if opens { 0.0 } else { match thrown { .Some(to) => if to < 0.0 { 1.5 } else { -1.5 }, .None => 0.5 * on } }
         s.now.turn = CoverTurn { n: s.now.turn.n + 1, way, gone: s.now.img.clone() }
     }
     let img = match s.queue.current() { .Some(tr) => cover_of(tr), .None => "" }
