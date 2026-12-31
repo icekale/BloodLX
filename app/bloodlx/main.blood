@@ -2,11 +2,26 @@
 namespace bloodlx
 
 @derive(Copy, Eq)
-pub enum Page { Discover, Charts, Search, Local, Remote, Love, Recent, Mine, Settings }
+pub enum Page {
+    Home
+    Search
+    Charts
+    Recent
+    Local
+    Remote
+    Love
+    /// A list the user made (State.mine_open).
+    Mine
+    /// A playlist, chart, album or artist (State.shelf).
+    Shelf
+    /// All playlists, by tag.
+    Square
+    Settings
+}
 
 pub fn Page.title(p: Page, lang: Lang) -> str {
     match p {
-        .Discover => t(lang, "首页", "Home")
+        .Home => t(lang, "首页", "Home")
         .Charts => t(lang, "排行榜", "Charts")
         .Search => t(lang, "搜索", "Search")
         .Local => t(lang, "本地与下载", "Local and downloads")
@@ -14,6 +29,8 @@ pub fn Page.title(p: Page, lang: Lang) -> str {
         .Love => t(lang, "我喜欢", "Liked songs")
         .Recent => t(lang, "最近播放", "Recently played")
         .Mine => t(lang, "我的歌单", "My playlists")
+        .Shelf => ""
+        .Square => t(lang, "歌单广场", "Playlists")
         .Settings => t(lang, "设置", "Settings")
     }
 }
@@ -21,7 +38,7 @@ pub fn Page.title(p: Page, lang: Lang) -> str {
 /// The page's icon in the sidebar, filled while its entry is lit.
 pub fn Page.icon(p: Page, lit: bool) -> Icon {
     match p {
-        .Discover => if lit { .HomeOn } else { .Home }
+        .Home => if lit { .HomeOn } else { .Home }
         .Charts => if lit { .ChartsOn } else { .Charts }
         .Search => if lit { .SearchOn } else { .Search }
         .Local => if lit { .DownloadOn } else { .Download }
@@ -29,12 +46,13 @@ pub fn Page.icon(p: Page, lit: bool) -> Icon {
         .Recent => if lit { .RecentOn } else { .Recent }
         .Settings => if lit { .GearOn } else { .Gear }
         .Love => if lit { .HeartFilled } else { .Heart }
-        .Mine => .Note
+        .Mine | .Shelf | .Square => .Note
     }
 }
 
 @derive(Eq)
 pub enum Msg {
+    /// A page of the sidebar, and the way back is forgotten; or the playlist square, on top of the page shown.
     Go(Page)
     PlayAt(u64)
     PlayAll
@@ -43,7 +61,7 @@ pub enum Msg {
     Next
     Prev
     Love(u64)
-    /// The loved or recent page: a row played (that page's list becomes the queue), or a row's heart toggled.
+    /// A row of the page's song list played (the list becomes the queue), or its heart toggled.
     PlayShelf(u64)
     LoveShelf(u64)
     /// Every quarter second while a song plays, tagged with the timer chain it belongs to.
@@ -82,17 +100,19 @@ pub enum Msg {
     Query(str)
     PlatformAt(u64)
     Submit
-    /// A board of the leaderboards, by its row: its songs are asked for.
-    BoardAt(u64)
-    /// A song of the board shown, by its row: it plays as a search hit does.
-    BoardPlay(u64)
-    /// The recommended page: a sort tab picked, a song list card opened, the open list closed, or a song of it played, by its row.
-    ListSort(u64)
-    ListAt(u64)
-    ListBack
-    /// The open online list saved as a list the user made, with its songs.
+    /// Search: a tab picked, a search for the words of a suggestion, a hot word or an earlier search, and an earlier search, or all of them, forgotten.
+    FindIn(FindTab)
+    SearchFor(str)
+    ForgetSearch(u64)
+    ForgetSearches
+    /// The playlist square: the playlists of the tag with this id, "" for all.
+    PickTag(str)
+    /// An artist's page shows the albums, or the songs.
+    ShelfAlbums(bool)
+    /// What failed on the page is asked for again.
+    Again
+    /// The playlist, chart, album or artist on the page saved as a list the user made, with its songs.
     ListSave
-    ListPlay(u64)
     /// Every 50 ms while a search or a lyric is on its way: is the answer here yet.
     Poll
     /// The play page opened or closed.
@@ -126,8 +146,6 @@ pub enum Msg {
     DeleteSource(u64)
     InstallImport
     CancelImport
-    /// Search: the song of a hit played from its row.
-    PlayHit(u64)
     /// The user lists: a new one made and opened, a list opened from the sidebar, a row's "+" (the song is offered to the lists),
     /// a list picked for it or the offer cancelled, a row taken out of the open list, and the open list deleted (the first press asks again).
     NewList
@@ -142,11 +160,8 @@ pub enum Msg {
     PlayNext(u64)
     /// The platform song of the row is put in the download queue; it is saved into the download folder.
     Download(u64)
-    /// A song of the board shown, or of the open song list, by its row: it is put in the download queue.
-    BoardDownload(u64)
-    ListDownload(u64)
-    /// Every song that can be downloaded is put in the download queue (download_all); StopDownloads empties the queue.
-    DownloadAll(Page)
+    /// Every song of the page that can be downloaded is put in the download queue (download_songs); StopDownloads empties the queue.
+    DownloadAll
     StopDownloads
     /// The download folder typed in Settings › General.
     DownloadDir(str)
@@ -161,13 +176,12 @@ pub enum Msg {
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
     MoveRow(u64, u64, f32)
     DeleteList
-    /// Remote: a folder opened by its row, a song played by its row, or the folder above the open one.
+    /// Remote: a folder opened by its row, or the folder above the open one.
     OpenRemote(u64)
-    PlayRemote(u64)
     RemoteUp
     /// What the pointer does to a part that scrolls (Pane.take).
     Pane(Area, PaneMsg)
-    /// Back from the play page, or from an open list to the lists.
+    /// Back from the play page, or to the page this one was opened from.
     Back
     /// What is open over the player bar. The queue opens at an offset, of the largest it can take.
     Pop(Pop)
@@ -213,6 +227,15 @@ pub struct UserList {
 
 pub struct State {
     pub page: Page = .Local
+    /// The pages Back returns to, the last one last (go_back). Not kept across runs.
+    pub trail: Vec<Place> = Vec.new()
+    /// The playlist, chart, album or artist the shelf page shows, and all else the network gave (wants.blood). Not kept across runs.
+    pub shelf: Shelf = Shelf {}
+    pub net: Net = Net {}
+    /// The day today and the hour, by this computer's clock, and when they were read (tell_time).
+    pub day: u64 = 0
+    pub hour: u64 = 12
+    pub told_ns: u64 = 0
     pub queue: Queue = Queue {}
     pub playing: bool = false
     /// The loved songs, in the order they were loved.
@@ -228,14 +251,12 @@ pub struct State {
     pub picker_pick: u64 = 0
     /// Whether the open list's delete was pressed once: the next press deletes it.
     pub mine_armed: bool = false
-    /// The WebDAV server from the config, its listing (the folder shown, "" until one is read, and the folder being read), and the page's note.
+    /// The WebDAV server from the config, its listing (the folder shown, "" until one is read, and the folder asked for last), and how far that is.
     pub webdav: Webdav = Webdav {}
     pub remote: Vec<RemoteEntry> = Vec.new()
     pub remote_path: str = ""
     pub remote_next: str = ""
-    pub remote_note: str = ""
-    /// Whether the first listing waits for a request that is running; the poll starts the root when that request ends.
-    pub remote_wait: bool = false
+    pub remote_load: Load = .None
     /// 0 to 1. Shown; dragging it is not wired yet.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
@@ -272,45 +293,25 @@ pub struct State {
     pub eq: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     /// The settings group shown: 0 general, 1 playback, 2 lyric, 3 remote, 4 keys, 5 equalizer. Not kept across runs.
     pub settings_group: u64 = 0
-    /// Whether the window has had its first event. Not kept across runs.
-    pub booted: bool = false
     /// What went wrong last, for the status line; "" when nothing has.
     pub problem: str = ""
     /// Which timer chain is current; ticks from older chains stop.
     pub timer: u64 = 0
     /// Where a drag on the progress bar points, in milliseconds; None when not dragging.
     pub scrub: Option<u64> = .None
-    /// The search: what is typed, the platform, the songs found, and the lyric of the song picked.
+    /// The search: what is typed, the platform its songs are searched on, the tab shown, and the last searches, the latest first (kept).
     pub query: str = ""
     pub platform_id: str = "kw"
-    pub hits: Vec<lxsdk.Song> = Vec.new()
-    /// The leaderboards: the board list, the board whose songs are shown, those songs, and whether the list waits for a request to end.
-    pub boards: Vec<lxsdk.Board> = Vec.new()
-    pub board_name: str = ""
-    pub board_songs: Vec<lxsdk.Song> = Vec.new()
-    pub boards_wait: bool = false
-    /// The line under the search page: what the last search or lyric did, or why nothing started.
-    pub note: str = ""
-    /// The line under the leaderboards: what the board list and the songs of the board did.
-    pub board_note: str = ""
-    /// The recommended song lists: the tab picked, the lists of that tab, the list opened, its name, its songs, its line, and whether the lists wait for a request to end.
-    pub list_sort: u64 = 0
-    pub lists: Vec<lxsdk.SongList> = Vec.new()
-    pub list_open: bool = false
-    pub list_name: str = ""
-    pub list_songs: Vec<lxsdk.Song> = Vec.new()
-    pub list_note: str = ""
-    pub lists_wait: bool = false
-    /// The sort, the list or the board clicked while another request ran; begin_asked starts it when that one ends. The last click wins.
-    pub asked: Option<Msg> = .None
-    /// The page the play now under way was started from: its lines go to that page's line, not to the others.
-    pub play_page: Page = Page.Search
-    /// What the background request is for: 0 none, 1 a search, 2 a lyric, 3 the search for a song's online lyric, 4 that lyric,
-    /// 5 the search for a song's picture, 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import,
-    /// 9 the link of a search hit to play, 10 its download, 18 to 23 the platforms' own searches and links (musicdl.blood), 24 to 26 a
-    /// download's lyric and picture, 27 a NetEase, Kugou or QQ Music play address (musicdl.blood); and the platform it was started on.
+    pub find_tab: FindTab = .All
+    pub searches: Vec<str> = Vec.new()
+    /// What the background request is for: 0 none, 3 the search for a song's online lyric, 4 that lyric, 5 the search for a song's picture,
+    /// 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import, 9 the link of a song to play, 10 its download,
+    /// 11 a source's script by its link, 12 what a page asks for (wants.blood), 18, 20, 22 and 23 the platforms' own links (musicdl.blood),
+    /// 24 to 26 a download's lyric and picture, 27 a NetEase, Kugou or QQ Music play address; and the platform it was started on.
     pub job: u64 = 0
     pub job_platform: str = "kw"
+    /// Whether a Poll is on its way, so there is one at a time.
+    pub polling: bool = false
     /// The lyric of the song that plays: its .lrc file beside it, or else its online lyric; empty when there is neither.
     pub lrc: Vec<LrcLine> = Vec.new()
     /// The file that lrc was read from; "" when none.
@@ -328,9 +329,6 @@ pub struct State {
     /// when none matched or it could not be had.
     /// shortcut: the pictures kept have no size limit, upgrade when a long session's pictures take too much memory.
     pub online_covers: Map<str, Vec<u8>> = Map.new()
-    /// The bytes of each recommended list's picture by its address, empty when it did not come; list_pics holds the window's picture of each.
-    pub list_covers: Map<str, Vec<u8>> = Map.new()
-    pub list_pics: Map<str, ui.ImageId> = Map.new()
     /// The covers of rows, cards and the play page, by address (pics.blood).
     pub pics: Pics = Pics {}
     /// The play page is shown in place of the page.
@@ -359,12 +357,10 @@ pub struct State {
     pub source_note: str = ""
     /// The source read and checked: its handshake is on its way (job 8), then it waits to be installed; None when none is.
     pub importing: Option<Candidate> = .None
-    /// The search hit whose link is on its way (jobs 9 and 10); None when none is.
+    /// The song whose link is on its way (jobs 9 and 10); None when none is.
     pub play_hit: Option<lxsdk.Song> = .None
     /// The queue place begin_replay starts once no request runs: a saved online song that waits for its link, or the song after one that failed.
     pub replay_wait: Option<u64> = .None
-    /// The song clicked on a page while another request ran, and that page: begin_replay asks for it once that request has ended.
-    pub song_wait: Option<Download> = .None
     /// The files of the online songs fetched in this run, in the temporary folder: tidy_up deletes them when the window closes.
     pub fetched: Vec<str> = Vec.new()
     /// The queue place of a saved online song whose link is being asked again; its file becomes that track's path once downloaded.
@@ -379,10 +375,12 @@ pub struct State {
     pub checking: bool = false
     /// Whether the play on its way is a download from the song menu: its file is saved into the download folder, not queued.
     pub saving: bool = false
-    /// The songs waiting to be downloaded, the first next (next_download), and how many of this run were tried and saved.
-    pub downloads: Vec<Download> = Vec.new()
+    /// The songs waiting to be downloaded, the first next (next_download), how many of this run were tried and saved, and what the one on its
+    /// way, or the last one, did.
+    pub downloads: Vec<Track> = Vec.new()
     pub download_tried: u64 = 0
     pub download_ok: u64 = 0
+    pub download_note: str = ""
     /// The download folder set in Settings › General; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
     /// The music folder set in Settings › General; "" for none. At start, its songs are the library unless a folder is given on the command line.
@@ -435,34 +433,30 @@ pub struct State {
 pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
     match msg {
         .Go(p) => {
-            s.page = p
-            s.now_open = false
-            s.adding = .None
-            s.mine_armed = false
-            s.sel = .None
-            s.menu = .None
-            s.table_y = 0.0
-            s.webdav_pass_edit = false
-            s.marks = Marks {}
-            s.panes[0] = Pane { visit: s.panes[0].visit + 1 }
+            if p == .Square {
+                go_on(mut s, p)
+            } else {
+                s.trail = Vec.new()
+                turn_to(mut s, p)
+            }
         }
         .Mark(m) => take_mark(mut s, m)
         .Daily(m) => take_daily(mut s, m)
-        .Open(_) | .PlayHead(_) | .RowMenu(_, _, _, _) => {}
+        .Open(h) => open_head(mut s, h)
+        .PlayHead(h) => play_head(mut s, h)
+        .RowMenu(_, _, _, _) => {}
         .PlayAt(i) => {
             s.menu = .None
             if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
         }
-        .PlayAll => {
-            local_to_queue(mut s)
-            s.queue.mode = if s.queue.mode == .Random { .ListLoop } else { s.queue.mode }
-            if s.queue.play_at(0) is .Some(_) { start_current(mut s) } else { no_song(mut s) }
-        }
+        .PlayAll => play_list(mut s, table_list(s))
         .Shuffle => {
-            local_to_queue(mut s)
+            let songs = table_list(s)
+            if songs.is_empty() { return no_song(mut s) }
+            s.queue.tracks = songs
             s.queue.mode = .Random
             s.queue.at = .None
-            if s.queue.next(false) is .Some(_) { start_current(mut s) } else { no_song(mut s) }
+            if s.queue.next(false) is .Some(_) { start_current(mut s) }
         }
         .Toggle => {
             if loaded(s) {
@@ -501,8 +495,31 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             if table_track(s, i) is .Some(t) { toggle_loved(mut s, t) }
         }
         .Query(q) => s.query = q.clone()
-        .PlatformAt(i) => s.platform_id = platform_id_at(i)
-        .Submit => {}
+        .PlatformAt(i) => pick_platform(mut s, platform_id_at(i))
+        .Submit => {
+            update(mut s, .Go(.Search))
+            search(mut s, s.query.clone())
+        }
+        .SearchFor(words) => {
+            s.find_tab = .All
+            update(mut s, .Go(.Search))
+            search(mut s, words)
+        }
+        .FindIn(tab) => {
+            s.find_tab = tab
+            fresh(mut s)
+        }
+        .ForgetSearch(i) => { let _ = s.searches.try_remove(i) }
+        .ForgetSearches => s.searches = Vec.new()
+        .PickTag(id) => {
+            pick_tag(mut s, id)
+            fresh(mut s)
+        }
+        .ShelfAlbums(on) => {
+            s.shelf.on_albums = on
+            fresh(mut s)
+        }
+        .Again => again(mut s)
         .Poll => {}
         .ToggleNow => s.now_open = !s.now_open
         .Pane(a, m) => {
@@ -510,7 +527,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             p.take(m)
             s.panes[a.ix()] = p
         }
-        .Back => if s.now_open { s.now_open = false } else { list_back(mut s) }
+        .Back => go_back(mut s)
         .Pop(p) => s.pop = p
         .ShowQueue(y, most) => {
             s.pop = .Queue
@@ -570,13 +587,17 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .DeleteSource(i) => delete_source(mut s, i)
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
-        .PlayHit(_) | .Download(_) => s.menu = .None
-        .BoardDownload(_) | .ListDownload(_) | .DownloadAll(_) => {}
+        .Download(i) => {
+            s.menu = .None
+            if table_track(s, i) is .Some(t) { download_songs(mut s, [t]) }
+        }
+        .DownloadAll => download_songs(mut s, table_list(s))
         .StopDownloads => s.downloads = Vec.new()
         .DownloadDir(d) => s.download_dir = d.clone()
         .MusicDir(d) => s.music_dir = d.clone()
         .PickMusicDir | .ReadMusicDir | .PickFiles | .OpenGiven => {}
-        .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
+        .OpenRemote(i) => if s.remote.get_cloned(i) is .Some(e) && e.dir { open_folder(mut s, e.href) }
+        .RemoteUp => if configured(s.webdav.clone()) { open_folder(mut s, parent_of(s.remote_path.clone(), root_of(s.webdav.url.clone()))) }
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
@@ -585,11 +606,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.lang = l
             // The lines on the screen were written in the other language: they go, and the next action writes them again.
             s.problem = ""
-            s.note = ""
-            s.remote_note = ""
-            s.board_note = ""
-            s.list_note = ""
             s.source_note = ""
+            s.download_note = ""
         }
         .SettingsGroup(g) => s.settings_group = g
         .OpenSources => {
@@ -610,13 +628,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ToggleTranslation => s.show_translation = !s.show_translation
         .SetEq(b, db) => set_eq(mut s, b, db)
         .ResetEq => reset_eq(mut s)
-        .BoardAt(_) => {}
-        .BoardPlay(_) => {}
-        .ListSort(_) => {}
-        .ListAt(_) => {}
-        .ListBack => list_back(mut s)
-        .ListSave => list_save(mut s)
-        .ListPlay(_) => {}
+        .ListSave => save_shelf(mut s)
         .NewList => new_list(mut s)
         .OpenList(i) => open_list(mut s, i)
         .AddRow(i) => {
@@ -668,14 +680,23 @@ priv fn no_song(mut s: State) {
     s.problem = t(s.lang, "队列里没有可播放的歌，请先选一首歌。", "Nothing in the queue to play. Pick a song first.")
 }
 
-/// The WebDAV login or address changed: the listing shown is from the old server, so the remote page reads the root again when it opens.
-/// A listing still running is for the old server: its remote_next is emptied, so poll_remote drops its answer and reads the new root.
+/// Makes `songs` the queue and plays the first one.
+pub fn play_list(mut s: State, songs: Vec<Track>) needs { playback.Native } {
+    if songs.is_empty() { return no_song(mut s) }
+    s.queue.tracks = songs.clone()
+    if s.queue.mode == .Random { s.queue.mode = .ListLoop }
+    if s.queue.play_at(0) is .Some(_) { start_current(mut s) }
+}
+
+/// The WebDAV login or address changed: the listing shown is from the old server, so the remote page reads the root again when it opens. An
+/// answer still on its way is the old server's too, and is dropped (poll_want).
 priv fn forget_remote(mut s: State) {
     s.remote_next = ""
     s.remote = Vec.new()
     s.remote_path = ""
-    s.remote_note = ""
-    s.remote_wait = false
+    s.remote_load = .None
+    s.net.wants.retain(|w| !(w is .Folder(_)))
+    if s.net.asking is .Some(w) && w is .Folder(_) { s.net.halted = true }
 }
 
 /// The output for a song: the open one, moved to the song's rate when exclusive; or a new one.
@@ -762,7 +783,6 @@ priv fn unload(mut s: State) needs { playback.Native } {
 pub fn start_current(mut s: State) needs { playback.Native } {
     // The song already on its way goes on when it is started again (start_track).
     if !(s.queue.current() is .Some(t) && needs_link(t) && coming(s) == .Some(t.id)) { leave_play(mut s) }
-    s.song_wait = .None
     s.skips = 0
     start_or_skip(mut s)
 }
@@ -938,7 +958,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         v.key(.Up, plain, .SelectAt(up, reveal_y(s, win_h, up)))
         v.key(.Down, plain, .SelectAt(down, reveal_y(s, win_h, down)))
         if s.sel is .Some(i) {
-            v.key(ui.KeyIn.Enter, plain, play_row(s, i))
+            v.key(ui.KeyIn.Enter, plain, .PlayShelf(i))
             // L likes the selected row and M opens its menu, as its heart and "…" do.
             v.key(.Char { ch: 'l' }, plain, like_msg(s, i))
             v.key(.Char { ch: 'm' }, plain, .OpenMenu(i))
@@ -975,18 +995,9 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
 
 /// The rows of the song table that the arrows and Enter act on: none on another page, on the full-screen page, or while a song's menu is open.
 priv fn table_rows(s: State) -> u64 {
-    let shown = s.page == .Local || s.page == .Love || s.page == .Recent || s.page == .Mine || s.page == .Search
+    let shown = s.page == .Local || s.page == .Love || s.page == .Recent || s.page == .Mine || s.page == .Search || s.page == .Shelf || s.page == .Remote
     let open = s.menu is .Some(_)
     if shown && !s.now_open && !open { table_len(s) } else { 0u64 }
-}
-
-/// What Enter and a row's number play: the queue's song on the local page, the search's hit, else the page's own list from that song.
-priv fn play_row(s: State, i: u64) -> Msg {
-    match s.page {
-        .Local => .PlayShelf(i)
-        .Search => .PlayHit(i)
-        _ => .PlayShelf(i)
-    }
 }
 
 /// Whether the click on row `i` at `now` (nanoseconds) is the second one within half a second: a double click, which plays the song.
@@ -1057,7 +1068,7 @@ priv fn menu_label(s: State, i: u64, item: MenuItem) -> str {
 /// The message a menu item sends for row `i`, as its button does; a move reveals the row it moves to in a table `win_h` tall.
 priv fn menu_msg(s: State, i: u64, item: MenuItem, win_h: f32) -> Msg {
     match item {
-        .Play => play_row(s, i)
+        .Play => .PlayShelf(i)
         .Next => .PlayNext(i)
         .Add => .AddRow(i)
         .Like => like_msg(s, i)
@@ -1221,57 +1232,51 @@ pub fn toggle_loved(mut s: State, t: Track) {
     if s.loves(t.clone()) { s.loved = without(s.loved.clone(), t.id.clone()) } else { s.loved.push(t.clone()) }
 }
 
-/// The songs the rows of the page show: the queue on the local page, and the loved, recent or open list's songs on theirs.
-/// On the local page, the library becomes the queue before it plays, as a row played there does.
-priv fn local_to_queue(mut s: State) {
-    if s.page == .Local {
-        s.queue.tracks = s.library.clone()
-        s.queue.at = .None
-    }
-}
-
-priv fn table_list(s: State) -> Vec<Track> {
+/// The songs the rows of the page show; a row played makes them the queue.
+pub fn table_list(s: State) -> Vec<Track> {
     match s.page {
+        .Home => s.net.heard.list.clone()
+        .Search => if s.find_tab == .Mine { found_mine(s) } else { s.net.find.songs.list.clone() }
+        .Shelf => s.shelf.songs.list.clone()
         .Local => s.library.clone()
+        .Remote => remote_songs(s)
         .Love => s.loved.clone()
         .Recent => s.recent.clone()
-        .Search => {
-            let out: Vec<Track> = Vec.new()
-            for h in s.hits.clone() { out.push(track_of_song(h)) }
-            out
-        }
         .Mine => match s.mine.get_cloned(s.mine_open) {
             .Some(l) => l.tracks
             .None => Vec.new()
         }
-        _ => s.queue.tracks.clone()
+        .Charts | .Square | .Settings => Vec.new()
     }
 }
 
 /// How many songs the table shows, counted without copying them.
-priv fn table_len(s: State) -> u64 {
+pub fn table_len(s: State) -> u64 {
     match s.page {
+        .Home => s.net.heard.list.len()
+        .Search => if s.find_tab == .Mine { found_mine(s).len() } else { s.net.find.songs.list.len() }
+        .Shelf => s.shelf.songs.list.len()
         .Local => s.library.len()
+        .Remote => remote_songs(s).len()
         .Love => s.loved.len()
         .Recent => s.recent.len()
-        .Search => s.hits.len()
         .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.len() } else { 0u64 }
-        _ => s.queue.tracks.len()
+        .Charts | .Square | .Settings => 0u64
     }
 }
 
 /// The song in row `i` of the table, copied alone, so a long table costs only the rows it draws; None past its end.
-priv fn table_track(s: State, i: u64) -> Option<Track> {
+pub fn table_track(s: State, i: u64) -> Option<Track> {
     match s.page {
+        .Home => s.net.heard.list.get_cloned(i)
+        .Search => if s.find_tab == .Mine { found_mine(s).get_cloned(i) } else { s.net.find.songs.list.get_cloned(i) }
+        .Shelf => s.shelf.songs.list.get_cloned(i)
         .Local => s.library.get_cloned(i)
+        .Remote => remote_songs(s).get_cloned(i)
         .Love => s.loved.get_cloned(i)
         .Recent => s.recent.get_cloned(i)
-        .Search => match s.hits.get_cloned(i) {
-            .Some(h) => .Some(track_of_song(h))
-            .None => .None
-        }
         .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.get_cloned(i) } else { .None }
-        _ => s.queue.tracks.get_cloned(i)
+        .Charts | .Square | .Settings => .None
     }
 }
 
@@ -1343,24 +1348,15 @@ priv fn has_id(list: Vec<Track>, id: str) -> bool {
 priv fn new_list(mut s: State) {
     let name = new_list_name(s.mine.clone(), s.lang)
     s.mine.push(UserList { name: name })
-    s.mine_open = s.mine.len() - 1
-    s.page = .Mine
-    s.now_open = false
-    s.adding = .None
-    s.mine_armed = false
-    s.table_y = 0.0
+    open_list(mut s, s.mine.len() - 1)
 }
 
-/// Opens the list `i` from the sidebar.
+/// Opens the list `i` from the sidebar, which forgets the pages before.
 priv fn open_list(mut s: State, i: u64) {
-    if i < s.mine.len() {
-        s.mine_open = i
-        s.page = .Mine
-        s.now_open = false
-        s.adding = .None
-        s.mine_armed = false
-        s.table_y = 0.0
-    }
+    if i >= s.mine.len() { return }
+    s.trail = Vec.new()
+    s.mine_open = i
+    turn_to(mut s, .Mine)
 }
 
 /// Adds the song being offered to the list `i`, unless the list has it; the offer is over either way.
@@ -1417,15 +1413,15 @@ priv fn delete_list(mut s: State) {
         if i != s.mine_open { kept.push(s.mine[i].clone()) }
     }
     s.mine = kept
-    s.mine_armed = false
-    s.adding = .None
-    s.page = .Local
-    s.table_y = 0.0
+    s.trail = Vec.new()
+    turn_to(mut s, .Local)
 }
 
-/// The page's title: the open list's name on a list page, else the page's own.
+/// The page's title: the name of the open list, or of the playlist, chart, album or artist shown, else the page's own.
 priv fn title_of(s: State) -> str {
-    if s.page == .Mine && s.mine_open < s.mine.len() { s.mine[s.mine_open].name.clone() } else { s.page.title(s.lang) }
+    if s.page == .Mine && s.mine_open < s.mine.len() { return s.mine[s.mine_open].name.clone() }
+    if s.page == .Shelf { return s.shelf.head.name.clone() }
+    s.page.title(s.lang)
 }
 
 /// The recent songs with `t` first, an older copy of it dropped, and at most 100 kept.
@@ -1536,12 +1532,8 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Search => {
                 search_page(s, mut v, c)
             }
-            .Discover => {
-                discover(s, mut v, c)
-            }
-            .Charts => {
-                discover(s, mut v, c)
-            }
+            .Home | .Charts | .Square => cards_page(s, mut v, c)
+            .Shelf => shelf_page(s, mut v, c)
             .Settings => {
                 settings(s, mut v, c)
             }
@@ -1606,28 +1598,9 @@ priv fn subtitle_of(s: State) -> str {
         .Recent => songs_of(s.recent.len(), s.lang)
         .Remote => pct_decode(s.remote_path.clone())
         .Mine => songs_of(table_len(s), s.lang)
-        .Discover => from_sub(.Discover, s.lang)
-        .Charts => from_sub(.Charts, s.lang)
+        .Home | .Charts | .Square | .Shelf => "${t(s.lang, "数据来自 ", "From ")}${platform_label("tx", s.lang)}"
         .Search => ""
         .Settings => ""
-    }
-}
-
-/// The line of the pages whose lists or leaderboards come from QQ Music.
-priv fn from_sub(p: Page, lang: Lang) -> str {
-    let head = if p == .Charts { t(lang, "数据来自 ", "From ") } else { t(lang, "推荐歌单 · 数据来自 ", "Playlists · from ") }
-    let source = platform_label("tx", lang)
-    "${head}${source}"
-}
-
-/// The recommended lists, or the leaderboards, in one scroll.
-priv fn discover(s: State, mut v: ui.View<Msg>, c: Palette) {
-    v.scroll("discover", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        if !any_source_ready(s.sources.clone()) {
-            no_source_entry(s, mut v, c)
-            v.spacer("discover-entry-gap", .Fill, .Fixed { pt: 20.0 })
-        }
-        if s.page == .Charts { charts_page(s, mut v, c) } else { lists_page(s, mut v, c) }
     }
 }
 
@@ -2043,7 +2016,7 @@ priv fn mine_page(s: State, mut v: ui.View<Msg>, c: Palette) {
                 draw_icon(mut v, c, "mine-play-icon", .Play, 20.0, c.on_accent)
                 v.text("mine-play-label", t(s.lang, "播放全部", "Play all"), on_accent)
             }
-            download_all_button(s, mut v, c, "mine-download-all", s.page)
+            download_all_button(s, mut v, c, "mine-download-all")
         }
         v.row("mine-delete", ui.Box { w: .Hug, align: .Center, style: btn }) { mut v =>
             v.on_click(.DeleteList)
@@ -2135,7 +2108,7 @@ priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, sh
             if has_dialogs() { pill_button(mut v, c, "open-files", t(s.lang, "打开文件…", "Open files…"), .PickFiles) }
         }
         // The liked and recent shelves hold platform songs, which can be downloaded together.
-        if shelf { download_all_button(s, mut v, c, "download-all", s.page) }
+        if shelf { download_all_button(s, mut v, c, "download-all") }
     }
 }
 
@@ -2218,7 +2191,7 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.on_click(.SelectRow(i))
                 // The number plays the song: a dot where it is the one playing, an arrow where the row is selected.
                 v.row("no-$i", ui.Box { w: .Fixed { pt: NO_COL }, align: .Center }) { mut v =>
-                    v.on_click(play_row(s, i))
+                    v.on_click(.PlayShelf(i))
                     v.describe(0u8, t(s.lang, "播放 ${tr.name}", "Play ${tr.name}"))
                     if on {
                         v.rect("dot-$i", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
@@ -2323,11 +2296,34 @@ pub fn app_name() -> str {
     "BloodLX"
 }
 
+/// The hour and the day, for the greeting and the songs of the day; read at most once a minute.
+priv fn tell_time(mut s: State) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.told_ns != 0 && now < s.told_ns + 60_000_000_000 { return }
+    s.told_ns = now
+    let told = try std.time.local(std.sys.Clock.wall())
+    if told is .Ok(at) {
+        s.hour = at.time.hour.to_u64()
+        let day = std.time.days_from_civil(at.date).to_u64()
+        if s.day != 0 && day != s.day {
+            s.net.daily = Paged {}
+            s.net.heard = Paged {}
+        }
+        s.day = day
+    }
+}
+
+/// Starts the next request once none runs: a song to play first, then what the page waits for, then the words and the cover of the song that
+/// plays, then the downloads.
+priv fn begin_next(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let _ = begin_replay(mut s) || begin_want(mut s) || begin_online(mut s) || begin_online_cover(mut s) || next_download(mut s)
+}
+
 /// What the window does with a message: `update`, and what needs the window, the network or the clock.
 priv fn answer(mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>, host: u64) -> ui.Cmds<Msg>
 needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Native, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process }
 {
-    let msg = if sent is .SelectRow(i) && second_click(mut st, i, std.sys.Clock.now()) { play_row(st, i) } else { sent }
+    let msg: Msg = if sent is .SelectRow(i) && second_click(mut st, i, std.sys.Clock.now()) { .PlayShelf(i) } else { sent }
     let was = st.playing
     let ticked = match msg.clone() {
         .Tick(_) => true
@@ -2364,131 +2360,23 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             update(mut st, .Hint(words, x, y, w, h))
             c.after(std.time.millis(600), .HintShow(st.hint.run))
         }
-        .Go(p) => {
-            update(mut st, .Go(p))
-            if p == .Discover && begin_lists(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            }
-            if p == .Charts && begin_boards(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            }
-            if p == .Remote && st.remote_path.is_empty() {
-                let root = root_of(st.webdav.url.clone())
-                if begin_remote(mut st, root) {
-                    c.after(std.time.millis(50), .Poll)
-                }
-            }
-        }
-        .BoardAt(i) => {
-            if begin_board(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .BoardPlay(i) => {
-            if begin_board_play(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .ListSort(i) => {
-            if begin_list_sort(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .ListAt(i) => {
-            if begin_list(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .ListPlay(i) => {
-            if begin_list_play(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        // The search field is on every page, so its Enter and its button open the search page.
-        .Submit => {
-            update(mut st, .Go(.Search))
-            if begin_search(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
         .FocusSearch => {
             // The field is on the page, so the play page over it closes.
             st.now_open = false
             c.focus(search_field_id())
         }
-        .PlayHit(i) => {
-            // update closes the song menu the play may have come from.
-            update(mut st, .PlayHit(i))
-            if begin_play(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .Download(i) => {
-            update(mut st, .Download(i))
-            if begin_download(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .BoardDownload(i) => {
-            if begin_song_download(mut st, false, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .ListDownload(i) => {
-            if begin_song_download(mut st, true, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .DownloadAll(p) => {
-            if download_all(mut st, p) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .OpenRemote(i) => {
-            if open_remote(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .PlayRemote(i) => {
-            if begin_remote_play(mut st, i) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
-        .RemoteUp => {
-            if remote_up(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            }
-        }
         .Import => {
-            if begin_import(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            }
+            let _ = begin_import(mut st)
         }
         .InstallImport => {
             if install_import(mut st) {
                 let last = st.sources.len() - 1
-                if begin_check(mut st, last) {
-                    c.after(std.time.millis(50), .Poll)
-                }
+                let _ = begin_check(mut st, last)
             }
         }
         .Poll => {
-            if !poll_reply(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            } else if begin_replay(mut st) {
-                // A song to play goes before the lists and the download queue.
-                c.after(std.time.millis(50), .Poll)
-            } else if begin_asked(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            } else if st.boards_wait && st.page == .Charts && begin_boards(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            } else if st.lists_wait && st.page == .Discover && begin_lists(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            } else if st.remote_wait && st.page == .Remote && begin_remote(mut st, root_of(st.webdav.url.clone())) {
-                c.after(std.time.millis(50), .Poll)
-            } else if next_download(mut st) {
-                c.after(std.time.millis(50), .Poll)
-            }
+            st.polling = false
+            let _ = poll_reply(mut st)
         }
         _ => update(mut st, msg)
     }
@@ -2498,13 +2386,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         st.given = []
         open_paths(mut st, paths)
     }
-    // The first message starts the page the window shows, if that page reads the network.
-    if !st.booted {
-        st.booted = true
-        if st.page == .Discover && begin_lists(mut st) { c.after(std.time.millis(50), .Poll) }
-        if st.page == .Charts && begin_boards(mut st) { c.after(std.time.millis(50), .Poll) }
-        if st.job == 0 && st.page == .Remote && st.remote_path.is_empty() && begin_remote(mut st, root_of(st.webdav.url.clone())) { c.after(std.time.millis(50), .Poll) }
-    }
+    tell_time(mut st)
     if st.sources_dirty {
         st.sources_dirty = false
         persist(mut st)
@@ -2515,18 +2397,13 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     refresh_lyric(mut st)
     refresh_cover(mut st, host)
-    refresh_list_pictures(mut st, host)
     if wall_tick(mut st, host) { c.after(std.time.millis(50), .Wall) }
-    if begin_replay(mut st) {
-        c.after(std.time.millis(50), .Poll)
-    }
-    if begin_online(mut st) {
-        c.after(std.time.millis(50), .Poll)
-    }
-    if begin_online_cover(mut st) {
-        c.after(std.time.millis(50), .Poll)
-    }
-    if begin_list_cover(mut st) {
+    // What the page shows is asked for by itself, however the page was opened.
+    need(mut st)
+    if near_end(st) { need_more(mut st) }
+    begin_next(mut st)
+    if (st.job != 0 || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
+        st.polling = true
         c.after(std.time.millis(50), .Poll)
     }
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
