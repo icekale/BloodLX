@@ -2031,22 +2031,38 @@ pub fn main() -> u8 {
             let scene: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
-            // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are (learn).
             let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
-            let moving = false
-            loop {
-                let kind = scene.step_host_with(s, mut sh, draw)
-                let more = scene.wants_frame()
-                if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) { let _ = sh.present(mut scene, kind, more) }
-                moving = more
-                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
-                let open = sh.poll_inputs_with(16u64, mut into, mut scene, mut s, ui.OutlineText {}, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
-                    answer(mut st, move sent, move cmds, host)
-                })
-                if !open { break }
-                if learn(mut s, scene) { scene.invalidate() }
-                if s.layers.tab is .Some(back) {
-                    let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
+            let covers = std.path.join(config_dir(), "covers")
+            let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
+            defer asks.release()
+            let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+            defer got.release()
+            provide { std.tasks.PoolTasks } {
+                scope {
+                    let thread = fork { provide { std.sys.Host } { pics_work(covers, asks, got) } }
+                    defer thread.join_ok()
+                    defer pics_end(asks)
+                    // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are
+                    // (learn), and gets the covers the window shows. Without anything to do it comes round 60 times a second.
+                    let wanted: Vec<Wanted> = Vec.new()
+                    let moving = false
+                    loop {
+                        let kind = scene.step_host_with(s, mut sh, draw)
+                        let more = scene.wants_frame()
+                        if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) { let _ = sh.present(mut scene, kind, more) }
+                        moving = more
+                        if !(kind is .Idle) { wanted = covers_shown(s, scene.vp()) }
+                        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+                        let open = sh.poll_inputs_with(16u64, mut into, mut scene, mut s, ui.OutlineText {}, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                            answer(mut st, move sent, move cmds, host)
+                        })
+                        if !open { break }
+                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)
+                        if learn(mut s, scene) || came { scene.invalidate() }
+                        if s.layers.tab is .Some(back) {
+                            let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
+                        }
+                    }
                 }
             }
             tidy_up(mut s)
