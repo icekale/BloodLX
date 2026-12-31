@@ -8,11 +8,21 @@ namespace bloodlx
 /// into an unbounded list.
 pub const LRC_MAX_STAMPS: u64 = 32
 
-/// One timed line: when it starts, in milliseconds, its text, and the translation given at the same time, if any.
+/// One timed line: when it starts, in milliseconds, its text, the translation given at the same time, if any, and its words, when their times are known.
 pub struct LrcLine {
     pub start: u64
     pub text: str
     pub translation: str = ""
+    pub words: Vec<LrcWord> = []
+}
+
+/// A word of a line: from which byte of the line's text to which, without the spaces around it, and from when to when it is sung, in milliseconds.
+@derive(Copy, Eq)
+pub struct LrcWord {
+    pub from: u64
+    pub to: u64
+    pub start: u64
+    pub end: u64
 }
 
 /// Joins the lines that start together: the first is the line, the others are its translation, space-separated.
@@ -31,7 +41,7 @@ pub fn pair_translations(lines: [LrcLine]) -> Vec<LrcLine> {
             }
             j += 1
         }
-        out.push(LrcLine { start: start, text: text, translation: std.text.join(parts, " ") })
+        out.push(LrcLine { start: start, text: text, translation: std.text.join(parts, " "), words: lines[i].words.clone() })
         i = j
     }
     out
@@ -83,6 +93,48 @@ pub fn parse_lrc(content: str) -> Vec<LrcLine> {
         out.push(LrcLine { start: lrc_adjusted(s.at, offset).to_u64(), text: s.text })
     }
     out
+}
+
+/// The text of a line written with the times of its words, and those words: `<offset,length>` before a word says how long after the line's `start` it
+/// is sung and for how long, in ms, as LX Music writes them. A line with letters before its first time has no words.
+pub fn timed_words(line: str, start: u64) -> (str, Vec<LrcWord>) {
+    let plain = ""
+    // The words as they stand in `plain`, whose spaces at the front are still there.
+    let words: Vec<LrcWord> = []
+    let at: u64 = 0
+    while at < line.len {
+        let next = lrc_index_of(line, at, 60u8) ?? line.len
+        let time = lrc_word_time(line, next)
+        // A "<" that begins no time is a letter.
+        let to = if time is .Some(_) || next == line.len { next } else { next + 1 }
+        plain.push(line[at..to])
+        let .Some((from, long, after)) = time else { at = to; continue }
+        words.push(LrcWord { from: plain.len, to: 0, start: start + from, end: start + from + long })
+        at = after
+    }
+    let text = plain.trim().clone()
+    let lead = plain.find(text) ?? 0
+    let out: Vec<LrcWord> = []
+    for i in 0..words.len() {
+        let piece = plain[words[i].from..if i + 1 < words.len() { words[i + 1].from } else { plain.len }]
+        let word = piece.trim()
+        if word.is_empty() { continue }
+        let from = words[i].from + (piece.find(word) ?? 0) - lead
+        out.push(LrcWord { from, to: from + word.len, ..words[i] })
+    }
+    if out.len() > 0 && out[0].from > 0 { return (text, []) }
+    (text, out)
+}
+
+/// The time of a word that is written at `at` of `line`: how long after the line's start it begins, how long it takes, and where its letters begin.
+priv fn lrc_word_time(line: str, at: u64) -> Option<(u64, u64, u64)> {
+    let .Some(end) = lrc_index_of(line, at, 62u8) else { return .None }
+    let .Some(comma) = lrc_index_of(line[0..end], at, 44u8) else { return .None }
+    // A word that begins before its line begins with it.
+    let early = line.byte(at + 1) == 45u8
+    let .Some(from) = lrc_digits(line[at + if early { 2 } else { 1 }..comma], 7) else { return .None }
+    let .Some(long) = lrc_digits(line[comma + 1..end], 7) else { return .None }
+    .Some((if early { 0 } else { from }, long, end + 1))
 }
 
 /// Milliseconds for a stamp tag body: `mm:ss`, `mm:ss.x`, `mm:ss.xx` or `mm:ss.xxx`.

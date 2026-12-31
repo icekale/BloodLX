@@ -2,7 +2,6 @@
 /// They glide on with the song until the wheel looks around in them, and then a button leads back. A click on a line plays from there.
 /// They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_nowplaying.go, as of December 20th,
 /// 2026, and ui_lyrics_size.go.
-/// shortcut: a line lights up as a whole, where Lilt lets the light run through its words, upgrade when the lyrics carry the time of each word.
 namespace bloodlx
 
 /// The size of the lyrics in points: at first, at least and at most.
@@ -45,26 +44,62 @@ pub fn is_sung(l: LrcLine) -> bool { !l.text.is_empty() && !l.text.contains("没
 /// The rows a line of the lyrics may break into: as many as it needs.
 priv const MOST_ROWS: u64 = 99
 
-/// The lines that have words, laid out from `top` down in rows `room` points wide, and where the last one ends.
+/// The rows in which `text` stands in the lyrics, each at most `room` points wide.
 /// shortcut: every line is measured for each picture, which the window's memory of a thousand widths makes cheap; of a text with more than 400 lines
 /// a line that is too long is cut instead, upgrade when songs come with longer ones.
+priv fn rows_of(s: State, mut v: ui.View<Msg>, text: str, face: ui.Font, room: f32) -> Vec<str> {
+    lines(mut v, text, face, room, if s.lrc.len() > 400 { 1 } else { MOST_ROWS })
+}
+
+/// The lines that have words, laid out from `top` down in rows `room` points wide, and where the last one ends.
 priv fn lyric_rows(s: State, mut v: ui.View<Msg>, l: LyricLook, room: f32, top: f32) -> (Vec<LyricRow>, f32) {
     let rows: Vec<LyricRow> = []
     let y = top
     let (face, small) = (font(l.size, ui.FACE_BOLD), font(l.small, ui.FACE_SEMIBOLD))
-    let long = s.lrc.len() > 400
     for i in 0..s.lrc.len() {
         if !is_sung(s.lrc[i]) { continue }
-        let n = if long { 1u64 } else { lines(mut v, s.lrc[i].text, face, room, MOST_ROWS).len() }
-        let h = 2.0 * l.pad + n.to_f32() * l.row
+        let h = 2.0 * l.pad + rows_of(s, mut v, s.lrc[i].text, face, room).len().to_f32() * l.row
         if s.show_translation && !s.lrc[i].translation.is_empty() {
-            h += l.gap + (if long { 1u64 } else { lines(mut v, s.lrc[i].translation, small, room, MOST_ROWS).len() }).to_f32() * l.small_row
+            h += l.gap + rows_of(s, mut v, s.lrc[i].translation, small, room).len().to_f32() * l.small_row
         }
         rows.push(LyricRow { of: i, y, h })
         // The lines are 4 points apart.
         y += h + 4.0
     }
     (rows, std.num.max(y - 4.0, top))
+}
+
+/// How bright the words of a line are at `pos` ms, as shares of the line's own light, each with the byte of the text up to which it goes: a word and
+/// the space after it. Those of the line that is sung light up one after the other, when their times are known; any other line is lit as a whole.
+pub fn word_inks(line: LrcLine, on: bool, pos: u64) -> Vec<(u64, f32)> {
+    if !on || line.words.is_empty() { return [(line.text.len, 1.0)] }
+    let out: Vec<(u64, f32)> = []
+    for i in 0..line.words.len() {
+        let w = line.words[i]
+        let sung = if pos >= w.end { 1.0 } else if pos <= w.start { 0.0 } else { (pos - w.start).to_f32() / (w.end - w.start).to_f32() }
+        out.push((if i + 1 < line.words.len() { line.words[i + 1].from } else { line.text.len }, 0.38 + 0.62 * sung))
+    }
+    out
+}
+
+/// The pieces of `text` as it stands in `rows`: the row, from which byte of the text to which, and how bright, as `inks` says it.
+pub fn row_pieces(text: str, rows: [str], inks: [(u64, f32)]) -> Vec<(u64, u64, u64, f32)> {
+    let out: Vec<(u64, u64, u64, f32)> = []
+    let (at, n) = (0u64, 0u64)
+    for row in 0..rows.len() {
+        // The spaces between two rows stand in neither.
+        let from = text.find_from(rows[row], at) ?? at
+        at = from + rows[row].len
+        while from < at && n < inks.len() {
+            let to = std.num.min(inks[n].0, at)
+            if to > from {
+                out.push((row, from, to, inks[n].1))
+                from = to
+            }
+            if inks[n].0 <= at { n += 1 }
+        }
+    }
+    out
 }
 
 /// How bright a line is by its distance to the one sung: -1 is the line before it. Before the first line all are the same.
@@ -156,23 +191,33 @@ priv fn lyric_line(s: State, mut v: ui.View<Msg>, c: Palette, l: LyricLook, r: L
         v.col("line", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: r.h }, pad: ui.Insets.xy(0.0, l.pad), style: look }) { mut v =>
             v.on_click(.SeekLine(line.start))
             v.describe(if on { ui.SELECTED } else { 0u8 }, line.text)
-            lyric_words(mut v, "words", line.text, l.size, ui.FACE_BOLD, l.row, room, pale(c, seen), fade)
+            lyric_words(s, mut v, "words", line.text, l.size, ui.FACE_BOLD, l.row, room, c, seen, fade, word_inks(line, on, s.position_ms))
             if s.show_translation && !line.translation.is_empty() {
                 v.spacer("gap", .Fill, .Fixed { pt: l.gap })
-                lyric_words(mut v, "under", line.translation, l.small, ui.FACE_SEMIBOLD, l.small_row, room, pale(c, 0.7 * seen), fade)
+                lyric_words(s, mut v, "under", line.translation, l.small, ui.FACE_SEMIBOLD, l.small_row, room, c, 0.7 * seen, fade, [(line.translation.len, 1.0)])
             }
         }
     }
 }
 
-/// A line's words in rows of `row` points.
-priv fn lyric_words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, row: f32, room: f32, ink: ui.Color, fade: f32) {
-    let look = v.style(ui.Style { font: font(size, face), color: .Some(ink) })
-    let rows = lines(mut v, text, font(size, face), room - 4.0, MOST_ROWS)
+/// A line's words in rows of `row` points, as bright as `inks` says of `seen`.
+priv fn lyric_words(
+    s: State, mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, row: f32, room: f32, c: Palette, seen: f32, fade: f32, inks: [(u64, f32)]
+) {
+    let look = font(size, face)
+    let rows = rows_of(s, mut v, text, look, room - 4.0)
+    let pieces = row_pieces(text, rows, inks)
     for i in 0..rows.len() {
-        v.row_at(key, i, ui.Box { w: .Fill, h: .Fixed { pt: row }, align: .Center }) { mut v =>
-            v.text_box("row", rows[i], .Fill, .Fixed { pt: 2.0 * size }, look)
-            let _ = v.slide_text(0.0, 0.0, fade)
+        v.row_at(key, i, ui.Box { w: .Fill, h: .Fixed { pt: row } }) { mut v =>
+            let x: f32 = 0.0
+            for (of, from, to, ink) in pieces {
+                if of != i { continue }
+                let w = v.measure_text(text[from..to], look)
+                // The piece lies in the middle of a box that is wider than it, as a letter may reach out of its place.
+                let at = ui.Rect.new(x - size, 0.5 * row - size, w + 2.0 * size, 2.0 * size)
+                let _ = v.paint_text(text[from..to], ui.PaintText { at, color: pale(c, seen * ink), font: ui.Font { align: .Center, ..look }, fade_y: fade })
+                x += w
+            }
         }
     }
 }

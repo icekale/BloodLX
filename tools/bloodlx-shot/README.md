@@ -34,7 +34,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-stage-tilt.png` | 同上，倾诉风格（`stage_style` 2），火花打开（`now.sparks`），播放位置 22.700 秒，counting 的第一个字刚唱过 0.18 秒，火花还在飞；见 `SHOT_SPARK_POS_MS` |
 | `/tmp/bloodlx-shots/shot/play-up-next.png` | 播放页，播放列表标签（`.Queue`） |
 | `/tmp/bloodlx-shots/shot/play-cover.png` | 播放页，播放列表标签，第 4 首 Paper Kites（`fixtures/kites/cover.jpg`，有封面）：大封面、列表里的小图和页面的背景都来自这张图 |
-| `/tmp/bloodlx-shots/shot/play-lyric-online.png` | 歌词标签，第 3 首（没有 .lrc，歌词来自在线，见 `fixtures/online/`，带译文），播放位置 12.6 秒，正唱的是第二行 The last ferry：歌词的开头不往下推，所以它在读行（窗格高度的 44%，`LYRIC_READ`）的上面 |
+| `/tmp/bloodlx-shots/shot/play-lyric-online.png` | 歌词标签，第 3 首（没有 .lrc，歌词来自在线，见 `fixtures/online/`，带译文和每个词的时间），播放位置 14.2 秒，正唱的是第二行 The last ferry，唱到 leaves 的一半：前三个词全亮，leaves 半亮，后三个词还暗着；歌词的开头不往下推，所以它在读行（窗格高度的 44%，`LYRIC_READ`）的上面 |
 | `/tmp/bloodlx-shots/shot/play-lyric-no-match.png` | 歌词标签，第 5 首（没有 .lrc，在线没有匹配）：「纯音乐，请欣赏」，下面是原因 |
 | `/tmp/bloodlx-shots/shot/play-cover-online.png` | 播放页，播放列表标签，第 3 首 Night Ferry 没有封面，在线搜索取到的封面是 `fixtures/online/cover.jpg`（`kites/cover.jpg` 的副本，代替在线返回的图片）：大封面、小图和背景都是这张图 |
 | `/tmp/bloodlx-shots/shot/play-cover-stale.png` | 同上，正在播放第 5 首 Low Tide（没有封面），而那张在线封面是为第 3 首取到的：第 5 首是空的封面和灰绿的背景，不显示第 3 首的封面 |
