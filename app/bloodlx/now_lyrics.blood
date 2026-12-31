@@ -112,7 +112,7 @@ pub fn lyric_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     let place = "lyric-y-${s.now.song}-${z.w.to_u64()}-${z.h.to_u64()}-${s.lyric_size}-${s.show_translation}"
     let y = v.spring(place, to, over(if s.now.browse is .Some(_) { 0.15 } else { 0.5 }))
     if rows.is_empty() {
-        if waits_for_words(s) { words_to_come(s, mut v, z) } else { no_words(s, mut v, z, view) }
+        if waits_for_words(s) { words_to_come(s, mut v, z) } else { no_words(s, mut v, now_inks(s, z, z.at.pane_x + z.at.pane_w / 2.0, NOW_BODY + view / 2.0), view, 24.0) }
         return
     }
     let looks = v.spring("lyric-browse", if s.now.browse is .Some(_) { 1.0 } else { 0.0 }, over(0.18))
@@ -211,16 +211,15 @@ priv fn back_pill(s: State, mut v: ui.View<Msg>, c: Palette, w: f32, view: f32, 
 
 /// Whether the words of the song that plays are still on their way.
 pub fn waits_for_words(s: State) -> bool {
-    !s.lrc_local && !s.lrc_path.is_empty() && s.platform_id != "wy" && s.online.lookup(s.lrc_path.clone()) is .None
+    !s.lrc_local && !s.lrc_key.is_empty() && s.online.lookup(s.lrc_key.clone()) is .None
 }
 
-/// What stands where the words would, when there are none.
-priv fn no_words(s: State, mut v: ui.View<Msg>, z: NowSheet, view: f32) {
-    let c = now_inks(s, z, z.at.pane_x + z.at.pane_w / 2.0, NOW_BODY + view / 2.0)
+/// What stands where the words would, when there are none: in the middle of a pane `view` points high, `size` points large.
+pub fn no_words(s: State, mut v: ui.View<Msg>, c: Palette, view: f32, size: f32) {
     // Why there are none, when it is not that the song has no words.
     let why = no_lyric_reason(s)
     v.col("no-words", ui.Box { w: .Fill, h: .Fixed { pt: view }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-        v.text("words", t(s.lang, "纯音乐，请欣赏", "Instrumental. Enjoy the music."), v.style(ui.Style { font: font(24.0, ui.FACE_BOLD), color: .Some(pale(c, 0.4)) }))
+        v.text("words", t(s.lang, "纯音乐，请欣赏", "Instrumental. Enjoy the music."), v.style(ui.Style { font: font(size, ui.FACE_BOLD), color: .Some(pale(c, 0.4)) }))
         if !why.is_empty() { v.text("why", why, v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(pale(c, 0.4)) })) }
     }
 }
@@ -234,21 +233,26 @@ pub fn sweep_at(x: f32, w: f32, now: u64) -> f32 {
 
 /// Grey bars in place of the words that are still to come.
 priv fn words_to_come(s: State, mut v: ui.View<Msg>, z: NowSheet) {
-    let now = v.now_ns
     v.col("words-to-come", ui.Box { w: .Fill, h: .Hug, gap: 34.1, pad: at_point(0.0, 72.0) }) { mut v =>
         v.describe(0u8, t(s.lang, "正在查找歌词", "Looking for the lyrics"))
         for i in 0u64..7u64 {
             let wide = [0.396f32, 0.702, 0.477, 0.63, 0.342, 0.594, 0.441][i] * z.at.pane_w
             let c = now_inks(s, z, z.at.pane_x + wide / 2.0, NOW_BODY + 84.0 + 57.5 * i.to_f32())
-            v.row_at("bar", i, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 23.4 }, style: v.style(ui.Style { radius: 7.5, clip_children: true }) }) { mut v =>
-                // The light's edges are straight lines, so pieces of 26 points between two colours show it well.
-                let step = wide / std.f32.ceil(wide / 26.0)
-                for n in 0..std.f32.ceil(wide / 26.0).to_u64() {
-                    let x = z.at.pane_x + n.to_f32() * step
-                    let look = ui.Gradient { from: pale(c, sweep_at(x, z.w, now)), to: pale(c, sweep_at(x + step, z.w, now)), vertical: false }
-                    v.rect("piece-$n", ui.Box { w: .Fixed { pt: step }, h: .Fill, style: v.style(ui.Style { gradient: .Some(look), transition: .Snap }) })
-                }
-            }
+            grey_bar(mut v, c, z.w, i, z.at.pane_x, wide, 23.4, 7.5)
+        }
+    }
+}
+
+/// The `i`th grey bar in place of words, at x of a window `w` points wide, over which a light runs.
+pub fn grey_bar(mut v: ui.View<Msg>, c: Palette, w: f32, i: u64, x: f32, wide: f32, high: f32, r: f32) {
+    let now = v.now_ns
+    v.row_at("bar", i, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: high }, style: v.style(ui.Style { radius: r, clip_children: true }) }) { mut v =>
+        // The light's edges are straight lines, so pieces of 26 points between two colours show it well.
+        let step = wide / std.f32.ceil(wide / 26.0)
+        for n in 0..std.f32.ceil(wide / 26.0).to_u64() {
+            let left = x + n.to_f32() * step
+            let look = ui.Gradient { from: pale(c, sweep_at(left, w, now)), to: pale(c, sweep_at(left + step, w, now)), vertical: false }
+            v.rect("piece-$n", ui.Box { w: .Fixed { pt: step }, h: .Fill, style: v.style(ui.Style { gradient: .Some(look), transition: .Snap }) })
         }
     }
 }
@@ -265,27 +269,30 @@ priv const POP: motion.Token = motion.Token {
     exit: motion.Spring { duration: 0.12, bounce: 0.0 }
 }
 
-/// The layer of a popover under the header's right end, `w` by `h` points: a press beside it or Escape closes it. It drops out of its button as it comes
-/// and goes back up. `body` draws what is in it.
+/// How far the header's right end, and a popover under it, stays from the window's: Windows' own buttons stand there.
+pub fn head_right() -> f32 { if title_bar_inset() > 0.0 { 12.0 } else { 150.0 } }
+
+/// The layer of a popover under the header's right end, `w` by `h` points: a press beside it or Escape closes it. The press that opens it goes on to
+/// its button until it ends. The popover drops out of the button as it comes and goes back up. `body` draws what is in it and names its keys, with the window's (shortcuts) after its own, as the first use of a key counts.
 pub fn head_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, name: str, open: bool, w: f32, h: f32, body: |mut ui.View<Msg>, Palette| -> ()) {
     let k = v.spring("${name}-k", if open { 1.0 } else { 0.0 }, POP)
     if !open && k <= 0.001 { return }
-    let right: f32 = if title_bar_inset() > 0.0 { 12.0 } else { 150.0 }
+    let (right, solid) = (head_right(), open && !s.now.down)
     let under = now_inks(s, z, z.w - right - w / 2.0, 48.0 + h / 2.0)
     let ground = Palette { bg: under.bg.over_srgb(rgb(BLACK), 0.78), ..under }
-    v.stack(name, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: open, transition: .Snap }) }) { mut v =>
-        if open { shortcuts(mut v, s) }
+    v.stack(name, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: solid, transition: .Snap }) }) { mut v =>
         v.rect("away", ui.Box { w: .Fill, h: .Fill })
         v.on_click(.Now(.Pop(false)))
         v.decorative()
         let (up, small) = if open { (6.0f32, 0.04f32) } else { (4.0f32, 0.03f32) }
         v.col("place", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 48.0 - up * (1.0 - k), right, bottom: 0.0, specified: true }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
             // The first picture must be seen, or the popover takes no focus.
-            let look = v.style(ui.Style {
-                bg: .Some(ground.bg), border: .Some(under.bg.over_srgb(rgb(WHITE), 0.16)), border_w: 0.5, radius: 14.0, scale: 1.0 - small * (1.0 - k), anchor_x: 1.0, anchor_y: 0.0
-                shadow_blur: 36.0, shadow_dy: 14.0, shadow_alpha: black(0.6).a, opacity: std.num.max(k, 0.01), overlay: true, blocks_input: open, transition: .Snap
-            })
-            v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: look }) { mut v => body(mut v, ground) }
+            let seen = v.style(ui.Style { opacity: std.num.max(k, 0.01), scale: 1.0 - small * (1.0 - k), anchor_x: 1.0, anchor_y: 0.0, overlay: true, blocks_input: solid, transition: .Snap })
+            v.stack("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: seen }) { mut v =>
+                cast(mut v, "shadow", 14.0, 36.0, 6.0, 14.0, 0.6)
+                let look = v.style(ui.Style { bg: .Some(ground.bg), border: .Some(under.bg.over_srgb(rgb(WHITE), 0.16)), border_w: 0.5, radius: 14.0 })
+                v.col("glass", ui.Box { w: .Fill, h: .Fill, style: look }) { mut v => body(mut v, ground) }
+            }
         }
     }
 }
@@ -293,20 +300,23 @@ pub fn head_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, name: str, open: boo
 /// The popover with the size of the lyrics: a slider between a small and a large letter, and the way back to the size at first.
 pub fn size_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, open: bool) {
     head_pop(s, mut v, z, "size-pop", open, 252.0, 138.8) { mut v, c =>
-        v.col("size-in", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 12.0, specified: true } }) { mut v =>
-            v.row("size-head", ui.Box { w: .Fill, h: .Fixed { pt: 19.3 }, align: .Center }) { mut v =>
+        if open { shortcuts(mut v, s) }
+        // The words of the way back stand under the title, so its ground starts 9 points further left than the rest.
+        let left = sides(9.0, 0.0, 0.0, 0.0)
+        v.col("size-in", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: sides(7.0, 16.0, 16.0, 12.0) }) { mut v =>
+            v.row("size-head", ui.Box { w: .Fill, h: .Fixed { pt: 19.3 }, align: .Center, pad: left }) { mut v =>
                 v.text("name", t(s.lang, "歌词字号", "Lyric size"), v.style(ui.Style { font: font(12.5, ui.FACE_SEMIBOLD), color: .Some(pale(c, 0.92)) }))
                 v.spacer("gap", .Fill, .Fill)
                 v.row("size-now", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(8.0, 2.0), style: v.style(ui.Style { bg: .Some(pale(c, 0.09)), radius: 999.0 }) }) { mut v =>
                     v.text("points", "${s.lyric_size}", v.style(ui.Style { font: font(11.5, ui.FACE_SEMIBOLD), color: .Some(pale(plate(c, 0.09), 0.78)) }))
                 }
             }
-            v.row("size-line", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center }) { mut v =>
+            v.row("size-line", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center, pad: left }) { mut v =>
                 v.text("small", "A", v.style(ui.Style { font: font(11.0, ui.FACE_SEMIBOLD), color: .Some(pale(c, 0.42)) }))
                 size_slider(s, mut v, c, 252.0 - 32.0 - 20.0 - 19.0)
                 v.text("large", "A", v.style(ui.Style { font: font(16.0, ui.FACE_SEMIBOLD), color: .Some(pale(c, 0.76)) }))
             }
-            v.rect("size-rule", ui.Box { w: .Fill, h: .Fixed { pt: 0.5 }, style: v.style(ui.Style { bg: .Some(pale(c, 0.08)) }) })
+            v.row("size-rule", ui.Box { w: .Fill, h: .Fixed { pt: 0.5 }, pad: left }) { mut v => v.rect("rule", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(pale(c, 0.08)) }) }) }
             let hot = lit(s, mut v, "size-reset")
             let look = v.style(ui.Style { bg: .Some(pale(c, 0.09 * hot)), pressed_bg: .Some(pale(c, 0.15)), radius: 8.0, scale: squeeze(s, mut v, "size-reset", 0.96, over(0.14)), transition: .Snap })
             v.row("size-reset", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: look }) { mut v =>
