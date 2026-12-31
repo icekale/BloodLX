@@ -150,7 +150,7 @@
   var resolve = missing("resolve");
   var networkInterfaces = missing("networkInterfaces");
 
-  // ../../../../../../tmp/lx-music/src/common/utils/common.ts
+  // lx-music/src/common/utils/common.ts
   var sizeFormate = (size) => {
     if (!size) return "0 B";
     let units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -185,7 +185,7 @@
     return m == 0 && s == 0 ? "--/--" : numFix(m) + ":" + numFix(s);
   };
 
-  // ../../../../../../tmp/lx-music/src/common/utils/renderer.ts
+  // lx-music/src/common/utils/renderer.ts
   var dom_title = document.getElementsByTagName("title")[0];
 
   // shims/crypto.js
@@ -256,13 +256,13 @@
     done(null, out);
   }
 
-  // ../../../../../../tmp/lx-music/src/common/utils/index.ts
+  // lx-music/src/common/utils/index.ts
   var isLinux = process.platform == "linux";
   var isWin = process.platform == "win32";
   var isMac = process.platform == "darwin";
   var isProd = process.env.NODE_ENV == "production";
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/index.ts
+  // lx-music/src/renderer/utils/index.ts
   var formatPlayCount = (num) => {
     if (num > 1e8) return `${Math.trunc(num / 1e7) / 10}\u4EBF`;
     if (num > 1e4) return `${Math.trunc(num / 1e3) / 10}\u4E07`;
@@ -274,7 +274,7 @@
     return new window.DOMParser().parseFromString(str, "text/html").body.textContent;
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/utils.js
+  // lx-music/src/renderer/utils/musicSdk/utils.js
   var toMD5 = (str) => crypto_default.createHash("md5").update(str).digest("hex");
   var formatSingerName = (singers, nameKey = "name", join2 = "\u3001") => {
     if (Array.isArray(singers)) {
@@ -289,7 +289,7 @@
     return decodeName(String(singers ?? ""));
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/util.js
+  // lx-music/src/renderer/utils/musicSdk/kw/util.js
   var handleInflate = async (data) => {
     return new Promise((resolve2, reject) => {
       inflate(data, (err, result) => {
@@ -443,7 +443,7 @@ ${lrcs}`;
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/musicSearch.js
+  // lx-music/src/renderer/utils/musicSdk/kw/musicSearch.js
   var musicSearch_default = {
     regExps: {
       mInfo: /level:(\w+),bitrate:(\d+),format:(\w+),size:([\w.]+)/
@@ -551,7 +551,7 @@ ${lrcs}`;
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/kw/lyric.js
   var timeExp = /^\[([\d:.]*)\]{1}/g;
   var existTimeExp = /\[\d{1,2}:.*\d{1,4}]/;
   var lyricxTag = /^<-?\d+,-?\d+>/;
@@ -711,7 +711,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/pic.js
+  // lx-music/src/renderer/utils/musicSdk/kw/pic.js
   var pic_default = {
     getPic({ songmid }) {
       const requestObj = httpFetch(`http://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=${songmid}`);
@@ -720,7 +720,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/utils/crypto.js
+  // lx-music/src/renderer/utils/musicSdk/tx/utils/crypto.js
   var PART_1_INDEXES = [23, 14, 6, 36, 16, 40, 7, 19];
   var PART_2_INDEXES = [16, 1, 32, 12, 19, 27, 8, 5];
   var SCRAMBLE_VALUES = [89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179];
@@ -742,7 +742,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return `zzc${part1}${b64Part}${part2}`.toLowerCase();
   }
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/utils/index.js
+  // lx-music/src/renderer/utils/musicSdk/tx/utils/index.js
   var signRequest = async (data) => {
     const sign = await zzcSign(JSON.stringify(data));
     return httpFetch(`https://u.y.qq.com/cgi-bin/musics.fcg?sign=${sign}`, {
@@ -754,7 +754,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }).promise;
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/musicSearch.js
+  // lx-music/src/renderer/utils/musicSdk/tx/musicSearch.js
   var musicSearch_default2 = {
     limit: 50,
     total: 0,
@@ -891,7 +891,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/musicInfo.js
+  // lx-music/src/renderer/utils/musicSdk/tx/musicInfo.js
   var getSinger = (singers) => {
     let arr = [];
     singers.forEach((singer) => {
@@ -981,7 +981,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     });
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/qrcDecode.js
+  // lx-music/src/renderer/utils/musicSdk/tx/qrcDecode.js
   var DES_ENCRYPT = 1;
   var DES_DECRYPT = 0;
   var sbox = [
@@ -1761,7 +1761,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/tx/lyric.js
   var songIdMap = /* @__PURE__ */ new Map();
   var promises = /* @__PURE__ */ new Map();
   var decodeLyric2 = async (lrc, tlrc, rlrc) => ({
@@ -1990,7 +1990,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/leaderboard.js
+  // lx-music/src/renderer/utils/musicSdk/tx/leaderboard.js
   var boardList = [{ id: "tx__4", name: "\u6D41\u884C\u6307\u6570\u699C", bangid: "4" }, { id: "tx__26", name: "\u70ED\u6B4C\u699C", bangid: "26" }, { id: "tx__27", name: "\u65B0\u6B4C\u699C", bangid: "27" }, { id: "tx__62", name: "\u98D9\u5347\u699C", bangid: "62" }, { id: "tx__58", name: "\u8BF4\u5531\u699C", bangid: "58" }, { id: "tx__57", name: "\u559C\u529B\u7535\u97F3\u699C", bangid: "57" }, { id: "tx__28", name: "\u7F51\u7EDC\u6B4C\u66F2\u699C", bangid: "28" }, { id: "tx__5", name: "\u5185\u5730\u699C", bangid: "5" }, { id: "tx__3", name: "\u6B27\u7F8E\u699C", bangid: "3" }, { id: "tx__59", name: "\u9999\u6E2F\u5730\u533A\u699C", bangid: "59" }, { id: "tx__16", name: "\u97E9\u56FD\u699C", bangid: "16" }, { id: "tx__60", name: "\u6296\u5FEB\u699C", bangid: "60" }, { id: "tx__29", name: "\u5F71\u89C6\u91D1\u66F2\u699C", bangid: "29" }, { id: "tx__17", name: "\u65E5\u672C\u699C", bangid: "17" }, { id: "tx__52", name: "\u817E\u8BAF\u97F3\u4E50\u4EBA\u539F\u521B\u699C", bangid: "52" }, { id: "tx__36", name: "K\u6B4C\u91D1\u66F2\u699C", bangid: "36" }, { id: "tx__61", name: "\u53F0\u6E7E\u5730\u533A\u699C", bangid: "61" }, { id: "tx__63", name: "DJ\u821E\u66F2\u699C", bangid: "63" }, { id: "tx__64", name: "\u7EFC\u827A\u65B0\u6B4C\u699C", bangid: "64" }, { id: "tx__65", name: "\u56FD\u98CE\u70ED\u6B4C\u699C", bangid: "65" }, { id: "tx__67", name: "\u542C\u6B4C\u8BC6\u66F2\u699C", bangid: "67" }, { id: "tx__72", name: "\u52A8\u6F2B\u97F3\u4E50\u699C", bangid: "72" }, { id: "tx__73", name: "\u6E38\u620F\u97F3\u4E50\u699C", bangid: "73" }, { id: "tx__75", name: "\u6709\u58F0\u699C", bangid: "75" }, { id: "tx__131", name: "\u6821\u56ED\u97F3\u4E50\u4EBA\u6392\u884C\u699C", bangid: "131" }];
   var leaderboard_default = {
     limit: 300,
@@ -2208,7 +2208,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/songList.js
+  // lx-music/src/renderer/utils/musicSdk/tx/songList.js
   var songList_default = {
     _requestObj_tags: null,
     _requestObj_hotTags: null,
@@ -2599,7 +2599,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/api-source-info.ts
+  // lx-music/src/renderer/utils/musicSdk/api-source-info.ts
   var sources = [
     // {
     //   id: 'test',
@@ -2629,7 +2629,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   var apiSource = "official";
   var userApi = {};
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/api-source.js
+  // lx-music/src/renderer/utils/musicSdk/api-source.js
   var allApi = {
     // temp_kw: api_temp_kw,
     // // test_bd: api_test_bd,
@@ -2655,7 +2655,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     throw new Error("Api is not found");
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/hotSearch.js
+  // lx-music/src/renderer/utils/musicSdk/tx/hotSearch.js
   var hotSearch_default = {
     _requestObj: null,
     async getList(retryNum = 0) {
@@ -2703,7 +2703,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   // shims/empty.js
   var empty_default = void 0;
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/index.js
+  // lx-music/src/renderer/utils/musicSdk/tx/index.js
   var tx = {
     // tipSearch,
     leaderboard: leaderboard_default,
@@ -2726,7 +2726,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   };
   var tx_default = tx;
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/musicSearch.js
+  // lx-music/src/renderer/utils/musicSdk/kg/musicSearch.js
   var musicSearch_default3 = {
     limit: 30,
     total: 0,
@@ -2828,7 +2828,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/common/utils/lyricUtils/util.ts
+  // lx-music/src/common/utils/lyricUtils/util.ts
   var encodeNames = {
     "&nbsp;": " ",
     "&amp;": "&",
@@ -2842,7 +2842,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return str?.replace(/(?:&amp;|&lt;|&gt;|&quot;|&apos;|&#039;|&nbsp;)/gm, (s) => encodeNames[s]) ?? "";
   };
 
-  // ../../../../../../tmp/lx-music/src/common/utils/lyricUtils/kg.js
+  // lx-music/src/common/utils/lyricUtils/kg.js
   var enc_key = Buffer.from([64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105], "binary");
   var decodeLyric3 = (str) => new Promise((resolve2, reject) => {
     if (!str.length) return;
@@ -2910,7 +2910,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return decodeLyric3(data).then(parseLyric);
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/kg/lyric.js
   var lyric_default3 = {
     getIntv(interval) {
       if (!interval) return 0;
@@ -3011,7 +3011,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/pic.js
+  // lx-music/src/renderer/utils/musicSdk/kg/pic.js
   var pic_default2 = {
     getPic(songInfo) {
       const requestObj = httpFetch(
@@ -3056,7 +3056,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/musicSearch.js
+  // lx-music/src/renderer/utils/musicSdk/mg/musicSearch.js
   var createSignature = (time, str) => {
     const deviceId = "963B7AA0D21511ED807EE5846EC87D20";
     const signatureMd5 = "6cdc72a439cef99a3418d2a78aa28c73";
@@ -3262,7 +3262,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/utils/index.js
+  // lx-music/src/renderer/utils/musicSdk/mg/utils/index.js
   var createHttpFetch = async (url, options, retryNum = 0) => {
     if (retryNum > 2) throw new Error("try max num");
     let result;
@@ -3277,7 +3277,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return result.body;
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/musicInfo.js
+  // lx-music/src/renderer/utils/musicSdk/mg/musicInfo.js
   var createGetMusicInfosTask = (ids) => {
     let list = ids;
     let tasks = [];
@@ -3365,7 +3365,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return filterMusicInfoList(await Promise.all(createGetMusicInfosTask(copyrightIds)).then((data) => data.flat()));
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/utils/mrc.js
+  // lx-music/src/renderer/utils/musicSdk/mg/utils/mrc.js
   var DELTA = 2654435769n;
   var MIN_LENGTH = 32;
   var keyArr = [
@@ -3440,7 +3440,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return data == null || data.length < MIN_LENGTH ? data : longArrToString(teaDecrypt(toBigintArray(data), keyArr));
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/mg/lyric.js
   var mrcTools = {
     rxps: {
       lineTime: /^\s*\[(\d+),\d+\]/,
@@ -3542,7 +3542,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/wy/utils/crypto.js
+  // lx-music/src/renderer/utils/musicSdk/wy/utils/crypto.js
   var iv = Buffer.from("0102030405060708");
   var presetKey = Buffer.from("0CoJUm6Qyw8W8jud");
   var linuxapiKey = Buffer.from("rFgB&h#%2?^eDg:Q");

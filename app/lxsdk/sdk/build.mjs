@@ -126,7 +126,8 @@ const qqFixes = [
   ['author: basic.creator.nick,', 'author: basic.creator?.nick,'],
   ['img: basic.cover.medium_url || basic.cover.default_url,', 'img: basic.cover?.medium_url || basic.cover?.default_url,'],
 ];
-let bundle = fs.readFileSync(path.join(resources, 'lx-sdk.js'), 'utf8');
+// esbuild names each LX file in a comment by its path from this folder, which differs from checkout to checkout.
+let bundle = fs.readFileSync(path.join(resources, 'lx-sdk.js'), 'utf8').replaceAll(`// ${path.relative(here, lx)}/`, '// lx-music/');
 for (const [from, to] of qqFixes) {
   if (bundle.split(from).length !== 2) throw new Error(`QQ song-list fix: expected one match for ${from}`);
   bundle = bundle.replace(from, to);
