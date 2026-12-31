@@ -1,0 +1,117 @@
+/// The suggestions under the search field: the letters typed, what QQ Music suggests for them, and songs of the user's own lists. They look and move as
+/// Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_suggest.go. The keyboard stays in the field, whose keys
+/// move the light (search_input), and the list goes when the keyboard leaves the field (learn_find).
+namespace bloodlx
+
+/// A row with one line, the least a row has, and one with two. Over the user's own songs stand a line and a title.
+priv const TIP_H: f32 = 36.0
+priv const TIP_TALL: f32 = 46.6
+priv const TIP_TITLE: f32 = 32.3
+
+/// How far down the list each row lies in `room` points, and how high it is. Where the room is short the rows with two lines give way.
+pub fn tip_places(s: State, room: f32) -> Vec<(f32, f32)> {
+    let (n, shown) = (tip_count(s), tips_shown(s))
+    let tall = 0u64
+    for i in 0..shown { if !s.net.tips[i].detail.is_empty() { tall += 1 } }
+    for tr in s.finder.own { if !tr.singer.is_empty() { tall += 1 } }
+    let title = if s.finder.own.is_empty() { 0.0f32 } else { TIP_TITLE }
+    let least = std.num.min(TIP_H, (room - title) / n.to_f32())
+    let more = if tall == 0 { 0.0f32 } else { std.num.clamp((room - title - n.to_f32() * least) / tall.to_f32(), 0.0, TIP_TALL - TIP_H) }
+    let out: Vec<(f32, f32)> = []
+    let top: f32 = 0.0
+    for i in 0..n {
+        let two = if i == 0 { false } else if i <= shown { !s.net.tips[i - 1].detail.is_empty() } else { !s.finder.own[i - 1 - shown].singer.is_empty() }
+        if i == shown + 1 { top += title }
+        let h = if two { least + more } else { least }
+        out.push((top, h))
+        top += h
+    }
+    out
+}
+
+/// The open list, 8 points under the field and as wide as it. It takes no key and lets all presses beside it through.
+pub fn tips_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
+    if s.page != .Search || s.now_open || !s.finder.open { return }
+    let win = v.vp()
+    let top = find_foot(s) + 8.0
+    let places = tip_places(s, win.h - 4.0 - top - 12.0)
+    let n = places.len()
+    let (end, last) = places[n - 1]
+    let shown = tips_shown(s)
+    let room = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tips-at", ui.Box { w: .Fill, h: .Fill, pad: sides(PAGE_X, top, 0.0, 0.0), style: room }) { mut v =>
+        v.stack("tips", ui.Box { w: .Fixed { pt: find_w(win.w) }, h: .Fixed { pt: end + last + 12.0 }, pad: ui.Insets.all(6.0), style: v.style(ui.Style { bg: .Some(c.bg), border_w: 1.0, overlay: false, blocks_input: false, ..pop_look(c, 12.0) }) }) { mut v =>
+            v.describe(0u8, t(s.lang, "搜索建议", "Suggestions"))
+            let (at, high) = places[std.num.min(s.finder.row, n - 1)]
+            glide_pill(mut v, "lit-${s.finder.run}", true, at, high, 7.0, c.hover, 0.0, 0.175)
+            v.col("list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                for i in 0..n {
+                    if i == shown + 1 { own_title(s, mut v, c) }
+                    let (_top, h) = places[i]
+                    tip_row(s, mut v, c, i, h)
+                }
+            }
+        }
+        // A press beside the rows leaves the keyboard in the field too.
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { if e.kind is .Down { .. } { .Take } else { past(e) } })
+    }
+}
+
+/// The line and the title over the user's own songs.
+priv fn own_title(s: State, mut v: ui.View<Msg>, c: Palette) {
+    v.col("own-title", ui.Box { w: .Fill, h: .Fixed { pt: TIP_TITLE }, pad: sides(6.0, 4.0, 6.0, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c.line) }) })
+        v.col("words", ui.Box { w: .Fill, h: .Hug, pad: sides(4.0, 10.0, 4.0, 0.0) }) { mut v => words(mut v, "title", t(s.lang, "歌单歌曲", "In your playlists"), 11.5, ui.FACE_SEMIBOLD, c.faint) }
+    }
+}
+
+/// What row `i` says: its name, a line under it, what stands at its right end, and what a screen reader calls it.
+priv struct TipWords { name: str, under: str, side: str, spoken: str }
+
+priv fn tip_words(s: State, i: u64) -> TipWords {
+    let shown = tips_shown(s)
+    if i == 0 {
+        let line = t(s.lang, "搜索“${s.query.trim()}”", "Search “${s.query.trim()}”")
+        return TipWords { name: line.clone(), under: "", side: "", spoken: line }
+    }
+    if i > shown {
+        let tr = s.finder.own[i - 1 - shown]
+        let list = place_name(s, s.finder.own_in[i - 1 - shown])
+        return TipWords { name: tr.name.clone(), under: tr.singer.clone(), side: list, spoken: t(s.lang, "${tr.name}（$list）", "${tr.name} ($list)") }
+    }
+    let tip = s.net.tips[i - 1]
+    let kind = match tip.kind {
+        .Song => t(s.lang, "单曲", "Song")
+        .Singer => t(s.lang, "歌手", "Artist")
+        .Album => t(s.lang, "专辑", "Album")
+        .Text => t(s.lang, "搜索", "Search")
+    }
+    TipWords { name: tip.name.clone(), under: tip.detail.clone(), side: kind, spoken: t(s.lang, "$kind：${tip.name}", "$kind: ${tip.name}") }
+}
+
+/// Row `i`. The pointer lights it as it comes, and it stays lit when the pointer goes. A press takes it, and leaves the keyboard in the field until then.
+priv fn tip_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, h: f32) {
+    let w = tip_words(s, i)
+    let lit = s.finder.row == i
+    v.row_at("tip", i, ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.Find(.Take(i)))
+        v.describe(ui.SELECTABLE | if lit { ui.SELECTED } else { 0u8 }, w.spoken)
+        if i == 0 { draw_icon(mut v, c, "icon", .Search, 13.0, c.muted) }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            words(mut v, "name", w.name, 13.0, if i == 0 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, c.title)
+            if !w.under.is_empty() { words(mut v, "under", w.under, 11.5, ui.FACE_REGULAR, c.muted) }
+        }
+        if !w.side.is_empty() {
+            let wide = std.num.min(std.f32.ceil(v.measure_text(w.side, font(11.5, ui.FACE_REGULAR))) + 1.0, 140.0)
+            v.row("side", ui.Box { w: .Fixed { pt: wide }, h: .Hug }) { mut v => words(mut v, "side-words", w.side, 11.5, ui.FACE_REGULAR, c.faint) }
+        }
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Move => if lit { .Pass } else { .Send(.Find(.At(i))) }
+            .Down { .. } => .Take
+            .Up { button } if button is .Left && e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h => .Send(.Find(.Take(i)))
+            _ => past(e)
+        }
+    })
+}

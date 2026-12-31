@@ -176,17 +176,12 @@ pub fn need(mut s: State) {
     }
 }
 
-/// What the tab of the search page lacks. The suggestions go with what is typed; of the answers the songs come first, as most searches are for them.
+/// What the tab of the search page lacks. The suggestions are for what is typed; of the answers the songs come first, as most searches are for them.
 priv fn need_found(mut s: State) {
     let words = s.net.find.words.clone()
     let tab = s.find_tab
-    let typed = s.query.trim().clone()
-    if !typed.is_empty() && typed != words && typed != s.net.tips_for {
-        // Only the last letters typed matter.
-        let last: Want = .Tips(typed)
-        s.net.wants.retain(|w| !(w is .Tips(_)) || w == last)
-        ask(mut s, last)
-    }
+    let asks = s.finder.asks.clone()
+    if s.finder.open && !asks.is_empty() && asks != s.net.tips_for { ask(mut s, .Tips(asks)) }
     if words.is_empty() {
         if s.net.hot.load == .None {
             s.net.hot.load = .Coming
@@ -242,7 +237,13 @@ pub fn page_waits(s: State) -> bool {
     match s.page {
         .Home => s.net.daily.awaited() || s.net.heard.awaited() || s.net.newest.awaited() || s.net.picks.awaited()
         .Charts => s.net.boards.awaited()
-        .Search => f.songs.awaited() || f.artists.awaited() || f.albums.awaited() || f.lists.awaited() || s.net.hot.awaited()
+        .Search => match s.find_tab {
+            .Songs => f.songs.awaited()
+            .Artists => f.artists.awaited()
+            .Albums => f.albums.awaited()
+            .Lists => f.lists.awaited()
+            .All | .Mine => false
+        }
         .Square => s.net.square.awaited() || s.net.tags.awaited()
         .Shelf => if s.shelf.on_albums { s.shelf.albums.awaited() } else { s.shelf.songs.awaited() }
         .Remote => s.remote_load == .Coming
@@ -291,12 +292,10 @@ pub fn search(mut s: State, words: str) {
     if w.is_empty() { return }
     s.query = w.clone()
     s.net.find = Find { words: w.clone() }
-    s.net.tips = Vec.new()
-    s.net.tips_for = ""
-    let kept: Vec<str> = [w.clone()]
-    for h in s.searches { if h != w && kept.len() < SEARCHES_KEPT { kept.push(h.clone()) } }
-    s.searches = kept
-    s.config_dirty = true
+    s.finder.pinned = .None
+    s.finder.ys = [0.0; 6]
+    match_mine(mut s)
+    remember(mut s, w)
 }
 
 /// How many of the last searches are kept.
@@ -306,7 +305,7 @@ pub const SEARCHES_KEPT: u64 = 50
 pub fn pick_platform(mut s: State, id: str) {
     if s.platform_id == id { return }
     s.platform_id = id.clone()
-    s.net.find.songs = Paged {}
+    s.net.find.songs = songs_anew(s)
 }
 
 /// Shows the playlists of a tag on the playlist square. A tag that was shown before is as it was left.
@@ -381,7 +380,7 @@ priv fn useful(s: State, w: Want) -> bool {
         .Play(kind, id) => s.net.play is .Some(h) && h.kind == kind && h.id == id
         .Songs(p, words, _) => p == s.platform_id && words == s.net.find.words
         .Artists(words, _) | .Albums(words, _) | .Lists(words, _) => words == s.net.find.words
-        .Tips(typed) => typed == s.query.trim() && typed != s.net.find.words
+        .Tips(typed) => s.finder.open && typed == s.finder.asks
         .Folder(path) => path == s.remote_next
     }
 }
@@ -639,6 +638,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Pending => return false
             .Ready { value } => if keep {
                 s.net.find.songs.take(value.clone(), page)
+                if page <= 1 && s.finder.pinned is .Some(pin) { pin_first(mut s.net.find.songs.list, pin) }
                 // BloodLX asks the platforms it searches itself for one page.
                 if p == "qs" || is_site_platform(p) { s.net.find.songs.ended = true }
             }
@@ -654,10 +654,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
         }
         .Tips(typed) => match lxsdk.poll_suggestions() {
             .Pending => return false
-            .Ready { value } => if keep {
-                s.net.tips = value.clone()
-                s.net.tips_for = typed.clone()
-            }
+            .Ready { value } => if keep { tips_here(mut s, value, typed) }
             .Failed { message } => why = .Some(message)
         }
         .Folder(path) => match lxsdk.poll_text() {
@@ -715,10 +712,7 @@ priv fn failed(mut s: State, w: Want, why: str) {
         .Lists(_, _) => s.net.find.lists.load = bad
         .Hot => s.net.hot.load = bad
         // Without suggestions the field works as before. They are not asked for again until something else is typed.
-        .Tips(typed) => {
-            s.net.tips = Vec.new()
-            s.net.tips_for = typed.clone()
-        }
+        .Tips(typed) => tips_here(mut s, Vec.new(), typed)
         .Folder(_) => s.remote_load = bad
     }
 }

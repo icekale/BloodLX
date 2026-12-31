@@ -1,0 +1,383 @@
+/// What the search page keeps beside its answers (Net.find), and what its messages do: the field, the suggestions under it, the songs of the user's own
+/// lists it finds, and the way from such a song to its place in its list. It works as Lilt's does (https://github.com/Amamiya23/Lilt, AGPL-3.0; see
+/// NOTICE): its internal/app/ui_search.go, ui_suggest.go, ui_search_workspace.go and ui_tracklocate.go.
+namespace bloodlx
+
+/// Where the user has a song: the first of the lists it is in (0 the liked songs, i + 1 the playlist i), and how many it is in.
+@derive(Copy, Eq)
+pub struct InLists { pub first: u64, pub n: u64 }
+
+pub struct Finder {
+    /// The search field with its caret. Its words are State.query.
+    pub field: ui.TextField = ui.TextField {}
+    /// Whether the suggestions are open, and the row that is lit. `run` is new each time they open or the letters change (FindMsg.Rest).
+    pub open: bool = false
+    pub row: u64 = 0
+    pub run: u64 = 0
+    /// The letters QQ Music is asked about: those typed, once no key has followed for a moment.
+    pub asks: str = ""
+    /// The songs of the user's own lists among the suggestions, and those the page shows for the words searched.
+    pub own: Vec<Track> = Vec.new()
+    pub own_in: Vec<InLists> = Vec.new()
+    pub mine: Vec<Track> = Vec.new()
+    pub mine_in: Vec<InLists> = Vec.new()
+    /// The song chosen from the suggestions, which stands first among the songs found.
+    pub pinned: Option<Track> = .None
+    /// How far down each tab was left (FIND_TABS).
+    pub ys: [f32; 6] = [0.0; 6]
+    /// In a narrow window, whether the hot searches show and not the last ones; and when the hot ones came.
+    pub hot_on: bool = false
+    pub hot_at: u64 = 0
+    /// The song the page was opened for (learn_find), and the one that is lit up for that: since when, 1 until the clock told it.
+    pub jump: str = ""
+    pub lit: str = ""
+    pub lit_at: u64 = 0
+}
+
+/// What the search page's own messages say.
+@derive(Eq)
+pub enum FindMsg {
+    /// The field: a change of it, the cross that empties it, a press into it, Enter, and Escape while no suggestions are open.
+    Type(Typed)
+    Wipe
+    Press
+    Enter
+    Leave
+    /// The suggestions: the pointer came to a row, an arrow key goes on to the next one or back, a row is taken, Escape closes them.
+    At(u64)
+    By(bool)
+    Take(u64)
+    Shut
+    /// No key has followed for a moment since `run` had this number.
+    Rest(u64)
+    /// Opens the list that has the song of row `i`, at that song.
+    Home(u64)
+    /// Which list a narrow window shows before a search: the hot searches, or the last ones.
+    Hot(bool)
+}
+
+pub fn take_find(mut s: State, msg: FindMsg) {
+    match msg {
+        .Type(typed) => {
+            let f = find_field(s)
+            f.apply_change(typed.change)
+            let news = f.value != s.query
+            s.query = f.value.clone()
+            s.finder.field = f
+            if news { open_tips(mut s) }
+        }
+        .Wipe => {
+            wipe(mut s)
+            to_field(mut s)
+        }
+        .Press => if !s.finder.open { open_tips(mut s) }
+        .Enter => if s.finder.open { take_tip(mut s, s.finder.row) } else { search_for(mut s, s.query.clone()) }
+        .Leave => {
+            s.query = s.net.find.words.clone()
+            leave_field(mut s)
+        }
+        .At(i) => s.finder.row = i
+        .By(on) => if !s.finder.open {
+            open_tips(mut s)
+        } else if on {
+            s.finder.row = std.num.min(s.finder.row + 1, tip_count(s) - 1)
+        } else {
+            s.finder.row = s.finder.row.saturating_sub(1)
+        }
+        .Take(i) => take_tip(mut s, i)
+        .Shut => shut_tips(mut s)
+        .Rest(run) => {
+            let typed = s.query.trim()
+            let letters = 0u64
+            for _ in typed.chars() { letters += 1 }
+            if s.finder.open && s.finder.run == run && letters <= TIPS_FOR_MOST { s.finder.asks = typed.clone() }
+        }
+        .Home(i) => if place_of(s, i) is .Some(at) && table_track(s, i) is .Some(tr) { open_at(mut s, at.first, tr.id) }
+        .Hot(on) => {
+            s.finder.hot_on = on
+            for a in [Area.Page, Area.Hot] { s.panes[a.ix()] = Pane { visit: s.panes[a.ix()].visit + 1 } }
+        }
+    }
+}
+
+// ---- The field and the search ----
+
+/// The field as it is drawn: other parts change the words too.
+pub fn find_field(s: State) -> ui.TextField {
+    let f = s.finder.field.clone()
+    if f.value != s.query { f.set(s.query) }
+    f
+}
+
+/// Puts the keyboard into the field; or takes it away, with the suggestions, so that the keys are the page's again.
+pub fn to_field(mut s: State) { s.layers.errands.push(.Focus(search_field_id())) }
+priv fn leave_field(mut s: State) {
+    shut_tips(mut s)
+    s.layers.errands.push(.Focus(ui.Id.none()))
+}
+
+/// Searches for `words` in all kinds, and shows what comes from the top. Without words the page is as before the first search.
+pub fn search_for(mut s: State, words: str) {
+    if words.trim().is_empty() { return wipe(mut s) }
+    s.find_tab = .All
+    s.trail = Vec.new()
+    turn_to(mut s, .Search)
+    search(mut s, words)
+    leave_field(mut s)
+}
+
+/// The page as before the first search, with an empty field.
+priv fn wipe(mut s: State) {
+    shut_tips(mut s)
+    s.query = ""
+    s.net.find = Find {}
+    s.finder.pinned = .None
+    s.finder.ys = [0.0; 6]
+    s.find_tab = .All
+    match_mine(mut s)
+    fresh(mut s)
+}
+
+/// Puts words at the front of the last searches.
+pub fn remember(mut s: State, words: str) {
+    let w = words.trim().clone()
+    let kept: Vec<str> = [w.clone()]
+    for h in s.searches { if h != w && kept.len() < SEARCHES_KEPT { kept.push(h.clone()) } }
+    s.searches = kept
+    s.config_dirty = true
+}
+
+/// The tabs in their order. The last one has the songs of the user's own lists.
+pub const FIND_TABS: [FindTab; 6] = [.All, .Songs, .Artists, .Albums, .Lists, .Mine]
+
+/// Shows another tab, as far down as it was left. What could not be fetched at all is asked for again.
+pub fn pick_tab(mut s: State, tab: FindTab) {
+    if s.find_tab == tab { return }
+    let y = s.panes[Area.Page.ix()].y
+    for i in 0..6 { if FIND_TABS[i] == s.find_tab { s.finder.ys[i] = y } }
+    s.find_tab = tab
+    again_from_first(mut s)
+    match_mine(mut s)
+    fresh(mut s)
+    for i in 0..6 { if FIND_TABS[i] == tab { s.panes[Area.Page.ix()].y = s.finder.ys[i] } }
+}
+
+/// The search page is shown again: the field has the words searched for, and the user's lists may have other songs.
+pub fn back_to_find(mut s: State) {
+    s.query = s.net.find.words.clone()
+    again_from_first(mut s)
+    match_mine(mut s)
+}
+
+/// Lets the lists that have not even their first page ask for it again.
+priv fn again_from_first(mut s: State) {
+    s.net.hot.retry()
+    if s.net.find.songs.page == 0 { s.net.find.songs.retry() }
+    if s.net.find.artists.page == 0 { s.net.find.artists.retry() }
+    if s.net.find.albums.page == 0 { s.net.find.albums.retry() }
+    if s.net.find.lists.page == 0 { s.net.find.lists.retry() }
+}
+
+/// The songs found anew: only the one chosen from the suggestions is there at once.
+pub fn songs_anew(s: State) -> Paged<Track> {
+    match s.finder.pinned {
+        .Some(t) => Paged { list: [t.clone()] }
+        .None => Paged {}
+    }
+}
+
+/// Puts the song chosen from the suggestions before the others found: as the platform has it, or as the suggestion knew it.
+pub fn pin_first(mut list: Vec<Track>, pin: Track) {
+    let first = pin.clone()
+    for i in 0..list.len() {
+        if list[i].id == pin.id || name_matches(pin.name, pin.singer, list[i].name, list[i].singer) {
+            first = list[i].clone()
+            let _ = list.try_remove(i)
+            break
+        }
+    }
+    let _ = try list.insert(0, first)
+}
+
+// ---- The user's own songs ----
+
+/// The songs of the user's lists whose name, singer or album has each of the words, the liked songs first, and where each is. A song that is in several
+/// lists comes once, or with `each` once for each of them. `most` of them at most.
+pub fn own_songs(s: State, words: str, each: bool, most: u64) -> (Vec<Track>, Vec<InLists>) {
+    let out: Vec<Track> = []
+    let places: Vec<InLists> = []
+    let parts: Vec<str> = []
+    for w in std.text.split(lower_ascii(words), " ") { if !w.trim().is_empty() { parts.push(w.trim().clone()) } }
+    if parts.is_empty() { return (out, places) }
+    let seen: Map<str, u64> = Map.new()
+    for l in 0..s.mine.len() + 1 {
+        for tr in if l == 0 { s.loved } else { s.mine[l - 1].tracks } {
+            if !each && seen.get_cloned(tr.id) is .Some(i) {
+                places[i].n += 1
+                continue
+            }
+            if !has_words(tr, parts) { continue }
+            seen.insert(tr.id.clone(), out.len())
+            out.push(tr.clone())
+            places.push(InLists { first: l, n: 1 })
+            if out.len() == most { return (out, places) }
+        }
+    }
+    (out, places)
+}
+
+priv fn has_words(tr: Track, parts: [str]) -> bool {
+    let all = lower_ascii("${tr.name}\n${tr.singer}\n${tr.album}")
+    for w in parts { if !all.contains(w) { return false } }
+    true
+}
+
+/// Looks for the words searched for in the user's lists as they are now.
+pub fn match_mine(mut s: State) {
+    let (songs, places) = own_songs(s, s.net.find.words, false, 100000)
+    s.finder.mine = songs
+    s.finder.mine_in = places
+}
+
+/// Where the user has the song in row `i` of the page, if that row shows it as one of theirs.
+pub fn place_of(s: State, i: u64) -> Option<InLists> {
+    let from = if s.find_tab == .All { songs_in_all(s) } else if s.find_tab == .Mine { 0u64 } else { return .None }
+    if s.page != .Search || i < from { return .None }
+    s.finder.mine_in.get_cloned(i - from)
+}
+
+/// The name of such a list.
+pub fn place_name(s: State, at: InLists) -> str {
+    if at.first == 0 { t(s.lang, "我喜欢", "Liked songs") } else if at.first <= s.mine.len() { s.mine[at.first - 1].name.clone() } else { "" }
+}
+
+/// Opens a list of the user's at the song `id`.
+priv fn open_at(mut s: State, list: u64, id: str) {
+    if list == 0 {
+        s.trail = Vec.new()
+        turn_to(mut s, .Love)
+    } else {
+        open_list(mut s, list - 1)
+    }
+    s.lists_shut = false
+    s.finder.jump = id.clone()
+    s.config_dirty = true
+}
+
+// ---- The suggestions ----
+
+/// How many letters are asked about at most, and how many rows the suggestions have at most: ten, or six over at most four songs of the user's own.
+priv const TIPS_FOR_MOST: u64 = 60
+priv const TIPS_MOST: u64 = 10
+priv const OWN_MOST: u64 = 4
+
+/// How many suggestions of QQ Music show. Row 0 stands for the letters typed, the suggestions follow it, and then the user's own songs.
+pub fn tips_shown(s: State) -> u64 { std.num.min(s.net.tips.len(), if s.finder.own.is_empty() { TIPS_MOST } else { TIPS_MOST - OWN_MOST }) }
+pub fn tip_count(s: State) -> u64 { 1 + tips_shown(s) + s.finder.own.len() }
+
+/// Opens the suggestions for what is typed, with the first row lit. Without letters there are none, and those for other letters go at once.
+priv fn open_tips(mut s: State) {
+    let typed = s.query.trim().clone()
+    s.finder.open = !typed.is_empty()
+    s.finder.row = 0
+    s.finder.run += 1
+    s.finder.asks = ""
+    if s.net.tips_for != typed {
+        s.net.tips = Vec.new()
+        s.net.tips_for = ""
+    }
+    let (songs, places) = own_songs(s, typed, true, OWN_MOST)
+    s.finder.own = songs
+    s.finder.own_in = places
+}
+
+pub fn shut_tips(mut s: State) {
+    s.finder.open = false
+    s.finder.asks = ""
+}
+
+/// The suggestions for the letters `typed` are here. A song of the user's own that is lit stays lit as they come in above it.
+pub fn tips_here(mut s: State, tips: Vec<lxsdk.Suggestion>, typed: str) {
+    let before = tips_shown(s)
+    s.net.tips = tips.clone()
+    s.net.tips_for = typed.clone()
+    if s.finder.row > before { s.finder.row = s.finder.row - before + tips_shown(s) }
+}
+
+/// Takes row `i`: it searches for the letters typed or for a song's name, opens the page of an artist or an album, or the user's list at their song.
+priv fn take_tip(mut s: State, i: u64) {
+    let typed = s.query.clone()
+    let shown = tips_shown(s)
+    if i == 0 { return search_for(mut s, typed) }
+    if i > shown {
+        let k = i - 1 - shown
+        if s.finder.own.get_cloned(k) is .Some(tr) && s.finder.own_in.get_cloned(k) is .Some(at) {
+            remember(mut s, typed)
+            open_at(mut s, at.first, tr.id)
+        }
+        return
+    }
+    let tip = s.net.tips[i - 1].clone()
+    match tip.kind {
+        .Singer | .Album => {
+            remember(mut s, typed)
+            leave_field(mut s)
+            open_head(mut s, Head { kind: if tip.kind is .Singer { .Artist } else { .Album }, id: tip.mid.clone(), name: tip.name.clone(), by: tip.detail.clone() })
+        }
+        .Song => {
+            search_for(mut s, tip.name)
+            // What is known of it stands there until the songs found are here.
+            s.finder.pinned = .Some(Track { id: "tx:${tip.mid}", name: tip.name.clone(), singer: tip.detail.clone(), source: "tx" })
+            s.net.find.songs = songs_anew(s)
+            s.find_tab = .Songs
+        }
+        .Text => search_for(mut s, tip.name)
+    }
+}
+
+// ---- What only the window and the clock know ----
+
+/// How long a song stays lit up that a page was opened for, and how long the hot searches count as new.
+priv const LIT: u64 = 1_500_000_000
+priv const HOT_NEW: u64 = 300_000_000_000
+
+/// Closes the suggestions once the keyboard has left the field, and brings the page that was opened for a song to it, in its middle. True when the picture
+/// changes for that.
+pub fn learn_find(mut s: State) -> bool {
+    let news = s.finder.open && s.layers.focused != search_field_id()
+    if news { shut_tips(mut s) }
+    let p = s.panes[Area.Page.ix()]
+    // Where the rows begin is known after the page's first picture.
+    if s.finder.jump.is_empty() || p.head < 0.0 { return news }
+    let id = s.finder.jump.clone()
+    s.finder.jump = ""
+    let row = with_songs(s, |songs: [Track]| -> Option<u64> {
+        for i in 0..songs.len() { if songs[i].id == id { return .Some(i) } }
+        .None
+    })
+    let .Some(i) = row else { return news }
+    p.take(.To(p.head + (i.to_f32() + 0.5) * TRACK_H - p.view / 2.0))
+    p.visit += 1
+    s.panes[Area.Page.ix()] = p
+    s.finder.lit = id
+    s.finder.lit_at = 1
+    true
+}
+
+/// How much of its light the song `id` still has: 1 as its page opens, 0 for all others.
+pub fn lit_share(s: State, id: str, now: u64) -> f32 {
+    if s.finder.lit_at == 0 || s.finder.lit != id { return 0.0 }
+    if s.finder.lit_at == 1 { return 1.0 }
+    1.0 - std.num.min(now.saturating_sub(s.finder.lit_at), LIT).to_f32() / LIT.to_f32()
+}
+
+/// Goes on with the time: the light of a song goes out, and the hot searches are asked for anew after a while; the old ones show until then.
+pub fn find_tick(mut s: State, now: u64) {
+    if s.finder.lit_at == 1 { s.finder.lit_at = now } else if now > s.finder.lit_at + LIT { s.finder.lit_at = 0 }
+    if s.net.hot.load != .Here { return }
+    if s.finder.hot_at == 0 { s.finder.hot_at = now }
+    if now > s.finder.hot_at + HOT_NEW {
+        s.finder.hot_at = 0
+        s.net.hot.load = .None
+    }
+}
