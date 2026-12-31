@@ -1,0 +1,599 @@
+/// What BloodLX takes from go-music-dl (https://github.com/guohuiyuan/go-music-dl, AGPL-3.0): search and play for 5sing and JOOX, Kuwo's
+/// own link for a song when no imported source offers Kuwo (music-lib's kuwo package: fetchKuwoAudioInfoWithUser, GetDownloadURLWithQuality
+/// and kuwoAudioQuality), 5sing's own link (music-lib's fivesing package), Soda Music's free full tracks (music-lib's
+/// soda package: sodaSeoTrackURL and url_player_info, plus Soda's unsigned luna/pc/search/all web search for names), and the song menu's
+/// download, saved as go-music-dl's default name template "{artist} - {name}" (core/download.go).
+/// shortcut: JOOX plays nothing, since its link needs a login and a fixed address from music-lib that BloodLX does not carry; upgrade with the user's own JOOX login.
+/// shortcut: only Kuwo, 5sing and Soda get their own links; the other platforms still need an imported source, upgrade with music-lib's netease, kugou and migu links.
+/// shortcut: Soda's unsigned search/all page gives about 6 to 12 songs and some are member tracks that only have previews; its signed track search and decryption are not used.
+namespace bloodlx
+
+/// The bitrate code Kuwo's link API takes for a quality, as LX names it (music-lib's kuwoQualityCandidates).
+pub fn kuwo_br(quality: str) -> str {
+    if quality == "flac24bit" { "2000kflac" } else if quality == "flac" { "flac" } else if quality == "320k" { "320kmp3" } else { "128kmp3" }
+}
+
+/// Whether `s` is digits only, so it cannot change the address it is put in: a Kuwo rid, or a 5sing song id.
+pub fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+/// The address that asks Kuwo for the link of song `rid` at `quality`; kuwo_link_of reads its answer.
+/// shortcut: every request names the same user, where music-lib makes a random one per request; upgrade if Kuwo starts refusing it.
+pub fn kuwo_link_request(rid: str, quality: str) -> str {
+    "https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&from=PC&type=convert_url_with_sign&br=${kuwo_br(quality)}&rid=${rid}&user=C_APK_guanwang_0"
+}
+
+/// The quality of Kuwo's bitrate (kbps, or bps above 100000) and format, as LX names it; "" below 96 kbps.
+pub fn kuwo_quality(bitrate: u64, format: str) -> str {
+    let kbps = if bitrate > 100000 { bitrate / 1000 } else { bitrate }
+    if format.contains("flac") {
+        if kbps >= 1000 { "flac24bit" } else { "flac" }
+    } else if kbps >= 280 { "320k" } else if kbps >= 96 { "128k" } else { "" }
+}
+
+/// The link in Kuwo's answer `body` for song `rid` at `quality`. "" when the answer is not JSON or has no link, or when it is for
+/// another song or another quality: for a quality the song lacks, Kuwo answers with a short notice of another id, or a lower quality.
+pub fn kuwo_link_of(body: str, rid: str, quality: str) -> str {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 16) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    let data = match try doc.get("data") {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    let bitrate: Option<u64> = try std.num.parse_u64(lxsdk.text_of(data, "bitrate"))
+    if lxsdk.text_of(data, "rid") != rid || kuwo_quality(bitrate ?? 0u64, lxsdk.text_of(data, "format")) != quality { return "" }
+    lxsdk.text_of(data, "url")
+}
+
+/// Starts Kuwo's own link for `song`, for a play with no source that offers Kuwo. Each quality checked in the settings is asked in their
+/// order (job 18, poll_kuwo) until Kuwo has one. False when nothing started; the page's line says why.
+pub fn begin_kuwo(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    if !is_digits(song.songmid) {
+        set_note(mut s, t(s.lang, "这首歌没有酷我的歌曲 ID。", "This song has no Kuwo song id."))
+        return false
+    }
+    let first = s.play_qualitys.get_cloned(0) ?? "320k"
+    if !lxsdk.begin_fetch(kuwo_link_request(song.songmid, first)) {
+        set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
+        return false
+    }
+    s.job = 18
+    s.kuwo_try = 0
+    s.play_hit = .Some(song.clone())
+    s.play_from = ""
+    set_note(mut s, t(s.lang, "正在取播放地址（内置酷我）…", "Getting the play address (built-in Kuwo)…"))
+    true
+}
+
+/// Kuwo's answer for the quality being asked (job 18). Its link is downloaded as a source's is (fetch_link); a quality Kuwo does not
+/// have asks for the next one checked, and the play fails when none is left. False while a request is on its way.
+priv fn poll_kuwo(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => failed_at(mut s, t(s.lang, "取地址", "Get address"), message)
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            let rid = match s.play_hit.clone() {
+                .Some(h) => h.songmid.clone()
+                .None => ""
+            }
+            let link = kuwo_link_of(body ?? "", rid.clone(), s.play_qualitys.get_cloned(s.kuwo_try) ?? "")
+            if !link.is_empty() { return fetch_link(mut s, link) }
+            s.kuwo_try += 1
+            match s.play_qualitys.get_cloned(s.kuwo_try) {
+                .Some(next) => {
+                    if lxsdk.begin_fetch(kuwo_link_request(rid, next)) { return false }
+                    play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly."))
+                }
+                .None => failed_at(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "酷我没有这首歌的所选音质。", "Kuwo has none of the chosen qualities for this song."))
+            }
+        }
+    }
+}
+
+/// Whether `platform` is one BloodLX searches itself (5sing and JOOX), not through the LX SDK.
+pub fn is_site_platform(platform: str) -> bool {
+    platform == "fs" || platform == "jx"
+}
+
+/// The address that searches `query` on 5sing or JOOX; site_songs reads its answer.
+/// shortcut: 5sing's address is plain http, as music-lib has it, since its https address serves another host's certificate; upgrade when 5sing serves https.
+pub fn site_search_request(platform: str, query: str) -> str {
+    if platform == "fs" {
+        "http://search.5sing.kugou.com/home/json?keyword=${pct_encode(query)}&sort=1&page=1&filter=0&type=0"
+    } else {
+        "https://cache.api.joox.com/openjoox/v3/search?country=sg&lang=zh_cn&keyword=${pct_encode(query)}"
+    }
+}
+
+/// The elements of the array at `key` of `v`; none when there is no array there.
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let arr = match try v.get(key) {
+        .Ok(a) => a
+        .Err(_) => return out
+    }
+    let more = true
+    let i: u64 = 0
+    while more {
+        match try arr.at(i) {
+            .Ok(item) => {
+                out.push(item)
+                i += 1
+            }
+            .Err(_) => more = false
+        }
+    }
+    out
+}
+
+/// `s` as a song name or singer is shown: 5sing's highlight tags go, and the XML entities are read as their characters.
+priv fn site_text(s: str) -> str {
+    xml_text(s.replace("<em class=\"keyword\">", "").replace("</em>", "")).trim()
+}
+
+/// The songs of a search answer `body` from 5sing or JOOX, as search hits of that platform. A 5sing hit's songmid is "songid|kind",
+/// which its link needs; a JOOX hit's is its id. A song with no id is left out.
+/// shortcut: 5sing's length is its size over 320 kbps, as music-lib has it, and no picture is kept for either platform; upgrade when the pictures are shown.
+pub fn site_songs(platform: str, body: str) -> Vec<lxsdk.Song> {
+    let out: Vec<lxsdk.Song> = Vec.new()
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 64) {
+        .Ok(d) => d
+        .Err(_) => return out
+    }
+    if platform == "fs" {
+        for item in items(doc, "list") {
+            let id = lxsdk.text_of(item, "songId")
+            let kind = lxsdk.text_of(item, "typeEname")
+            if !is_digits(id) || kind.is_empty() { continue }
+            let size: Option<u64> = try std.num.parse_u64(lxsdk.text_of(item, "songSize"))
+            let secs = (size ?? 0u64) * 8u64 / 320000u64
+            out.push(lxsdk.Song { platform: "fs", songmid: "$id|$kind", name: site_text(lxsdk.text_of(item, "songName")), singer: site_text(lxsdk.text_of(item, "singer")), album: "", interval: format_interval(secs * 1000u64), tiers: "", hash: "", song_id: id, copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+        }
+    } else if platform == "jx" {
+        for sec in items(doc, "section_list") {
+            for it in items(sec, "item_list") {
+                for song in items(it, "song") {
+                    let .Ok(info) = try song.get("song_info") else { continue }
+                    let id = lxsdk.text_of(info, "id")
+                    if id.is_empty() { continue }
+                    let singer = ""
+                    for a in items(info, "artist_list") {
+                        let name = site_text(lxsdk.text_of(a, "name"))
+                        singer = if singer.is_empty() { name } else { "$singer / $name" }
+                    }
+                    let secs: Option<u64> = try std.num.parse_u64(lxsdk.text_of(info, "play_duration"))
+                    out.push(lxsdk.Song { platform: "jx", songmid: id, name: site_text(lxsdk.text_of(info, "name")), singer: singer, album: site_text(lxsdk.text_of(info, "album_name")), interval: format_interval((secs ?? 0u64) * 1000u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+                }
+            }
+        }
+    } else if platform == "qs" {
+        out = soda_search_songs(body)
+    }
+    out
+}
+
+/// The answer to a search on 5sing or JOOX (job 19): its songs are the hits. True when there is nothing left to wait for.
+priv fn poll_site_search(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => {
+            s.note = t(s.lang, "搜索失败：${message}", "Search failed: ${message}")
+            s.job = 0
+            true
+        }
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            let list = site_songs(s.job_platform.clone(), body ?? "")
+            s.note = if list.is_empty() { t(s.lang, "没有找到。", "No results.") } else { t(s.lang, "找到 ${list.len()} 首。", "Found ${songs_of(list.len(), .En)}.") }
+            s.hits = list
+            s.job = 0
+            true
+        }
+    }
+}
+
+/// The address that asks 5sing for the audio links of song `songid` of `kind` (yc, fc or bz); fivesing_link_of reads its answer.
+/// shortcut: plain http, as music-lib asks, since its https address serves another host's certificate; upgrade when 5sing serves https.
+pub fn fivesing_link_request(songid: str, kind: str) -> str {
+    "http://mobileapi.5sing.kugou.com/song/getSongUrl?songid=${songid}&songtype=${pct_encode(kind)}"
+}
+
+/// The best audio link in 5sing's answer `body`: its 320k, else its 192k, else its 128k, each with its backup. "" when the answer is not a
+/// success or has no link.
+/// shortcut: the quality setting is not asked, the best tier is always taken; upgrade to take the tier the setting names.
+pub fn fivesing_link_of(body: str) -> str {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 16) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    if lxsdk.text_of(doc, "code") != "1000" { return "" }
+    let data = match try doc.get("data") {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    for key in ["squrl", "squrl_backup", "hqurl", "hqurl_backup", "lqurl", "lqurl_backup"] {
+        let url = lxsdk.text_of(data, key)
+        if !url.is_empty() { return url }
+    }
+    ""
+}
+
+/// Starts 5sing's own link for `song`, for a play with no source that offers 5sing; its songmid is "songid|kind" (job 20, poll_fivesing).
+/// False when nothing started; the page's line says why.
+pub fn begin_fivesing(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    let bar = match try song.songmid.find("|") {
+        .Ok(at) => at
+        .Err(_) => 0
+    }
+    let songid = song.songmid[0..bar]
+    let kind = if bar > 0 { song.songmid[bar + 1..song.songmid.len()] } else { "" }
+    if !is_digits(songid) || kind.is_empty() {
+        set_note(mut s, t(s.lang, "这首歌没有 5sing 的歌曲 ID。", "This song has no 5sing song id."))
+        return false
+    }
+    if !lxsdk.begin_fetch(fivesing_link_request(songid, kind)) {
+        set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
+        return false
+    }
+    s.job = 20
+    s.play_hit = .Some(song.clone())
+    s.play_from = ""
+    set_note(mut s, t(s.lang, "正在取播放地址（5sing）…", "Getting the play address (5sing)…"))
+    true
+}
+
+/// 5sing's answer for the link (job 20): its best audio link is downloaded as a source's is (fetch_link). False while a request is on its way.
+priv fn poll_fivesing(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => failed_at(mut s, t(s.lang, "取地址", "Get address"), message)
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            let link = fivesing_link_of(body ?? "")
+            if link.is_empty() { return failed_at(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "5sing 没有这首歌的播放地址。", "5sing has no play address for this song.")) }
+            fetch_link(mut s, link)
+        }
+    }
+}
+
+/// The track id in `text`: the text itself when it is digits, else the digits after "/track/" in a link such as https://www.qishui.com/track/<id>.
+/// "" for anything else.
+/// shortcut: a short share link (qishui.douyin.com/s/...) is not opened, since it needs a redirect; upgrade by following the redirect once.
+pub fn soda_track_id(text: str) -> str {
+    let typed = text.trim()
+    if is_digits(typed) { return typed }
+    let at = match try typed.find("/track/") {
+        .Ok(i) => i + 7
+        .Err(_) => return ""
+    }
+    let rest = typed[at..typed.len()].clone()
+    let id: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str(rest) {
+        if b < 48 || b > 57 { break }
+        id.push(b)
+    }
+    std.text.from_utf8_lossy(id)
+}
+
+/// The address that reads Soda's web page of track `id`: its name, artists, length, lyric and the play address of its files. It needs no
+/// signature (music-lib's sodaSeoTrackURL). The play address expires, so the page is read again each time the song plays.
+/// shortcut: the beta host is the one music-lib reads; upgrade when it stops answering.
+pub fn soda_seo_request(id: str) -> str {
+    "https://beta-luna.douyin.com/luna/h5/seo_track?track_id=${id}&device_platform=web"
+}
+
+/// A Soda track JSON object `tr` (in seo_track or a search answer) as a hit: its id, name, artists, album and length in ms. None without a numeric id.
+fn soda_track_song(tr: std.json.Value) -> Option<lxsdk.Song> {
+    let id = lxsdk.text_of(tr, "id")
+    if !is_digits(id) { return .None }
+    let singer = ""
+    for a in items(tr, "artists") {
+        let name = lxsdk.text_of(a, "name")
+        singer = if singer.is_empty() { name } else { "$singer / $name" }
+    }
+    let album = match try tr.get("album") {
+        .Ok(a) => lxsdk.text_of(a, "name")
+        .Err(_) => ""
+    }
+    let ms: Option<u64> = try std.num.parse_u64(lxsdk.text_of(tr, "duration"))
+    .Some(lxsdk.Song { platform: "qs", songmid: id, name: lxsdk.text_of(tr, "name"), singer: singer, album: album, interval: format_interval(ms ?? 0u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+}
+
+/// The song of Soda's page answer `body`, as a hit. None when the answer has no track.
+pub fn soda_song_of(body: str) -> Option<lxsdk.Song> {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 64) {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    let tr = match try doc.get("seo_track") {
+        .Ok(seo) => match try seo.get("track") {
+            .Ok(x) => x
+            .Err(_) => return .None
+        }
+        .Err(_) => return .None
+    }
+    soda_track_song(tr)
+}
+
+/// The address that searches Soda by `query` through its unsigned web search-all page (aid, device_platform and channel name the web app, as
+/// for music-lib's unsigned playlist search). Its result groups hold tracks, artists, albums and playlists; only the tracks are taken.
+pub fn soda_search_request(query: str) -> str {
+    "https://api.qishui.com/luna/pc/search/all?q=${pct_encode(query)}&cursor=0&count=20&search_method=input&aid=386088&device_platform=web&channel=pc_web"
+}
+
+/// The tracks in a search/all answer `body`, without repeats. Songs with no numeric id are left out.
+pub fn soda_search_songs(body: str) -> Vec<lxsdk.Song> {
+    let out: Vec<lxsdk.Song> = Vec.new()
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 64) {
+        .Ok(d) => d
+        .Err(_) => return out
+    }
+    let seen: Set<str> = Set.new()
+    for group in items(doc, "result_groups") {
+        for item in items(group, "data") {
+            let ent = match try item.get("entity") {
+                .Ok(e) => e
+                .Err(_) => continue
+            }
+            let tr = match try ent.get("track") {
+                .Ok(x) => x
+                .Err(_) => continue
+            }
+            if soda_track_song(tr) is .Some(song) {
+                if !seen.contains(song.songmid.clone()) {
+                    let _ = seen.insert(song.songmid.clone())
+                    out.push(song)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The play address that the page answer `body` gives for its track (url_player_info), "" when it gives none.
+pub fn soda_player_url(body: str) -> str {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 64) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    let player = match try doc.get("track_player") {
+        .Ok(p) => p
+        .Err(_) => return ""
+    }
+    lxsdk.text_of(player, "url_player_info")
+}
+
+/// The address of the file to play or save in the play info `body` of a track `full_ms` long: the file of the highest bitrate that is
+/// neither encrypted nor a preview, or "" when there is none. A file is a preview when its length, from its size and bitrate, is more
+/// than 5 s short of the track's; with the track's length unknown (0), no file is taken.
+/// shortcut: encrypted files are skipped, never decrypted; upgrade is not planned, since decrypting them would bypass Soda's protection.
+pub fn soda_plain_link(body: str, full_ms: u64) -> str {
+    if full_ms == 0 { return "" }
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 16) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    let data = match try doc.get("Result") {
+        .Ok(r) => match try r.get("Data") {
+            .Ok(d) => d
+            .Err(_) => return ""
+        }
+        .Err(_) => return ""
+    }
+    let best_rate: u64 = 0
+    let best = ""
+    for p in items(data, "PlayInfoList") {
+        let url = lxsdk.text_of(p, "MainPlayUrl")
+        let rate: Option<u64> = try std.num.parse_u64(lxsdk.text_of(p, "Bitrate"))
+        let size: Option<u64> = try std.num.parse_u64(lxsdk.text_of(p, "Size"))
+        let bps = rate ?? 0u64
+        if url.is_empty() || bps == 0 || !lxsdk.text_of(p, "EncryptionMethod").is_empty() || !lxsdk.text_of(p, "PlayAuth").is_empty() { continue }
+        let secs = (size ?? 0u64) * 8u64 / bps
+        if (secs + 5u64) * 1000u64 < full_ms { continue }
+        if bps > best_rate {
+            best_rate = bps
+            best = url
+        }
+    }
+    best
+}
+
+/// Starts a search on Soda. Digits or a /track/ link look that one song up on its page (job 21, poll_soda_search); other words search by
+/// name through the unsigned search-all page (job 19, poll_site_search). False when nothing started; the page's line says why.
+pub fn begin_soda_search(mut s: State) -> bool needs { lxsdk.Native } {
+    let id = soda_track_id(s.query)
+    if id.is_empty() {
+        if !lxsdk.begin_fetch(soda_search_request(s.query)) {
+            s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
+            return false
+        }
+        s.job = 19
+        s.job_platform = s.platform_id.clone()
+        s.note = t(s.lang, "正在搜索…", "Searching…")
+        s.hits = Vec.new()
+        s.sel = .None
+        s.table_y = 0.0
+        return true
+    }
+    if !lxsdk.begin_fetch(soda_seo_request(id)) {
+        s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
+        return false
+    }
+    s.job = 21
+    s.job_platform = s.platform_id.clone()
+    s.note = t(s.lang, "正在查看汽水的这首歌…", "Looking up this Soda song…")
+    s.hits = Vec.new()
+    s.sel = .None
+    s.table_y = 0.0
+    true
+}
+
+/// The answer to a Soda look-up (job 21): the song of the id is the one hit. True when there is nothing left to wait for.
+priv fn poll_soda_search(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => {
+            s.note = t(s.lang, "查询失败：${message}", "Lookup failed: ${message}")
+            s.job = 0
+            true
+        }
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            let list: Vec<lxsdk.Song> = Vec.new()
+            if soda_song_of(body ?? "") is .Some(song) { list.push(song) }
+            s.note = if list.is_empty() { t(s.lang, "没有找到这首汽水歌曲。", "No such Soda song.") } else { t(s.lang, "已找到这首歌。", "Found this song.") }
+            s.hits = list
+            s.job = 0
+            true
+        }
+    }
+}
+
+/// Starts the play of the Soda track `song` (its id is its songmid): its page is read again for a fresh play address (job 22,
+/// poll_soda_play). False when nothing started; the page's line says why.
+pub fn begin_soda(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    if !is_digits(song.songmid) {
+        set_note(mut s, t(s.lang, "这首歌没有汽水的歌曲 ID。", "This song has no Soda song id."))
+        return false
+    }
+    if !lxsdk.begin_fetch(soda_seo_request(song.songmid)) {
+        set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
+        return false
+    }
+    s.job = 22
+    s.play_hit = .Some(song.clone())
+    s.play_from = ""
+    set_note(mut s, t(s.lang, "正在取播放地址（汽水）…", "Getting the play address (Soda)…"))
+    true
+}
+
+/// Soda's page answer for the play (job 22): its play address is asked for the file (job 23, poll_soda_link). The track's length is taken
+/// from this fresh answer, for the preview check.
+priv fn poll_soda_play(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => failed_at(mut s, t(s.lang, "取地址", "Get address"), message)
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            let page = body ?? ""
+            let fresh = match soda_song_of(page) {
+                .Some(song) => song
+                .None => return failed_at(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "汽水没有这首歌的信息。", "Soda has no information for this song."))
+            }
+            let url = soda_player_url(page)
+            if url.is_empty() { return failed_at(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "汽水没有这首歌的播放地址。", "Soda has no play address for this song.")) }
+            s.play_hit = .Some(fresh)
+            if !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
+            s.job = 23
+            false
+        }
+    }
+}
+
+/// The play info answer (job 23): the best plain file of the track is downloaded as a source's link is (fetch_link). A member's track, which
+/// has only preview files, fails with a line saying so.
+priv fn poll_soda_link(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => failed_at(mut s, t(s.lang, "取地址", "Get address"), message)
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            let full = match s.play_hit.clone() {
+                .Some(h) => interval_ms_of(h.interval)
+                .None => 0u64
+            }
+            let link = soda_plain_link(body ?? "", full)
+            if link.is_empty() { return failed_at(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "汽水没有这首歌可直接播放的整曲，会员曲目只有试听片段，BloodLX 不取。", "Soda has no full track for this song that plays directly. Member tracks only have preview clips, which BloodLX does not take.")) }
+            fetch_link(mut s, link)
+        }
+    }
+}
+
+/// Starts the download of the platform song at row `i` of the song table: its link is asked and downloaded as a play does, then
+/// save_download keeps the file in the download folder instead of playing it. False when nothing started; the page's line says why.
+pub fn begin_download(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    let .Some(tr) = table_track(s, i) else { return false }
+    if !is_platform(tr.source) { return false }
+    s.saving = true
+    if play_song(mut s, song_of_track(tr), s.page) { return true }
+    s.saving = false
+    false
+}
+
+/// The folder songs are downloaded to: Music/BloodLX in the user's folder (USERPROFILE on Windows, else HOME).
+/// shortcut: the folder is fixed, upgrade with a setting when someone needs another one.
+pub fn download_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    std.path.join(std.path.join(home, "Music"), "BloodLX")
+}
+
+/// The name a downloaded song is saved as: "singer - name.ext", or "name.ext" with no singer. The characters Windows refuses in a name and
+/// control characters become "_", so the name cannot leave the folder; spaces and dots at either end go, and a name over 200 bytes is cut.
+pub fn download_name(singer: str, name: str, ext: str) -> str {
+    let title = if singer.trim().is_empty() { name.trim().clone() } else { "${singer.trim()} - ${name.trim()}" }
+    let out: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str(title) {
+        // control characters, " * / : < > ? \ |
+        let bad = b < 32 || b == 34 || b == 42 || b == 47 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124
+        out.push(if bad { 95u8 } else { b })
+    }
+    let clean = std.text.from_utf8_lossy(out)
+    let a: u64 = 0
+    let z = clean.len()
+    while a < z && (clean.byte(a) == 32 || clean.byte(a) == 46) { a += 1 }
+    while z > a && (clean.byte(z - 1) == 32 || clean.byte(z - 1) == 46) { z -= 1 }
+    let cut = clean[a..z].clone()
+    let short = if cut.len() > 200 { cut[0..cut.floor_char_boundary(200)].clone() } else { cut }
+    "${if short.is_empty() { "song" } else { short }}.${ext}"
+}
+
+/// The extension of a song file from its first bytes: flac, m4a (an MP4 box), ogg, wav, else mp3.
+pub fn audio_ext(head: [u8]) -> str {
+    if has_at(head, 0, "fLaC") { "flac" } else if has_at(head, 4, "ftyp") { "m4a" } else if has_at(head, 0, "OggS") { "ogg" } else if has_at(head, 0, "RIFF") { "wav" } else { "mp3" }
+}
+
+priv fn has_at(bytes: [u8], at: u64, tag: str) -> bool {
+    let want = std.bytes.of_str(tag)
+    if bytes.len() < at + want.len() { return false }
+    for i in 0..want.len() {
+        if bytes[at + i] != want[i] { return false }
+    }
+    true
+}
+
+/// Saves the song just downloaded to `path`, a temporary file deleted here, into the download folder under download_name, and ends the
+/// download with a line saying where it went. A file of that name already there is kept, and the song is not written again.
+/// shortcut: the whole file is read into memory to be written out (the download caps it at 200 MB), upgrade to a copy when std has a move across folders.
+priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let _ = lxsdk.delete_file(path)
+    let .Some(song) = s.play_hit.take() else { return play_done(mut s, "") }
+    let .Some(bytes) = read else { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "读不到下载的文件。", "The downloaded file cannot be read.")) }
+    let dir = download_dir()
+    let dest = std.path.join(dir, download_name(song.singer, song.name, audio_ext(bytes)))
+    match try std.sys.Fs.exists(dest) {
+        .Ok(there) => if there { return play_done(mut s, t(s.lang, "已经下载过：${dest}", "Already downloaded: ${dest}")) }
+        .Err(_) => {}
+    }
+    let saved = match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => (try std.sys.Fs.write(dest, bytes)).is_ok()
+        .Err(_) => false
+    }
+    if !saved { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "写不进 ${dest}。", "Could not write ${dest}.")) }
+    set_source_error(mut s, "")
+    play_done(mut s, t(s.lang, "已下载到 ${dest}", "Saved to ${dest}"))
+}

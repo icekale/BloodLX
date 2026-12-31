@@ -142,6 +142,8 @@ pub enum Msg {
     RemoveRow(u64)
     /// The song of the row plays next: a copy goes after the song playing.
     PlayNext(u64)
+    /// The platform song of the row is downloaded into the download folder (Music/BloodLX).
+    Download(u64)
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
     MoveRow(u64, u64, f32)
     DeleteList
@@ -261,7 +263,7 @@ pub struct State {
     pub play_page: Page = Page.Search
     /// What the background request is for: 0 none, 1 a search, 2 a lyric, 3 the search for a song's online lyric, 4 that lyric,
     /// 5 the search for a song's picture, 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import,
-    /// 9 the link of a search hit to play, 10 its download; and the platform it was started on.
+    /// 9 the link of a search hit to play, 10 its download, 18 Kuwo's own link (musicdl.blood); and the platform it was started on.
     pub job: u64 = 0
     pub job_platform: str = "kw"
     /// The lyric of the song that plays: its .lrc file beside it, or else its online lyric; empty when there is neither.
@@ -320,6 +322,10 @@ pub struct State {
     pub play_from: str = ""
     /// Whether the play on its way is the self-test of the source just installed: its result goes to the sources page, and its file is not queued.
     pub checking: bool = false
+    /// Whether the play on its way is a download from the song menu: its file is saved into the download folder, not queued.
+    pub saving: bool = false
+    /// The place in play_qualitys of the quality Kuwo's own link is asked at (job 18).
+    pub kuwo_try: u64 = 0
     /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
     pub import_step: u64 = 0
     /// Whether the settings changed since they were saved; the window loop saves them.
@@ -457,7 +463,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .DeleteSource(i) => delete_source(mut s, i)
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
-        .PlayHit(_) => s.menu = .None
+        .PlayHit(_) | .Download(_) => s.menu = .None
         .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
@@ -835,6 +841,7 @@ enum MenuItem {
     Next
     Add
     Like
+    Download
     Up
     Down
     Remove
@@ -843,11 +850,13 @@ enum MenuItem {
 /// The items of the song's menu for row `i`, in the order they show; none when the row has no song.
 priv fn menu_items(s: State, i: u64) -> Vec<MenuItem> {
     let out: Vec<MenuItem> = Vec.new()
-    if table_track(s, i) is .Some(_) {
+    if table_track(s, i) is .Some(tr) {
         out.push(.Play)
         out.push(.Next)
         out.push(.Add)
         out.push(.Like)
+        // JOOX has no link to download, so its menu has no Download.
+        if is_platform(tr.source) && tr.source != "jx" { out.push(.Download) }
         if s.page == .Mine {
             if i > 0 { out.push(.Up) }
             if i + 1 < table_len(s) { out.push(.Down) }
@@ -870,6 +879,7 @@ priv fn menu_label(s: State, i: u64, item: MenuItem) -> str {
             }
             if liked { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
         }
+        .Download => t(s.lang, "下载", "Download")
         .Up => t(s.lang, "上移", "Move up")
         .Down => t(s.lang, "下移", "Move down")
         .Remove => t(s.lang, "从歌单移除", "Remove from playlist")
@@ -883,6 +893,7 @@ priv fn menu_msg(s: State, i: u64, item: MenuItem, win_h: f32) -> Msg {
         .Next => .PlayNext(i)
         .Add => .AddRow(i)
         .Like => like_msg(s, i)
+        .Download => .Download(i)
         .Up => .MoveRow(i, i - 1, reveal_y(s, win_h, i - 1))
         .Down => .MoveRow(i, i + 1, reveal_y(s, win_h, i + 1))
         .Remove => .RemoveRow(i)
@@ -2350,7 +2361,15 @@ pub fn main() -> u8 {
                         c.focus(search_field_id())
                     }
                     .PlayHit(i) => {
+                        // update closes the song menu the play may have come from.
+                        update(mut st, .PlayHit(i))
                         if begin_play(mut st, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .Download(i) => {
+                        update(mut st, .Download(i))
+                        if begin_download(mut st, i) {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
