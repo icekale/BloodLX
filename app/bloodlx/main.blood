@@ -238,8 +238,9 @@ pub struct State {
     pub out: Option<playback.Engine> = .None
     /// The song that is loaded, playing or paused.
     pub song: Option<playback.Sound> = .None
-    /// Where the loaded song is, and how long it is, in milliseconds.
+    /// Where the song is, in milliseconds; where it will start, while it is not loaded (start_or_skip).
     pub position_ms: u64 = 0
+    /// How long the loaded song is, 0 without one (song_length).
     pub length_ms: u64 = 0
     /// The bits of a sample in the loaded song's file when that keeps all of the sound, 0 for any other (playback.lossless_bits).
     pub bits: u32 = 0
@@ -433,7 +434,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             } else {
                 if s.queue.at is .None { s.queue.next(false) }
                 if s.queue.current() is .None { no_song(mut s) }
-                start_current(mut s)
+                start_from_bar(mut s)
             }
         }
         .Next => {
@@ -710,8 +711,15 @@ priv fn unload(mut s: State) needs { playback.Native } {
     s.bits = 0
 }
 
-/// Plays the song at the queue's place, as the user chose. Any other song on its way or waiting is left, so it cannot play over this one.
+/// Plays the song at the queue's place from its beginning, as the user chose.
 pub fn start_current(mut s: State) needs { playback.Native } {
+    unload(mut s)
+    start_from_bar(mut s)
+}
+
+/// Plays the song at the queue's place, from where its bar was moved to when it was not loaded yet (seek_to_ms). Any other song on its way or waiting
+/// is left, so it cannot play over this one.
+priv fn start_from_bar(mut s: State) needs { playback.Native } {
     // The song already on its way goes on when it is started again (start_track).
     if !(s.queue.current() is .Some(t) && needs_link(t) && coming(s) == .Some(t.id)) { leave_play(mut s) }
     s.skips = 0
@@ -721,7 +729,9 @@ pub fn start_current(mut s: State) needs { playback.Native } {
 /// Plays the song at the queue's place, or the first one after it that plays (skip_failed). A saved online song on the way stops the search:
 /// it has no file yet, and replay_failed goes on if its link fails.
 pub fn start_or_skip(mut s: State) needs { playback.Native } {
+    let from = if loaded(s) { 0 } else { s.position_ms }
     start_track(mut s)
+    if from > 0 { seek_to_ms(mut s, from) }
     // Only a song that fails on an open output moves on: a device that will not open would fail every song.
     // shortcut: in exclusive mode a file error reads as a device error and does not move on, upgrade when playback reports which one failed.
     while !loaded(s) && !(s.queue.current() is .Some(t) && needs_link(t)) && s.out is .Some(_) && skip_failed(mut s) {
@@ -733,7 +743,9 @@ pub fn start_or_skip(mut s: State) needs { playback.Native } {
 /// Goes to the next song after one that will not play, when the user set that. False when it stays: the queue has ended, or each song had its turn.
 pub fn skip_failed(mut s: State) -> bool {
     s.skips += 1
-    s.next_on_error && s.skips < s.queue.tracks.len() && s.queue.next(false) is .Some(_)
+    if !s.next_on_error || s.skips >= s.queue.tracks.len() || s.queue.next(false) is .None { return false }
+    s.position_ms = 0
+    true
 }
 
 /// Plays the song at the queue's place, after closing the one before it. A saved online song with no file asks for its link instead.
@@ -807,6 +819,12 @@ pub fn shown_ms(s: State) -> u64 {
     }
 }
 
+/// How long the song at the queue's place is: as its file says once it is loaded, before that as its list does. 0 when neither is known.
+pub fn song_length(s: State) -> u64 {
+    if s.length_ms > 0 { return s.length_ms }
+    if s.queue.current() is .Some(t) { t.interval_ms } else { 0 }
+}
+
 /// Where a pointer is along a bar, 0 to 1.
 pub fn drag_ratio(e: ui.DragEvent) -> f32 {
     if e.rect.w <= 0.0 { return 0.0 }
@@ -814,22 +832,22 @@ pub fn drag_ratio(e: ui.DragEvent) -> f32 {
     if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
 }
 
-/// The time a bar position points at, in milliseconds of the loaded song.
+/// The time a bar position points at, in milliseconds of the song.
 pub fn ratio_ms(s: State, r: f32) -> u64 {
-    (r * s.length_ms.to_f32()).to_u64()
+    (r * song_length(s).to_f32()).to_u64()
 }
 
-/// Moves the loaded song to the bar position the drag ended at.
+/// Moves the song to the bar position the drag ended at.
 priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
     s.scrub = .None
     // The next song would start at once from the last second of this one.
-    seek_to_ms(mut s, before_end(s.length_ms, ratio_ms(s, r)))
+    seek_to_ms(mut s, before_end(song_length(s), ratio_ms(s, r)))
 }
 
-/// Jumps `delta` ms from where the loaded song is, within the song. Nothing when no song is loaded or its length is not known.
+/// Jumps `delta` ms from where the song is, within the song. Nothing when its length is not known.
 priv fn seek_by(mut s: State, delta: i64) needs { playback.Native } {
-    if !loaded(s) || s.length_ms == 0 { return }
-    seek_to_ms(mut s, seek_target(s.position_ms, s.length_ms, delta))
+    let len = song_length(s)
+    if len > 0 { seek_to_ms(mut s, seek_target(s.position_ms, len, delta)) }
 }
 
 /// Where a jump of `delta` ms from `pos` lands in a song `len` ms long: not before its start, not past its end.
@@ -925,7 +943,7 @@ priv fn route(
     open && sh.route_event_with(e, mut w, mut s, draw, on)
 }
 
-/// Moves the loaded song to `ms`.
+/// Moves the song to `ms`; one that is not loaded yet starts there (start_or_skip).
 priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
     match s.song.take() {
         .Some(snd) => {
@@ -935,7 +953,7 @@ priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
             }
             s.song = .Some(snd)
         }
-        .None => {}
+        .None => s.position_ms = ms
     }
 }
 
