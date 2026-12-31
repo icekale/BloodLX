@@ -4,17 +4,23 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 
 > **非官方。** 与 lyswhut 和 LX Music 项目无关，不使用其名称、图标暗示官方身份。
 
-## 当前状态
+## 功能
 
-切片 1 和 2 基本完成，切片 5（音源）进行中（见 [docs/SPEC.md](docs/SPEC.md) 的切片表）。
+版本 0.1.0，Windows x64 和 macOS arm64。细节和已知限制见 [docs/SPEC.md](docs/SPEC.md)。
 
-- 已接上播放层（`app/playback`）：播放、暂停、上一首、下一首、点选、播放全部、随机、播完自动下一首，时间和进度条随播放更新。
-- 打开音乐：本地页有“打开文件…”和“选择文件夹…”（Windows 和 macOS）；也可以在启动时传入文件，在 Windows 上还可以把文件或文件夹拖进窗口，或拖到 `BloodLX.exe` 上。打开后直接播放。程序只开一个：再次启动会显示已经打开的窗口，并把文件交给它。
-- 设置页有“独占输出”开关（仅 Windows）。开启后每首歌按自己的采样率和位深独占输出；被占用或不支持时回退到共享模式。
-- 音源页能导入 LX 自定义音源（本地 `latest.js` 文件路径）：导入前先显示名称、作者、版本、主页和平台，点“安装”才加入，之后可启用或停用；搜索结果的“播放”取该音源的播放地址，下载整首后播放。导入的音源保存在 `Bloodlx/sources.json`（Windows 在 `%APPDATA%`，其它系统在 `~/.config`；启动时自动创建 `Bloodlx` 文件夹，设置、音源记录和从网址下载的脚本放在里面；本地导入的脚本仍用原文件，不要删除。旧版的 `bloodlx` 文件夹在 Linux 上不会自动沿用，需要手动改名），下次启动不用重新导入；文件损坏读不了时，原文件改名为 `config.json.broken-1`（或 `sources.json.broken-1`）留在原处，不会被覆盖；导入后脚本保持加载，播放时直接取链接（同一时间只保留一个脚本，换另一个音源播放时会重新加载）。
-- 下载（整合自 [go-music-dl](https://github.com/guohuiyuan/go-music-dl)，见 [docs/SPEC.md](docs/SPEC.md) 切片 8）：在线歌曲的 ⋯ 菜单和榜单、列表里有“下载”，榜单、推荐歌单和各列表页顶部有“全部下载”（一个队列，一首一首取）；存到下载文件夹（设置 › 通用里改，默认用户文件夹下的 `Music/BloodLX`），文件名是“歌手 - 歌名”，同名的歌词（.lrc）和封面一起存。没有导入对应音源时，酷我、5sing、网易云、酷狗和 QQ 音乐的歌用内置取链播放和下载（咪咕暂不支持）；JOOX 可以搜索，播放需要它的账号登录，暂不支持；汽水音乐可按歌名搜索（每次只返回几首到十几首，含只能试听的会员曲），也可粘贴歌曲 ID 或 /track/ 链接；免费整曲可播放和下载，会员曲目只有试听，不取。
-- 还没有做：在线曲库（歌单、排行榜）、远程列表（WebDAV）、均衡器、托盘和媒体键、多语言。
-- Windows 独占模式还没有在真实声卡上测过（远程桌面的虚拟声卡不支持独占，会回退到共享）。
+- **本地音乐**：本地页有“打开文件…”和“选择文件夹…”；也可以在启动时传入文件，在 Windows 上还可以把文件或文件夹拖进窗口，或拖到 `BloodLX.exe` 上。打开后直接播放。程序只开一个：再次启动会显示已经打开的窗口，并把文件交给它。
+- **格式**：WAV、FLAC、MP3，以及 AAC-LC 的 M4A 和 AAC。OGG、ALAC、HE-AAC 不支持。
+- **播放**：双击一行或点它的行号就播放；顺序、单曲循环、列表循环、随机；出错后可自动下一首；10 段均衡器；播放页有封面、滚动歌词（UTF-8 的 `.lrc`，没有时找在线歌词）和待播放列表。
+- **在线**：多平台搜索、QQ 音乐的推荐歌单和排行榜、WebDAV 远程列表。歌的播放地址来自你导入的 LX 自定义音源；没有对应音源时，酷我、5sing、网易云、酷狗、QQ 音乐和汽水的免费整曲用内置取链。咪咕和 JOOX 没有内置取链，会员曲目的试听片段不取。
+- **音源**：在设置 › 音源里从本地文件或网址导入，导入前先显示名称、作者、版本、主页和平台，点“安装”才加入，之后可启用、停用、排序和删除。本地导入的脚本仍用原文件，不要删除。
+- **下载**（整合自 [go-music-dl](https://github.com/guohuiyuan/go-music-dl)）：单首下载和整页“全部下载”，连同歌词和封面存到下载文件夹（设置 › 通用里改，默认用户文件夹下的 `Music/BloodLX`），文件名是“歌手 - 歌名”。
+- **列表**：我喜欢、最近播放和自建列表；可以从落雪的备份（`.lxmc`）导入收藏和列表。
+- **界面**：中文和英文，浅色和深色主题。Windows 上有托盘图标和媒体键，关闭窗口会收进托盘，从托盘菜单退出。
+- **独占输出**（仅 Windows，设置里打开）：每首歌按自己的采样率和位深独占输出；设备不接受时用共享输出，并在设置里说明。还没有在真实声卡上测过。
+
+设置和音源记录保存在 `Bloodlx` 文件夹里（Windows 在 `%APPDATA%`，其它系统在 `~/.config`）。文件损坏读不了时，原文件改名为 `config.json.broken-1`（或 `sources.json.broken-1`）留在原处，不会被覆盖。
+
+安装包没有签名：Windows 可能提示“Windows 已保护你的电脑”，点“更多信息”›“仍要运行”；如果提示缺少 `VCRUNTIME140.dll`，先装微软的 [Visual C++ 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)；macOS 第一次打开会被拦下，在“系统设置 › 隐私与安全性”里点“仍要打开”。
 
 ```sh
 bloodlx ~/Music      # 扫描该文件夹下的音乐并打开窗口
@@ -26,9 +32,14 @@ bloodlx song.m4a     # 打开窗口并播放这个文件，可以给多个
 ```
 workspace.blood          工作区，固定 Blood 工具链版本
 app/bloodlx/             桌面应用包
-  package.blood          包清单（依赖 Blood 自带的 ui）
+  package.blood          包清单和版本号
   main.blood             入口：窗口、状态、消息和界面
-  model/                 曲目、队列、本地曲库扫描（不依赖 ui，可单测）
+  model/                 曲目、队列、歌词、本地曲库扫描（不依赖 ui，可单测）
+app/playback/            播放和独占输出（miniaudio）
+app/aac/                 AAC 解码
+app/lxsdk/               LX 自定义音源、平台搜索和下载（QuickJS-ng、系统 curl）
+app/tray/                Windows 托盘、只开一个程序、拖放
+app/folderpick/          选择文件和文件夹的窗口
 docs/SPEC.md             规格：定位、许可边界、切片计划、数据模型、界面尺寸
 tools/lx-probe/          落雪（LX）自定义源兼容探针（独立包，见其 README）
 ```
@@ -59,4 +70,4 @@ Linux 上窗口依赖 Clang 16+、Vulkan 驱动和 wgpu-native v29；没有渲�
 
 ## 许可
 
-AGPL-3.0，见 [LICENSE](LICENSE)；第三方许可见 [licenses/](licenses/)，其中 LX Music 的 Apache-2.0 文本在 [licenses/Apache-2.0-LICENSE.txt](licenses/Apache-2.0-LICENSE.txt)。
+AGPL-3.0，见 [LICENSE](LICENSE)。用到的第三方项目见 [NOTICE](NOTICE)，它们的许可文本在 [licenses/](licenses/)；两个平台的安装包里都带有这些文件。
