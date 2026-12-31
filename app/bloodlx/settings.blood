@@ -463,16 +463,20 @@ priv fn import_steps(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
+/// The version a source tells, in words; "" when it tells none.
+priv fn version_words(s: State, version: str) -> str { if version.is_empty() { "" } else { t(s.lang, "版本 $version", "Version $version") } }
+
 /// The source that was read and waits to be installed.
 priv fn candidate(s: State, mut v: ui.View<Msg>, c: Palette, cand: Candidate) {
     let look = v.style(ui.Style { bg: .Some(c.sage(2)), radius: 8.0 })
     v.row("candidate", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center, pad: ui.Insets.all(12.0), style: look }) { mut v =>
         v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text_box("name", cand.source.name, .Fill, .Fixed { pt: 18.0 }, v.style(inked(13.5, ui.FACE_MEDIUM, c.text)))
-            small_print(mut v, "by", t(s.lang, "作者 ${cand.author} · 版本 ${cand.version}", "By ${cand.author} · version ${cand.version}"), c.muted)
-            small_print(mut v, "home", cand.homepage, c.muted)
+            let by = if cand.author.is_empty() { "" } else { t(s.lang, "作者 ${cand.author}", "By ${cand.author}") }
+            clipped(s, mut v, "by", dotted(by, version_words(s, cand.version)), c.muted)
+            clipped(s, mut v, "home", cand.homepage, c.muted)
             small_print(mut v, "platforms", platforms_text(cand.source.offers, s.lang), c.muted)
-            small_print(mut v, "path", cand.source.path, c.faint)
+            clipped(s, mut v, "path", cand.source.path, c.faint)
         }
         v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
             button(s, mut v, c, "cancel", t(s.lang, "取消", "Cancel"), false, .CancelImport)
@@ -483,14 +487,12 @@ priv fn candidate(s: State, mut v: ui.View<Msg>, c: Palette, cand: Candidate) {
 
 priv fn source_line(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
     let src = s.sources[i]
-    let offers = platforms_text(src.offers, s.lang)
     v.row("source-$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
         place(mut v, c, i, true)
         v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text_box("name", src.name, .Fill, .Fixed { pt: 18.0 }, v.style(inked(13.0, ui.FACE_MEDIUM, if src.enabled { c.text } else { c.muted })))
-            let known = if src.version.is_empty() { offers } else { t(s.lang, "版本 ${src.version} · $offers", "Version ${src.version} · $offers") }
-            small_print(mut v, "offers", known, c.muted)
-            small_print(mut v, "path", src.path, c.faint)
+            small_print(mut v, "offers", dotted(version_words(s, src.version), platforms_text(src.offers, s.lang)), c.muted)
+            clipped(s, mut v, "path", src.path, c.faint)
             if !src.last_error.is_empty() {
                 small_print(mut v, "error", t(s.lang, "上次失败：${src.last_error}", "Last failure: ${src.last_error}"), c.danger)
                 let slow = t(s.lang, "脚本的一次请求 20 秒没有返回就算失败", "A request fails after 20 seconds without an answer")
@@ -508,13 +510,15 @@ priv fn source_line(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
 
 // ---- Folders ----
 
-/// The row of a folder: its path, or `none` while there is none, and at the right the way to another one: the system's dialog, or a field for the
-/// path where the system has none.
+/// The row of a folder: its path, or `none`, which says what holds without one, and at the right the way to another one: the system's dialog, or a
+/// field for the path where the system has none.
 priv fn folder(
     s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, path: str, none: str
     move drop: Msg, move choose: Msg, enter: Option<Msg>, typed: |move str| -> Msg
 ) {
-    setting(mut v, c, key, label, if s.prefs.dialogs && !path.is_empty() { path } else { none }) { mut v =>
+    setting_with(mut v, c, key, label, |mut v: ui.View<Msg>| -> () {
+        if s.prefs.dialogs && !path.is_empty() { clipped(s, mut v, "path", path, c.muted) } else { small_print(mut v, "about", none, c.muted) }
+    }) { mut v =>
         v.row("ways", ui.Box { w: if s.prefs.dialogs { ui.Sizing.Hug } else { ui.Sizing.Fixed { pt: FIELD_W } }, h: .Hug, gap: 8.0 }) { mut v =>
             if s.prefs.dialogs {
                 if !path.is_empty() { button(s, mut v, c, "drop", t(s.lang, "恢复默认", "Use default"), false, drop.clone()) }
@@ -533,7 +537,7 @@ priv const FIELD_W: f32 = 300.0
 
 priv fn storage_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     group(mut v, c, "storage", t(s.lang, "存储与缓存", "Storage and cache")) { mut v =>
-        let no_music = t(s.lang, "没有设置，本地与下载页显示上次的队列", "Not set: Local and downloads shows the last queue")
+        let no_music = t(s.lang, "不设置时，本地与下载页显示上次的队列", "Without one, Local and downloads shows the last queue")
         folder(
             s, mut v, c, "music", t(s.lang, "音乐文件夹", "Music folder"), s.music_dir, no_music
             .Prefs(.DropMusicDir), .PickMusicDir, .Some(.ReadMusicDir), |move d: str| -> Msg { .MusicDir(d) }
@@ -545,7 +549,7 @@ priv fn storage_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
             rule(mut v, c, "rule-download")
         }
-        let usual = t(s.lang, "用户文件夹下的 Music/BloodLX", "Music/BloodLX in your user folder")
+        let usual = t(s.lang, "默认是用户文件夹下的 Music/BloodLX", "Without one, Music/BloodLX in your user folder")
         folder(
             s, mut v, c, "download", t(s.lang, "下载文件夹", "Download folder"), s.download_dir, usual
             .DownloadDir(""), .Prefs(.PickDownloadDir), .None, |move d: str| -> Msg { .DownloadDir(d) }

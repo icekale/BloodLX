@@ -45,6 +45,9 @@ priv fn key(mut w: ui.Scene<Msg>, mut s: State, k: ui.KeyIn) needs { playback.Na
     redraw(mut w, mut s)
 }
 
+/// All the words the window draws.
+priv fn drawn(w: ui.Scene<Msg>) -> str { std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()) }
+
 /// Presses and lets go `x`, `y` points into the node `id`.
 priv fn press_at(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, x: f32, y: f32) needs { playback.Native } {
     let .Some(r) = w.rect_of(id) else { assert false; return }
@@ -464,8 +467,7 @@ test "the password is typed and corrected in its middle, while the window draws 
         // 7 letters, each a dot of 3 bytes.
         assert w.a11y.speak(secret_id()) == "Password, text field, ${"?".repeat(21)}"
         for id in w.slab.v.decl.id { assert !w.a11y.speak(id).contains("Zebra") }
-        let drawn = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
-        assert drawn.contains("Keyboard shortcuts") && !drawn.contains("Zebra")
+        assert drawn(w).contains("Keyboard shortcuts") && !drawn(w).contains("Zebra")
         // Without a letter typed it is not saved again, and with one it is.
         s.config_dirty = false
         key(mut w, mut s, .Left)
@@ -540,12 +542,12 @@ test "in the smallest window the settings scroll to their end by the wheel, by P
                 for _ in 0..20 { key(mut w, mut s, .PageDown) }
             } else {
                 // There are 50, and backwards the last one is not counted again.
+                let sh = ui.Window.headless(ui.tokens.Theme.Dark)
                 for (shift, last) in [(false, "about/card/reports/issues"), (true, "look/card/theme/pick")] {
                     let seen: u64 = 0
                     for _ in 0..150 {
-                        send(mut w, mut s, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods { shift: shift } })
-                        redraw(mut w, mut s)
-                        // The ring goes round controls, not round the parts of the window that Tab stops at too.
+                        live_key(mut w, mut sh, mut s, .Tab, ui.Mods { shift })
+                        // The ring goes round controls, not round the parts of the window that Tab goes past.
                         assert s.ring_at is .None || s.ring_at is .Some(r) && r.h < 45.0
                         if !on_page(w) { continue }
                         seen = seen + 1
@@ -570,7 +572,7 @@ test "the wheel scrolls the settings with the pointer on any control" {
         let paths = [
             "look/card/theme/pick", "look/card/flow/switch", "look/card/start/pick", "play/card/qualities-room/qualities/quality-0/down-slot/down"
             "eq/card/head/reset", "eq/card/bands/sliders/band-0/slider", "lyric/card/size/slider", "sources/card/importing/path/field/text"
-            "sources/card/importing/path/field/wipe-at/wipe", "webdav/card/password/room/field"
+            "sources/card/importing/path/field/wipe-at/wipe", "storage/card/music/words/path", "webdav/card/password/room/field"
         ]
         for path in paths {
             let s = all_settings()
@@ -667,6 +669,59 @@ test "a select shows that it has the focus when a key shut its list, and after a
             send(mut w, mut s, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods { shift: true } })
             redraw(mut w, mut s)
             assert s.ring == id
+        }
+    }
+}
+
+test "a path or an address stays on one line however long it is, and shows whole while the pointer is on it" {
+    let long = "D:/${"a very long folder name/".repeat(12)}"
+    let s = all_settings()
+    let w = settings_window(mut s, WIN_MIN_W, WHOLE_H)
+    let l = all_settings()
+    l.music_dir = "$long/music"
+    l.download_dir = "$long/new"
+    l.sources[0].path = "$long/s0.js"
+    l.importing = .Some(Candidate { source: Source { path: "$long/s2.js", name: "S2" }, author: "$long/A", version: "1", homepage: "https://$long" })
+    let lw = settings_window(mut l, WIN_MIN_W, WHOLE_H)
+    let lines: [(str, str)] = [
+        ("storage/card/music/words/path", l.music_dir.clone())
+        ("storage/card/download/words/path", l.download_dir.clone())
+        ("sources/card/sources-room/sources/source-0/words/path", l.sources[0].path.clone())
+        ("sources/card/importing/candidate/words/by", "By $long/A · Version 1")
+        ("sources/card/importing/candidate/words/home", "https://$long")
+        ("sources/card/importing/candidate/words/path", "$long/s2.js")
+    ]
+    for (at, words) in lines {
+        let .Some(r) = lw.rect_of(node_at(at)) else { assert false; return }
+        assert r.h == 18.0
+        assert sends(mut lw, l, [ui.Input.Move { x: r.x + 20.0, y: r.y + 9.0 }]) == .Hint(words.clone(), r.x, r.y, r.w, r.h)
+        // Tab goes past it, and a screen reader does not take it for a button.
+        let over = node_at(at).child("over")
+        assert sends(mut lw, l, [ui.Input.Focus { id: over }]) == .Layer(.Past(false)) && lw.a11y.speak(over) == ""
+    }
+    // The rows are as high as with short ones; only the address of the script stands there now, which had none.
+    let (.Some(a), .Some(b)) = (w.rect_of(node_at("storage/card")), lw.rect_of(node_at("storage/card"))) else { assert false; return }
+    assert a.h == b.h
+}
+
+test "a source that does not say who made it or its version leaves the words out, and so does a folder that is not set" {
+    let ways: [(str, str, str)] = [("A", "1", "By A · Version 1"), ("A", "", "By A"), ("", "1", "Version 1"), ("", "", "")]
+    for (author, version, words) in ways {
+        let source = Source { path: "s2", name: "S2", version: version.clone(), offers: [lxsdk.Offer { platform: "wy", qualitys: ["128k"] }] }
+        let s = State { importing: .Some(Candidate { source, author: author.clone(), version: version.clone(), homepage: "" }), ..all_settings() }
+        s.sources[0].version = version.clone()
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        let by = node_at("sources/card/importing/candidate/words/by")
+        assert (w.rect_of(by) is .None) == words.is_empty() && drawn(w).contains(words)
+        assert !drawn(w).contains("By  ") && !drawn(w).contains("Version  ")
+    }
+    // Where a path is typed in a field, the words beside it are true with one and without.
+    for dialogs in [true, false] {
+        for dir in ["", "D:/Music"] {
+            let s = State { music_dir: dir.clone(), download_dir: dir.clone(), prefs: Prefs { dialogs }, ..all_settings() }
+            let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+            assert !drawn(w).contains("Not set")
+            assert drawn(w).contains("Without one") == (!dialogs || dir.is_empty())
         }
     }
 }
