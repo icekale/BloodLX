@@ -9,7 +9,15 @@ app=out/BloodLX.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build --release bloodlx.main -o "$app/Contents/MacOS/BloodLX"
-cp LICENSE NOTICE "$app/Contents/Resources/"
+cp -R LICENSE NOTICE licenses "$app/Contents/Resources/"
+
+icons=$(mktemp -d)/BloodLX.iconset
+mkdir "$icons"
+for s in 16 32 128 256 512; do
+  sips -z $s $s app/bloodlx/icon/logo-macos.png --out "$icons/icon_${s}x$s.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) app/bloodlx/icon/logo-macos.png --out "$icons/icon_${s}x$s@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/BloodLX.icns"
 
 cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
@@ -19,6 +27,7 @@ cat > "$app/Contents/Info.plist" <<P
   <key>CFBundleName</key><string>BloodLX</string>
   <key>CFBundleDisplayName</key><string>BloodLX</string>
   <key>CFBundleExecutable</key><string>BloodLX</string>
+  <key>CFBundleIconFile</key><string>BloodLX</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
@@ -26,7 +35,7 @@ cat > "$app/Contents/Info.plist" <<P
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>LSMultipleInstancesProhibited</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Apache License 2.0. Unofficial; not affiliated with LX Music.</string>
+  <key>NSHumanReadableCopyright</key><string>GNU AGPL v3.0. Unofficial; not affiliated with LX Music.</string>
 </dict></plist>
 P
 

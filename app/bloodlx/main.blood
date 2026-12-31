@@ -277,6 +277,8 @@ pub struct State {
     pub list_songs: Vec<lxsdk.Song> = Vec.new()
     pub list_note: str = ""
     pub lists_wait: bool = false
+    /// The sort, the list or the board clicked while another request ran; begin_asked starts it when that one ends. The last click wins.
+    pub asked: Option<Msg> = .None
     /// The page the play now under way was started from: its lines go to that page's line, not to the others.
     pub play_page: Page = Page.Search
     /// What the background request is for: 0 none, 1 a search, 2 a lyric, 3 the search for a song's online lyric, 4 that lyric,
@@ -289,7 +291,7 @@ pub struct State {
     pub lrc: Vec<LrcLine> = Vec.new()
     /// The file that lrc was read from; "" when none.
     pub lrc_path: str = ""
-    /// Whether the song that plays has its .lrc file beside it; that lyric wins over the online one.
+    /// Whether the song that plays has a readable .lrc file beside it; that lyric wins over the online one.
     pub lrc_local: bool = false
     /// The song whose online lyric the background request (job 3 or 4) is for; "" when none.
     pub online_job: str = ""
@@ -377,6 +379,9 @@ pub struct State {
     pub panel_open: bool = true
     /// The row of the song table selected by a click or the arrows, and the row whose "…" menu is open. Not kept across runs.
     pub sel: Option<u64> = .None
+    /// The row last clicked and when (second_click). Not kept across runs.
+    pub clicked: Option<u64> = .None
+    pub clicked_ns: u64 = 0
     pub menu: Option<u64> = .None
     /// The item of the open song menu the keyboard is on, counted from the top. Not kept across runs.
     pub menu_pick: u64 = 0
@@ -916,6 +921,14 @@ priv fn play_row(s: State, i: u64) -> Msg {
         .Search => .PlayHit(i)
         _ => .PlayShelf(i)
     }
+}
+
+/// Whether the click on row `i` at `now` (nanoseconds) is the second one within half a second: a double click, which plays the song.
+pub fn second_click(mut s: State, i: u64, now: u64) -> bool {
+    let twice = s.clicked == .Some(i) && now - s.clicked_ns < 500_000_000
+    s.clicked = if twice { .None } else { .Some(i) }
+    s.clicked_ns = now
+    twice
 }
 
 /// What a row's heart sends: the like in the page's own list.
@@ -1494,12 +1507,12 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
     let side = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 25.0 + title_bar_inset(), right: 12.0, bottom: 11.0, specified: true } })
     let brand = v.style(ui.Style { font: font(17.0, ui.FACE_BOLD), color: .Some(c.text) })
     let group = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint), pad: ui.Insets { left: 12.0, top: 19.0, right: 0.0, bottom: 10.5, specified: true } })
-    // The brand mark is the one filled square of the sidebar, in the text colour: accent stays for the play button and the progress.
+    // The brand mark is the logo in the text colour, the one filled square of the sidebar: accent stays for the play button and the progress.
     let mark = v.style(ui.Style { bg: .Some(c.text), radius: 8.0 })
     v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: NAV_GAP, style: side }) { mut v =>
         v.row("brand-row", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 13.0, specified: true } }) { mut v =>
             v.row("brand-mark", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: mark }) { mut v =>
-                draw_icon(mut v, "brand-note", .Note, 19.0, c.bg)
+                draw_icon(mut v, "brand-logo", .Logo, 28.0, c.bg)
             }
             v.text("brand", "BloodLX", brand)
         }
@@ -1932,7 +1945,13 @@ priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                     switch_control(mut v, c, "exclusive", s.exclusive)
                 }
             }
-            v.text("exclusive-note", t(s.lang, "开启后，每首歌按自己的采样率和位深独占输出，切歌时有短暂间隔。", "When on, each song takes the output exclusively at its own rate and bit depth, with a short gap between songs."), note)
+            let refused = s.exclusive && s.out is .Some(e) && e.fell_back()
+            let about = if refused {
+                t(s.lang, "声音设备没有接受这首歌的独占输出，正在用共享输出。", "The sound device refused exclusive output for this song. It plays through the shared output.")
+            } else {
+                t(s.lang, "开启后，每首歌按自己的采样率和位深独占输出，切歌时有短暂间隔。", "When on, each song takes the output exclusively at its own rate and bit depth, with a short gap between songs.")
+            }
+            v.text("exclusive-note", about, note)
         } else {
             v.text("exclusive-note", t(s.lang, "独占输出目前只在 Windows 上可用。", "Exclusive output is available on Windows only."), note)
         }
@@ -2261,7 +2280,7 @@ priv fn skeleton_rows(mut v: ui.View<Msg>, c: Palette, n: u64, h: f32, gap: f32)
     }
 }
 
-/// A table of songs. A click selects a row; its number plays the song (play_row),
+/// A table of songs. A click selects a row; its number, or a double click on the row, plays the song (play_row),
 /// its heart likes it, and its "…" opens the song's menu. Only the rows in the window are built, and the wheel moves the window (TableScroll).
 priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
     let shelf = s.page != .Local
@@ -2504,6 +2523,14 @@ pub fn main() -> u8 {
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
     s.sources = provide { std.sys.Host } { load_saved() }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
+    // Without a seed of its own, each run shuffles in the same order.
+    let random = provide { std.sys.Host } { try std.sys.Random.bytes(8) }
+    if random is .Ok(bytes) {
+        // Eight bytes from 0, so the shift drops no bit; never 0, which xorshift stays at.
+        let seed: u64 = 0
+        for b in bytes { seed = (seed << 8) | b.to_u64() }
+        s.queue.seed = seed | 1
+    }
     library_at_start(mut s)
     // A folder given on the command line is the library, as before; the saved music folder only fills in when there is none.
     if dir.is_empty() && !s.music_dir.is_empty() { provide { std.sys.Host } { load_music_dir(mut s) } }
@@ -2533,7 +2560,8 @@ pub fn main() -> u8 {
             let scene: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
-            ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                let msg = if sent is .SelectRow(i) && second_click(mut st, i, provide { std.sys.Host } { std.sys.Clock.now() }) { play_row(st, i) } else { sent }
                 let was = st.playing
                 let ticked = match msg.clone() {
                     .Tick(_) => true
@@ -2673,6 +2701,8 @@ pub fn main() -> u8 {
                             c.after(std.time.millis(50), .Poll)
                         } else if begin_replay(mut st) {
                             // A song to play goes before the lists and the download queue.
+                            c.after(std.time.millis(50), .Poll)
+                        } else if begin_asked(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         } else if st.boards_wait && st.page == .Discover && begin_boards(mut st) {
                             c.after(std.time.millis(50), .Poll)

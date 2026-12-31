@@ -68,7 +68,7 @@ LX_SRC=/path/to/lx-music-desktop ./sdk/build.sh        # 生成 sdk/build/lx-sdk
 | fish、helloworld、hyw、qingliang | 酷我 `car-er.kuwo.cn`，`bitrate$2000&format$flac` | 200，audio/x-flac |
 | allinone、feichangdao、suyin | oiapi 中转的缓存链接，同一个地址反复返回 | 410 |
 | doubao、qdy、changqing、xinglan、jiexiang | 实际是 mp3 或 JSON 跳转 | 不是 flac |
-| huanyin、xinghai、yuningxi、huibq | 超时或解析失败 | |
+| huanyin、xinghai、yuningxi、huibq | 超时或解析失败（2026-12-31：yuningxi 在 BloodLX 里能取到酷我 320k，huibq 仍超时） | |
 
 酷我官方接口 `br=2000kflac` 也直接返回完整 flac（audio/x-flac，约 53 MB，24 位，44.1 kHz），
 播放层解码正常（约 1983 倍实时）。
