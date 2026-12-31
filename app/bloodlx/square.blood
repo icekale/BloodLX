@@ -1,0 +1,280 @@
+/// The playlist square 歌单广场: the playlists of a tag, and the tags to choose from, the ones used most as tabs and all of them in a list by their
+/// groups. It looks and moves as Lilt's does (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_square.go.
+/// shortcut: Lilt's tabs 官方歌单 and 编辑精选, and its second row of tags under a category that has some, are not here, upgrade when lxsdk asks QQ
+/// Music for its square: the tags it gives now have no tags of their own.
+namespace bloodlx
+
+/// Where a page's column begins in the window, and how wide it is in a window `win_w` wide.
+pub const PAGE_X: f32 = SIDEBAR_W + 1.0 + PAGE_PAD
+pub fn page_w(win_w: f32) -> f32 { win_w - PAGE_X - PAGE_PAD }
+
+// ---- Small choices ----
+
+/// The small choices that stand in a row: a tab of the square, a tag in the list of all, a tab of the search page, and one of the smallest sort.
+@derive(Copy, Eq)
+pub enum Chip { Tab, Tag, Find, Sub }
+
+/// How such a choice looks: how high it is, the room at its ends, its words' size and face, their ink at rest and under the pointer, and the fill and
+/// the ink of the one chosen.
+@derive(Copy)
+priv struct ChipLook { h: f32, pad: f32, size: f32, face: u8, rest: ui.Color, warm: ui.Color, fill: ui.Color, on: ui.Color }
+
+priv fn chip_look(c: Palette, kind: Chip) -> ChipLook {
+    let (fill, on) = (c.green(3), c.green(11))
+    match kind {
+        .Tab => ChipLook { h: 30.0, pad: 13.0, size: 13.0, face: ui.FACE_MEDIUM, rest: c.muted, warm: c.text, fill, on }
+        .Tag => ChipLook { h: 26.0, pad: 10.0, size: 12.5, face: ui.FACE_REGULAR, rest: c.text, warm: c.text, fill, on }
+        .Find => ChipLook { h: 33.0, pad: 13.0, size: 14.0, face: ui.FACE_SEMIBOLD, rest: c.muted, warm: c.muted, fill: c.bg.over_srgb(c.accent, 0.12), on }
+        .Sub => ChipLook { h: 26.0, pad: 11.0, size: 12.0, face: ui.FACE_MEDIUM, rest: c.muted, warm: c.text, fill: c.hover, on: c.text }
+    }
+}
+
+/// How wide the choice `label` is. The chosen one's words are bolder.
+pub fn chip_w(mut v: ui.View<Msg>, c: Palette, label: str, kind: Chip, on: bool) -> f32 {
+    let l = chip_look(c, kind)
+    std.f32.ceil(v.measure_text(label, font(l.size, if on { ui.FACE_SEMIBOLD } else { l.face }))) + 2.0 * l.pad
+}
+
+/// A small choice, `on` when it is the one chosen. A press sends `msg`.
+pub fn chip(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, kind: Chip, on: bool, move msg: Msg) {
+    let l = chip_look(c, kind)
+    let hot = v.hover_within(v.scope_id().child(key))
+    let k = v.spring("${key}-hot", if hot { 1.0 } else { 0.0 }, over(0.12))
+    let lit = v.spring("${key}-lit", if on { 1.0 } else { 0.0 }, over(0.12))
+    let bg = c.hover.mix_srgb(l.fill, lit).with_alpha(std.num.max(k, lit))
+    let ink = l.rest.mix_srgb(l.warm, k).mix_srgb(l.on, lit)
+    let w = chip_w(mut v, c, label, kind, on)
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, transition: .Snap })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: l.h }, align: .Center, justify: .Center, style: look }) { mut v =>
+        press(s, mut v, move msg)
+        v.describe(ui.SELECTABLE | if on { ui.SELECTED } else { 0u8 }, label)
+        v.text("label", label, v.style(ui.Style { font: font(l.size, if on { ui.FACE_SEMIBOLD } else { l.face }), color: .Some(ink) }))
+    }
+}
+
+/// The lines that things of these widths fill in `room` points, `gap` points between two of them: the first of each line and the one after its last.
+pub fn wrapped(widths: [f32], gap: f32, room: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from = 0u64
+    let wide: f32 = 0.0
+    for i in 0..widths.len {
+        if i > from && wide + gap + widths[i] > room {
+            out.push((from, i))
+            from = i
+        }
+        wide = if i == from { widths[i] } else { wide + gap + widths[i] }
+    }
+    if from < widths.len { out.push((from, widths.len)) }
+    out
+}
+
+// ---- The page ----
+
+/// The tabs of the square: the playlists of all tags, the tags used most, and the chosen one where it is none of them.
+pub fn square_tags(s: State) -> Vec<lxsdk.Tag> {
+    let out: Vec<lxsdk.Tag> = [lxsdk.Tag { id: "", name: t(s.lang, "推荐", "Recommended") }]
+    let there = s.net.tag.is_empty()
+    for tag in s.net.hot_tags {
+        there = there || tag.id == s.net.tag
+        out.push(tag.clone())
+    }
+    if there { return out }
+    for group in s.net.tags.list {
+        for tag in group.tags {
+            if tag.id == s.net.tag {
+                out.push(tag.clone())
+                return out
+            }
+        }
+    }
+    out
+}
+
+/// Its playlists in a window `win_w` wide.
+priv fn square_grid(s: State, win_w: f32) -> Grid {
+    let w = page_w(win_w)
+    Grid { w, cols: card_columns(w, LIST_MIN), n: s.net.square.list.len() }
+}
+
+/// The page 歌单广场: its tabs, and the playlists of the chosen one. They go on as long as the platform has more (need_more).
+pub fn square_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let win = v.vp()
+    let view = win.h - STRIP_H - BAR_H
+    let g = square_grid(s, win.w)
+    let p = s.panes[Area.Page.ix()]
+    scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 20.0) }) { mut v =>
+            heading(mut v, c, "", Page.Square.title(s.lang), "")
+            square_tabs(s, mut v, c, g.w)
+        }
+        v.col("cards", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, 0.0, PAGE_PAD, 48.0) }) { mut v =>
+            let failed = t(s.lang, "歌单加载失败", "The playlists could not be loaded")
+            if g.n == 0 {
+                match s.net.square.load {
+                    .Failed(_) => failed_here(s, mut v, c, failed, .Again)
+                    .Here => nothing_here(mut v, c, t(s.lang, "暂无歌单", "No playlists"))
+                    .None | .Coming => cards_bones(mut v, c, "bones", PAGE_X, Grid { n: 2 * g.cols, ..g }, false)
+                }
+                return
+            }
+            // The head's height is learned from the first picture of the page.
+            let heads = s.net.square.list
+            card_grid(mut v, "grid", g, y - std.num.max(p.head, 0.0), view, |mut v, i, side| list_card_h(mut v, heads[i], side)) { mut v, i, side =>
+                list_card(s, mut v, c, "list", heads[i], side, false)
+            }
+            foot_of(s, mut v, c, s.net.square.load, s.net.square.has_more(), failed)
+        }
+    }
+}
+
+/// The end of a list that comes page by page: it says that more is on its way or did not come, and is empty once all is here.
+priv fn foot_of(s: State, mut v: ui.View<Msg>, c: Palette, load: Load, more: bool, failed: str) {
+    match load {
+        .Failed(_) => more_foot(s, mut v, c, failed, .Again)
+        _ => if more || load == .Coming { more_foot(s, mut v, c, "", .Again) } else { v.spacer("foot", .Fill, .Fixed { pt: 56.0 }) }
+    }
+}
+
+/// The covers of the playlists in sight, for covers_shown.
+pub fn square_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
+    let p = s.panes[Area.Page.ix()]
+    grid_wants(mut out, s.net.square.list, square_grid(s, win.w), p.y - std.num.max(p.head, 0.0), win.h - STRIP_H - BAR_H)
+}
+
+/// The tabs in as many lines as they need, and the button for all tags at the right end of the first.
+priv fn square_tabs(s: State, mut v: ui.View<Msg>, c: Palette, w: f32) {
+    let all = t(s.lang, "全部分类", "All tags")
+    let button = 55.0 + std.f32.ceil(v.measure_text(all, font(12.5, ui.FACE_MEDIUM)))
+    let room = w - button - 10.0
+    let tags = square_tags(s)
+    let widths: Vec<f32> = []
+    for tag in tags { widths.push(chip_w(mut v, c, tag.name, .Tab, tag.id == s.net.tag)) }
+    if s.net.tags.load is .None || s.net.tags.load is .Coming { widths.append_move([64.0, 54.0, 54.0, 54.0]) }
+    let lines = wrapped(widths, 6.0, room)
+    v.row("tabs-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        v.col("tabs", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 6.0 }) { mut v =>
+            for r in 0..lines.len() {
+                v.row_at("line", r, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 6.0 }) { mut v =>
+                    let (from, end) = lines[r]
+                    let x = PAGE_X
+                    for i in from..end {
+                        if i < tags.len() {
+                            chip(s, mut v, c, "tab-$i", tags[i].name, .Tab, tags[i].id == s.net.tag, .PickTag(tags[i].id.clone()))
+                        } else {
+                            bone(mut v, c, "bone-$i", x, widths[i], 30.0, 15.0, c.bg)
+                        }
+                        x += widths[i] + 6.0
+                    }
+                }
+            }
+        }
+        all_tags_button(s, mut v, c, all, button)
+    }
+}
+
+priv fn all_tags_button(s: State, mut v: ui.View<Msg>, c: Palette, label: str, w: f32) {
+    let open = s.pop is .Tags
+    let hot = v.hover_within(v.scope_id().child("all-tags"))
+    let k = v.spring("all-tags-hot", if hot { 1.0 } else { 0.0 }, over(0.12))
+    let deep = v.spring("all-tags-open", if open { 1.0 } else { 0.0 }, over(0.12))
+    let turn = v.spring("all-tags-turn", if open { 1.0 } else { 0.0 }, over(0.14))
+    let ink = c.muted.mix_srgb(c.text, std.num.max(k, deep))
+    let look = v.style(ui.Style {
+        bg: .Some(c.bg.mix_srgb(c.hover, k).mix_srgb(c.press, deep)), border: .Some(c.line), border_w: 0.5, radius: 999.0, transition: .Snap
+    })
+    v.row("all-tags", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 }, gap: 5.0, align: .Center, pad: sides(11.0, 0.0, 10.0, 0.0), style: look }) { mut v =>
+        press(s, mut v, .Pop(if open { .None } else { .Tags }))
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, label)
+        draw_icon(mut v, c, "icon", .Grid, 13.0, ink)
+        words(mut v, "label", label, 12.5, ui.FACE_MEDIUM, ink)
+        chevron(mut v, 11.0, ink, turn)
+    }
+}
+
+// ---- All tags ----
+
+/// How wide the name of a group is, with the gap to its tags.
+priv const GROUP_W: f32 = 56.0
+
+/// All tags by their groups, under their button. A press on one shows its playlists; what is longer than its room scrolls.
+pub fn tags_pop(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let win = v.vp()
+    let w = std.num.clamp(win.w - 312.0, 340.0, 580.0)
+    let room = std.num.clamp(win.h - 220.0, 220.0, 430.0)
+    // The button's foot: the page's title and the button lie above it, and scroll with the page.
+    let top = STRIP_H + PAGE_TOP + 57.9 + 30.0 + 8.0 - s.panes[Area.Page.ix()].y
+    pop_layer(mut v, "tags-pop", .Pop(.None)) { mut v =>
+        let place = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.col("tags-place", ui.Box { w: .Fill, h: .Fill, align: .End, style: place, pad: sides(0.0, top, PAGE_PAD, 0.0) }) { mut v =>
+            let look = v.style(ui.Style { shadow_dy: 14.0, shadow_blur: 36.0, ..pop_look(c, 14.0) })
+            let x = win.w - PAGE_PAD - w + 20.0
+            match s.net.tags.load {
+                .Failed(_) => v.col("tags-box", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.all(24.0), style: look }) { mut v =>
+                    let why = t(s.lang, "全部分类加载失败", "The tags could not be loaded")
+                    v.text("tags-failed", why, v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) }))
+                    again_button(s, mut v, c, .Again)
+                }
+                .Here => {
+                    let lines = tag_lines(s, mut v, c, w - 40.0 - GROUP_W)
+                    let high: f32 = 32.0
+                    for i in 0..lines.len() { high += group_h(lines[i].len()) + if i > 0 { 20.5 } else { 0.0 } }
+                    let view = std.num.min(high, room)
+                    v.col("tags-box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: view }, style: look }) { mut v =>
+                        scroll_area(s, mut v, c, .Tags, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, _y => tag_groups(s, mut v, c, lines) }
+                    }
+                }
+                .None | .Coming => v.col("tags-box", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 12.0, pad: ui.Insets.xy(20.0, 18.0), style: look }) { mut v =>
+                    for i in 0u64..4 {
+                        v.row_at("group", i, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 12.0, align: .Center }) { mut v =>
+                            bone_line(mut v, c, "name", x, 36.0, 12.0, 15.6, c.card)
+                            bone(mut v, c, "tags", x + 48.0, w - 88.0, 26.0, 13.0, c.card)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The lines the tags of each group fill in `room` points.
+priv fn tag_lines(s: State, mut v: ui.View<Msg>, c: Palette, room: f32) -> Vec<Vec<(u64, u64)>> {
+    let out: Vec<Vec<(u64, u64)>> = []
+    for group in s.net.tags.list {
+        let widths: Vec<f32> = []
+        for tag in group.tags { widths.push(chip_w(mut v, c, tag.name, .Tag, tag.id == s.net.tag)) }
+        out.push(wrapped(widths, 6.0, room))
+    }
+    out
+}
+
+/// How high a group is whose tags fill `lines` lines: at least as high as its name.
+priv fn group_h(lines: u64) -> f32 { std.num.max(lines.to_f32() * 32.0 - 6.0, 24.0) }
+
+priv fn tag_groups(s: State, mut v: ui.View<Msg>, c: Palette, lines: Vec<Vec<(u64, u64)>>) {
+    v.col("groups", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(20.0, 16.0) }) { mut v =>
+        for i in 0..lines.len() {
+            let group = s.net.tags.list[i]
+            if i > 0 {
+                v.col("cut-$i", ui.Box { w: .Fill, h: .Fixed { pt: 20.5 }, justify: .Center }) { mut v =>
+                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 0.5 }, style: v.style(ui.Style { bg: .Some(c.line) }) })
+                }
+            }
+            v.row_at("group", i, ui.Box { w: .Fill, h: .Fixed { pt: group_h(lines[i].len()) }, gap: 12.0 }) { mut v =>
+                v.row("name-at", ui.Box { w: .Fixed { pt: GROUP_W - 12.0 }, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                    words(mut v, "name", group.name, 12.0, ui.FACE_SEMIBOLD, c.muted)
+                }
+                v.col("tags", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    for r in 0..lines[i].len() {
+                        let (from, end) = lines[i][r]
+                        v.row_at("line", r, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 6.0 }) { mut v =>
+                            for k in from..end {
+                                let tag = group.tags[k]
+                                chip(s, mut v, c, "tag-$k", tag.name, .Tag, tag.id == s.net.tag, .PickTag(tag.id.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
