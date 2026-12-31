@@ -279,3 +279,42 @@ test "the changes the settings file keeps save it, and a playback tick does not"
     assert saves_config(.DownloadDir("x"))
     assert !saves_config(.Poll)
 }
+
+test "a settings file that cannot be read is kept under another name, and the next save does not write over it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        let s = start_state("")
+        load_config(file.clone(), mut s)
+        assert s.problem.is_empty() && !std.sys.Fs.exists("$file.broken-1")?
+        // A file cut in the middle of a write, then one whose bytes are not text.
+        std.sys.write_text(file.clone(), "{\"volume\":35,\"loved\":[{\"id\":\"a\",\"na")?
+        load_config(file.clone(), mut s)
+        assert s.problem.contains("config.json.broken-1") && s.volume == 0.8
+        assert save_config(file.clone(), s)
+        assert std.sys.Fs.read_text("$file.broken-1")?.contains("\"id\":\"a\"")
+        std.sys.Fs.write(file.clone(), [255u8, 254, 0])?
+        load_config(file.clone(), mut s)
+        assert s.problem.contains("config.json.broken-2") && std.sys.Fs.read("$file.broken-2")?.len() == 3
+        assert std.sys.Fs.read_text("$file.broken-1")?.contains("\"id\":\"a\"")
+        // The sources' list is kept the same way.
+        std.sys.write_text(file.clone(), "[{\"name\":\"x\",")?
+        assert load_sources(file.clone()).is_empty() && std.sys.Fs.exists("$file.broken-3")? && !std.sys.Fs.exists(file)?
+    }
+}
+
+test "settings that can be neither read nor moved are not written over in that run" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        // Every name to keep it under is taken.
+        for k in 1..100 { std.sys.write_text("$file.broken-$k", "")? }
+        std.sys.write_text(file.clone(), "{")?
+        let s = start_state("")
+        load_config(file.clone(), mut s)
+        assert s.config_off && s.problem.contains("config.json")
+        assert !save_config(file.clone(), s) && std.sys.Fs.read_text(file)? == "{"
+    }
+}
