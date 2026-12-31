@@ -384,6 +384,8 @@ pub struct State {
     /// The control the keyboard is on (learn), none after a click, and the place in the window of the ring round it.
     pub ring: ui.Id = ui.Id.none()
     pub ring_at: Option<ui.Rect> = .None
+    /// The heart that swells after a press (kit.blood).
+    pub popped: Popped = Popped {}
     /// The songs ticked on the page. Not kept across runs.
     pub marks: Marks = Marks {}
     /// The play page's own state (now.blood). Not kept across runs.
@@ -442,7 +444,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             }
         }
         .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
-        .Love(i) => if s.queue.tracks.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
+        .Love(i) => if s.queue.tracks.get_cloned(i) is .Some(t) { press_heart(mut s, t) }
         .PlayShelf(i) => {
             // A song found is played now, and the queue goes on after it.
             if s.page == .Search {
@@ -456,7 +458,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
                 start_current(mut s)
             }
         }
-        .LoveShelf(i) => if table_track(s, i) is .Some(t) { toggle_loved(mut s, t) }
+        .LoveShelf(i) => if table_track(s, i) is .Some(t) { press_heart(mut s, t) }
         .Query(q) => s.query = q.clone()
         .PlatformAt(i) => pick_platform(mut s, platform_id_at(i))
         .Submit => {
@@ -1541,6 +1543,11 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             // After a turn of the wheel the part glides for 150 ms, and then lies still for 160.
             c.after(std.time.millis(if m is .Over(_) { 120 } else { 310 }), .Pane(a, .Rest(st.panes[a.ix()].run)))
         }
+        .Now(.Swipe(by, side, at)) => {
+            update(mut st, .Now(.Swipe(by, side, at)))
+            // The last push of two fingers lets the cover go.
+            c.after(std.time.millis(SWIPE_REST.to_i64() / 1000000), .Now(.Drop(side, at + SWIPE_REST)))
+        }
         .MoveRow(from, to) => {
             // The keyboard stays on the song it moves.
             let on_it = st.ring == row_id(from)
@@ -1580,6 +1587,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     refresh_lyric(mut st)
     refresh_cover(mut st, host)
     now_tick(mut st, host, ui.WindowHost.now_ns())
+    st.popped.tick(ui.WindowHost.now_ns())
     if wall_tick(mut st, host) { c.after(std.time.millis(50), .Wall) }
     // What the page shows is asked for by itself, however the page was opened.
     need(mut st)
@@ -1603,7 +1611,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     if msg == .Beat { st.daily.step(std.sys.Clock.now(), st.playing && day_ours(st)) }
     // The wave of the progress bar and the play page move with every picture, and so do the card of the day and the light over what still loads. A
     // window that is hidden draws none, and this keeps its loop from spinning.
-    if (st.playing || now_busy(st) || st.daily.moves() || page_waits(st)) && !st.beating {
+    if (st.playing || now_busy(st) || st.popped.at != 0 || st.daily.moves() || page_waits(st)) && !st.beating {
         st.beating = true
         c.after(std.time.millis(16), .Beat)
     }
@@ -1753,6 +1761,7 @@ pub fn main() -> u8 {
                         if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) {
                             let _ = sh.present(mut scene, kind, more)
                             wanted = covers_shown(s, scene.vp())
+                            if now_shown(mut s) { scene.invalidate() }
                         }
                         moving = more
                         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
@@ -1766,6 +1775,11 @@ pub fn main() -> u8 {
                             open = open && sh.route_event_with(e, mut scene, mut s, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                                 answer(mut st, move sent, move cmds, host)
                             })
+                            // A tap goes down and up between two pictures, and what it presses asks which control that was.
+                            if scene.pressed() != s.pressed {
+                                s.pressed = scene.pressed()
+                                scene.invalidate()
+                            }
                         }
                         if !open { break }
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)
