@@ -1125,8 +1125,10 @@ int64_t lx_fetched(int32_t whole) {
         int found = 0; /* an address that leads to another one answers first, and its own length is not the file's */
         while (fgets(line, sizeof line, f)) {
             for (char *k = line; *k; k++) *k = (char)tolower((unsigned char)*k);
+            /* curl may be writing the last line just now, and after its body a server can add lines that curl does not check */
+            long long n = strncmp(line, "content-length:", 15) == 0 && strchr(line, '\n') ? atoll(line + 15) : 0;
             if (strncmp(line, "http/", 5) == 0) found = strstr(line, " 200") != NULL;
-            else if (found && strncmp(line, "content-length:", 15) == 0) fetch_whole = atoll(line + 15);
+            else if (found && n > 0 && n <= 209715200) fetch_whole = n;
         }
     } else if (f && fseek(f, 0, SEEK_END) == 0) {
         fetch_got = ftell(f);

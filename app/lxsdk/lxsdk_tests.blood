@@ -713,6 +713,32 @@ test "a download says while it runs how much of the file has come, and how much 
     }
 }
 
+// A server can put lines like those of its head after its body, and curl writes them down unread.
+@tag("sdk-engine")
+test "a length that cannot be true is not taken for the file's" {
+    provide { std.sys.Host, Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        assert begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/a")
+        let peer = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move peer)
+        let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+        let body = std.text.join(Vec.filled(8192, "a"), "")
+        let after = "content-length: 99999999999999999\r\ncontent-length: -5\r\n"
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2000\r\n$body\r\n0\r\n$after"))?
+        let rounds = 0u64
+        while fetched().0 < 4096 && rounds < 500 {
+            std.time.sleep(std.time.millis(10))
+            rounds += 1
+        }
+        std.time.sleep(std.time.millis(50))
+        let (got, whole) = fetched()
+        assert got >= 4096 && whole == 0
+        stop()
+        assert wait_text() is .Failed(_)
+    }
+}
+
 // The server takes the request and never answers it, and the fixture's script never returns. Both would run for 20 seconds or more.
 @tag("sdk-engine")
 test "a request that is stopped answers Failed at once, and the next one runs" {
