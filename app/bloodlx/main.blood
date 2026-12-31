@@ -201,6 +201,8 @@ pub enum Msg {
     RowMenu(Area, u64, f32, f32)
     /// Batch selection (marks.blood).
     Mark(MarkMsg)
+    /// The card of the day (daily.blood).
+    Daily(DailyMsg)
 }
 
 /// A list the user made: its name, and its songs in the order added.
@@ -407,6 +409,8 @@ pub struct State {
     /// Whether the sidebar's playlists are folded away, and the row of the sidebar lit last (side_row_of).
     pub lists_shut: bool = false
     pub side_row: u64 = 0
+    /// The songs of the day, and what moves on their card (daily.blood).
+    pub daily: Daily = Daily {}
     /// Whether the next Beat is on its way.
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
@@ -443,6 +447,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.panes[0] = Pane { visit: s.panes[0].visit + 1 }
         }
         .Mark(m) => take_mark(mut s, m)
+        .Daily(m) => take_daily(mut s, m)
         .Open(_) | .PlayHead(_) | .RowMenu(_, _, _, _) => {}
         .PlayAt(i) => {
             s.menu = .None
@@ -2527,14 +2532,17 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
         .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) => {}
+        .Daily(.Over(_)) | .Daily(.Out) => {}
         _ => {
             st.hint.shown = false
             st.hint.run += 1
         }
     }
     if side_row_of(st) is .Some(i) { st.side_row = i }
-    // The wave of the progress bar moves with every picture. A window that is hidden draws none, and this keeps its loop from spinning.
-    if st.playing && !st.beating {
+    if msg == .Beat { st.daily.step(std.sys.Clock.now(), st.playing && day_ours(st)) }
+    // The wave of the progress bar moves with every picture, and so does the card of the day. A window that is hidden draws none, and this keeps its
+    // loop from spinning.
+    if (st.playing || st.daily.moves()) && !st.beating {
         st.beating = true
         c.after(std.time.millis(16), .Beat)
     }
@@ -2551,6 +2559,8 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
 pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let news = scene.pressed() != s.pressed
     s.pressed = scene.pressed()
+    // A card that is gone with its page does not say that the pointer has left it.
+    if s.daily.on is .Some(card) && scene.rect_of(card) is .None { s.daily.on = .None }
     for a in [Area.Page, Area.Side, Area.Queue] {
         let at = a.id()
         let .Some(view) = scene.rect_of(at) else { continue }

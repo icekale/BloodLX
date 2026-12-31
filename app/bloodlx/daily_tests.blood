@@ -1,0 +1,238 @@
+namespace bloodlx
+
+/// The day's songs: `n` of them, each with its own cover.
+priv fn day_songs(n: u64) -> Vec<Track> {
+    let songs = many_songs(n)
+    for i in 0..n { songs[i].img = "cover-$i" }
+    songs
+}
+
+test "the date on the card of the day, and who sings, are written as in each language" {
+    let last: Option<std.time.Date> = try std.time.date(2026, 12, 31)
+    let first: Option<std.time.Date> = try std.time.date(2026, 3, 1)
+    for (day, zh, en) in [(last, "12月31日 · 周四", "Dec 31 · Thu"), (first, "3月1日 · 周日", "Mar 1 · Sun")] {
+        let .Some(d) = day else { return assert false }
+        assert day_words(d, .Zh) == zh && day_words(d, .En) == en
+    }
+    let songs = many_songs(5)
+    for (i, singer) in [(0u64, "A、B"), (1, "A"), (2, " C / D"), (3, ""), (4, "E")] { songs[i].singer = singer.clone() }
+    assert day_singers(songs, .Zh) == "A、C、E 等 5 首" && day_singers(songs, .En) == "A, C, E · 5 songs"
+    songs = many_songs(2)
+    for i in 0u64..2 { songs[i].singer = "" }
+    assert day_singers(songs, .Zh) == "今日 2 首" && day_singers(songs, .En) == "2 songs today"
+}
+
+/// The light of white words `alpha` strong over the ground `under`, against that of the ground `here`, as the eye tells them apart.
+priv fn stands_out(under: [f32; 3], here: [f32; 3], alpha: f32) -> f32 {
+    let (ink, ground) = (light(under, PALE, alpha).a, bright(here))
+    (ground + (1.0 - ground) * ink + 0.05) / (ground + 0.05)
+}
+
+test "the card's ground takes its colours from the covers, and white words can be read on it over any cover" {
+    let none: Option<[f32; 3]> = .None
+    let green = aura_inks([none, .None, .None])
+    // Lilt's green ground at the width of its pictures is dark enough, and stays as it is.
+    let nothing: [[f32; 3]; 0] = []
+    assert readable(aura_of(861.0, green, 0.814, 0.0, 0.0, 0.0), nothing, 272.0).dim == 0.0
+    for (name, ink) in [
+        ("black", [0u8, 0, 0]), ("white", [255u8, 255, 255]), ("yellow", [255u8, 230, 40]), ("red", [220u8, 30, 30]), ("sky", [90u8, 220, 255])
+    ] {
+        let tones = tones_of(drawn_cover(96, |_x, _y| ink)) ?? return assert false
+        let inks = aura_inks([.Some(tones.tint), .None, .None])
+        // Without a colour of its own a cover leaves Lilt's green; the others give their hue to the dark ground and to its first glow.
+        if name == "black" || name == "white" {
+            assert inks == green
+        } else {
+            for i in 0u64..2 { assert std.f32.abs(hue_of(inks[i])[0] - hue_of(tones.tint)[0]) < 1.0 }
+        }
+        for w in [380.0f32, 568.0, 861.0, 1240.0] {
+            for (lit, t) in [(0.0f32, 0.0f32), (1.0, 7.0), (1.0, 19.0)] {
+                let end = std.num.min(352.0, w - 32.0)
+                let record = if w >= DAY_FAN_MIN { w - 160.0 + 46.0 * lit } else { w - 152.0 }
+                let a = readable(aura_of(w, inks, record / w, lit, t, 1.0), tones.soft, end)
+                for i in 0u64..9 {
+                    for y in [0.25f32, 0.4, 0.55, 0.7] {
+                        let here = aura_at(a, tones.soft, f32.lerp(32.0, end, i.to_f32() / 8.0) / w, y)
+                        assert stands_out(aura_at(a, tones.soft, end / w, 0.5), here, 0.78) >= 4.5
+                        if w < DAY_PICKS_MIN { continue }
+                        let beside = aura_at(a, tones.soft, 1.0 - (596.0 - 29.5 * i.to_f32()) / w, y)
+                        assert stands_out(aura_at(a, tones.soft, 1.0 - 360.0 / w, 0.5), beside, 0.64) >= 3.0
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The card, as wide as the window, or nothing for the query "gone".
+priv fn a_day(s: State, mut v: ui.View<Msg>) {
+    v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.query != "gone" { daily_card(s, mut v, palette(s.is_dark), "daily", v.vp().w, .Open(Head { kind: .List, id: "day", name: "The day" })) }
+    }
+}
+
+/// What a message of the card is, in words.
+priv fn day_said(m: Msg) -> str {
+    match m {
+        .Open(h) => "open ${h.id};"
+        .Toggle => "toggle;"
+        .Daily(.Play(i)) => "play $i;"
+        .Daily(.Over(_)) => "over;"
+        .Daily(.Out) => "out;"
+        .Pane(.Page, .By(dy)) => "by $dy;"
+        _ => "other;"
+    }
+}
+
+/// Sends `ev` to the card and draws it again. What it says is added to State.problem; the pointer on it is noted as update does.
+priv fn day_send(mut w: ui.Scene<Msg>, mut s: State, ev: ui.Input) {
+    w.input_with(mut s, ev, a_day, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+        app.problem = "${app.problem}${day_said(msg)}"
+        match msg {
+            .Daily(.Over(card)) => app.daily.on = .Some(card)
+            .Daily(.Out) => app.daily.on = .None
+            _ => {}
+        }
+        cmds
+    })
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, a_day)
+}
+
+/// A window of that width with the card in it.
+priv fn day_window(s: State, width: f32) -> ui.Scene<Msg> {
+    let w: ui.Scene<Msg> = ui.Scene.new(width, 400.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, a_day)
+    w
+}
+
+test "the card of the day opens the day's page, its button and its first songs play, and a press stops what plays" {
+    for ours in [false, true] {
+        let button = if ours { "toggle;" } else { "play 0;" }
+        let second = if ours { "toggle;" } else { "play 1;" }
+        let s = State { lang: .En, daily: Daily { songs: day_songs(4) } }
+        if ours { s.queue = Queue { tracks: s.daily.songs.clone(), at: .Some(1) } }
+        // The button is 40 points high and ends 43 above the card's foot; the second song's row lies in the middle of the card.
+        for (x, y, sent) in [(20.0f32, 12.0f32, "open day;"), (70.0, 149.0, "$button"), (740.0, 106.0, "$second"), (740.0, 156.0, "play 2;")] {
+            let st = s.clone()
+            let w = day_window(st, 1240.0)
+            for ev in [ui.Input.Move { x: x, y: y }, ui.Input.Down { x: x, y: y }, ui.Input.Up { x: x, y: y }] { day_send(mut w, mut st, ev) }
+            assert st.problem == "over;$sent"
+        }
+        for (tabs, sent) in [(1u64, "open day;"), (2, "$button"), (3, "play 0;"), (4, "$second")] {
+            let st = s.clone()
+            let w = day_window(st, 1240.0)
+            for i in 0..tabs + 1 { day_send(mut w, mut st, .Key { key: if i < tabs { .Tab } else { .Enter }, mods: ui.Mods {} }) }
+            assert st.problem == sent
+        }
+    }
+}
+
+test "the wheel over the card and what is on it moves the page, and the card hears once that the pointer came and that it left" {
+    let s = State { lang: .En, daily: Daily { songs: day_songs(4) } }
+    let w = day_window(s, 1240.0)
+    for (x, y) in [(20.0f32, 12.0f32), (30.0, 12.0), (70.0, 149.0), (740.0, 106.0), (1100.0, 106.0)] { day_send(mut w, mut s, .Move { x, y }) }
+    assert s.problem == "over;"
+    // A notch of the wheel is worth 4.125 points a line (kit.blood).
+    for (x, y) in [(20.0f32, 12.0f32), (70.0, 149.0), (740.0, 106.0)] { day_send(mut w, mut s, .Wheel { x, y, dy: 30.0 }) }
+    assert s.problem == "over;by 123.75;by 123.75;by 123.75;"
+    day_send(mut w, mut s, .Move { x: 20.0, y: 300.0 })
+    assert s.problem == "over;by 123.75;by 123.75;by 123.75;out;"
+}
+
+test "a card that is gone with its page is no longer under the pointer" {
+    let s = State { daily: Daily { songs: day_songs(1) } }
+    let w = day_window(s, 861.0)
+    day_send(mut w, mut s, .Move { x: 20.0, y: 12.0 })
+    let _ = learn(mut s, w)
+    assert s.daily.on is .Some(_)
+    s.query = "gone"
+    w.invalidate()
+    day_send(mut w, mut s, .Move { x: 21.0, y: 12.0 })
+    let _ = learn(mut s, w)
+    assert s.daily.on is .None && !s.daily.moves()
+}
+
+test "the record turns while the day's songs play, comes to rest after them, and the card then asks for no more pictures" {
+    let d = Daily {}
+    assert !d.moves()
+    let now: u64 = 1_000_000_000
+    for _ in 0u64..120 {
+        now += 16_000_000
+        d.step(now, true)
+    }
+    // It gets going within a second, and the light that comes with the pointer does not show.
+    assert d.spin.speed > 0.95 && d.spin.at > 1.2 && d.spin.at < 1.92 && d.drift.at > 1.2 && d.glow == 0.0
+    // A window that was hidden for a minute does not make it leap.
+    let at = d.spin.at
+    now += 60_000_000_000
+    d.step(now, true)
+    assert d.spin.at - at < 0.02
+    let n: u64 = 0
+    while d.moves() && n < 600 {
+        now += 16_000_000
+        d.step(now, false)
+        n += 1
+    }
+    assert n > 60 && n < 300
+    // Drawn at rest the card asks for no other picture; with the pointer on it its springs run.
+    let s = State { daily: Daily { songs: day_songs(3) } }
+    let w = day_window(s, 1240.0)
+    assert !w.wants_frame()
+    day_send(mut w, mut s, .Move { x: 20.0, y: 12.0 })
+    assert w.wants_frame()
+}
+
+test "the light runs over the card once each time the pointer comes" {
+    let d = Daily { on: .Some(ui.key("card")), sheen: 0.0 }
+    let now: u64 = 1_000_000_000
+    for _ in 0u64..25 {
+        now += 16_000_000
+        d.step(now, false)
+    }
+    assert d.sheen > 0.45 && d.sheen < 0.55 && d.glow == 1.0
+    for _ in 0u64..60 {
+        now += 16_000_000
+        d.step(now, false)
+    }
+    assert d.sheen == 1.0
+}
+
+test "the queue is the day's when it holds the day's songs" {
+    let s = State { daily: Daily { songs: day_songs(4) } }
+    assert !day_ours(s)
+    s.queue = Queue { tracks: s.daily.songs.clone(), at: .Some(2) }
+    assert day_ours(s)
+    s.queue.tracks = many_songs(3)
+    assert !day_ours(s)
+    s.queue.tracks = Vec.new()
+    s.daily.songs = Vec.new()
+    assert !day_ours(s)
+}
+
+test "a press on the day's button makes its songs the queue, from the song pressed on" {
+    provide { playback.Native } {
+        let s = State { library: many_songs(9), daily: Daily { songs: day_songs(4) } }
+        // A song that is no longer there, as the day's songs came anew since the card was drawn.
+        update(mut s, .Daily(.Play(4)))
+        assert s.queue.tracks.is_empty()
+        update(mut s, .Daily(.Play(2)))
+        assert s.queue.tracks.len() == 4 && s.queue.at == .Some(2) && day_ours(s)
+    }
+}
+
+test "the card wants the covers it shows: turned ones where there is room for them, and none for a song without one" {
+    let s = State { daily: Daily { songs: day_songs(2) } }
+    assert daily_wants(s, 568.0) == [Wanted { img: "cover-0", size: .Tones }, Wanted { img: "cover-1", size: .Tones }]
+    let wide = daily_wants(s, 861.0)
+    assert wide.len() == 5 && wide[4] == Wanted { img: "cover-0", size: .Turned(.Label) }
+    // The record has the cover of the song that plays.
+    s.queue = Queue { tracks: s.daily.songs.clone(), at: .Some(1) }
+    assert daily_wants(s, 861.0)[4].img == "cover-1"
+    s.queue = Queue {}
+    s.daily.songs[0].img = ""
+    assert daily_wants(s, 861.0).len() == 2
+    s.daily.songs = Vec.new()
+    assert daily_wants(s, 861.0).is_empty()
+}
