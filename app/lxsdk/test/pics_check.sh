@@ -64,12 +64,12 @@ good "$dir/old" "old curl"
 "$tool" get "$dir/none" "$at/pic/x" x
 check "$(test -e "$dir/none" && echo made || echo absent)" absent "no folder, no file"
 
-# A stop returns at once and ends the batch, though the server still holds its answer back.
+# A stop returns at once and ends the batch, though the server still holds one answer back; that one did not hold up the next.
 mkdir "$dir/stop"
-read -r call end < <("$tool" stop "$dir/stop" "$at/slow" slow)
+read -r call end < <("$tool" stop "$dir/stop" "$at/slow" slow "$at/pic/x" x)
 under "$call" 20 "the stop itself"
 under "$end" 500 "the end of a stopped batch"
-check "$(ls "$dir/stop")" "" "a stopped picture leaves no file"
+check "$(ls "$dir/stop")" x "a slow picture does not hold up the next one, and leaves no file when it is stopped"
 
 # The SDK's own request beside a batch does not wait for it.
 mkdir "$dir/beside"

@@ -1262,10 +1262,11 @@ static _Atomic int pics_stop; /* nobody wants the batch running now any more */
 static void pics_run(struct job *j) {
     char cfg[512], none[1];
     if (url_config(cfg, sizeof cfg, j->b, j->len) == 0) {
+        /* Without --parallel-immediate the first picture of a server holds up the others until its answer begins. */
         char *argv[] = {"curl", "-gfsL", "--connect-timeout", "10", "--max-time", "30", "--max-filesize", "8388608", "-K", cfg,
-                        "--parallel", "--parallel-max", "8", "--remove-on-error", NULL};
+                        "--parallel", "--parallel-immediate", "--parallel-max", "8", "--remove-on-error", NULL};
         /* Windows still has curls that know no --parallel (before 7.66) or --remove-on-error (before 7.83). They end with 2, and get the
-         * batch again without both: one picture after the other. */
+         * batch again without these options: one picture after the other. */
         if (run_curl(argv, none, sizeof none, j->a, &pics_stop) == 2) {
             argv[10] = NULL;
             run_curl(argv, none, sizeof none, j->a, &pics_stop);
