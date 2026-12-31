@@ -33,6 +33,15 @@ test "a list that comes in pages grows until an empty page ends it, and one that
     assert none.load == .None
 }
 
+test "what a later page sends again is left out, and a page with nothing new is the end" {
+    let p: Paged<Head> = Paged {}
+    take_heads(mut p, playlists(0, 4), 1)
+    take_heads(mut p, playlists(2, 6), 2)
+    assert p.list.len() == 6 && p.list[4].id == "4" && p.has_more()
+    take_heads(mut p, playlists(1, 3), 3)
+    assert p.list.len() == 6 && !p.has_more()
+}
+
 test "each page asks for what it lacks once, and for nothing that is on its way, here or failed" {
     let s = State { page: .Home }
     for _ in 0..3 { need(mut s) }
@@ -96,15 +105,22 @@ test "the album of another platform's song with a guest is found by its name and
     assert s.shelf.head.id == "y"
 }
 
-test "a search asks for what its tab shows, and only the last letters typed ask for suggestions" {
+test "a search asks for what its tab shows, and only the last letters typed ask for suggestions, while their list is open" {
     let s = State { page: .Search, platform_id: "kw" }
     for _ in 0..2 { need(mut s) }
     assert s.net.wants == [Want.Hot]
-    s.query = " 周"
+    s.finder.asks = "周"
     need(mut s)
-    s.query = "周杰 "
+    assert s.net.wants == [Want.Hot]
+    s.finder.open = true
+    need(mut s)
+    s.finder.asks = "周杰"
     for _ in 0..2 { need(mut s) }
-    assert s.net.wants == [Want.Hot, Want.Tips("周杰")]
+    // The question for the older letters is passed over when its turn comes.
+    assert s.net.wants == [Want.Hot, Want.Tips("周"), Want.Tips("周杰")]
+    assert !useful(s, .Tips("周")) && useful(s, .Tips("周杰"))
+    shut_tips(mut s)
+    assert !useful(s, .Tips("周杰"))
     s.net.wants = Vec.new()
     search(mut s, " 周杰伦 ")
     assert s.query == "周杰伦" && s.net.find.words == "周杰伦"
@@ -184,6 +200,21 @@ test "the songs of the day are the same all day, others the next day, and each i
     let seen: Set<str> = Set.new()
     for t in today { assert seen.insert(t.id.clone()) }
     assert daily_of(numbered(0, 4), 1, DAILY_SONGS).len() == 4 && daily_of([], 1, DAILY_SONGS).is_empty()
+}
+
+test "what did not come is told in words, not as curl's number" {
+    let s = State { lang: .En }
+    let far = "Can't reach the server. Check your network"
+    for (why, words) in [
+        ("curl exit 6", far.clone()),
+        ("download failed: curl exit 28", far),
+        ("download failed: curl exit 22", "The server did not give the file"),
+        ("download failed: curl exit 63", "The file is over 200 MB"),
+        ("no net", "no net"),
+    ] {
+        failed(mut s, .Boards, why)
+        assert s.net.boards.load == .Failed(words.clone())
+    }
 }
 
 test "the hero card waits for both charts, takes one alone when the other failed, and fails only without any" {
@@ -268,7 +299,7 @@ test "a question that fails is asked once more after a pause, and then the page 
                     let _ = poll_reply(mut s)
                     playback.sleep_ms(5)
                 }
-                assert asked == 2 && s.remote.load is .Failed(_) && s.net.wants.is_empty()
+                assert asked == 2 && s.remote.load == .Failed("连不上服务器，请检查地址和网络") && s.net.wants.is_empty()
             }
         }
     }
