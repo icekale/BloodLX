@@ -167,12 +167,15 @@ pub fn aura_inks(tints: [Option<[f32; 3]>; 3]) -> [[f32; 3]; 4] {
 priv struct Blob { x: f32, y: f32, rx: f32, ry: f32, ink: [f32; 3] }
 
 /// The ground of the card in one picture: how wide it is, its colours, its glows, the time it has drifted, how far the first cover shows in it, and how
-/// much darker it is as far as `reach`, a share of the width.
+/// far the words on it go, a share of the width.
 @derive(Copy)
-priv struct Aura { w: f32, inks: [[f32; 3]; 4], blobs: [Blob; 3], t: f32, cover: f32, reach: f32 = 0.0, dim: f32 = 0.0 }
+priv struct Aura { w: f32, inks: [[f32; 3]; 4], blobs: [Blob; 3], t: f32, cover: f32, words: f32 }
 
-/// `record` is where the record's middle lies, as a share of the width; `lit` how far the card is awake.
-priv fn aura_of(w: f32, inks: [[f32; 3]; 4], record: f32, lit: f32, t: f32, cover: f32) -> Aura {
+/// White words stand out 4.5 to 1 on a ground with less light than this.
+priv const DAY_DARK: f32 = 0.175
+
+/// `record` is where the record's middle lies, as a share of the width; `lit` how far the card is awake; `words` as in Aura.
+priv fn aura_of(w: f32, inks: [[f32; 3]; 4], record: f32, lit: f32, t: f32, cover: f32, words: f32) -> Aura {
     let none: [f32; 3] = [0.0, 0.0, 0.0]
     let blobs: [Blob; 3] = [
         Blob {
@@ -188,7 +191,7 @@ priv fn aura_of(w: f32, inks: [[f32; 3]; 4], record: f32, lit: f32, t: f32, cove
             ink: mixed(none, inks[3], 0.44 + 0.14 * lit)
         }
     ]
-    Aura { w, inks, blobs, t, cover }
+    Aura { w, inks, blobs, t, cover, words }
 }
 
 /// The ground's colour at x, y, in shares of the card. `soft` is the first cover, blurred (turned.blood). The numbers are Lilt's.
@@ -209,33 +212,32 @@ priv fn aura_at(a: Aura, soft: [[f32; 3]], x: f32, y: f32) -> [f32; 3] {
     }
     let edge = (1.0 - std.f32.smoothstep(0.0, 0.16, y)) * (0.045 + 0.04 * std.f32.smoothstep(0.2, 0.85, x))
     c = mixed(c, mixed(base, vivid, 0.12), 0.44 * (1.0 - std.f32.smoothstep(0.0, 0.46, x)))
-    let left = 1.0 - a.dim * (1.0 - std.f32.smoothstep(a.reach, a.reach + 0.45, x))
-    [clamp01((c[0] + edge) * left), clamp01((c[1] + edge) * left), clamp01((c[2] + edge) * left)]
+    for k in 0u64..3 { c[k] = clamp01(c[k] + edge) }
+    // Lilt's ground is too bright for white words over some covers: behind them its light nears DAY_DARK and never passes it. What is darker stays.
+    let behind = 1.0 - std.f32.smoothstep(a.words, a.words + 0.35, x)
+    if behind <= 0.0 { return c }
+    let kept = std.f32.pow(1.0 + std.f32.pow(bright(c) / DAY_DARK, 6.0), 0.0 - 0.5 / 6.0)
+    mixed([0.0, 0.0, 0.0], c, f32.lerp(1.0, kept, behind))
 }
 
-/// Darkens the ground as far as the words between `from` and `to` points reach, until it gives no more than `most` light there: they are white, and
-/// Lilt's ground is too bright for them where a cover is. Where it is dark enough, as its green one, it stays as it is.
-priv fn dimmed(a: Aura, soft: [[f32; 3]], from: f32, to: f32, most: f32) -> Aura {
-    let out = Aura { reach: std.num.max(a.reach, to / a.w), ..a }
-    // The light does not fall quite as the numbers do, so it is looked at once more.
-    for _ in 0u64..2 {
-        let shown = 0.0f32
-        for i in 0u64..6 {
-            for y in [0.2f32, 0.5, 0.8] { shown = std.num.max(shown, bright(aura_at(out, soft, f32.lerp(from, to, i.to_f32() / 5.0) / a.w, y))) }
+/// The brightest ground behind words that go from `from` to `to` points across, and `high` of the card's height up and down from its middle.
+priv fn brightest(a: Aura, soft: [[f32; 3]], from: f32, to: f32, high: f32) -> [f32; 3] {
+    let best: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..6 {
+        for y in [0.5 - high, 0.5, 0.5 + high] {
+            let here = aura_at(a, soft, f32.lerp(from, to, i.to_f32() / 5.0) / a.w, y)
+            if bright(here) > bright(best) { best = here }
         }
-        if shown > most { out.dim = 1.0 - (1.0 - out.dim) * std.f32.pow(most / shown, 0.4167) }
     }
-    out
+    best
 }
 
-/// The light behind the words at which those of the second line, and of the first songs' singers, still stand out: 4.5 to 1, and 3 to 1.
-priv const DAY_DARK: f32 = 0.105
-priv const DAY_PICKS_DARK: f32 = 0.145
-
-/// The ground as dark as the words on it need: those on the card's head go as far as `end`, and beside the covers stand the first songs.
-priv fn readable(a: Aura, soft: [[f32; 3]], end: f32) -> Aura {
-    let head = dimmed(a, soft, 32.0, end, DAY_DARK)
-    if a.w < DAY_PICKS_MIN { head } else { dimmed(head, soft, a.w - 596.0, a.w - 360.0, DAY_PICKS_DARK) }
+/// White as strong over `ground` as Lilt shows it at `alpha`, and stronger where the ground is so bright that words would not stand out 4.5 to 1.
+priv fn word_ink(ground: [f32; 3], alpha: f32) -> ui.Color {
+    let from = bright(ground)
+    let ink = light(ground, PALE, alpha)
+    // 4.7 to 1: between the places that were looked at the ground may be a little brighter.
+    ink.with_alpha(std.num.max(ink.a, clamp01((3.7 * from + 0.185) / std.num.max(1.0 - from, 0.001))))
 }
 
 // ---- What it is made of ----
@@ -457,7 +459,7 @@ priv fn day_head(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], w:
                 let look = v.style(ui.Style {
                     bg: .Some(light(ground, PALE, 0.12)), border: .Some(light(ground, PALE, 0.14)), border_w: 1.0, radius: 999.0
                 })
-                let ink = light(ground, PALE, 0.84)
+                let ink = word_ink(mixed(ground, PALE, 0.12), 0.84)
                 v.row("day", ui.Box { w: .Fixed { pt: day_w }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
                     v.text("words", today(s), v.style(ui.Style { font: font(11.5, ui.FACE_SEMIBOLD), color: .Some(ink) }))
                 }
@@ -465,7 +467,7 @@ priv fn day_head(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], w:
         }
         v.spacer("a", .Fill, .Fixed { pt: 6.0 })
         v.row("singers", ui.Box { w: .Fill, h: .Fixed { pt: 17.33 }, align: .Center }) { mut v =>
-            words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, light(ground, PALE, 0.78))
+            words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, word_ink(ground, 0.78))
         }
         v.spacer("b", .Fill, .Fixed { pt: 22.0 })
         day_button(s, mut v, c, ours)
@@ -560,7 +562,7 @@ priv fn day_pick(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], i:
                 words(mut v, "words", song.name, 13.0, ui.FACE_SEMIBOLD, colour(PALE))
             }
             // The row's 236 points without its edges, the number and the gap after it.
-            singer_links(mut v, song, 11.5, 182.0, light(ground, PALE, 0.64), colour(PALE), s.lang)
+            singer_links(mut v, song, 11.5, 182.0, word_ink(ground, 0.64), colour(PALE), s.lang)
         }
     }
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { menu_reply(.Page, e, |x, y| .Daily(.Menu(i, x, y))) })
@@ -657,7 +659,8 @@ pub fn daily_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32) {
     let (title, day) = day_title_w(s, mut v, room)
     let singers = std.num.min(v.measure_text(day_singers(s.net.daily.list, s.lang), font(13.0, ui.FACE_REGULAR)), room)
     let words_end = 32.0 + std.num.max(singers, title + 10.0 + day)
-    let aura = readable(aura_of(w, inks, record / w, lit, s.daily.drift.at.to_f32(), cover), soft, words_end)
+    let words = if w >= DAY_PICKS_MIN { w - 360.0 } else { words_end }
+    let aura = aura_of(w, inks, record / w, lit, s.daily.drift.at.to_f32(), cover, words / w)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: DAILY_H } }) { mut v =>
         press(s, mut v, .Open(day_page(s.lang)))
         v.describe(0u8, day_page(s.lang).name)
@@ -672,9 +675,8 @@ pub fn daily_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32) {
             }
         }
         v.row("in", ui.Box { w: .Fill, h: .Fill, gap: 28.0, align: .Center, pad: ui.Insets.xy(32.0, 0.0) }) { mut v =>
-            // The words are as bright as the ground needs it where they end: there it is brightest.
-            day_head(s, mut v, c, aura_at(aura, soft, words_end / w, 0.5), room, ours)
-            if w >= DAY_PICKS_MIN { day_picks(s, mut v, c, aura_at(aura, soft, 1.0 - 360.0 / w, 0.5), ours) }
+            day_head(s, mut v, c, brightest(aura, soft, 32.0, words_end, 0.04), room, ours)
+            if w >= DAY_PICKS_MIN { day_picks(s, mut v, c, brightest(aura, soft, w - 596.0, w - 360.0, 0.3), ours) }
         }
         if w >= DAY_FAN_MIN { day_fan(s, mut v, aura, record, fan) }
     }
