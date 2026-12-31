@@ -62,7 +62,7 @@ pub fn take_layer(mut s: State, msg: LayerMsg) needs { playback.Native } {
         .Ask(what) => {
             // A playlist made from the sidebar gets no songs.
             if what is .NewList { s.layers.songs = Vec.new() }
-            ask(mut s, what)
+            open_question(mut s, what)
         }
         .Name(name) => s.layers.dialog.name = name.clone()
         .Yes => confirm(mut s)
@@ -91,15 +91,12 @@ pub enum Errand {
     Show(str)
     /// The files of the songs the question was about, to be deleted.
     Erase
-    /// The first of the downloads that wait is to be fetched.
-    Fetch
     Focus(ui.Id)
     After(u64, LayerMsg)
-    Send(Msg)
 }
 
 pub fn run_errands(mut s: State, mut c: ui.Cmds<Msg>, host: u64)
-needs { ui.WindowHost, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Process }
+needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
     if s.layers.toasts.is_empty() && s.layers.errands.is_empty() { return }
     time_toasts(mut s, std.sys.Clock.now())
@@ -113,10 +110,8 @@ needs { ui.WindowHost, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Process 
                 .Copy(words) => { let _ = ui.engine.host_clipboard_write(host, words) }
                 .Show(path) => if !show_file(path) { say_failed(mut s, t(s.lang, "无法打开文件所在位置", "Can't open the file's folder")) }
                 .Erase => erase_files(mut s)
-                .Fetch => if next_download(mut s) { c.after(std.time.millis(50), .Poll) }
                 .Focus(id) => c.focus(id)
                 .After(ms, msg) => c.after(std.time.millis(ms.to_i64()), .Layer(msg.clone()))
-                .Send(msg) => c.send(msg.clone())
             }
         }
         time_toasts(mut s, std.sys.Clock.now())
@@ -338,7 +333,7 @@ priv fn Dialog.ready(d: Dialog) -> bool { !named_by(d.what) || !d.name.trim().is
 pub fn dialog_id() -> ui.Id { ui.key("window").child("dialog").child("center").child("middle").child("panel-at").child("panel") }
 
 /// Opens a question. `Layers.songs` and `Layers.from` say what it is about.
-pub fn ask(mut s: State, what: Ask) {
+pub fn open_question(mut s: State, what: Ask) {
     let l = s.lang
     let d = match what {
         .NewList => Dialog { title: t(l, "新建歌单", "New playlist"), yes: t(l, "创建", "Create") }
@@ -384,10 +379,7 @@ priv fn confirm(mut s: State) needs { playback.Native } {
     s.config_dirty = true
     match d.what {
         .NewList => {
-            // The newest playlist stands first, under 我喜欢, as in Lilt.
-            let lists: Vec<UserList> = [UserList { name: name }]
-            for l in s.mine { lists.push(l.clone()) }
-            s.mine = lists
+            add_list(mut s, UserList { name: name })
             open_list(mut s, 0)
             add_songs(mut s, 0)
         }

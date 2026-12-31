@@ -3,7 +3,14 @@ namespace bloodlx
 
 /// What a card opens.
 @derive(Copy, Eq)
-pub enum Kind { List, Board, Album, Artist }
+pub enum Kind {
+    List
+    Board
+    Album
+    Artist
+    /// The songs of the day, which the home page drew (Net.daily).
+    Daily
+}
 
 /// What a card knows of its playlist, chart, album or artist. The page opened from the card shows it at once, before the songs have come.
 /// Texts the platform did not give are "".
@@ -48,4 +55,113 @@ pub fn head_of_album(a: lxsdk.Album) -> Head {
 
 pub fn head_of_artist(a: lxsdk.Artist) -> Head {
     Head { kind: .Artist, id: a.mid.clone(), name: a.name.clone(), pic: a.img.clone(), words: a.desc.clone(), count: a.song_count.clone(), albums: a.album_count.clone() }
+}
+
+/// Takes over what the page's own answer says. What it leaves out stays as the card had it.
+pub fn Head.fill(mut h: Head, from: Head) {
+    if !from.name.is_empty() { h.name = from.name.clone() }
+    if !from.by.is_empty() { h.by = from.by.clone() }
+    if !from.pic.is_empty() { h.pic = from.pic.clone() }
+    if !from.words.is_empty() { h.words = from.words.clone() }
+    if !from.plays.is_empty() { h.plays = from.plays.clone() }
+    if !from.count.is_empty() { h.count = from.count.clone() }
+    if !from.albums.is_empty() { h.albums = from.albums.clone() }
+    if !from.date.is_empty() { h.date = from.date.clone() }
+    if !from.company.is_empty() { h.company = from.company.clone() }
+}
+
+/// The playlist, chart, album or artist on its page.
+pub struct Shelf {
+    pub head: Head = Head { kind: .List, id: "", name: "" }
+    pub songs: Paged<Track> = Paged {}
+    /// An artist's albums, and whether the page shows them and not the songs.
+    pub albums: Paged<Head> = Paged {}
+    pub on_albums: bool = false
+}
+
+/// A page the user can go back to, as it was left.
+pub struct Place {
+    pub page: Page
+    pub mine: u64 = 0
+    pub tab: FindTab = .All
+    pub shelf: Shelf = Shelf {}
+    pub y: f32 = 0.0
+}
+
+/// How many pages can be gone back to.
+const TRAIL: u64 = 64
+
+/// Goes to page `p` on top of the one shown, which Back returns to.
+pub fn go_on(mut s: State, p: Page) {
+    let left = Place { page: s.page, mine: s.mine_open, tab: s.find_tab, shelf: s.shelf.clone(), y: s.panes[Area.Page.ix()].y }
+    s.trail.push(left)
+    if s.trail.len() > TRAIL { let _ = s.trail.try_remove(0) }
+    turn_to(mut s, p)
+}
+
+/// Shows page `p` from its top, with nothing ticked or open on it.
+pub fn turn_to(mut s: State, p: Page) {
+    s.page = p
+    s.now_open = false
+    s.pop = .None
+    fresh(mut s)
+}
+
+/// The page shows other songs than before: nothing on it is ticked, picked or open, and it starts at its top.
+pub fn fresh(mut s: State) {
+    s.marks = Marks {}
+    s.sel = .None
+    s.table_y = 0.0
+    s.webdav_pass_edit = false
+    s.panes[Area.Page.ix()] = Pane { visit: s.panes[Area.Page.ix()].visit + 1 }
+}
+
+/// Opens the playlist, chart, album or artist of a card. One whose id is not known is looked up by its name (need_shelf).
+pub fn open_head(mut s: State, h: Head) {
+    if s.page == .Shelf && s.shelf.head.same(h) && !h.id.is_empty() {
+        s.now_open = false
+        return
+    }
+    go_on(mut s, .Shelf)
+    s.shelf = Shelf { head: h.clone() }
+}
+
+/// Plays a playlist, chart, album or artist from its first song. What is not here is asked for first, before all else.
+pub fn play_head(mut s: State, h: Head) needs { playback.Native } {
+    if h.kind == .Daily { return play_list(mut s, s.net.daily.list.clone()) }
+    if s.page == .Shelf && s.shelf.head.same(h) && !s.shelf.songs.list.is_empty() { return play_list(mut s, s.shelf.songs.list.clone()) }
+    s.net.play = .Some(h.clone())
+    let w: Want = .Play(h.kind, h.id.clone())
+    s.net.wants.retain(|x| !(x is .Play(_, _)))
+    if !(s.net.asking == .Some(w.clone()) && !s.net.halted) { let _ = try s.net.wants.insert(0, w) }
+}
+
+pub fn can_go_back(s: State) -> bool { s.now_open || !s.trail.is_empty() }
+
+/// Closes the play page, or goes back to the page before this one, at the place it was left.
+pub fn go_back(mut s: State) {
+    if s.now_open {
+        s.now_open = false
+        return
+    }
+    let .Ok(p) = try s.trail.pop() else { return }
+    turn_to(mut s, p.page)
+    s.mine_open = std.num.min(p.mine, if s.mine.is_empty() { 0 } else { s.mine.len() - 1 })
+    s.find_tab = p.tab
+    s.shelf = p.shelf.clone()
+    // Its question was dropped when the page was left (useful).
+    if s.shelf.songs.load == .Coming { s.shelf.songs.reset() }
+    if s.shelf.albums.load == .Coming { s.shelf.albums.reset() }
+    // How far it goes is not known before it is drawn, and it goes as far as when it was left.
+    s.panes[Area.Page.ix()].y = p.y
+}
+
+/// Keeps the playlist, chart or album of the page as a list of the user's own, with its songs. A list of the same name is not saved twice.
+pub fn save_shelf(mut s: State) {
+    let name = s.shelf.head.name.clone()
+    if s.page != .Shelf || s.shelf.songs.list.is_empty() { return }
+    if named(s.mine.clone(), name) { return say(mut s, t(s.lang, "已有同名列表「$name」。", "A playlist named $name is already there.")) }
+    add_list(mut s, UserList { name: name.clone(), tracks: s.shelf.songs.list.clone() })
+    s.config_dirty = true
+    say(mut s, t(s.lang, "已存成列表「$name」。", "Saved as the playlist $name."))
 }

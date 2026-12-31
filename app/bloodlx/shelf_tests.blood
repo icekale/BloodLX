@@ -1,0 +1,121 @@
+namespace bloodlx
+
+test "a page opened from a card is left again for the page before it, at its scroll place, with what it held" {
+    provide { playback.Native } {
+        let s = State { page: .Home }
+        s.panes[0].y = 500.0
+        update(mut s, .Go(.Square))
+        assert s.page == .Square && s.panes[0].y == 0.0 && can_go_back(s)
+        s.panes[0].y = 700.0
+        update(mut s, .Open(Head { kind: .List, id: "1", name: "L1" }))
+        s.shelf.songs.take(many_songs(3), 1)
+        s.shelf.songs.ended = true
+        update(mut s, .Open(Head { kind: .Album, id: "2", name: "L2" }))
+        assert s.page == .Shelf && s.shelf.head.id == "2" && s.shelf.songs.list.is_empty()
+        update(mut s, .Back)
+        assert s.page == .Shelf && s.shelf.head.id == "1" && s.shelf.songs.list.len() == 3 && !s.shelf.songs.has_more()
+        update(mut s, .Back)
+        assert s.page == .Square && s.panes[0].y == 700.0
+        update(mut s, .Back)
+        assert s.page == .Home && s.panes[0].y == 500.0 && !can_go_back(s)
+        update(mut s, .Back)
+        assert s.page == .Home
+        // The sidebar's pages have no way back.
+        update(mut s, .Open(Head { kind: .List, id: "1", name: "L1" }))
+        update(mut s, .Go(.Love))
+        assert !can_go_back(s)
+    }
+}
+
+test "the page of the card that is shown already is not opened a second time, and the way back is bounded" {
+    provide { playback.Native } {
+        let s = State { page: .Home }
+        let h = Head { kind: .List, id: "1", name: "L" }
+        update(mut s, .Open(h.clone()))
+        update(mut s, .Open(h))
+        assert s.trail.len() == 1
+        for i in 0..100 { update(mut s, .Open(Head { kind: .List, id: "n$i", name: "L" })) }
+        assert s.trail.len() == TRAIL && s.trail[TRAIL - 1].shelf.head.id == "n98"
+    }
+}
+
+test "songs still on their way when a page is left are asked for again when the user comes back to it" {
+    provide { playback.Native } {
+        let s = State { page: .Home }
+        update(mut s, .Open(Head { kind: .Artist, id: "1", name: "A" }))
+        need(mut s)
+        update(mut s, .Open(Head { kind: .Album, id: "2", name: "B" }))
+        s.net.wants = Vec.new()
+        update(mut s, .Back)
+        assert s.shelf.songs.load == .None && s.shelf.albums.load == .None
+        need(mut s)
+        assert s.net.wants == [Want.Shelf(.Artist, "1", 1), Want.Works("1", 1)]
+    }
+}
+
+test "a card plays its songs once they are here, and at once when they are here already" {
+    provide { playback.Native } {
+        let s = State { page: .Home, out: .Some(playback.Engine.offline(48000)?) }
+        s.net.wants = [Want.Picks(1)]
+        update(mut s, .PlayHead(Head { kind: .List, id: "1", name: "L" }))
+        // It comes before what the page asks for, and the last card pressed is the one that plays.
+        update(mut s, .PlayHead(Head { kind: .Board, id: "26", name: "B" }))
+        assert s.net.wants == [Want.Play(.Board, "26"), Want.Picks(1)] && !useful(s, .Play(.List, "1"))
+        assert s.queue.tracks.is_empty()
+        update(mut s, .Open(Head { kind: .List, id: "1", name: "L" }))
+        s.shelf.songs.take(many_songs(3), 1)
+        update(mut s, .PlayHead(Head { kind: .List, id: "1", name: "L" }))
+        assert s.queue.tracks.len() == 3 && s.queue.at == .Some(0)
+        s.net.daily.take(many_songs(2), 1)
+        update(mut s, .PlayHead(Head { kind: .Daily, id: "", name: "D" }))
+        assert s.queue.tracks.len() == 2
+        finish(mut s)
+    }
+}
+
+test "the page of the day's songs shows what the home page drew, and waits for it when it is not here" {
+    provide { playback.Native } {
+        let s = State { page: .Home }
+        update(mut s, .Open(Head { kind: .Daily, id: "", name: "每日推荐" }))
+        need(mut s)
+        assert s.net.wants.is_empty() && s.shelf.songs.list.is_empty()
+        s.net.daily.take(many_songs(30), 1)
+        need(mut s)
+        assert s.shelf.songs.list.len() == 30 && !s.shelf.songs.has_more()
+    }
+}
+
+test "an opened playlist is saved as a list of the user's own, once; one without songs saves nothing" {
+    provide { playback.Native } {
+        let s = State { page: .Shelf, shelf: Shelf { head: Head { kind: .List, id: "5", name: "夜" } } }
+        update(mut s, .ListSave)
+        assert s.mine.is_empty() && !s.config_dirty
+        let a = Track { id: "tx:1", name: "A", source: "tx", song_id: "77", tiers: "128k" }
+        let b = Track { id: "kg:2", name: "B", source: "kg", hash: "H2" }
+        s.shelf.songs.take([a.clone(), b.clone()], 1)
+        update(mut s, .ListSave)
+        assert s.mine.len() == 1 && s.mine[0].name == "夜" && s.mine[0].tracks == [a, b] && s.config_dirty
+        assert toasts_said(s) == "已存成列表「夜」。"
+        s.layers.toasts = Vec.new()
+        update(mut s, .ListSave)
+        assert s.mine.len() == 1 && toasts_said(s) == "已有同名列表「夜」。"
+    }
+}
+
+test "a page's own answer adds to what its card knew, and takes nothing away" {
+    let h = Head { kind: .List, id: "1", name: "L", by: "甲", pic: "p", plays: "3万" }
+    h.fill(Head { kind: .List, id: "1", name: "", by: "乙", words: "w", count: "30" })
+    assert h == Head { kind: .List, id: "1", name: "L", by: "乙", pic: "p", words: "w", plays: "3万", count: "30" }
+}
+
+test "the songs found in the user's own lists are each there once, with the liked ones first" {
+    let a = Track { id: "tx:1", name: "晴天", singer: "周杰伦", source: "tx" }
+    let b = Track { id: "tx:2", name: "雨天", singer: "孙燕姿", source: "tx" }
+    let c = Track { id: "tx:3", name: "Sunny", singer: "周杰伦", source: "tx" }
+    let s = State { page: .Search, find_tab: .Mine, loved: [c.clone()], mine: [UserList { name: "x", tracks: [a.clone(), b, c.clone()] }, UserList { name: "y", tracks: [a.clone()] }] }
+    assert found_mine(s).is_empty()
+    search(mut s, "周杰伦")
+    assert found_mine(s) == [c, a] && table_len(s) == 2
+    search(mut s, "SUNNY")
+    assert found_mine(s).len() == 1
+}

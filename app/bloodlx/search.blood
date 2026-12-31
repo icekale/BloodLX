@@ -1,5 +1,4 @@
-/// The search page: what to search for, the platform, the songs it finds, and the lyric of the song picked.
-/// Searches and lyrics block until the platform answers (about a second), so they run from the window's callback.
+/// The search page, and the words and the cover of the song that plays, asked of the platforms.
 namespace bloodlx
 
 /// The platform of the chip at `i`, in the order the chips are drawn.
@@ -7,122 +6,65 @@ pub fn platform_id_at(i: u64) -> str {
     if i == 0 { "kw" } else if i == 1 { "tx" } else if i == 2 { "kg" } else if i == 3 { "mg" } else if i == 4 { "wy" } else if i == 5 { "fs" } else if i == 6 { "jx" } else { "qs" }
 }
 
-/// Starts the search for the typed words on the chosen platform, in the background. False when it did not start. 5sing and JOOX are
-/// searched by BloodLX (job 19), Soda Music by name the same way (job 19) or by id/link (job 21), and the others are searched by the SDK (job 1).
-pub fn begin_search(mut s: State) -> bool needs { lxsdk.Native } {
-    // A finished request is kept until it is polled: a new one would replace its answer.
-    if s.job != 0 {
-        s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
-        return false
-    }
-    if s.query.is_empty() {
-        s.note = t(s.lang, "先输入歌名或歌手。", "Enter a song or singer first.")
-        return false
-    }
-    if s.platform_id == "qs" { return begin_soda_search(mut s) }
-    let site = is_site_platform(s.platform_id)
-    let started = if site { lxsdk.begin_fetch(site_search_request(s.platform_id, s.query)) } else { lxsdk.begin_search(s.platform_id, s.query) }
-    if !started {
-        s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
-        return false
-    }
-    s.job = if site { 19 } else { 1 }
-    s.job_platform = s.platform_id.clone()
-    s.note = t(s.lang, "正在搜索…", "Searching…")
-    s.hits = Vec.new()
-    s.sel = .None
-    s.table_y = 0.0
-    true
-}
+/// The platform a song's words and cover are searched on when its own has none: the one picked on the search page, else Kuwo.
+priv fn lookup_platform(s: State) -> str { if has_extras(s.platform_id) { s.platform_id.clone() } else { "kw" } }
 
-/// Starts the search for the song on screen, when it has no .lrc beside it and no online lyric is known for it yet. The search runs
-/// in the background, and poll_online then asks for the lyric of its first matching hit. False when nothing started, and the next
-/// message tries again.
+/// Asks for the words of the song on screen, when it has no .lrc beside it and no online lyric is known for it yet: by its id where its platform
+/// has words, else by a search, whose first matching song poll_online then asks for its words. False when nothing started, and the next message
+/// tries again.
 /// shortcut: the search is the file's name, which is not split into singer and name, so a file named "singer - name" rarely matches; upgrade when the tags are read.
-/// shortcut: only the platform chosen on the search page is searched, and Netease and the platforms BloodLX asks itself (5sing, JOOX, Soda) have no lyric, so they make no request; upgrade when the SDK bundle has a Netease lyric module.
 pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     let path = s.lrc_path.clone()
-    if path.is_empty() || s.lrc_local || s.job != 0 || s.platform_id == "wy" || s.platform_id == "qs" || is_site_platform(s.platform_id) || s.online.contains(path.clone()) { return false }
+    if path.is_empty() || s.lrc_local || s.job != 0 || s.online.contains(path.clone()) { return false }
     let track = match s.queue.current() {
         .Some(t) => t
         .None => return false
     }
     // A WebDAV song's name stays on the server, so no lyric is searched for it.
     if track.source == "webdav" { return false }
-    if !lxsdk.begin_search(s.platform_id, track.name) { return false }
-    s.job = 3
-    s.job_platform = s.platform_id.clone()
+    let own = has_extras(track.source)
+    let platform = if own { track.source.clone() } else { lookup_platform(s) }
+    let began = if own { lxsdk.begin_lyric(song_of_track(track)) } else { lxsdk.begin_search(platform, track.name) }
+    if !began { return false }
+    s.job = if own { 4 } else { 3 }
+    s.job_platform = platform
     s.online_job = path
     true
 }
 
-/// Starts the search for the song on screen, for its picture, when it has no picture of its own and none is kept for it yet. The
-/// search runs in the background, and poll_cover then asks for the picture of its first matching hit. False when nothing started,
+/// Asks for the picture of the song on screen, when it has none of its own and none is kept for it yet: from the address its list gave, else by its
+/// id where its platform has pictures, else by a search, whose first matching song poll_cover then asks for its picture. False when nothing started,
 /// and the next message tries again.
 /// shortcut: the search is the file's name, as the lyric's is, so a file named "singer - name" rarely matches, upgrade when the tags are read.
-/// shortcut: the picture is searched on the platform chosen on the search page, as the lyric is, and Netease, 5sing, JOOX and Soda make no request, upgrade when the SDK bundle has a Netease picture module.
 pub fn begin_online_cover(mut s: State) -> bool needs { lxsdk.Native } {
     let path = playing_path(s)
-    if path.is_empty() || s.cover is .Some(_) || s.platform_id == "wy" || s.platform_id == "qs" || is_site_platform(s.platform_id) || s.job != 0 || s.online_covers.contains(path.clone()) { return false }
+    if path.is_empty() || s.cover is .Some(_) || s.job != 0 || s.online_covers.contains(path.clone()) { return false }
     let track = match s.queue.current() {
         .Some(t) => t
         .None => return false
     }
     // A WebDAV song's name stays on the server, so no picture is searched for it.
     if track.source == "webdav" { return false }
-    if !lxsdk.begin_search(s.platform_id, track.name) { return false }
-    s.job = 5
-    s.job_platform = s.platform_id.clone()
+    let own = has_extras(track.source)
+    let platform = if own { track.source.clone() } else { lookup_platform(s) }
+    let step: u64 = if !track.img.is_empty() { 7 } else if own { 6 } else { 5 }
+    let began = if step == 7 { lxsdk.begin_image(track.img) } else if step == 6 { lxsdk.begin_picture(song_of_track(track)) } else { lxsdk.begin_search(platform, track.name) }
+    if !began { return false }
+    s.job = step
+    s.job_platform = platform
     s.cover_job = path
     true
 }
 
-/// Shows the reply of the background request once it has come. True when there is nothing left to wait for.
+/// Takes the reply of the request on its way, once it has come. True when there is nothing left to wait for.
 pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
-    if s.job == 0 {
-        return true
-    }
-    if s.job == 12 || s.job == 13 {
-        return poll_charts(mut s)
-    }
-    if s.job == 14 || s.job == 15 {
-        return poll_lists(mut s)
-    }
-    if s.job == 16 {
-        return poll_remote(mut s)
-    }
-    if s.job == 17 {
-        return poll_list_cover(mut s)
-    }
-    if s.job == 19 {
-        return poll_site_search(mut s)
-    }
-    if s.job == 21 {
-        return poll_soda_search(mut s)
-    }
-    if s.job >= 8 {
-        return poll_sources(mut s)
-    }
-    if s.job >= 5 {
-        return poll_cover(mut s)
-    }
-    if s.job >= 3 {
-        return poll_online(mut s)
-    }
-    match lxsdk.poll(s.job_platform) {
-        .Pending => return false
-        .Songs { list } => {
-            s.note = if list.is_empty() { t(s.lang, "没有找到。", "No results.") } else { t(s.lang, "找到 ${list.len()} 首。", "Found ${songs_of(list.len(), .En)}.") }
-            s.hits = list
-        }
-        .Failed { message } => {
-            s.note = t(s.lang, "搜索失败：${message}", "Search failed: ${message}")
-        }
-        // Only the search asks here now: the lyric replies of the removed panel never come.
-        _ => {}
-    }
-    s.job = 0
-    true
+    if s.net.rest > 0 { s.net.rest -= 1 }
+    if s.net.grown > 0 { s.net.grown -= 1 }
+    if s.job == 0 { return true }
+    if s.job == 12 { return poll_want(mut s) }
+    if s.job >= 8 { return poll_sources(mut s) }
+    if s.job >= 5 { return poll_cover(mut s) }
+    poll_online(mut s)
 }
 
 /// The reply to the background request for a song's online lyric. The first hit that matches the song has its lyric asked for
@@ -214,20 +156,33 @@ priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
-/// The search page: the platform chips and the note, then the songs found as a song table (a row's number or Enter plays it).
-/// The field and its button are in the top bar.
+/// The songs of the user's own lists, the liked ones first, whose name, singer or album has the words searched for; each once.
+pub fn found_mine(s: State) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    let words = lower_ascii(s.net.find.words)
+    if words.is_empty() { return out }
+    let ids: Set<str> = Set.new()
+    for t in s.loved {
+        if has_words(t, words) && ids.insert(t.id.clone()) { out.push(t.clone()) }
+    }
+    for l in s.mine {
+        for t in l.tracks {
+            if has_words(t, words) && ids.insert(t.id.clone()) { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+priv fn has_words(t: Track, words: str) -> bool { lower_ascii("${t.name}\n${t.singer}\n${t.album}").contains(words) }
+
+/// The search page: the platforms, and the songs found on the one picked.
+/// shortcut: the tabs of Lilt's search page are still to come; the page has their answers already (Net.find).
 pub fn search_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     platform_chips(s.platform_id.clone(), s.lang, mut v, c)
     v.spacer("gap-chips", .Fill, .Fixed { pt: 12.0 })
-    v.text("search-note", s.note.clone(), note)
-    v.spacer("gap-note", .Fill, .Fixed { pt: 10.0 })
-    if !s.hits.is_empty() {
-        track_table(s, mut v, c)
-    } else if s.job == 1 {
-        track_head(s, mut v, c)
-        skeleton_rows(mut v, c, 6, ROW_H, 0.0)
-    }
+    if table_len(s) > 0 { return track_table(s, mut v, c) }
+    if s.net.find.songs.load == .Here { return placeholder(mut v, c, t(s.lang, "没有找到。", "No results.")) }
+    load_line(s, mut v, c, s.net.find.songs.load)
 }
 
 /// The platform buttons: the one picked is the default search platform. The search and sources pages share it.

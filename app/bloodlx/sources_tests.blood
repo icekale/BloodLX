@@ -63,9 +63,9 @@ test "a quality is checked or unchecked in the settings, and the last one checke
     assert s.play_qualitys.len() == 2 && s.play_qualitys[1] == "128k"
     toggle_quality(mut s, 0)
     toggle_quality(mut s, 2)
-    assert s.play_qualitys.len() == 1 && s.problem == "至少要选一种音质。"
+    assert s.play_qualitys.len() == 1 && toasts_said(s) == "至少要选一种音质。"
     toggle_quality(mut s, 3)
-    assert s.play_qualitys.len() == 2 && s.play_qualitys[1] == "flac24bit" && s.problem.is_empty()
+    assert s.play_qualitys.len() == 2 && s.play_qualitys[1] == "flac24bit"
 }
 
 test "moving a quality reorders the checked ones; the ends and unchecked qualities stay put" {
@@ -127,9 +127,9 @@ test "a play with no source for its platform starts nothing and says which platf
     provide { lxsdk.Native } {
         // Kuwo, 5sing, Soda, NetEase, Kugou and QQ Music have their own links (musicdl.blood), so the platform missing a source here is Migu.
         let song = lxsdk.Song { platform: "mg", songmid: "60054702", name: "慢性病", singer: "周深", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let s = State { hits: [song] }
-        assert !begin_play(mut s, 0)
-        assert s.note == "没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
+        let s = State {}
+        assert !play_song(mut s, song)
+        assert s.problem == "没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
         assert s.job == 0
     }
 }
@@ -270,16 +270,17 @@ test "a self-test's file must decode: one that does not fails at decode, and the
 
 @tag("sdk-engine")
 test "while another request is on its way, an install or a self-test starts nothing and changes nothing, and a play waits" {
-    provide { lxsdk.Native } {
+    provide { lxsdk.Native, playback.Native } {
         let cand = Candidate { source: Source { path: "/x/latest.js", name: "测试", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }, author: "", version: "", homepage: "" }
         let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let s = State { job: 9, importing: .Some(cand), sources: [Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }], hits: [song] }
+        let s = State { job: 9, importing: .Some(cand), sources: [Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }], queue: Queue { tracks: [track_of_song(song)] } }
         assert !install_import(mut s)
         assert s.importing.is_some() && s.sources.len() == 1
         assert !begin_check(mut s, 0)
         assert s.job == 9 && !s.checking && s.source_note == "上一个请求还没有结束，请稍候。"
-        assert !begin_play(mut s, 0)
-        assert s.job == 9 && s.song_wait is .Some(w) && w.song.songmid == "228908" && s.play_from.is_empty()
+        update(mut s, .PlayAt(0))
+        assert !begin_replay(mut s)
+        assert s.job == 9 && s.replay_wait == .Some(0) && s.play_from.is_empty()
     }
 }
 
@@ -522,13 +523,13 @@ test "a play whose every source has failed says why each one failed, and each ke
         let a = Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
         let b = Source { path: "b.js", name: "乙", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
         // Both sources were asked and the first one failed; the second now fails at decode, and no source is left to ask.
-        let s = State { sources: [a, b], play_hit: .Some(song), play_from: "b.js", play_tries: ["a.js", "b.js"], play_fails: ["甲（取地址：没有返回可用的播放地址。）"], play_qualitys: ["320k"], job: 9 }
+        let s = State { queue: Queue { tracks: [track_of_song(song.clone())], at: .Some(0) }, replay: .Some(0), sources: [a, b], play_hit: .Some(song), play_from: "b.js", play_tries: ["a.js", "b.js"], play_fails: ["甲（取地址：没有返回可用的播放地址。）"], play_qualitys: ["320k"], job: 9 }
         s.sources[0].last_error = "播放失败（取地址）：没有返回可用的播放地址。"
         assert attempt_failed(mut s, "解码", "不能解码。")
         assert s.job == 0 && s.play_hit.is_none() && s.play_tries.is_empty() && s.play_fails.is_empty()
         assert s.sources[0].last_error == "播放失败（取地址）：没有返回可用的播放地址。"
         assert s.sources[1].last_error == "播放失败（解码）：不能解码。"
-        assert s.note == "播放失败：甲（取地址：没有返回可用的播放地址。）；乙（解码：不能解码。）"
+        assert s.problem == "播放失败：甲（取地址：没有返回可用的播放地址。）；乙（解码：不能解码。）"
     }
 }
 
@@ -554,8 +555,8 @@ test "a play whose first source cannot give a link asks the next one, and a play
                 let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
                 let a = Source { path: "/nonexistent/bloodlx-a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
                 let b = Source { path: "/nonexistent/bloodlx-b.js", name: "乙", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
-                let s = State { sources: [a, b], play_qualitys: ["320k"], hits: [song] }
-                assert begin_play(mut s, 0)
+                let s = State { sources: [a, b], play_qualitys: ["320k"], queue: Queue { tracks: [track_of_song(song)], at: .Some(0) }, replay_wait: .Some(0) }
+                assert begin_replay(mut s)
                 assert s.job == 9 && s.play_from == "/nonexistent/bloodlx-a.js"
                 // Both scripts are missing, so each link request fails within a few polls.
                 let rounds: u64 = 0
@@ -565,7 +566,7 @@ test "a play whose first source cannot give a link asks the next one, and a play
                 }
                 assert s.job == 0 && s.play_tries.is_empty() && s.play_hit.is_none()
                 assert s.sources[0].last_error.starts_with("播放失败（取地址）") && s.sources[1].last_error.starts_with("播放失败（取地址）")
-                assert s.note.starts_with("播放失败：甲（取地址") && s.note.contains("乙（取地址")
+                assert s.problem.starts_with("播放失败：甲（取地址") && s.problem.contains("乙（取地址")
             }
         }
     }
@@ -587,7 +588,7 @@ test "the file of a play the user has left is deleted, and nothing is queued or 
                 leave_play(mut s)
                 assert !drop_answer(mut s, .Pending) && s.job == 10
                 assert drop_answer(mut s, .Text { text: file.clone() })
-                assert s.job == 0 && s.queue.tracks.is_empty() && s.note.is_empty() && s.play_from.is_empty()
+                assert s.job == 0 && s.queue.tracks.is_empty() && s.problem.is_empty() && s.play_from.is_empty()
                 assert !std.sys.Fs.exists(file)?
             }
         }
@@ -618,9 +619,9 @@ test "a song started again while it is on its way goes on, and a local song star
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .Toggle)
         assert coming(s) == .Some("webdav:/m/a.wav") && s.replay == .Some(0) && s.replay_wait.is_none() && !s.problem.is_empty()
-        s.song_wait = .Some(Download { song: dav_song("c"), page: .Remote })
+        s.replay_wait = .Some(0)
         update(mut s, .Next)
-        assert s.playing && play_left(s) && s.song_wait.is_none() && s.replay_wait.is_none()
+        assert s.playing && play_left(s) && s.replay_wait.is_none()
         finish(mut s)
     }
 }
@@ -667,8 +668,10 @@ test "a song chosen while another is on its way plays instead of it, from the qu
                 assert starts_next(mut s) && s.job == 10
                 let second = std.sys.Net.accept(door)?
                 defer std.sys.Net.close_quiet(move second)
-                // A song clicked on a page.
-                assert !play_song(mut s, dav_song("c"), .Remote)
+                // A song clicked on a page, whose songs become the queue.
+                s.page = .Remote
+                s.remote = [RemoteEntry { href: "/m/d", name: "d", dir: true }, RemoteEntry { href: "/m/b.wav", name: "b", dir: false }, RemoteEntry { href: "/m/c.wav", name: "c", dir: false }]
+                update(mut s, .PlayShelf(1))
                 assert !begin_replay(mut s)
                 assert starts_next(mut s) && s.job == 10
                 let third = std.sys.Net.accept(door)?
@@ -677,12 +680,12 @@ test "a song chosen while another is on its way plays instead of it, from the qu
                 std.sys.Net.send(third, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${wav.len()}\r\n\r\n"))?
                 std.sys.Net.send(third, wav)?
                 settle(mut s)
-                assert s.playing && s.queue.at == .Some(2) && s.queue.tracks.len() == 3
-                assert s.queue.tracks[2].name == "c" && s.queue.tracks[0].path.is_empty() && s.queue.tracks[1].path.is_empty()
+                assert s.playing && s.queue.at == .Some(1) && s.queue.tracks.len() == 2
+                assert s.queue.tracks[1].name == "c" && s.queue.tracks[0].path.is_empty()
                 // Its file is in the temporary folder, and goes when the window closes.
-                assert std.sys.Fs.exists(s.queue.tracks[2].path)?
+                assert std.sys.Fs.exists(s.queue.tracks[1].path)?
                 tidy_up(mut s)
-                assert !std.sys.Fs.exists(s.queue.tracks[2].path)?
+                assert !std.sys.Fs.exists(s.queue.tracks[1].path)?
                 finish(mut s)
             }
         }

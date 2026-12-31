@@ -34,10 +34,10 @@ fn theme_key(mode: ThemeMode) -> str {
     }
 }
 
-/// The page's name in config.json. Mine needs a list open, and Charts is the leaderboards on the recommended page, so both are saved as that page.
+/// The page's name in config.json. A playlist and a page of the network need more than their name to open again, so they are saved as the home page.
 fn page_key(p: Page) -> str {
     match p {
-        .Discover => "discover"
+        .Home | .Mine | .Shelf | .Square => "discover"
         .Charts => "charts"
         .Search => "search"
         .Local => "local"
@@ -45,13 +45,12 @@ fn page_key(p: Page) -> str {
         .Love => "love"
         .Recent => "recent"
         .Settings => "settings"
-        .Mine => "discover"
     }
 }
 
 /// The page named in config.json; a missing or unknown name opens the local music. The names of pages that moved open where they are now.
 fn page_of(key: str) -> Page {
-    if key == "discover" { return .Discover }
+    if key == "discover" { return .Home }
     if key == "charts" { return .Charts }
     if key == "sources" { return .Settings }
     if key == "search" { return .Search }
@@ -65,7 +64,7 @@ fn page_of(key: str) -> Page {
 /// Whether a message changes a saved setting. A song's start, and so the queue and its place, is marked by start_current instead.
 pub fn saves_config(msg: Msg) -> bool {
     match msg {
-        .SetVolume(_) | .VolumeBy(_) | .LyricSize(_) | .ToggleTranslation | .SetEq(_, _) | .ResetEq | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .SetMode(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .MoveRow(_, _, _) | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetLang(_) | .SetStartPage(_) | .DownloadDir(_) | .MusicDir(_) | .PickMusicDir | .ToggleNextOnError | .Go(_) | .OpenList(_) => true
+        .SetVolume(_) | .VolumeBy(_) | .LyricSize(_) | .ToggleTranslation | .SetEq(_, _) | .ResetEq | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .SetMode(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .MoveRow(_, _, _) | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetLang(_) | .SetStartPage(_) | .DownloadDir(_) | .MusicDir(_) | .PickMusicDir | .ToggleNextOnError | .Go(_) | .OpenList(_) | .ListSave | .ForgetSearch(_) | .ForgetSearches => true
         _ => false
     }
 }
@@ -125,14 +124,17 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
     let names: Vec<str> = Vec.new()
     for q in s.play_qualitys.clone() { names.push(lxsdk.json_string(q)) }
     let qs = std.text.join(names, ",")
-    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"lang\":${lxsdk.json_string(lang_key(s.lang))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"next_on_error\":$next_on_error,\"translation\":$translation,\"flow\":$flow,\"wave\":$wave,\"lyric_size\":${s.lyric_size},\"eq\":[$eq],\"start\":${s.start_page},\"download_dir\":${lxsdk.json_string(s.download_dir)},\"music_dir\":${lxsdk.json_string(s.music_dir)},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
+    let words: Vec<str> = Vec.new()
+    for w in s.searches { words.push(lxsdk.json_string(w)) }
+    let searches = std.text.join(words, ",")
+    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"lang\":${lxsdk.json_string(lang_key(s.lang))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"next_on_error\":$next_on_error,\"translation\":$translation,\"flow\":$flow,\"wave\":$wave,\"lyric_size\":${s.lyric_size},\"eq\":[$eq],\"start\":${s.start_page},\"download_dir\":${lxsdk.json_string(s.download_dir)},\"music_dir\":${lxsdk.json_string(s.music_dir)},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"searches\":[$searches],\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
     write_json(path, body)
 }
 
-/// Saves the settings of the window to the config file. A note on the status line when they cannot be written.
+/// Saves the settings of the window to the config file. A toast says when they cannot be written.
 pub fn persist_config(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     if !save_config(config_file(), s) {
-        s.problem = t(s.lang, "设置没有保存下来，下次启动会恢复原来的设置。", "Settings were not saved; the next start will restore the old ones.")
+        say_failed(mut s, t(s.lang, "设置没有保存下来，下次启动会恢复原来的设置。", "Settings were not saved; the next start will restore the old ones."))
     }
 }
 
@@ -194,13 +196,14 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
     if int_of(doc.clone(), "start") is .Some(k) {
         if k >= 0 && k <= 2 { s.start_page = k.to_u64() }
     }
-    s.page = if s.start_page == 0 { .Discover } else if s.start_page == 2 { page_of(lxsdk.text_of(doc.clone(), "last_page")) } else { .Local }
+    s.page = if s.start_page == 0 { .Home } else if s.start_page == 2 { page_of(lxsdk.text_of(doc.clone(), "last_page")) } else { .Local }
     s.music_dir = lxsdk.text_of(doc.clone(), "music_dir")
     s.download_dir = lxsdk.text_of(doc, "download_dir")
     // A loved song is found again by its id, so a saved one without an id is left out.
     s.loved = without(tracks_of(doc.clone(), "loved"), "")
     s.recent = tracks_of(doc.clone(), "recent")
     s.mine = lists_of(doc.clone())
+    s.searches = searches_of(doc.clone())
     // The server's login is read as it is saved; a config without the webdav block keeps none.
     match try doc.get("webdav") {
         .Ok(w) => s.webdav = Webdav { url: lxsdk.text_of(w.clone(), "url"), user: lxsdk.text_of(w.clone(), "user"), password: lxsdk.text_of(w.clone(), "password") }
@@ -262,6 +265,15 @@ priv fn qualitys_of(doc: std.json.Value) -> Vec<str> {
             }
             .Err(_) => more = false
         }
+    }
+    out
+}
+
+/// The last searches saved under "searches", the newest first, without empty ones and no more than are kept.
+priv fn searches_of(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in items(doc, "searches") {
+        if x.as_str() is .Some(w) && !w.is_empty() && out.len() < SEARCHES_KEPT { out.push(w.clone()) }
     }
     out
 }

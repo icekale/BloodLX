@@ -143,7 +143,10 @@ priv fn song_entries(s: State) -> Vec<Entry> {
     let from = s.layers.from
     let here = track.source == "local"
     let play: Vec<Entry> = [entry(t(l, "下一首播放", "Play next"), .Next, can_play(s, track))]
-    if can_download(track.source) { play.push(entry(t(l, "下载歌曲", "Download"), .Download)) }
+    if can_download(track.source) {
+        let waits = downloading(s, track)
+        play.push(entry(if waits { t(l, "正在下载…", "Downloading…") } else { t(l, "下载歌曲", "Download") }, .Download, !waits))
+    }
     let copy: Vec<Entry> = [entry(t(l, "复制歌名", "Copy name"), .CopyName), entry(t(l, "复制歌名和歌手", "Copy name and artist"), .CopyBoth)]
     let about: Vec<Entry> = Vec.new()
     let singers = singers_of(track.singer)
@@ -546,14 +549,14 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
             s.layers.errands.push(.Copy(if by.is_empty() { songs[0].name.clone() } else { "${songs[0].name} - $by" }))
         }
         .Artist(i) => if singers_of(songs[0].singer).get_cloned(i) is .Some(name) {
-            s.layers.errands.push(.Send(.Open(Head { kind: .Artist, id: "", name })))
+            update(mut s, .Open(Head { kind: .Artist, id: "", name }))
         }
         .Album => {
             // Only QQ Music's albums are known by the id a song has.
             let id = if songs[0].source == "tx" { songs[0].album_id.clone() } else { "" }
-            s.layers.errands.push(.Send(.Open(Head { kind: .Album, id, name: songs[0].album.clone(), by: songs[0].singer.clone() })))
+            update(mut s, .Open(Head { kind: .Album, id, name: songs[0].album.clone(), by: songs[0].singer.clone() }))
         }
-        .NewList => ask(mut s, .NewList)
+        .NewList => open_question(mut s, .NewList)
         .AddTo(k) => add_songs(mut s, k)
         .Love => {
             let n = 0u64
@@ -566,11 +569,11 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
             s.config_dirty = true
             say(mut s, if n == 0 { t(l, "所选歌曲均已喜欢", "You already like them all") } else { t(l, "已喜欢 $n 首歌曲", "You like ${songs_of(n, l)} more") })
         }
-        .TakeOut => if s.layers.many { ask(mut s, .TakeOut) } else { take_out(mut s) }
+        .TakeOut => if s.layers.many { open_question(mut s, .TakeOut) } else { take_out(mut s) }
         .Drop => if s.layers.from is .Queue(i) { drop_queued(mut s, i) }
         .Reveal => s.layers.errands.push(.Show(songs[0].path.clone()))
-        .Rename(k) => ask(mut s, .Rename(k))
-        .DeleteList(k) => ask(mut s, .DeleteList(k))
+        .Rename(k) => open_question(mut s, .Rename(k))
+        .DeleteList(k) => open_question(mut s, .DeleteList(k))
     }
 }
 
@@ -578,28 +581,6 @@ priv fn that_play(s: State, songs: Vec<Track>) -> Vec<Track> {
     let out: Vec<Track> = Vec.new()
     for track in songs { if can_play(s, track) { out.push(track.clone()) } }
     out
-}
-
-/// Puts songs into the download queue and says how many: one that waits there already is not put in twice.
-pub fn download_songs(mut s: State, songs: Vec<Track>) {
-    let l = s.lang
-    let (added, waits, here, other) = (0u64, 0u64, 0u64, 0u64)
-    for track in songs {
-        if track.source == "local" { here += 1 }
-        else if !can_download(track.source) { other += 1 }
-        else if queue_download(mut s, song_of_track(track), s.page) { added += 1 }
-        else { waits += 1 }
-    }
-    if added > 0 { s.layers.errands.push(.Fetch) }
-    if songs.len() == 1 && added == 1 { return say(mut s, t(l, "开始下载", "Downloading")) }
-    if !s.layers.many && songs.len() == 1 { return }
-    let left: Vec<str> = Vec.new()
-    if waits > 0 { left.push(t(l, "$waits 首已在队列", "$waits already waiting")) }
-    if other > 0 { left.push(t(l, "$other 首无法下载", "$other can't be downloaded")) }
-    if here > 0 { left.push(t(l, "$here 首本地歌曲", "$here on this computer")) }
-    let why = std.text.join(left, t(l, "、", ", "))
-    let done = if added == 0 { t(l, "未加入下载", "Nothing to download") } else { t(l, "已加入 $added 首下载", "Downloading ${songs_of(added, l)}") }
-    say(mut s, if left.is_empty() { done } else { t(l, "$done，跳过 $why", "$done; $why") })
 }
 
 /// Adds the songs to the user's playlist at `k`, without those it has.
@@ -645,11 +626,10 @@ pub fn delete_list(mut s: State, k: u64) needs { playback.Native } {
     let kept: Vec<UserList> = Vec.new()
     for i in 0..s.mine.len() { if i != k { kept.push(s.mine[i].clone()) } }
     s.mine = kept
-    if s.page == .Mine && s.mine_open == k {
-        update(mut s, .Go(.Discover))
-        // The window loop loads what that page shows.
-        s.layers.errands.push(.Send(.Go(.Discover)))
-    }
+    if s.page == .Mine && s.mine_open == k { update(mut s, .Go(.Home)) }
     if s.mine_open > k { s.mine_open -= 1 }
+    // The way back leaves it out, and finds the others at their new places.
+    s.trail.retain(|p| p.page != .Mine || p.mine != k)
+    for i in 0..s.trail.len() { if s.trail[i].mine > k { s.trail[i].mine -= 1 } }
     say(mut s, t(s.lang, "已删除歌单", "Playlist deleted"))
 }

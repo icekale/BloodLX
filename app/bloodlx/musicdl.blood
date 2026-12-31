@@ -186,27 +186,6 @@ pub fn site_songs(platform: str, body: str) -> Vec<lxsdk.Song> {
     out
 }
 
-/// The answer to a search on 5sing or JOOX (job 19): its songs are the hits. True when there is nothing left to wait for.
-priv fn poll_site_search(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
-    match lxsdk.poll_text() {
-        .Pending => false
-        .Failed { message } => {
-            s.note = t(s.lang, "搜索失败：${message}", "Search failed: ${message}")
-            s.job = 0
-            true
-        }
-        .Text { text } => {
-            let body: Option<str> = try std.sys.Fs.read_text(text)
-            let _ = lxsdk.delete_file(text)
-            let list = site_songs(s.job_platform.clone(), body ?? "")
-            s.note = if list.is_empty() { t(s.lang, "没有找到。", "No results.") } else { t(s.lang, "找到 ${list.len()} 首。", "Found ${songs_of(list.len(), .En)}.") }
-            s.hits = list
-            s.job = 0
-            true
-        }
-    }
-}
-
 /// The address that asks 5sing for the audio links of song `songid` of `kind` (yc, fc or bz); fivesing_link_of reads its answer.
 /// shortcut: plain http, as music-lib asks, since its https address serves another host's certificate; upgrade when 5sing serves https.
 pub fn fivesing_link_request(songid: str, kind: str) -> str {
@@ -414,58 +393,6 @@ pub fn soda_plain_link(body: str, full_ms: u64) -> str {
     best
 }
 
-/// Starts a search on Soda. Digits or a /track/ link look that one song up on its page (job 21, poll_soda_search); other words search by
-/// name through the unsigned search-all page (job 19, poll_site_search). False when nothing started; the page's line says why.
-pub fn begin_soda_search(mut s: State) -> bool needs { lxsdk.Native } {
-    let id = soda_track_id(s.query)
-    if id.is_empty() {
-        if !lxsdk.begin_fetch(soda_search_request(s.query)) {
-            s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
-            return false
-        }
-        s.job = 19
-        s.job_platform = s.platform_id.clone()
-        s.note = t(s.lang, "正在搜索…", "Searching…")
-        s.hits = Vec.new()
-        s.sel = .None
-        s.table_y = 0.0
-        return true
-    }
-    if !lxsdk.begin_fetch(soda_seo_request(id)) {
-        s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
-        return false
-    }
-    s.job = 21
-    s.job_platform = s.platform_id.clone()
-    s.note = t(s.lang, "正在查看汽水的这首歌…", "Looking up this Soda song…")
-    s.hits = Vec.new()
-    s.sel = .None
-    s.table_y = 0.0
-    true
-}
-
-/// The answer to a Soda look-up (job 21): the song of the id is the one hit. True when there is nothing left to wait for.
-priv fn poll_soda_search(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
-    match lxsdk.poll_text() {
-        .Pending => false
-        .Failed { message } => {
-            s.note = t(s.lang, "查询失败：${message}", "Lookup failed: ${message}")
-            s.job = 0
-            true
-        }
-        .Text { text } => {
-            let body: Option<str> = try std.sys.Fs.read_text(text)
-            let _ = lxsdk.delete_file(text)
-            let list: Vec<lxsdk.Song> = Vec.new()
-            if soda_song_of(body ?? "") is .Some(song) { list.push(song) }
-            s.note = if list.is_empty() { t(s.lang, "没有找到这首汽水歌曲。", "No such Soda song.") } else { t(s.lang, "已找到这首歌。", "Found this song.") }
-            s.hits = list
-            s.job = 0
-            true
-        }
-    }
-}
-
 /// Starts the play of the Soda track `song` (its id is its songmid): its page is read again for a fresh play address (job 22,
 /// poll_soda_play). False when nothing started; the page's line says why.
 pub fn begin_soda(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
@@ -671,100 +598,59 @@ priv fn poll_builtin(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     }
 }
 
-/// A song waiting in the download queue, and the page whose line shows its steps.
-pub struct Download {
-    pub song: lxsdk.Song
-    pub page: Page
-}
-
 /// Whether songs of `platform` can be downloaded: a platform's, but not JOOX's, whose link needs a login.
 pub fn can_download(platform: str) -> bool { is_platform(platform) && platform != "jx" }
 
-/// Puts `song` at the end of the download queue, its steps shown on the line of page `page`. False when its platform cannot be
-/// downloaded or the song already waits.
-pub fn queue_download(mut s: State, song: lxsdk.Song, page: Page) -> bool {
-    if !can_download(song.platform) { return false }
-    for i in 0..s.downloads.len() {
-        if s.downloads[i].song.platform == song.platform && s.downloads[i].song.songmid == song.songmid { return false }
-    }
-    s.downloads.push(Download { song: song.clone(), page: page })
+/// Whether the song waits for its download, or that is under way.
+pub fn downloading(s: State, tr: Track) -> bool {
+    has_id(s.downloads, tr.id) || s.saving && s.play_hit is .Some(song) && "${song.platform}:${song.songmid}" == tr.id
+}
+
+/// Puts `tr` at the end of the downloads. False when its platform cannot be downloaded or the song is there already.
+pub fn queue_download(mut s: State, tr: Track) -> bool {
+    if !can_download(tr.source) || downloading(s, tr) { return false }
+    s.downloads.push(tr.clone())
     true
 }
 
-/// Starts the next song of the download queue when no other request runs: its link is asked and downloaded as a play's is, then
-/// save_download keeps the file. A song that cannot start is counted as failed and the next one is tried. Once the queue is empty after
-/// more than one song, the line of the last song's page says how many were saved. True when a download started.
+/// Starts the next download when no other request runs: its link is asked and downloaded as a play's is, then save_download keeps the file. A song
+/// that cannot start is given up, which the user is told, and the next one is tried. True when a download started.
 pub fn next_download(mut s: State) -> bool needs { lxsdk.Native } {
-    while s.job == 0 && !s.downloads.is_empty() {
-        let d = s.downloads[0].clone()
-        s.downloads = s.downloads.slice(1, s.downloads.len())
-        s.download_tried += 1
+    while s.job == 0 && s.downloads.try_remove(0) is .Some(tr) {
         s.saving = true
-        s.save_dest = ""
-        if play_song(mut s, d.song, d.page) { return true }
+        if play_song(mut s, song_of_track(tr)) { return true }
         s.saving = false
-        say_failed(mut s, t(s.lang, "下载失败：${note_of(s, d.page)}", "Download failed: ${note_of(s, d.page)}"))
-    }
-    if s.job == 0 && s.download_tried > 0 {
-        if s.download_tried > 1 {
-            let failed = s.download_tried - s.download_ok
-            set_note(mut s, t(s.lang, "下载结束：${s.download_ok} 首已保存，${failed} 首失败。", "Downloads done: ${s.download_ok} saved, ${failed} failed."))
-        }
-        s.download_tried = 0
-        s.download_ok = 0
+        let why = s.download_note.clone()
+        say_failed(mut s, t(s.lang, "下载失败：$why", "Download failed: $why"))
     }
     false
 }
 
-/// Starts the queue after songs were put in it from page `page`. True when a download started; when another request runs, the line says
-/// the songs wait, and the window's poll starts them once it ends.
-priv fn start_downloads(mut s: State, page: Page) -> bool needs { lxsdk.Native } {
-    if next_download(mut s) { return true }
-    if !s.downloads.is_empty() {
-        write_note(mut s, page, t(s.lang, "已加入下载队列（${s.downloads.len()} 首），当前请求结束后开始。", "Added to the download queue (${s.downloads.len()}); it starts when the current request ends."))
+/// Puts the songs that can be downloaded in line, and says how many, and why others are not; the window loop starts them (next_download).
+pub fn download_songs(mut s: State, songs: [Track]) {
+    let l = s.lang
+    let (added, waits, here, other) = (0u64, 0u64, 0u64, 0u64)
+    for tr in songs {
+        if queue_download(mut s, tr) { added += 1 }
+        else if can_download(tr.source) { waits += 1 }
+        else if tr.source == "local" { here += 1 }
+        else { other += 1 }
     }
-    false
+    if songs.len() == 1 && added == 1 { return say(mut s, t(l, "开始下载", "Downloading")) }
+    let left: Vec<str> = Vec.new()
+    if waits > 0 { left.push(t(l, "$waits 首已在队列", "$waits already waiting")) }
+    if other > 0 { left.push(t(l, "$other 首无法下载", "$other can't be downloaded")) }
+    if here > 0 { left.push(t(l, "$here 首本地歌曲", "$here on this computer")) }
+    let why = std.text.join(left, t(l, "、", ", "))
+    let done = if added == 0 { t(l, "未加入下载", "Nothing to download") } else { t(l, "已加入 $added 首下载", "Downloading ${songs_of(added, l)}") }
+    say(mut s, if left.is_empty() { done } else { t(l, "$done，跳过 $why", "$done; $why") })
 }
 
-/// Puts the song at row `i` of the open song list (`list`) or of the board shown into the download queue, and starts it. False when
-/// nothing started.
-pub fn begin_song_download(mut s: State, list: bool, i: u64) -> bool needs { lxsdk.Native } {
-    let page: Page = if list { .Discover } else { .Charts }
-    let got = if list { s.list_songs.get_cloned(i) } else { s.board_songs.get_cloned(i) }
-    let .Some(song) = got else { return false }
-    if !queue_download(mut s, song, page) { return false }
-    start_downloads(mut s, page)
-}
-
-/// Puts every song that can be downloaded into the queue: the board's for `.Charts`, the open list's for `.Discover` (the recommended page
-/// shows both), else the table's. Songs already waiting are not put in twice. False when nothing started; the line of `page` says why.
-pub fn download_all(mut s: State, page: Page) -> bool needs { lxsdk.Native } {
-    let songs: Vec<lxsdk.Song> = Vec.new()
-    if page == .Charts {
-        songs = s.board_songs.clone()
-    } else if page == .Discover {
-        songs = s.list_songs.clone()
-    } else {
-        for i in 0..table_len(s) {
-            if table_track(s, i) is .Some(tr) { songs.push(song_of_track(tr)) }
-        }
-    }
-    let added: u64 = 0
-    for song in songs {
-        if queue_download(mut s, song, page) { added += 1 }
-    }
-    if added == 0 {
-        if s.downloads.is_empty() { write_note(mut s, page, t(s.lang, "这里没有可以下载的在线歌曲。", "There are no online songs to download here.")) }
-        return false
-    }
-    start_downloads(mut s, page)
-}
-
-/// The button over a whole list: “全部下载” puts its songs in the queue (download_all), and while the queue holds songs it stops the queue
-/// instead; the song being downloaded still finishes. `page` says which list, as in download_all.
-pub fn download_all_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, page: Page) {
+/// The button over a whole list: “全部下载” downloads its songs (download_songs), and while songs wait for that it lets go of them; the one on its
+/// way still finishes.
+pub fn download_all_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str) {
     if s.downloads.is_empty() {
-        pill_button(mut v, c, key, t(s.lang, "全部下载", "Download all"), .DownloadAll(page))
+        pill_button(mut v, c, key, t(s.lang, "全部下载", "Download all"), .DownloadAll)
     } else {
         pill_button(mut v, c, key, t(s.lang, "停止下载（还剩 ${s.downloads.len()} 首）", "Stop downloads (${s.downloads.len()} left)"), .StopDownloads)
     }
@@ -834,11 +720,7 @@ priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, pla
     let dir = download_folder(s.download_dir)
     let dest = std.path.join(dir, download_name(song.singer, song.name, ext))
     match try std.sys.Fs.exists(dest) {
-        .Ok(there) => if there {
-            s.download_ok += 1
-            s.save_dest = dest.clone()
-            return play_done(mut s, t(s.lang, "已经下载过：${dest}", "Already downloaded: ${dest}"))
-        }
+        .Ok(there) => if there { return play_done(mut s, t(s.lang, "已经下载过", "Already downloaded")) }
         .Err(_) => {}
     }
     let saved = match try std.sys.Fs.make_dir_all(dir) {
@@ -847,8 +729,6 @@ priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, pla
     }
     if !saved { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "写不进 ${dest}。", "Could not write ${dest}.")) }
     set_source_error(mut s, "")
-    s.download_ok += 1
-    s.save_dest = dest
     begin_extras(mut s, song)
 }
 
@@ -878,7 +758,7 @@ priv fn begin_picture_save(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk
         progress(mut s, t(s.lang, "正在取封面…", "Getting the cover…"))
         return false
     }
-    play_done(mut s, t(s.lang, "已下载到 ${s.save_dest}", "Saved to ${s.save_dest}"))
+    play_done(mut s, "")
 }
 
 /// The answers for the saved song's lyric (job 24), its picture's address (job 25) and the picture's bytes (job 26). True when the
@@ -909,7 +789,7 @@ pub fn poll_extras(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.s
         }
         _ => {}
     }
-    play_done(mut s, t(s.lang, "已下载到 ${s.save_dest}", "Saved to ${s.save_dest}"))
+    play_done(mut s, "")
 }
 
 /// Writes `bytes` beside the saved song, under its name with `ext`. Nothing is written when `bytes` is empty or a file of that name is
