@@ -74,21 +74,36 @@ test "the download queue takes a platform song once, in order, and never JOOX's 
     }
 }
 
-/// Downloads the song of row `i` as its menu does. False when nothing started.
-priv fn begin_download(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
-    let .Some(track) = table_track(s, i) else { return false }
-    download_songs(mut s, [track])
-    next_download(mut s)
+test "songs the download folder has already, whatever their format, leave the line before anything is fetched" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-again")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(std.path.join(t.path(), "Vk - What_.flac"), "1")?
+        std.sys.write_text(std.path.join(t.path(), "Vk - New.lrc"), "1")?
+        let s = State { page: .Local, download_dir: t.path() }
+        s.local.tab = .Tasks
+        for name in ["What?", "New", "What?"] { s.downloads.push(Task { track: Track { id: "tx:$name", name: name.clone(), singer: "Vk", source: "tx" } }) }
+        // One that failed stays until the user tries it again.
+        s.downloads[2].state = .Failed
+        drop_saved(mut s)
+        assert s.downloads.len() == 2 && s.downloads[0].track.name == "New" && toasts_said(s) == "已经下载过"
+        drop_saved(mut s)
+        assert s.layers.toasts.len() == 1
+        s.downloads[1].state = .Waiting
+        std.sys.write_text(std.path.join(t.path(), "Vk - New.m4a"), "1")?
+        drop_saved(mut s)
+        assert s.downloads.is_empty() && s.local.tab is .Saved && toasts_said(s) == "已经下载过 | 2 首已经下载过"
+    }
 }
 
 @tag("sdk-engine")
 test "download all puts a list's songs in line, tries each, and says why one failed; the line waits behind a running request" {
-    provide { lxsdk.Native } {
+    provide { std.sys.Host, lxsdk.Native } {
         // No source offers Migu here, so each song fails to start, and the queue goes on to the next one.
         let tx = lxsdk.Song { platform: "mg", songmid: "60054702", name: "慢性病", singer: "周深", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
         let other = lxsdk.Song { platform: "mg", songmid: "60054703", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
         let jx = lxsdk.Song { platform: "jx", songmid: "J", name: "j", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let s = State { page: .Shelf, shelf: Shelf { songs: Paged { list: tracks_of_songs([tx.clone(), other, jx]) } } }
+        let s = State { page: .Shelf, download_dir: "none", shelf: Shelf { songs: Paged { list: tracks_of_songs([tx.clone(), other, jx]) } } }
         download_songs(mut s, table_list(s))
         assert s.downloads.len() == 2 && s.layers.toasts[0].words == "已加入 2 首下载，跳过 1 首无法下载"
         assert !next_download(mut s) && s.job == 0 && !s.saving
@@ -100,7 +115,7 @@ test "download all puts a list's songs in line, tries each, and says why one fai
         download_songs(mut none, table_list(none))
         assert none.downloads.is_empty() && none.layers.toasts[0].words == "未加入下载"
         // While another request runs, the song waits in the queue, and the window's poll starts it later.
-        let busy = State { page: .Search, job: 3 }
+        let busy = State { page: .Search, download_dir: "none", job: 3 }
         download_songs(mut busy, [track_of_song(tx)])
         assert !next_download(mut busy) && busy.downloads.len() == 1 && busy.job == 3
         assert busy.layers.toasts[0].words == "开始下载"
@@ -112,12 +127,12 @@ test "download all puts a list's songs in line, tries each, and says why one fai
 
 @tag("sdk-engine")
 test "a local row downloads nothing, and a Kuwo song without a numeric id says so" {
-    provide { lxsdk.Native } {
+    provide { std.sys.Host, lxsdk.Native } {
         let s = State { page: .Local, library: many_songs(3) }
         download_songs(mut s, [s.library[0].clone()])
         assert !next_download(mut s) && s.downloads.is_empty() && !s.saving && s.job == 0
         let song = lxsdk.Song { platform: "kw", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let hit = State { downloads: [Task { track: track_of_song(song) }] }
+        let hit = State { download_dir: "none", downloads: [Task { track: track_of_song(song) }] }
         assert !next_download(mut hit) && !hit.saving && hit.job == 0
         assert hit.problem.is_empty() && hit.layers.toasts[0].words == "下载失败：这首歌没有酷我的歌曲 ID。"
     }
@@ -205,8 +220,9 @@ test "with no source imported, a Kuwo hit downloads through Kuwo's own link, wit
                     let dest = std.path.join(dir, "周杰伦 - 晴天.flac")
                     assert s.layers.toasts[0].words == "下载完成" && s.job == 0
                     assert std.sys.Fs.read(dest)?.len() > 20000000 && playback.file_info(dest)?.rate == 44100
-                    // Kuwo has a lyric and a picture in the SDK, saved beside the song under its name.
-                    assert std.sys.Fs.read_text(std.path.join(dir, "周杰伦 - 晴天.lrc"))?.contains("[00:")
+                    // Kuwo has a lyric, with the times of its words, and a picture in the SDK, saved beside the song under its name.
+                    let lrc = std.sys.Fs.read_text(std.path.join(dir, "周杰伦 - 晴天.lrc"))?
+                    assert lrc.contains("[00:") && words_in(lrc).contains("[00:")
                     let pic = std.path.join(dir, "周杰伦 - 晴天.jpg")
                     assert std.sys.Fs.exists(pic)? && cover_file(dest) == pic
                 }
@@ -247,9 +263,9 @@ test "5sing and JOOX are searched by BloodLX, each has a chip and a label, and o
 
 @tag("sdk-engine")
 test "a 5sing hit with no numeric song id says so, and a JOOX play says it has no link" {
-    provide { lxsdk.Native } {
+    provide { std.sys.Host, lxsdk.Native } {
         let fs = lxsdk.Song { platform: "fs", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let hit = State { downloads: [Task { track: track_of_song(fs) }] }
+        let hit = State { download_dir: "none", downloads: [Task { track: track_of_song(fs) }] }
         assert !next_download(mut hit) && hit.job == 0
         assert hit.problem.is_empty() && hit.layers.toasts[0].words == "下载失败：这首歌没有 5sing 的歌曲 ID。"
         let jx = lxsdk.Song { platform: "jx", songmid: "x", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }

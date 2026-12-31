@@ -20,6 +20,8 @@ pub struct Local {
     pub stale: bool = true
     /// The files opened that are not in the music folder. Kept across runs.
     pub opened: Vec<Track> = Vec.new()
+    /// The ids of the songs taken off the list: reading the music folder at a start leaves them out. Kept across runs, until the user has it read again.
+    pub hidden: Set<str> = Set.new()
     /// How many songs of the library have been measured so far, and their bytes.
     pub sized: u64 = 0
     pub bytes: u64 = 0
@@ -41,9 +43,10 @@ pub enum LocalMsg {
 pub fn take_local(mut s: State, msg: LocalMsg) {
     match msg {
         .Open => {
-            s.trail = Vec.new()
-            s.local.tab = if s.downloads.is_empty() { .Saved } else { .Tasks }
-            turn_to(mut s, .Local)
+            let tab: LocalTab = if s.downloads.is_empty() { .Saved } else { .Tasks }
+            let there = s.local.tab == tab
+            s.local.tab = tab
+            go_to(mut s, .Local, there)
         }
         .Tab(tab) => show_tab(mut s, tab)
         .Erase => {
@@ -80,6 +83,7 @@ pub fn set_library(mut s: State, move songs: Vec<Track>) {
     s.library = songs
     s.local.sized = 0
     s.local.bytes = 0
+    count_marks(mut s)
 }
 
 /// Gives the songs of `list` the lengths known `before`: a file tells its length only when it plays.
@@ -134,6 +138,7 @@ pub fn rescan(mut s: State, picked: bool) needs { std.sys.Fs } {
     let was: Set<str> = Set.new()
     for tr in s.library { let _ = was.insert(tr.id.clone()) }
     s.local.opened = still_there(s.local.opened)
+    s.local.hidden = Set.new()
     s.config_dirty = true
     // Without a music folder there can still be the one given at this start.
     if s.music_dir.is_empty() { set_library(mut s, still_there(s.library)) } else if !load_music_dir(mut s) { return }
@@ -171,6 +176,7 @@ priv fn read_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     keep_lengths(mut songs, s.local.saved)
     s.local.saved = songs
     s.local.saved_bytes = bytes
+    count_marks(mut s)
 }
 
 /// Reads what the page shows: the download folder as it comes to show it and after a download, and the sizes of the files on this computer, a few
@@ -288,7 +294,8 @@ pub fn local_page(s: State, mut v: ui.View<Msg>, c: Palette) {
 priv fn tasks_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let view = v.vp().h - STRIP_H - BAR_H
     let p = s.panes[Area.Page.ix()]
-    scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+    let n = s.downloads.len()
+    scroll_area(s, mut v, c, .Page, view, |y| task_under(p, n, y), |_i, _x, _y| Option<Msg>.None) { mut v, y =>
         let pad = ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 18.0, specified: true }
         v.col("head", ui.Box { w: .Fill, h: .Hug, pad }) { mut v => local_head(s, mut v, c) }
         task_rows(s, mut v, c, y - std.num.max(p.head, 0.0), view)

@@ -145,6 +145,24 @@ test "the songs downloaded are read from their folder, the newest first, when th
     }
 }
 
+test "a ticked song whose file is gone is not counted any more" {
+    provide { std.sys.Host, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-ticked")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for tab in [LocalTab.Saved, .Files] {
+            for name in ["a.mp3", "b.mp3"] { std.sys.write_text(std.path.join(t.path(), name), "1")? }
+            let s = State { page: .Local, download_dir: t.path(), music_dir: t.path() }
+            s.local.tab = tab
+            assert load_music_dir(mut s) && !look_local(mut s)
+            update(mut s, .Mark(.All))
+            assert s.layers.tally.all == 2
+            std.sys.Fs.remove(std.path.join(t.path(), "a.mp3"))?
+            if tab is .Saved { task_done(mut s, "") } else { rescan(mut s, false) }
+            assert !look_local(mut s) && ids_of(marked(s)) == "local:${std.path.join(t.path(), "b.mp3")}" && s.layers.tally.all == 1
+        }
+    }
+}
+
 test "files that were opened stay with the music folder's songs over a restart, until they are gone or the page is emptied" {
     provide { std.sys.Host, playback.Native } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-opened")?
@@ -178,6 +196,26 @@ test "files that were opened stay with the music folder's songs over a restart, 
         assert back.layers.dialog.open && back.library.len() == 3
         update(mut back, .Layer(.Yes))
         assert back.library.is_empty() && back.music_dir.is_empty() && back.config_dirty && std.sys.Fs.exists(a)?
+    }
+}
+
+test "a song of the music folder that was taken off the list is not back at the next start, only when the folder is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-hidden")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["a", "b"] { std.sys.write_text(std.path.join(t.path(), "$name.mp3"), "123")? }
+        let s = State { lang: .En, page: .Local, music_dir: t.path() }
+        assert load_music_dir(mut s) && s.library.len() == 2
+        s.layers.songs = [s.library[0].clone()]
+        s.layers.from = .Local
+        take_out(mut s)
+        let file = std.path.join(t.path(), "config.json")
+        assert save_config(file.clone(), s)
+        let back = State {}
+        load_config(file, mut back)
+        assert load_music_dir(mut back) && back.library.len() == 1 && back.library[0].name == "b"
+        rescan(mut back, false)
+        assert back.library.len() == 2 && back.local.hidden.is_empty()
     }
 }
 

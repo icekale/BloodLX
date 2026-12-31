@@ -13,6 +13,7 @@ LX Music's platform search and lyrics, for BloodLX. Two parts:
   C array, compiled into the host, so nothing is read from disk at run time).
 
 `lxsdk.blood` is the Blood API: `search`, `lyric` (blocking), and `begin_search`, `begin_lyric`, `poll` (background).
+A lyric has its text, its translation and, from Kuwo, QQ Music and Kugou and for some songs from Migu, the text once more with the time of each word.
 A picture takes two requests: `begin_picture` gives the platform's address for the song (its `pic` method), and `begin_image`
 gives the bytes at that address as hex, which `hex_bytes` reads back; both are read with `poll_text`.
 The covers of a whole list come faster with `begin_pictures` (`pictures.blood`): up to 32 addresses at once, each into a file.
@@ -35,7 +36,7 @@ The first page is 1, and a page past the last one is an empty list.
 app/lxsdk/build-quickjs.sh                          # QuickJS into vendor/ (cmake and a C compiler)
 LX_SRC=/path/to/lx-music-desktop app/lxsdk/sdk/build.sh   # regenerates resources/ and native/lx_sdk_bundle.c
 blood test app/lxsdk
-node app/lxsdk/test/pages_check.mjs                 # our QQ pages, hot words and suggestions on cut answers, without a network
+node app/lxsdk/test/pages_check.mjs                 # our QQ pages, hot words, suggestions and Kuwo's lyric on cut answers, without a network
 ```
 
 Windows: `app\lxsdk\build-quickjs.cmd` does the same with Visual Studio 2022 Build Tools and git. Set `QJS_SRC` to reuse a QuickJS checkout.

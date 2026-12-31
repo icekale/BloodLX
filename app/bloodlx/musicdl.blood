@@ -612,9 +612,26 @@ pub fn queue_download(mut s: State, tr: Track) -> bool {
     true
 }
 
+/// Takes the songs out of the line that the download folder has already, whatever their format, and says so: they would be fetched whole only to be
+/// dropped (save_download).
+priv fn drop_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let there: Set<str> = Set.new()
+    for e in std.sys.Fs.list(download_folder(s.download_dir)) ?? [] { if e.kind is .File && is_audio(e.name) { let _ = there.insert(stem_of(e.name)) } }
+    let left: Vec<Task> = Vec.new()
+    for k in s.downloads {
+        if !(k.state is .Waiting) || !there.contains(stem_of(download_name(k.track.singer, k.track.name, "mp3"))) { left.push(k.clone()) }
+    }
+    let n = s.downloads.len() - left.len()
+    if n == 0 { return }
+    s.downloads = left
+    say(mut s, if n == 1 { t(s.lang, "已经下载过", "Already downloaded") } else { t(s.lang, "$n 首已经下载过", "$n songs already downloaded") })
+    tasks_left(mut s)
+}
+
 /// Starts the next download when no other request runs: its link is asked and downloaded as a play's is, then save_download keeps the file. A song
 /// that cannot start has failed, which the user is told, and the next one is tried. True when a download started.
-pub fn next_download(mut s: State) -> bool needs { lxsdk.Native } {
+pub fn next_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
+    if s.job == 0 && task_in(s, .Waiting) is .Some(_) { drop_saved(mut s) }
     while s.job == 0 && task_in(s, .Waiting) is .Some(i) {
         s.downloads[i].state = .Running
         s.saving = true
@@ -736,7 +753,8 @@ pub fn has_extras(platform: str) -> bool { platform == "kw" || platform == "tx" 
 /// under its name, as .lrc and .jpg or .png, where BloodLX reads them (lrc_path, cover_file). A step that fails or finds nothing is
 /// skipped. True when the download is over.
 /// shortcut: the lyric and picture are files beside the song, not written into its tags as go-music-dl does, upgrade when BloodLX writes tags.
-/// shortcut: only the lyric's own text is saved, not its translation, upgrade when someone wants the translation in the file.
+/// The .lrc keeps the times of the words as well, where the platform gives them (lrc_with_words).
+/// shortcut: the translation is not saved, upgrade when someone wants it in the file.
 priv fn begin_extras(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
     if has_extras(song.platform) && lxsdk.begin_lyric(song) {
         s.play_hit = .Some(song.clone())
@@ -765,7 +783,7 @@ pub fn poll_extras(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.s
     if s.job == 24 {
         match lxsdk.poll(song.platform) {
             .Pending => return false
-            .Lyrics { lyric } => { let _ = keep_extra(s, song, "lrc", std.bytes.of_str(lyric.text)) }
+            .Lyrics { lyric } => { let _ = keep_extra(s, song, "lrc", std.bytes.of_str(lrc_with_words(lyric.text, lyric.words))) }
             _ => {}
         }
         return begin_picture_save(mut s, song)

@@ -1,0 +1,330 @@
+/// The frosted edges of the page: it goes on behind the strip above it and behind the player bar, and shows there blurred and paled. They look as Lilt's
+/// do, which are glass of its toolkit (github.com/egoist/mygo, plugins/glass/edge.go, MIT; see NOTICE).
+/// pkg/ui cannot blur what lies behind a node, so the app paints that picture itself. After each frame it reads back from the scene what the page drew
+/// behind its edges, lays that on a map of few pixels, and blurs the map; the next frame shows it.
+/// shortcut: the map knows plain shapes, covers, nets of colour and lines of words. Icons, strokes, shadows and the round corners of covers are left out,
+/// as nobody finds them in the blur; upgrade when pkg/ui blurs what lies behind a node on Windows.
+/// shortcut: with the system's switch for less transparency Lilt's edges are plain, and these are not, upgrade when `tray` can read that switch.
+namespace bloodlx
+
+/// One pixel of the map stands for a square of so many points.
+priv const CELL: f32 = 6.0
+/// The rows of the map behind the strip, from the window's top on, and those behind the bar, down to its foot. Both reach past the edge, as the blur
+/// takes in what lies there.
+priv const STRIP_CELLS: u64 = 11
+priv const BAR_CELLS: u64 = 18
+
+/// The picture of both edges, the strip's over the bar's, as the window holds it.
+pub struct Frost {
+    pub pic: ui.ImageId = ui.ImageId.none()
+    /// Its pixels across.
+    pub cols: u64 = 0
+    /// What it was painted from.
+    priv seen: Vec<Behind> = Vec.new()
+}
+
+/// A thing the page drew behind an edge, in the window's points. Colours are the numbers of sRGB, 0 to 1, and how strong they look there.
+@derive(Copy, Eq)
+priv enum Behind {
+    /// A shape in one colour, as large as `all` and with corners round by `r`, of which `at` shows.
+    Flat { at: ui.Rect, all: ui.Rect, r: f32, ink: [f32; 4] }
+    /// A picture as large as `all`, of which `at` shows.
+    Cover { at: ui.Rect, all: ui.Rect, pic: u32, k: f32 }
+    Net { x: [f32; 3], y: [f32; 3], ink: [[f32; 4]; 3] }
+}
+
+/// Whether the page goes on above its view, and below it.
+pub fn page_goes_on(s: State) -> (bool, bool) {
+    if nothing_searched(s) { return (false, false) }
+    let p = s.panes[Area.Page.ix()]
+    (p.y > 0.5, !pane_ends(p))
+}
+
+/// The frosted ground of the strip, or of the bar at the page's `foot`, `k` of the way in. It comes before what stands there.
+pub fn frosted(s: State, mut v: ui.View<Msg>, foot: bool, k: f32) {
+    if k <= 0.01 || s.frost.pic.is_none() { return }
+    let all = ui.Size { w: s.frost.cols.to_f32() * CELL, h: (STRIP_CELLS + BAR_CELLS).to_f32() * CELL }
+    let look = v.style(ui.Style { clip_children: true })
+    v.col("frost", ui.Box { w: .Fill, h: .Fill, justify: if foot { .End } else { .Start }, style: look }) { mut v =>
+        v.image_styled("glass", all, s.frost.pic, v.style(ui.Style { opacity: k, transition: .Snap }))
+    }
+}
+
+/// The hairlines at the ends of the page's view, `above` and `below` of the way in. They lie over the page, beside the glass: half a point high, or a
+/// pixel of the screen where that is more, and as much paler then.
+pub fn edge_lines(s: State, mut v: ui.View<Msg>, above: f32, below: f32) {
+    let high = if s.pics.grain_px == 0 { 0.5 } else { std.num.max(GRAIN_SIDE / s.pics.grain_px.to_f32(), 0.5) }
+    let ink = film(palette(s.is_dark), (if s.is_dark { 0.07 } else { 0.1 }) * 0.5 / high)
+    let view = ui.Insets { left: SIDEBAR_W + 1.0, top: STRIP_H, right: 0.0, bottom: BAR_H, specified: true }
+    v.stack("edges", ui.Box { w: .Fill, h: .Fill, pad: view }) { mut v =>
+        for (key, side, k) in [("above", ui.Justify.Start, above), ("below", ui.Justify.End, below)] {
+            if k <= 0.01 { continue }
+            v.col(key, ui.Box { w: .Fill, h: .Fill, justify: side }) { mut v =>
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: high }, style: v.style(ui.Style { bg: .Some(ink), opacity: k, transition: .Snap }) })
+            }
+        }
+    }
+}
+
+/// One pass of the window's loop, right after a frame: paints the frosted edges anew when the page drew other things behind them. True when it did,
+/// so that the next frame shows them.
+pub fn frost_step(mut s: State, scene: ui.Scene<Msg>, host: u64) -> bool needs { ui.WindowHost } {
+    let (above, below) = page_goes_on(s)
+    if host == 0 || !above && !below { return false }
+    let main = beside_side(scene.vp())
+    let c = palette(s.is_dark)
+    let seen = seen_behind(scene.slab.v.decl, scene.slab.shown, main, if s.page == .Settings { c.side } else { c.bg })
+    if seen.is_empty() || seen == s.frost.seen { return false }
+    let cols = (main.w / CELL).ceil().to_u64()
+    let map = map_of(seen, s.pics, main, cols)
+    blur_map(mut map, cols, 0, STRIP_CELLS)
+    blur_map(mut map, cols, STRIP_CELLS, BAR_CELLS)
+    let got = ui.WindowHost.image(host, s.frost.pic.raw.to_u64(), glass_over(map, c.bg), cols, STRIP_CELLS + BAR_CELLS)
+    s.frost = Frost { pic: ui.ImageId { raw: got.to_u32() }, cols: cols, seen: move seen }
+    true
+}
+
+/// The window without the sidebar.
+priv fn beside_side(win: ui.Size) -> ui.Rect { ui.Rect { x: SIDEBAR_W + 1.0, y: 0.0, w: win.w - SIDEBAR_W - 1.0, h: win.h } }
+
+// ---- What the page drew ----
+
+/// What the page drew behind its edges in the last frame, in the order it is painted, on the `ground` of the page. Empty when no page was drawn.
+priv fn seen_behind(d: ui.engine.Decl, shown: ui.engine.Shown, main: ui.Rect, ground: ui.Color) -> Vec<Behind> {
+    let area = Area.Page.id()
+    let (Some(view), Some(from)) = (shown.find(area), shown.find(area.child("list").child("body"))) else { return [] }
+    // Under the head of the search page, which stays in its place, nothing goes on.
+    let top = shown.presented[view].y
+    let room = ui.Rect { y: if top > STRIP_H + 0.5 { top } else { 0.0 }, ..main }
+    let (strip, bar) = (STRIP_CELLS.to_f32() * CELL, main.h - BAR_CELLS.to_f32() * CELL)
+    // The map's last cell goes on past the window's edge.
+    let whole = ui.Rect { w: main.w + CELL, ..main }
+    let out: Vec<Behind> = [Behind.Flat { at: whole, all: whole, r: 0.0, ink: seen_ink(ground, ground, 1.0) }]
+    // Which nodes hold triangles: one or two of them, with hundreds.
+    let nets: Vec<u32> = []
+    for t in d.tris { if !nets.contains(t.node) { nets.push(t.node) } }
+    let pic = 0u64
+    for i in from..d.end[from].to_u64() {
+        // The pictures stand in the order of their nodes.
+        while pic < d.images.len() && d.images[pic].node.to_u64() < i { pic += 1 }
+        let (all, k) = (shown.presented[i], shown.alpha[i])
+        let at = ui.engine.clip_to(room, all)
+        if k < 0.01 || at.h <= 0.0 || at.y >= strip && at.y + at.h <= bar { continue }
+        let look = shown.style[i]
+        let r = std.num.min(look.radius, std.num.min(all.w, all.h) / 2.0)
+        if look.bg is .Some(ink) && ink.a > 0.0 { out.push(.Flat { at: at, all: all, r: r, ink: seen_ink(ground, ink, k) }) }
+        if look.gradient is .Some(g) { out.push(.Flat { at: at, all: all, r: r, ink: seen_ink(ground, g.from.mix_srgb(g.to, 0.5), k) }) }
+        if d.kind[i] is .Text && look.color is .Some(ink) {
+            let from = d.text_at[i].to_u64()
+            let at = ui.engine.clip_to(room, words_behind(d.bytes[from..from + d.text_len[i].to_u64()], d.font[i], all))
+            let full = seen_ink(ground, ink, k)
+            if at.h > 0.0 { out.push(.Flat { at: at, all: at, r: 0.0, ink: [full[0], full[1], full[2], full[3] * WORDS_INK] }) }
+        }
+        if nets.contains(i.to_u32()) {
+            for t in d.tris { if t.node.to_u64() == i { out.push(net_of(t.tri, all, ground, k)) } }
+        }
+        while pic < d.images.len() && d.images[pic].node.to_u64() == i {
+            out.push(.Cover { at: cut_by(d, shown, i, from, at), all: all, pic: d.images[pic].image.raw, k: k })
+            pic += 1
+        }
+    }
+    out
+}
+
+/// `at`, the place of node `i`, as far as the boxes round it that cut let it show; they lie in the node `top`.
+priv fn cut_by(d: ui.engine.Decl, shown: ui.engine.Shown, i: u64, top: u64, at: ui.Rect) -> ui.Rect {
+    let (out, up) = (at, d.parent[i].to_u64())
+    while up > top {
+        if shown.style[up].clip_children { out = ui.engine.clip_to(out, shown.presented[up]) }
+        up = d.parent[up].to_u64()
+    }
+    out
+}
+
+/// How much of its ground a line of words covers, over the height of its letters.
+priv const WORDS_INK: f32 = 0.27
+
+/// Where the ink of `text` lies in its box: as high as the letters are large, and in the middle. How wide it is, is guessed: a Chinese character is as
+/// wide as it is high, a letter about half of that.
+priv fn words_behind(text: [u8], face: ui.Font, all: ui.Rect) -> ui.Rect {
+    let size = face.size_pt
+    let wide: f32 = 0.0
+    for b in text { wide += if b >= 0xE0u8 { size } else if b < 0x80u8 || b >= 0xC0u8 { 0.52 * size } else { 0.0 } }
+    // Only a box more than twice as high as its letters breaks its words into lines.
+    let high = if all.h > 2.2 * size { all.h } else { size }
+    let w = std.num.min(wide, all.w)
+    let x = match face.align { .Left => all.x, .Center => all.x + (all.w - w) / 2.0, .Right => all.x + all.w - w }
+    ui.Rect { x: x, y: all.y + (all.h - high) / 2.0, w: w, h: high }
+}
+
+/// A triangle of a net that is drawn in the box `all`.
+priv fn net_of(t: ui.engine.TriInst, all: ui.Rect, ground: ui.Color, k: f32) -> Behind {
+    let (a, b, c) = (std.simd.f32x2.to_array(t.a), std.simd.f32x2.to_array(t.b), std.simd.f32x2.to_array(t.c))
+    Behind.Net {
+        x: [all.x + a[0], all.x + b[0], all.x + c[0]]
+        y: [all.y + a[1], all.y + b[1], all.y + c[1]]
+        ink: [corner_ink(t.ink_a, ground, k), corner_ink(t.ink_b, ground, k), corner_ink(t.ink_c, ground, k)]
+    }
+}
+
+/// The colour at a triangle's corner. There it is light, as much of it as its alpha lets through.
+priv fn corner_ink(ink: simd<f16, 4>, ground: ui.Color, k: f32) -> [f32; 4] {
+    let n = std.simd.f32x4.to_array(std.simd.f16x4.to_f32(ink))
+    if n[3] < 0.001 { return [0.0, 0.0, 0.0, 0.0] }
+    seen_ink(ground, ui.Color { r: n[0] / n[3], g: n[1] / n[3], b: n[2] / n[3], a: n[3] }, k)
+}
+
+/// `ink`, `k` as strong as it is, in the numbers of sRGB, and the share of the way from `ground` to it that they go: the window blends in linear light, and
+/// the map does not.
+priv fn seen_ink(ground: ui.Color, ink: ui.Color, k: f32) -> [f32; 4] {
+    let (to, a) = (numbers_of(ink), ink.a * k)
+    if a > 0.995 { return [to[0], to[1], to[2], 1.0] }
+    let from = numbers_of(ground)
+    let here = numbers_of(ui.Color { r: lerp(ground.r, ink.r, a), g: lerp(ground.g, ink.g, a), b: lerp(ground.b, ink.b, a), a: 1.0 })
+    let far = 0u64
+    for n in 1u64..3 { if std.f32.abs(to[n] - from[n]) > std.f32.abs(to[far] - from[far]) { far = n } }
+    [to[0], to[1], to[2], if std.f32.abs(to[far] - from[far]) < 0.02 { a } else { clamp01((here[far] - from[far]) / (to[far] - from[far])) }]
+}
+
+priv fn numbers_of(c: ui.Color) -> [f32; 3] {
+    [ui.linear_to_srgb_u8(c.r).to_f32() / 255.0, ui.linear_to_srgb_u8(c.g).to_f32() / 255.0, ui.linear_to_srgb_u8(c.b).to_f32() / 255.0]
+}
+
+// ---- The map ----
+
+/// The map of what is `seen`, `cols` cells across: the numbers of sRGB, 0 to 1.
+priv fn map_of(seen: [Behind], pics: Pics, main: ui.Rect, cols: u64) -> Vec<[f32; 3]> {
+    let map: Vec<[f32; 3]> = Vec.filled(cols * (STRIP_CELLS + BAR_CELLS), [0.0, 0.0, 0.0])
+    for (first, rows, top) in [(0u64, STRIP_CELLS, 0.0f32), (STRIP_CELLS, BAR_CELLS, main.h - BAR_CELLS.to_f32() * CELL)] {
+        for what in seen {
+            match what {
+                .Flat { at, all, r, ink } => {
+                    let (y0, y1) = cells(at.y - top, at.h, rows)
+                    for y in y0..y1 {
+                        // Beside a round corner a row is shorter.
+                        let mid = top + (y.to_f32() + 0.5) * CELL
+                        let off = (r - std.num.min(mid - all.y, all.y + all.h - mid)).clamp(0.0, r)
+                        let cut = r - std.f32.sqrt(r * r - off * off)
+                        let from = std.num.max(at.x, all.x + cut) - main.x
+                        let len = std.num.min(at.x + at.w, all.x + all.w - cut) - main.x - from
+                        if len <= 0.0 { continue }
+                        let k = ink[3] * cell_share(at.y - top, at.h, y)
+                        let (x0, x1) = cells(from, len, cols)
+                        for x in x0..x1 { lay(mut map[(first + y) * cols + x], [ink[0], ink[1], ink[2]], k * cell_share(from, len, x)) }
+                    }
+                }
+                .Cover { at, all, pic, k } => {
+                    let .Some(few) = pics.few.get_view(pic) else { continue }
+                    let ((x0, x1), (y0, y1)) = (cells(at.x - main.x, at.w, cols), cells(at.y - top, at.h, rows))
+                    let (across, down) = (few.w.to_f32() / all.w, few.h.to_f32() / all.h)
+                    for y in y0..y1 {
+                        let k = k * cell_share(at.y - top, at.h, y)
+                        let v = (top + (y.to_f32() + 0.5) * CELL - all.y) * down
+                        for x in x0..x1 {
+                            let ink = few_at(few, (main.x + (x.to_f32() + 0.5) * CELL - all.x) * across, v)
+                            lay(mut map[(first + y) * cols + x], [ink[0], ink[1], ink[2]], ink[3] * k * cell_share(at.x - main.x, at.w, x))
+                        }
+                    }
+                }
+                .Net { x: px, y: py, ink } => {
+                    let (left, right) = (min3(px), 0.0 - min3([0.0 - px[0], 0.0 - px[1], 0.0 - px[2]]))
+                    let (high, low) = (min3(py), 0.0 - min3([0.0 - py[0], 0.0 - py[1], 0.0 - py[2]]))
+                    let ((x0, x1), (y0, y1)) = (cells(left - main.x, right - left, cols), cells(high - top, low - high, rows))
+                    let area = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0])
+                    if area == 0.0 { continue }
+                    for y in y0..y1 {
+                        let cy = top + (y.to_f32() + 0.5) * CELL
+                        for x in x0..x1 {
+                            // How near the middle of the cell is to each corner. Outside the triangle one of them is below nothing.
+                            let cx = main.x + (x.to_f32() + 0.5) * CELL
+                            let b = ((cx - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (cy - py[0])) / area
+                            let c = ((px[1] - px[0]) * (cy - py[0]) - (cx - px[0]) * (py[1] - py[0])) / area
+                            let a = 1.0 - b - c
+                            if a < 0.0 || b < 0.0 || c < 0.0 { continue }
+                            let here: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                            for n in 0u64..4 { here[n] = a * ink[0][n] + b * ink[1][n] + c * ink[2][n] }
+                            lay(mut map[(first + y) * cols + x], [here[0], here[1], here[2]], here[3])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+priv fn lay(mut cell: [f32; 3], ink: [f32; 3], k: f32) {
+    for n in 0u64..3 { cell[n] += (ink[n] - cell[n]) * k }
+}
+
+/// The cells that `len` points from `from` on touch, the first and the one after the last, of `n`.
+priv fn cells(from: f32, len: f32, n: u64) -> (u64, u64) {
+    let most = n.to_f32()
+    ((from / CELL).clamp(0.0, most).to_u64(), ((from + len) / CELL).ceil().clamp(0.0, most).to_u64())
+}
+
+/// How much of cell `i` they cover.
+priv fn cell_share(from: f32, len: f32, i: u64) -> f32 {
+    let at = i.to_f32() * CELL
+    clamp01((std.num.min(from + len, at + CELL) - std.num.max(from, at)) / CELL)
+}
+
+priv fn min3(n: [f32; 3]) -> f32 { std.num.min(std.num.min(n[0], n[1]), n[2]) }
+
+/// The colour of a small cover at x, y in its pixels, between them too.
+priv fn few_at(few: image.Image, x: f32, y: f32) -> [f32; 4] {
+    let (last, end) = (few.w.to_u64() - 1, few.h.to_u64() - 1)
+    let (x, y) = ((x - 0.5).clamp(0.0, last.to_f32()), (y - 0.5).clamp(0.0, end.to_f32()))
+    let (col, row) = (x.to_u64(), y.to_u64())
+    let (right, below) = (std.num.min<u64>(col + 1, last) * 4, std.num.min<u64>(row + 1, end) * (last + 1) * 4)
+    let (left, above) = (col * 4, row * (last + 1) * 4)
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for n in 0u64..4 {
+        let top = f32.lerp(few.pixels[above + left + n].to_f32(), few.pixels[above + right + n].to_f32(), x.fract())
+        let foot = f32.lerp(few.pixels[below + left + n].to_f32(), few.pixels[below + right + n].to_f32(), x.fract())
+        out[n] = f32.lerp(top, foot, y.fract()) / 255.0
+    }
+    out
+}
+
+/// Blurs `rows` rows of the map from `first` on, for themselves. Lilt's blur has a sigma of 6.4 points. A cell is 6 points wide and the window goes
+/// smoothly from one to the next, which blurs already; two passes of this take the rest.
+priv fn blur_map(mut map: Vec<[f32; 3]>, cols: u64, first: u64, rows: u64) {
+    for _ in 0u64..2 {
+        for y in first..first + rows { blur_line(mut map, y * cols, 1, cols) }
+        for x in 0..cols { blur_line(mut map, first * cols + x, cols, rows) }
+    }
+}
+
+/// Mixes each of `n` cells, `step` apart, with the two beside it; the first and the last have themselves there.
+priv fn blur_line(mut map: Vec<[f32; 3]>, from: u64, step: u64, n: u64) {
+    let before = map[from]
+    for i in 0..n {
+        let at = from + i * step
+        let here = map[at]
+        let next = if i + 1 < n { map[at + step] } else { here }
+        for k in 0u64..3 { map[at][k] = 0.222 * (before[k] + next[k]) + 0.556 * here[k] }
+        before = here
+    }
+}
+
+// ---- The glass ----
+
+/// The pixels of the glass over the blurred map: a pane of the ground `bg`, a little greyer, lets 17.55 % of what lies under it through, which is more
+/// vivid and a little brighter there.
+priv fn glass_over(map: [[f32; 3]], bg: ui.Color) -> Vec<u8> {
+    let pane = toned(numbers_of(bg), 0.947, 0.03)
+    let out: Vec<u8> = Vec.with_capacity(map.len * 4)
+    for cell in map {
+        let under = toned(cell, 1.25, 0.03)
+        for n in 0u64..3 { out.push((f32.lerp(under[n], pane[n], 0.8245) * 255.0 + 0.5).to_u8()) }
+        out.push(255)
+    }
+    out
+}
+
+/// A colour with its distance from grey times `vivid`, and `more` brighter.
+priv fn toned(c: [f32; 3], vivid: f32, more: f32) -> [f32; 3] {
+    let grey = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    [clamp01(grey + (c[0] - grey) * vivid + more), clamp01(grey + (c[1] - grey) * vivid + more), clamp01(grey + (c[2] - grey) * vivid + more)]
+}

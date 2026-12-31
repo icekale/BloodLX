@@ -35,6 +35,16 @@ priv fn has_head(list: Vec<Head>, h: Head) -> bool {
     false
 }
 
+/// Adds a page of songs in the same way.
+priv fn take_songs(mut p: Paged<Track>, move songs: Vec<Track>, page: u64) {
+    if page > 1 {
+        let there: Set<str> = Set.new()
+        for x in p.list { there.insert(x.id.clone()) }
+        songs.retain(|x| !there.contains(x.id))
+    }
+    p.take(songs, page)
+}
+
 /// Whether the next page can be asked for.
 pub fn Paged.has_more<T>(p: Paged<T>) -> bool { p.load == .Here && !p.ended }
 
@@ -87,6 +97,8 @@ pub struct Find {
     /// The words searched for, "" before the first search; what is typed is State.query.
     pub words: str = ""
     pub songs: Paged<Track> = Paged {}
+    /// How many songs the tab 综合 showed of the platforms picked before this one.
+    pub stood: u64 = 0
     pub artists: Paged<Head> = Paged {}
     pub albums: Paged<Head> = Paged {}
     pub lists: Paged<Head> = Paged {}
@@ -319,6 +331,7 @@ pub const SEARCHES_KEPT: u64 = 50
 pub fn pick_platform(mut s: State, id: str) {
     if s.platform_id == id { return }
     s.platform_id = id.clone()
+    s.net.find.stood = std.num.max(s.net.find.stood, songs_in_all(s))
     s.net.find.songs = songs_anew(s)
     // The tab 综合 and the settings stay where they are.
     if s.page == .Search && s.find_tab == .Songs { fresh(mut s) }
@@ -389,17 +402,25 @@ pub fn near_end(s: State) -> bool {
     s.net.grown == 0 && p.most >= 0.0 && p.most - p.y < 900.0
 }
 
+/// Whether the page numbered `page` is the one that comes next: not when the list was begun anew since it was asked for.
+priv fn Paged.lacks<T>(p: Paged<T>, page: u64) -> bool { page == p.page + 1 }
+
 /// Whether anybody still waits for the answer: the page it was for may show something else now.
 priv fn useful(s: State, w: Want) -> bool {
+    let find = s.net.find
+    let shelf = s.shelf
     match w {
         .Boards | .Daily(_) | .Picks(_) | .Tags | .Hot => true
-        .Square(tag, _) => tag == s.net.tag
-        .Shelf(kind, id, _) => s.shelf.head.kind == kind && s.shelf.head.id == id
-        .Newest(id, _) | .Works(id, _) => s.shelf.head.kind == .Artist && s.shelf.head.id == id
-        .Named(kind, name, _) => s.shelf.head.kind == kind && s.shelf.head.name == name
+        .Square(tag, page) => tag == s.net.tag && s.net.square.lacks(page)
+        .Shelf(kind, id, page) => shelf.head.kind == kind && shelf.head.id == id && shelf.songs.lacks(page)
+        .Newest(id, page) => shelf.head.kind == .Artist && shelf.head.id == id && shelf.newest.lacks(page)
+        .Works(id, page) => shelf.head.kind == .Artist && shelf.head.id == id && shelf.albums.lacks(page)
+        .Named(kind, name, by) => shelf.head.id.is_empty() && shelf.head.kind == kind && shelf.head.name == name && shelf.head.by == by
         .Play(kind, id) => s.net.play is .Some(h) && h.kind == kind && h.id == id
-        .Songs(p, words, _) => p == s.platform_id && words == s.net.find.words
-        .Artists(words, _) | .Albums(words, _) | .Lists(words, _) => words == s.net.find.words
+        .Songs(p, words, page) => p == s.platform_id && words == find.words && find.songs.lacks(page)
+        .Artists(words, page) => words == find.words && find.artists.lacks(page)
+        .Albums(words, page) => words == find.words && find.albums.lacks(page)
+        .Lists(words, page) => words == find.words && find.lists.lacks(page)
         .Tips(typed) => s.finder.open && typed == s.finder.asks
         .Folder(path) => path == s.remote.path
     }
@@ -605,7 +626,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Pending => return false
             .Ready { value } => if keep {
                 if value.head is .Some(h) { s.shelf.head.fill(h) }
-                s.shelf.songs.take(value.songs.clone(), page)
+                take_songs(mut s.shelf.songs, value.songs.clone(), page)
                 // Only an artist's songs come in pages.
                 if kind != .Artist { s.shelf.songs.ended = true }
             }
@@ -613,7 +634,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
         }
         .Newest(_, page) => match poll_shelf(.Artist) {
             .Pending => return false
-            .Ready { value } => if keep { s.shelf.newest.take(value.songs.clone(), page) }
+            .Ready { value } => if keep { take_songs(mut s.shelf.newest, value.songs.clone(), page) }
             .Failed { message } => why = .Some(message)
         }
         .Play(kind, _) => match poll_shelf(kind) {
@@ -667,7 +688,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
         .Songs(p, words, page) => match poll_songs(p, words) {
             .Pending => return false
             .Ready { value } => if keep {
-                s.net.find.songs.take(value.clone(), page)
+                take_songs(mut s.net.find.songs, value.clone(), page)
                 if page <= 1 && s.finder.pinned is .Some(pin) { pin_first(mut s.net.find.songs.list, pin) }
                 // BloodLX asks the platforms it searches itself for one page.
                 if p == "qs" || is_site_platform(p) { s.net.find.songs.ended = true }
