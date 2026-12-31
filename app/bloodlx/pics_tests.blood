@@ -251,6 +251,85 @@ test "a full window drops covers the page does not show, for one it does, for th
     }
 }
 
+/// A pass of the window's loop in which the page shows `wanted`; whether the next must come soon.
+priv fn pass(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
+    p.timer = false
+    pics_tick(mut p, dir, wanted, asks, got, host)
+}
+
+/// Answers the questions that are open, as the thread does.
+priv fn answer_all(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs } {
+    let open: Vec<PicAsk> = Vec.new()
+    let _ = asks.drain(mut open)
+    for ask in open { let _ = got.try_send(PicGot { key: ask.key.clone(), pic: read_pic(std.path.join(dir, ask.file), ask.key.size) }) }
+}
+
+@tag("sdk-engine")
+test "covers come from their server into the window, a page that was left loads them when it comes back, and one the server lacks is not asked for again" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost } {
+            provide { lxsdk.Native } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-pics-net")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                let sh = ui.Window.open(200.0, 200.0, "pics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+                defer sh.close()
+                let host = sh.host_handle()
+                let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move door)
+                let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+                let there = Wanted { img: "$at/there", size: .Row }
+                let gone = Wanted { img: "$at/gone", size: .Row }
+                let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
+                defer asks.release()
+                let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+                defer got.release()
+
+                // The page is left while the server is being asked, and a question to the thread is open.
+                let p = Pics {}
+                while !lxsdk.pictures_running() {
+                    assert pass(mut p, t.path(), [there.clone()], asks, got, host)
+                    answer_all(t.path(), asks, got)
+                }
+                let silent = std.sys.Net.accept(door)?
+                defer std.sys.Net.close_quiet(move silent)
+                assert pass(mut p, t.path(), [there.clone()], asks, got, host) && asks.len() == 1
+                let left = std.sys.Clock.now()
+                let _ = pass(mut p, t.path(), [], asks, got, host)
+                while lxsdk.pictures_running() {}
+                assert std.sys.Clock.now() - left < 1_000_000_000
+
+                let page = [there, gone]
+                while !lxsdk.pictures_running() {
+                    assert pass(mut p, t.path(), page, asks, got, host)
+                    answer_all(t.path(), asks, got)
+                }
+                // The new batch brings both: a stop is no failure.
+                for w in page { assert match p.held.get_view(w) { .Some(e) => e.step == .Coming, .None => false } }
+                let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] })?
+                for _ in 0u64..2 {
+                    let peer = std.sys.Net.accept(door)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    let asked = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv(peer, mut asked)?
+                    if asked.to_str()?.starts_with("GET /there ") {
+                        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${png.len()}\r\n\r\n"))?
+                        std.sys.Net.send(peer, png)?
+                    } else {
+                        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"))?
+                    }
+                }
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while pass(mut p, t.path(), page, asks, got, host) {
+                    assert std.sys.Clock.now() < end
+                    answer_all(t.path(), asks, got)
+                }
+                assert !picture_of(p, page[0].img, .Row).is_none() && picture_of(p, page[1].img, .Row).is_none()
+                assert asks.len() == 0 && !lxsdk.pictures_running()
+            }
+        }
+    }
+}
+
 test "the thread gives a cover cut to its middle square and as small as it is shown, and none for a file that is missing or cut short" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-pics")?
