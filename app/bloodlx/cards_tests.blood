@@ -108,12 +108,12 @@ priv fn a_card(s: State, mut v: ui.View<Msg>) {
             "artist" => artist_card(s, mut v, c, "card", singer, 180.0)
             "board" => board_card(s, mut v, c, "card", board, 300.0)
             "strip" => entity_strip(s, mut v, c, "card", singer, 500.0, false)
-            "tile" => song_tile(s, mut v, c, "card", s.library[0], 270.0, .PlayShelf(3), .LoveShelf(3))
+            "tile" => song_tile(s, mut v, c, "card", s.library[0], 270.0, .PlayShelf(3), .LoveShelf(3), |x, y| .RowMenu(.Page, 3, x, y))
             "head" | "narrow head" => {
                 let w = if s.query == "head" { 700.0 } else { 300.0 }
                 cover_head(s, mut v, c, Head { by: "A singer、Another", ..album }, w) { mut v => pill(s, mut v, c, "go", .Some(.Play), "Play", false, .PlayAll) }
             }
-            _ => song_shelf(s, mut v, c, "card", "Songs", s.library, 6, 862.0, |i| .PlayShelf(i), |i| .LoveShelf(i), |i| .Daily(.Play(i)))
+            _ => song_shelf(s, mut v, c, "card", "Songs", s.library, 6, 862.0, |i| .PlayShelf(i), |i| .LoveShelf(i), |i, x, y| .RowMenu(.Page, i, x, y), |i| .Daily(.Play(i)))
         }
     }
 }
@@ -127,6 +127,7 @@ priv fn said(m: Msg) -> str {
         .Toggle => "toggle"
         .PlayShelf(i) => "song ${i}"
         .LoveShelf(i) => "love ${i}"
+        .RowMenu(_, i, x, y) => "menu $i at $x $y"
         // No message turns the shelf yet: this one, with a number too, stands for it.
         .Daily(.Play(i)) => "page ${i}"
         .Hint(_, _, _, _, _) | .HintOff => ""
@@ -156,19 +157,26 @@ priv fn sent_card(s: State, events: [ui.Input]) -> str {
     st.problem.clone()
 }
 
-/// What Tab, pressed `tabs` times, and Enter then send.
-priv fn keyed_card(s: State, tabs: u64) -> str {
+/// What Tab, pressed `tabs` times, and then the key `last` send.
+priv fn keyed_card(s: State, tabs: u64, last: ui.KeyIn = .Enter) -> str {
     let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    // The clock stands still here, and Tab passes over what is not to be seen yet.
+    w.prefer(ui.MotionPref.Instant)
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)
     let st = s.clone()
     let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, a_card)
     for i in 0..tabs + 1 {
-        let ev = ui.Input.Key { key: if i < tabs { .Tab } else { .Enter }, mods: ui.Mods {} }
+        let ev = ui.Input.Key { key: if i < tabs { .Tab } else { last }, mods: ui.Mods {} }
         w.input_with(mut st, ev, a_card, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
             app.problem = "${app.problem}${said(msg)}"
             cmds
         })
-        let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, a_card)
+        // What the keyboard brings up is there once the window has learned where it is.
+        for _ in 0u64..2 {
+            w.invalidate()
+            let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, a_card)
+            let _ = learn(mut st, w)
+        }
     }
     st.problem.clone()
 }
@@ -186,9 +194,14 @@ test "a card opens what it stands for, and its play button plays that, by the po
     s.query = "playing"
     assert pressed_card(s, 151.0, 151.0) == "toggle"
     assert keyed_card(s, 2) == "toggle"
-    // A song's heart lies at the right end of its tile.
+    // A song's heart lies at the right end of its tile. It comes up under the keyboard as well, and M opens the song's menu.
     s.query = "tile"
-    assert pressed_card(s, 248.0, 38.0) == "love 3"
+    assert pressed_card(s, 248.0, 38.0) == "love 3" && keyed_card(s, 2) == "love 3"
+    assert keyed_card(s, 1, .Char { ch: 'm' }) == "menu 3 at 24.0 76.0"
+    // A card that the wheel has brought under the resting pointer shows no button.
+    s.query = "list"
+    s.panes[Area.Page.ix()].turned = true
+    assert pressed_card(s, 151.0, 151.0) == "open 7"
 }
 
 test "the shelf's songs and its page buttons send their place in the whole list" {
@@ -196,6 +209,8 @@ test "the shelf's songs and its page buttons send their place in the whole list"
     // The second page: songs 6 to 11, in three columns. The back button stands 84 points from the right edge, 28 down.
     assert pressed_card(s, 60.0, 28.0 + 32.0 + 10.0 + 40.0) == "song 6"
     assert pressed_card(s, 60.0, 28.0 + 32.0 + 10.0 + 120.0) == "song 9"
+    // Tab comes to the two buttons first. The first tile's foot lies 146 points down.
+    assert keyed_card(s, 3, .Char { ch: 'm' }) == "menu 6 at 24.0 146.0"
     assert pressed_card(s, 862.0 - 56.0, 28.0 + 16.0) == "page 0"
     assert pressed_card(s, 862.0 - 16.0, 28.0 + 16.0) == "page 12"
     // The button hears the pointer for its hint, and so the wheel as well: the page scrolls all the same.

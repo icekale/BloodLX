@@ -120,6 +120,40 @@ pub fn track_rows(s: State, mut v: ui.View<Msg>, c: Palette, songs: [Track], y: 
     }
 }
 
+/// Grey rows in place of the page's songs while they come, enough for `view` points.
+pub fn track_bones(s: State, mut v: ui.View<Msg>, c: Palette, view: f32) {
+    let cols = columns(s, v.vp().w)
+    let n = std.num.max((view / TRACK_H).to_u64(), 8)
+    let left = SIDEBAR_W + 1.0 + ROW_OUT + ROW_IN
+    let pad = ui.Insets.xy(ROW_OUT + ROW_IN, 0.0)
+    v.col("bones", ui.Box { w: .Fill, h: .Hug, pad }) { mut v =>
+        for i in 0..n {
+            v.row_at("row", i, ui.Box { w: .Fill, h: .Fixed { pt: TRACK_H }, gap: 14.0, align: .Center }) { mut v =>
+                let x = left
+                if cols.number {
+                    v.row("number", ui.Box { w: .Fixed { pt: 24.0 }, h: .Hug }) { mut v => bone_line(mut v, c, "line", x, 12.0, 13.0, 17.3, c.bg) }
+                    x += 38.0
+                }
+                if cols.cover {
+                    bone(mut v, c, "cover", x, 38.0, 38.0, 6.0, c.bg)
+                    x += 52.0
+                }
+                v.col("words", ui.Box { w: .Fixed { pt: cols.name }, h: .Hug, gap: 3.0 }) { mut v =>
+                    bone_line(mut v, c, "name", x, 0.8 * bone_share(i) * cols.name, 14.0, 18.2, c.bg)
+                    bone_line(mut v, c, "singer", x, 0.55 * bone_share(i + 5) * cols.name, 12.5, 16.25, c.bg)
+                }
+                x += cols.name + 14.0
+                if cols.album > 0.0 {
+                    v.row("album", ui.Box { w: .Fixed { pt: cols.album }, h: .Hug }) { mut v => bone_line(mut v, c, "line", x, 0.8 * bone_share(i + 3) * cols.album, 12.5, 16.25, c.bg) }
+                    x += cols.album + 14.0
+                }
+                v.spacer("heart", .Fill, .Fixed { pt: 1.0 })
+                bone_line(mut v, c, "time", v.vp().w - PAGE_PAD - 30.0, 30.0, 12.5, 16.25, c.bg)
+            }
+        }
+    }
+}
+
 /// The pill's colour: much fainter than what is hovered elsewhere.
 priv fn pill_ground(c: Palette) -> ui.Color { c.bg.mix_srgb(c.hover, 0.52) }
 
@@ -166,11 +200,11 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
         }
         v.col("words", ui.Box { w: .Fixed { pt: cols.name }, h: .Hug, gap: 3.0 }) { mut v =>
             words(mut v, "name", tr.name.clone(), 14.0, ui.FACE_MEDIUM, if live { c.live } else { c.text })
-            singer_links(mut v, c, tr, cols.name, s.lang)
+            singer_links(mut v, tr, 12.5, cols.name, c.muted, c.text, s.lang)
         }
         if cols.album > 0.0 {
             v.row("album", ui.Box { w: .Fixed { pt: cols.album }, h: .Hug }) { mut v =>
-                if !tr.album.is_empty() { link(mut v, c, "album-link", tr.album.clone(), cols.album, if is_platform(tr.source) { .Some(.Open(album_of(tr))) } else { .None }) }
+                if !tr.album.is_empty() { link(mut v, "album-link", tr.album.clone(), 12.5, cols.album, c.muted, c.text, if is_platform(tr.source) { .Some(.Open(album_of(tr))) } else { .None }) }
             }
         }
         if cols.source {
@@ -231,21 +265,23 @@ priv fn check_box(mut v: ui.View<Msg>, c: Palette, on: bool) {
     }
 }
 
-/// A word that opens a page: it turns from quiet to plain under the pointer. Without a page to open it is only the word. One too long for its
+/// A word that opens a page: it turns from `rest` to `lit` under the pointer. Without a page to open it is only the word. One too long for its
 /// `w` points ends in "…".
-priv fn link(mut v: ui.View<Msg>, c: Palette, key: str, word: str, w: f32, move opens: Option<Msg>) {
-    let face = font(12.5, ui.FACE_REGULAR)
+priv fn link(mut v: ui.View<Msg>, key: str, word: str, size: f32, w: f32, rest: ui.Color, lit: ui.Color, move opens: Option<Msg>) {
+    let face = font(size, ui.FACE_REGULAR)
     let hot = opens is .Some(_) && v.is_hovered(v.scope_id().child(key))
     let wide = std.num.min(std.f32.ceil(v.measure_text(word, face)) + 1.0, w)
-    v.text_box(key, word, .Fixed { pt: wide }, .Fixed { pt: 12.5 * 1.33 }, v.style(ui.Style { font: face, color: .Some(if hot { c.text } else { c.muted }) }))
+    v.text_box(key, word, .Fixed { pt: wide }, .Fixed { pt: size * 1.33 }, v.style(ui.Style { font: face, color: .Some(if hot { lit } else { rest }) }))
     if opens is .Some(msg) { v.on_click(move msg) }
 }
 
 /// The singers of a song, each a link to its page, on a line of `w` points. What does not fit is left out.
-priv fn singer_links(mut v: ui.View<Msg>, c: Palette, tr: Track, w: f32, lang: Lang) {
-    if tr.singer.is_empty() { return words(mut v, "singer", t(lang, "本地文件", "Local file"), 12.5, ui.FACE_REGULAR, c.muted) }
-    if !is_platform(tr.source) { return words(mut v, "singer", tr.singer.clone(), 12.5, ui.FACE_REGULAR, c.muted) }
-    let comma = v.measure_text("、", font(12.5, ui.FACE_REGULAR))
+priv fn singer_links(mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, rest: ui.Color, lit: ui.Color, lang: Lang) {
+    let face = font(size, ui.FACE_REGULAR)
+    if !is_platform(tr.source) {
+        return words(mut v, "singer", if tr.singer.is_empty() { t(lang, "本地文件", "Local file") } else { tr.singer.clone() }, size, ui.FACE_REGULAR, rest)
+    }
+    let comma = v.measure_text("、", face)
     v.row("singers", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         let left = w
         let names = std.text.split(tr.singer, "、")
@@ -253,10 +289,10 @@ priv fn singer_links(mut v: ui.View<Msg>, c: Palette, tr: Track, w: f32, lang: L
             if left < 24.0 { break }
             let name = names[k].trim().clone()
             if name.is_empty() { continue }
-            link(mut v, c, "singer-$k", name.clone(), left, .Some(.Open(Head { kind: .Artist, id: "", name: name.clone() })))
-            left -= std.f32.ceil(v.measure_text(name, font(12.5, ui.FACE_REGULAR))) + 1.0
+            link(mut v, "singer-$k", name.clone(), size, left, rest, lit, .Some(.Open(Head { kind: .Artist, id: "", name: name.clone() })))
+            left -= std.f32.ceil(v.measure_text(name, face)) + 1.0
             if k + 1 < names.len() && left > comma {
-                v.text("comma-$k", "、", v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) }))
+                v.text("comma-$k", "、", v.style(ui.Style { font: face, color: .Some(rest) }))
                 left -= comma
             }
         }
