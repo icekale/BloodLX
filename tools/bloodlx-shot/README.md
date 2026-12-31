@@ -18,7 +18,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | 输出文件 | 状态 |
 |---|---|
 | `/tmp/bloodlx-shots/shot/library.png` | 本地与下载页，播放页关闭，正在播放第 2 首 |
-| `/tmp/bloodlx-shots/shot/love.png` | 我喜欢页（固定数据） |
+| `/tmp/bloodlx-shots/shot/love.png` | 我喜欢页：页头的封面是一颗心，下面是五首歌（固定数据） |
 | `/tmp/bloodlx-shots/shot/search.png` | 搜索页，平台芯片选中酷我，备注「找到 5 首。」，5 首示例结果是 7 列的歌曲表（固定数据） |
 | `/tmp/bloodlx-shots/shot/search-loading.png` | 搜索页，搜索进行中：备注「正在搜索…」，表头和 6 行占位（骨架），没有结果（固定数据） |
 | `/tmp/bloodlx-shots/shot/song-menu.png` | 搜索页，第 2 首的右键菜单，用按键走到「添加到歌单」并打开它的子菜单（`OVER_SHOTS`，由应用自己的消息打开） |
@@ -47,9 +47,9 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-cover-fly-rest.png` | 同上，打开后 3 s，页面静止；与 `play-cover-lyric.png` 逐字节相同 |
 | `/tmp/bloodlx-shots/shot/play-wall.png` | 壁纸标签（`now_tab` 3，`WALL_TAB`），五首的队列：正在播放的第 2 首 Small Boats 带白圈、放大并有阴影；第 4 首 Paper Kites 有封面（`fixtures/kites/cover.jpg`），其余四首是占位图，第 5 首在第二行第一列 |
 | `/tmp/bloodlx-shots/shot/play-wall-online.png` | 同上，第 3 首 Night Ferry 没有封面，在线封面是 `fixtures/online/cover.jpg`（`SHOT_ONLINE_AT`），它显示在该格上 |
-| `/tmp/bloodlx-shots/shot/charts.png` | 排行榜页，三个榜单、流行指数榜的三首歌（固定数据，不联网） |
+| `/tmp/bloodlx-shots/shot/charts.png` | 排行榜页：前四个榜单的卡片，流行指数榜有前三首歌；下面是「全部榜单」的五个榜单。固定数据，不联网，没有图片，所以封面是写着榜名的色块 |
 | `/tmp/bloodlx-shots/shot/lists.png` | 首页，只有歌单（固定数据，不联网）。这份数据没有可用音源，所以问候下面有「还没有可用的音源」的提示和「去设置音源」链接 |
-| `/tmp/bloodlx-shots/shot/lists-open.png` | 推荐页，打开一张歌单：歌曲列表，上方是「存成列表」按钮（固定数据，不联网） |
+| `/tmp/bloodlx-shots/shot/lists-open.png` | 打开的一张歌单：页头有播放、随机播放、批量和收藏的心形，下面是三首歌（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/settings.png` | 设置页的开头：外观组，和播放与音质组的前几行 |
 | `/tmp/bloodlx-shots/shot/settings-eq.png` | 设置页滚到「均衡器」：十段滑块和「全部归零」；下面是歌词组和音源组的开头 |
 | `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页滚到「网盘」：地址、账号和密码三个输入框，密码只显示为圆点（示例地址和假账号，不是真实的）；下面是应用与更新组 |

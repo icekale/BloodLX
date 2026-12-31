@@ -1,0 +1,72 @@
+/// The page of the charts: the first four with their first songs, and all the others as small cards. It looks as Lilt's does
+/// (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_pages.go and ui_skeleton.go.
+namespace bloodlx
+
+/// Where the two grids of the charts stand: `top` and `below` points down the page.
+@derive(Copy)
+priv struct BoardsPlan {
+    big: Grid
+    top: f32
+    small: Grid
+    below: f32
+}
+
+/// The plan for `n` charts in a page `w` points wide between its margins.
+priv fn boards_plan(w: f32, n: u64) -> BoardsPlan {
+    let big = Grid { w, cols: board_columns(w), n: std.num.min(n, 4), down: 20.0 }
+    let small = Grid { w, cols: card_columns(w, CHART_MIN), n: n - big.n }
+    let top = PAGE_TOP + HEADING_H
+    BoardsPlan { big, top, small, below: top + big.rows().to_f32() * (BOARD_H + big.down) - big.down + SECTION_H }
+}
+
+/// The page 「排行榜」.
+pub fn charts_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let view = v.vp().h - STRIP_H - BAR_H
+    let w = v.vp().w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD
+    let boards = s.net.boards
+    scroll_area(s, mut v, c, .Page, view, |_y: f32| -> Option<u64> { .None }, |_i: u64, _x: f32, _y: f32| -> Option<Msg> { .None }) { mut v, y =>
+        if boards.list.is_empty() && !boards.awaited() {
+            v.col("alone", ui.Box { w: .Fill, h: .Fixed { pt: view }, justify: .Center }) { mut v =>
+                failed_here(s, mut v, c, t(s.lang, "排行榜加载失败", "Couldn't load the charts"), .Again)
+            }
+            return
+        }
+        v.col("charts", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 48.0) }) { mut v =>
+            heading(mut v, c, t(s.lang, "每日更新", "Renewed daily"), Page.Charts.title(s.lang), "")
+            if boards.list.is_empty() {
+                let x = SIDEBAR_W + 1.0 + PAGE_PAD
+                boards_bones(mut v, c, "boards", x, w)
+                section_title(mut v, c, "all", all_charts(s.lang)) { mut _v => {} }
+                let cols = card_columns(w, CHART_MIN)
+                cards_bones(mut v, c, "others", x, Grid { w, cols, n: 2 * cols }, true)
+                return
+            }
+            let plan = boards_plan(w, boards.list.len())
+            card_grid(mut v, "boards", plan.big, y - plan.top, view, |mut _v, _i, _side| BOARD_H) { mut v, i, side =>
+                board_card(s, mut v, c, "card", boards.list[i], side)
+            }
+            if plan.small.n > 0 {
+                section_title(mut v, c, "all", all_charts(s.lang)) { mut _v => {} }
+                card_grid(
+                    mut v, "others", plan.small, y - plan.below, view, |mut v, i, side| list_card_h(mut v, head_of_board(boards.list[i + 4]), side)
+                ) { mut v, i, side =>
+                    list_card(s, mut v, c, "card", head_of_board(boards.list[i + 4]), side, false)
+                }
+            }
+        }
+    }
+}
+
+priv fn all_charts(lang: Lang) -> str { t(lang, "全部榜单", "All charts") }
+
+/// The covers the page 「排行榜」 shows in a window of `win` points (covers_shown).
+pub fn charts_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
+    let heads: Vec<Head> = []
+    for b in s.net.boards.list { heads.push(head_of_board(b)) }
+    if heads.is_empty() { return }
+    let y = s.panes[Area.Page.ix()].y
+    let plan = boards_plan(win.w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD, heads.len())
+    // The first four stand at the page's top, and are few: they stay loaded.
+    for i in 0..plan.big.n { out.push(Wanted { img: heads[i].pic.clone(), size: .Card }) }
+    grid_wants(mut out, heads[plan.big.n..], plan.small, y - plan.below, win.h - STRIP_H - BAR_H)
+}
