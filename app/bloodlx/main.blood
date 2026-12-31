@@ -237,6 +237,8 @@ pub struct State {
     pub start_page: u64 = 1
     /// Whether a song that will not play is followed by the next one, with a note on the status line.
     pub next_on_error: bool = false
+    /// The songs that would not play since the last one the user chose or that ended; skip_failed stops after one round of the queue.
+    pub skips: u64 = 0
     /// Whether a lyric line shows its translation under it, on the lyric tab and the stage.
     pub show_translation: bool = true
     /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set by the slider on the play page.
@@ -331,7 +333,7 @@ pub struct State {
     pub importing: Option<Candidate> = .None
     /// The search hit whose link is on its way (jobs 9 and 10); None when none is.
     pub play_hit: Option<lxsdk.Song> = .None
-    /// The queue place of a saved online song that waits for its link: begin_replay asks for it once no request runs.
+    /// The queue place begin_replay starts once no request runs: a saved online song that waits for its link, or the song after one that failed.
     pub replay_wait: Option<u64> = .None
     /// The song clicked on a page while another request ran, and that page: begin_replay asks for it once that request has ended.
     pub song_wait: Option<Download> = .None
@@ -697,21 +699,26 @@ pub fn start_current(mut s: State) needs { playback.Native } {
     // The song already on its way goes on when it is started again (start_track).
     if !(s.queue.current() is .Some(t) && needs_link(t) && coming(s) == .Some(t.id)) { leave_play(mut s) }
     s.song_wait = .None
+    s.skips = 0
     start_or_skip(mut s)
 }
 
-/// Plays the song at the queue's place. With the move on set, a song that will not play is followed by the next one, once.
+/// Plays the song at the queue's place, or the first one after it that plays (skip_failed). A saved online song on the way stops the search:
+/// it has no file yet, and replay_failed goes on if its link fails.
 pub fn start_or_skip(mut s: State) needs { playback.Native } {
     start_track(mut s)
-    // A saved online song that waits for its link has no file to fail on, so nothing moves on.
-    if s.queue.current() is .Some(t) && needs_link(t) { return }
     // Only a song that fails on an open output moves on: a device that will not open would fail every song.
     // shortcut: in exclusive mode a file error reads as a device error and does not move on, upgrade when playback reports which one failed.
-    if loaded(s) || !s.next_on_error || !(s.out is .Some(_)) { return }
-    let was = s.queue.at
-    if !(s.queue.next(false) is .Some(_)) || s.queue.at == was { return }
-    start_track(mut s)
-    if loaded(s) { s.problem = t(s.lang, "这首歌无法播放，已跳到下一首。", "This song will not play. Skipped to the next one.") }
+    while !loaded(s) && !(s.queue.current() is .Some(t) && needs_link(t)) && s.out is .Some(_) && skip_failed(mut s) {
+        start_track(mut s)
+    }
+    if loaded(s) && s.skips > 0 { s.problem = t(s.lang, "这首歌无法播放，已跳到下一首。", "This song will not play. Skipped to the next one.") }
+}
+
+/// Goes to the next song after one that will not play, when the user set that. False when it stays: the queue has ended, or each song had its turn.
+pub fn skip_failed(mut s: State) -> bool {
+    s.skips += 1
+    s.next_on_error && s.skips < s.queue.tracks.len() && s.queue.next(false) is .Some(_)
 }
 
 /// Plays the song at the queue's place, after closing the one before it. A saved online song with no file asks for its link instead.
@@ -1091,6 +1098,7 @@ priv fn tick(mut s: State) needs { playback.Native } {
 /// After a song ends: the next one by the play mode, or stop when there is none. A song the user clicked that is still on its way is not left.
 priv fn advance(mut s: State) needs { playback.Native } {
     if s.queue.next(true) is .Some(_) {
+        s.skips = 0
         start_or_skip(mut s)
     } else {
         unload(mut s)

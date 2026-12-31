@@ -443,7 +443,7 @@ test "a saved platform song is rebuilt from the ids it kept, and only a platform
 
 @tag("sdk-engine")
 test "a saved platform song that waits for its link asks for it, and starts nothing when no source offers it" {
-    provide { lxsdk.Native } {
+    provide { lxsdk.Native, playback.Native } {
         let s = State { queue: Queue { tracks: [Track { id: "mg:1", name: "K", source: "mg" }], at: .Some(0) } }
         s.replay_wait = .Some(0)
         assert !begin_replay(mut s) && s.replay_wait.is_none() && s.replay.is_none() && s.job == 0
@@ -674,6 +674,33 @@ test "a song chosen while another is on its way plays instead of it, from the qu
                 assert s.playing && s.queue.at == .Some(2) && s.queue.tracks.len() == 3
                 assert s.queue.tracks[2].name == "c" && s.queue.tracks[0].path.is_empty() && s.queue.tracks[1].path.is_empty()
                 let _ = lxsdk.delete_file(s.queue.tracks[2].path)
+                finish(mut s)
+            }
+        }
+    }
+}
+
+// Nothing listens on port 9, so each download starts and fails; no source offers the mg song, so its link is not even asked.
+@tag("sdk-engine")
+test "with the move on set, an online song that cannot be fetched is followed by the next, at most once round the queue" {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            provide { lxsdk.Native } {
+                let tone = Track { id: "y", name: "Y", path: "app/playback/testdata/tone.wav" }
+                let s = State { webdav: Webdav { url: "http://127.0.0.1:9/m/" }, queue: Queue { tracks: [track_of_song(dav_song("a")), Track { id: "mg:1", name: "K", source: "mg" }, track_of_song(dav_song("b")), tone] }, next_on_error: true }
+                s.out = .Some(playback.Engine.offline(48000)?)
+                update(mut s, .PlayAt(0))
+                settle(mut s)
+                assert s.queue.at == .Some(3) && s.playing && s.problem == "这首歌无法播放，已跳到下一首。"
+                s.queue.tracks[3] = track_of_song(dav_song("c"))
+                update(mut s, .PlayAt(1))
+                settle(mut s)
+                assert s.queue.at == .Some(0) && !s.playing && s.job == 0 && s.problem.starts_with("播放失败（下载）")
+                // With the setting off it stays on the song that failed.
+                s.next_on_error = false
+                update(mut s, .PlayAt(2))
+                settle(mut s)
+                assert s.queue.at == .Some(2) && !s.playing && s.problem.starts_with("播放失败（下载）")
                 finish(mut s)
             }
         }

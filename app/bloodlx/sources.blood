@@ -712,26 +712,31 @@ pub fn song_of_track(track: Track) -> lxsdk.Song {
 /// (start_track set replay_wait), whose file is kept on its track (add_and_play). A play the user has left is stopped, so the wait is short.
 /// False when nothing started; the player bar says why.
 /// shortcut: a search, a lyric or cover look-up and a song being saved are not stopped, so the play waits for them; upgrade when one takes long.
-pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native } {
+pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
     if s.job != 0 {
         if play_left(s) { lxsdk.stop() }
         return false
     }
     if s.song_wait.take() is .Some(w) && play_song(mut s, w.song, w.page) { return true }
-    match s.replay_wait.take() {
-        .Some(at) => {
-            if at >= s.queue.tracks.len() { return false }
-            let track = s.queue.tracks[at].clone()
-            if !play_song(mut s, song_of_track(track), s.page) {
-                // play_song wrote why on the line of this page, which only some pages draw; the player bar shows it on every page.
-                s.problem = note_of(s, s.page)
-                return false
-            }
+    while s.replay_wait.take() is .Some(at) {
+        let .Some(track) = s.queue.tracks.get_cloned(at) else { return false }
+        if !needs_link(track) {
+            start_or_skip(mut s)
+        } else if play_song(mut s, song_of_track(track), s.page) {
             s.replay = .Some(at)
-            true
+            return true
+        } else {
+            replay_failed(mut s, note_of(s, s.page))
         }
-        .None => false
     }
+    false
+}
+
+/// A saved online song could not be fetched: the player bar says why, since the page's line may not be drawn, and the song after it waits for
+/// begin_replay when the user set the move on.
+priv fn replay_failed(mut s: State, why: str) {
+    s.problem = why.clone()
+    if skip_failed(mut s) { s.replay_wait = s.queue.at }
 }
 
 /// Keeps the downloaded file on the saved song at queue place `at`, if that song is still there; it plays when it is the current one.
@@ -818,8 +823,8 @@ priv fn progress(mut s: State, note: str) {
 
 /// Ends a play or a self-test, leaving `note` on the page it was started from: the sources page for a self-test, else the page the play started on.
 priv fn play_done(mut s: State, note: str) -> bool {
-    // A failed replay of the current song says why in the player bar too, since its page line may not be drawn (a finished one took s.replay).
-    if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { s.problem = note.clone() }
+    // A finished replay took s.replay, so one that is still there with a note has failed.
+    if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { replay_failed(mut s, note) }
     s.job = 0
     s.play_hit = .None
     s.play_from = ""
