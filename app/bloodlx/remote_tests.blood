@@ -59,25 +59,32 @@ test "an entry with a relative, empty or outside href is left out of the folder'
     assert list.len() == 1 && list[0].name == "ok.mp3" && list[0].href == "/music/ok.mp3"
 }
 
-@tag("sdk-engine")
-test "a first listing that finds another request running waits for it, and starts nothing" {
-    provide { lxsdk.Native } {
-        let s = State {}
-        s.webdav = Webdav { url: "http://example.com:8384/" }
-        s.job = 5
-        assert !begin_remote(mut s, "/")
-        assert s.remote_wait && s.job == 5 && s.remote.is_empty()
-        assert s.remote_note == "上一个请求还没有结束，列表会在它结束后读取。"
-    }
+test "a folder waits in line behind the request that runs, once, and an answer counts only for the folder opened last" {
+    let s = State { page: .Remote, webdav: Webdav { url: "http://example.com:8384/" }, job: 5 }
+    need(mut s)
+    need(mut s)
+    assert s.remote_load == .Coming && s.remote.is_empty() && s.net.wants == [Want.Folder("/")] && s.job == 5
+    open_folder(mut s, "/a/")
+    assert !useful(s, .Folder("/")) && useful(s, .Folder("/a/"))
+    // Without an address there is nothing to ask.
+    let none = State { page: .Remote }
+    need(mut none)
+    open_folder(mut none, "/")
+    assert none.remote_load == .None && none.net.wants.is_empty()
 }
 
-@tag("sdk-engine")
-test "a first listing that finds the same listing running starts nothing and does not wait for a second one" {
-    provide { lxsdk.Native } {
-        let s = State {}
-        s.webdav = Webdav { url: "http://example.com:8384/" }
-        s.job = 16
-        assert !begin_remote(mut s, "/")
-        assert !s.remote_wait && s.job == 16
-    }
+test "a folder's answer shows its folders and songs from the top, and one that is no folder says so and can be asked again" {
+    let xml = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/m/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/m/b/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/m/a.mp3</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>"
+    let s = State { page: .Remote, webdav: Webdav { url: "http://example.com/m/" } }
+    need(mut s)
+    s.panes[0].y = 90.0
+    folder_arrived(mut s, "/m/", xml)
+    assert s.remote_load == .Here && s.remote_path == "/m/" && s.remote.len() == 2 && s.panes[0].y == 0.0
+    let songs = table_list(s)
+    assert songs.len() == 1 && songs[0].id == "webdav:/m/a.mp3" && songs[0].source == "webdav"
+    open_folder(mut s, "/m/b/")
+    folder_arrived(mut s, "/m/b/", "<html>login</html>")
+    assert s.remote_load is .Failed(_) && s.remote_path == "/m/"
+    again(mut s)
+    assert s.remote_load == .Coming && s.net.wants.contains(.Folder("/m/b/"))
 }

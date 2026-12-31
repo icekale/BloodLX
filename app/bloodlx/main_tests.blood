@@ -381,19 +381,21 @@ test "the WebDAV fields keep the login, and a changed server forgets the old lis
         let s = State {}
         s.remote.push(RemoteEntry { href: "/old/a", name: "a", dir: true })
         s.remote_path = "/old"
-        s.remote_note = "正在读取…"
+        s.remote_load = .Here
         update(mut s, .WebdavUrl("http://example.com:8384/dav/"))
-        assert s.webdav.url == "http://example.com:8384/dav/" && s.remote.is_empty() && s.remote_path.is_empty() && s.remote_note.is_empty()
-        assert !s.remote_wait && s.remote_next.is_empty()
+        assert s.webdav.url == "http://example.com:8384/dav/" && s.remote.is_empty() && s.remote_path.is_empty() && s.remote_load == .None
         update(mut s, .WebdavUser("u"))
         update(mut s, .WebdavPassword("p"))
         assert s.webdav.user == "u" && s.webdav.password == "p"
         assert saves_config(.WebdavUrl("x")) && saves_config(.WebdavUser("x")) && saves_config(.WebdavPassword("x"))
-        // a listing still running is for the old server: poll_remote drops its answer and reads the new root
-        s.job = 16
+        // A listing on its way or in line is the old server's: its answer is dropped (poll_want), and the page asks for the new root.
+        s.job = 12
+        s.net.asking = .Some(.Folder("/old/"))
+        s.net.wants = [.Folder("/old/b/")]
         s.remote_next = "/old/"
+        s.remote_load = .Coming
         update(mut s, .WebdavUrl("http://example.com:8384/new/"))
-        assert s.job == 16 && !s.remote_wait && s.remote_next.is_empty()
+        assert s.job == 12 && s.net.halted && s.net.wants.is_empty() && s.remote_next.is_empty() && s.remote_load == .None
     }
 }
 
@@ -655,7 +657,6 @@ priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
             .SeekBy(ms) => "seek $ms"
             .VolumeBy(d) => if d > 0.0 { "louder" } else { "quieter" }
             .Stay => ""
-            .PlayHit(i) => "hit $i"
             .PlayAt(i) => "play $i"
             .PlayShelf(i) => "list $i"
             .PlayNext(i) => "next $i"
@@ -698,8 +699,8 @@ test "the search field with focus keeps Space, the arrows and brackets, so typin
 }
 
 test "Enter in the search field with focus submits the search, and does not play the selected hit" {
-    let hits = State { page: .Search, hits: hit_songs(3), sel: .Some(1) }
-    assert key_sends_from(hits.clone(), false, ui.KeyIn.Enter) == "hit 1"
+    let hits = State { page: .Search, net: found(3), sel: .Some(1) }
+    assert key_sends_from(hits.clone(), false, ui.KeyIn.Enter) == "list 1"
     assert key_sends_from(hits.clone(), true, ui.KeyIn.Enter) == "submit"
 }
 
@@ -742,6 +743,12 @@ priv fn hit_songs(n: u64) -> Vec<lxsdk.Song> {
     }
     out
 }
+
+/// The network's answers after a search for "x" that found `n` songs.
+priv fn found(n: u64) -> Net {
+    Net { find: Find { words: "x", songs: Paged { list: tracks_of_songs(hit_songs(n)), page: 1, load: .Here } } }
+}
+
 /// Draws the window once for `s`, as it does after a message, so the rows it shows are built.
 priv fn lay_out(mut w: ui.Scene<Msg>, mut sh: ui.Window, s: State) {
     let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
@@ -783,7 +790,7 @@ test "each page's song table fills what is left of the window, under its own chr
             State { page: .Recent, recent: songs.clone() }
             State { page: .Mine, mine: [UserList { name: "L", tracks: songs.clone() }] }
             State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, mine: [UserList { name: "L", tracks: songs.clone() }], adding: Option<Track>.Some(songs[0].clone()) }
-            State { page: .Search, hits: hit_songs(30), note: "找到 30 首。" }
+            State { page: .Search, net: found(30) }
         ]
         for s in pages {
             // A scene that drew another page keeps the list's old height, so each page is laid out in a scene of its own.
@@ -854,7 +861,7 @@ test "L likes the selected row and M opens its menu, and neither acts with no ro
     let none = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }
     assert key_sends_from(none.clone(), false, .Char { ch: 'l' }) == ""
     assert key_sends_from(none, false, .Char { ch: 'm' }) == ""
-    let hits = State { page: .Search, hits: hit_songs(3), sel: .Some(1) }
+    let hits = State { page: .Search, net: found(3), sel: .Some(1) }
     assert key_sends_from(hits.clone(), false, .Char { ch: 'l' }) == "shelf 1"
     assert key_sends_from(hits, true, .Char { ch: 'l' }) == "other"
     let now = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), now_open: true }
@@ -885,8 +892,8 @@ test "a song's menu takes the arrows for its highlight, Enter presses the item i
 
 test "a search hit's menu closes when its Play is pressed" {
     provide { playback.Native } {
-        let s = State { page: .Search, hits: hit_songs(3), sel: .Some(1), menu: .Some(1) }
-        update(mut s, .PlayHit(1))
+        let s = State { page: .Search, net: found(3), sel: .Some(1), menu: .Some(1) }
+        update(mut s, .PlayShelf(1))
         assert s.menu == .None
     }
 }
@@ -986,16 +993,12 @@ test "a click on a row selects it, and the arrows move the selection and scroll 
     }
 }
 
-test "a search hit is a row of the song table: its number and Enter play the hit, and its length reads m:ss" {
-    let s = State { page: .Search, hits: hit_songs(3) }
+test "a search hit is a row of the song table, and its length reads m:ss" {
+    let s = State { page: .Search, net: found(3) }
     assert table_rows(s.clone()) == 3u64
     let .Some(t) = table_track(s.clone(), 1) else { assert false; return }
     assert t.id == "kw:m1"
     assert t.interval_ms == 180000u64
-    match play_row(s, 1) {
-        .PlayHit(i) => { assert i == 1u64 }
-        _ => { assert false }
-    }
 }
 
 test "a song's length reads m:ss, and text with no colon counts as 0" {
@@ -1047,24 +1050,31 @@ test "Alt+arrows move the selected row of a playlist, and the selection goes wit
     }
 }
 
-test "a search that runs shows the table's titles and six placeholder rows, and the hits take their place" {
+test "a search on its way shows placeholder rows, the hits take their place, and one that failed says why and can ask again" {
     provide { playback.Native } {
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         let pg = ui.Id.root().child("window").child("root").child("main").child("content").child("page")
-        lay_out(mut w, mut sh, State { page: .Search, job: 1 })
-        assert w.rect_of(pg.child("track-head")) is .Some(_)
+        lay_out(mut w, mut sh, State { page: .Search, net: Net { find: Find { words: "x", songs: Paged { load: .Coming } } } })
         assert w.rect_of(pg.child("skeleton").child("skel-5")) is .Some(_)
         assert w.rect_of(tracks_id()) is .None
         let w2: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
-        lay_out(mut w2, mut sh2, State { page: .Search, hits: hit_songs(3) })
+        lay_out(mut w2, mut sh2, State { page: .Search, net: found(3) })
         assert w2.rect_of(pg.child("skeleton")) is .None
         assert w2.rect_of(tracks_id()) is .Some(_)
+        let s = State { page: .Search, net: Net { find: Find { words: "x", songs: Paged { load: .Failed("no net") } } } }
+        let w3: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh3 = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w3, mut sh3, s.clone())
+        click_id(mut w3, mut s, pg.child("load-failed").child("load-again"))
+        assert s.net.find.songs.load == .None
+        need(mut s)
+        assert s.net.find.songs.load == .Coming
     }
 }
 
-/// The message Enter sends for the state's selection: "hit 1", "at 2", "shelf 0", "other" for any other, "" for none.
+/// The message Enter sends for the state's selection: "at 2", "shelf 0", "other" for any other, "" for none.
 priv fn enter_sends(s0: State) -> str {
     let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)
@@ -1072,7 +1082,6 @@ priv fn enter_sends(s0: State) -> str {
     let _ = w.step_outline_with(s.clone(), mut sh, ui.OutlineText {}, draw)
     w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
         st.problem = match msg {
-            .PlayHit(i) => "hit $i"
             .PlayAt(i) => "at $i"
             .PlayShelf(i) => "shelf $i"
             _ => "other"
@@ -1093,7 +1102,7 @@ priv fn click_id(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) needs { playback
 }
 
 test "Enter plays the selected row with its own message, and does nothing with no row selected" {
-    assert enter_sends(State { page: .Search, hits: hit_songs(3), sel: .Some(1) }) == "hit 1"
+    assert enter_sends(State { page: .Search, net: found(3), sel: .Some(1) }) == "shelf 1"
     assert enter_sends(State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(2) }) == "shelf 2"
     assert enter_sends(State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }], sel: .Some(0) }) == "shelf 0"
     assert enter_sends(State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }) == ""
@@ -1131,7 +1140,9 @@ test "two clicks on one row within half a second are a double click; a slow one,
 test "every page lays out its content area once it is shown" {
     provide { playback.Native } {
         let pages: Vec<Page> = Vec.new()
-        pages.push(.Discover)
+        pages.push(.Home)
+        pages.push(.Square)
+        pages.push(.Shelf)
         pages.push(.Charts)
         pages.push(.Search)
         pages.push(.Local)

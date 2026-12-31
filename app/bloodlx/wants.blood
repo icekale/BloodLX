@@ -1,0 +1,744 @@
+/// What the pages ask the network for. The SDK answers one question at a time, so they wait in line; the one on its way is job 12. A page only says
+/// what it lacks (need, need_more), and draws how far that has come (Load).
+namespace bloodlx
+
+/// How far the answer a page shows has come.
+@derive(Eq)
+pub enum Load { None, Coming, Here, Failed(str) }
+
+/// A list that comes page by page.
+pub struct Paged<T> {
+    pub list: Vec<T> = Vec.new()
+    /// The last page that is here; the first is 1.
+    pub page: u64 = 0
+    pub ended: bool = false
+    pub load: Load = .None
+}
+
+/// Adds the page numbered `page`; the first starts the list anew, and an empty one is its end.
+pub fn Paged.take<T>(mut p: Paged<T>, move list: Vec<T>, page: u64) {
+    if page <= 1 { p.list = Vec.new() }
+    p.ended = list.is_empty()
+    p.list.append_move(list)
+    p.page = page
+    p.load = .Here
+}
+
+/// Whether the next page can be asked for.
+pub fn Paged.has_more<T>(p: Paged<T>) -> bool { p.load == .Here && !p.ended }
+
+/// A list whose question was dropped or failed may ask again: from the start, or for the page after the last one here.
+pub fn Paged.reset<T>(mut p: Paged<T>) { p.load = if p.page == 0 { .None } else { .Here } }
+
+/// Lets a list that failed ask again.
+pub fn Paged.retry<T>(mut p: Paged<T>) { if p.load is .Failed(_) { p.reset() } }
+
+/// A question for the network. The pages of a list are counted from 1.
+@derive(Eq)
+pub enum Want {
+    /// The charts, with their pictures and first songs.
+    Boards
+    /// The songs of a chart, for the hero card of the home page.
+    Daily(str)
+    /// The recommended playlists; the tags of the playlists; the playlists of a tag, by its id.
+    Picks(u64)
+    Tags
+    Square(str, u64)
+    /// The songs of a playlist, chart, album or artist for its page; or to play them at once.
+    Shelf(Kind, str, u64)
+    Play(Kind, str)
+    /// The albums of an artist, by its mid.
+    Works(str, u64)
+    /// The artist with this name, or the album with this name by this singer, whose id is not known.
+    Named(Kind, str, str)
+    /// The search: the songs on a platform, and QQ Music's artists, albums and playlists, for these words.
+    Songs(str, str, u64)
+    Artists(str, u64)
+    Albums(str, u64)
+    Lists(str, u64)
+    /// What is searched most, and what is suggested for the letters typed.
+    Hot
+    Tips(str)
+    /// The entries of a folder on the WebDAV server.
+    Folder(str)
+}
+
+/// The tabs of the search page: everything, one kind of it, and the lists the user made.
+@derive(Copy, Eq)
+pub enum FindTab { All, Songs, Artists, Albums, Lists, Mine }
+
+/// What the search page found.
+pub struct Find {
+    /// The words searched for, "" before the first search; what is typed is State.query.
+    pub words: str = ""
+    pub songs: Paged<Track> = Paged {}
+    pub artists: Paged<Head> = Paged {}
+    pub albums: Paged<Head> = Paged {}
+    pub lists: Paged<Head> = Paged {}
+}
+
+/// The network's answers, and the questions that wait for one. None of it is kept across runs.
+pub struct Net {
+    pub wants: Vec<Want> = Vec.new()
+    pub asking: Option<Want> = .None
+    /// Whether the question on its way was stopped, for a song to play or because nobody looks at its page any more.
+    pub halted: bool = false
+    /// The question that failed once and is asked again, and how many polls that waits: QQ Music refuses questions that come too fast.
+    pub tried: Option<Want> = .None
+    pub rest: u64 = 0
+    /// How many polls until the length of the page is known again, after an answer made it longer (learn).
+    pub grown: u64 = 0
+    pub boards: Paged<lxsdk.Board> = Paged {}
+    /// The songs of the hero card, the charts still to come for it, and the songs of those that came.
+    pub daily: Paged<Track> = Paged {}
+    pub daily_left: u64 = 0
+    pub daily_pool: Vec<Track> = Vec.new()
+    /// The songs heard most: the first of those charts.
+    pub heard: Paged<Track> = Paged {}
+    pub picks: Paged<Head> = Paged {}
+    /// The tags of the playlists, by group, and those used most.
+    pub tags: Paged<lxsdk.TagGroup> = Paged {}
+    pub hot_tags: Vec<lxsdk.Tag> = Vec.new()
+    /// The tag the playlist square shows ("" for all), and its playlists.
+    pub tag: str = ""
+    pub square: Paged<Head> = Paged {}
+    pub find: Find = Find {}
+    pub hot: Paged<str> = Paged {}
+    /// The suggestions, and the letters they are for.
+    pub tips: Vec<lxsdk.Suggestion> = Vec.new()
+    pub tips_for: str = ""
+    /// The card whose songs are fetched to play them.
+    pub play: Option<Head> = .None
+}
+
+/// The two charts the hero card takes its songs from, QQ Music's songs heard most and its new ones, and how many songs it shows.
+const DAILY_BOARDS: [str; 2] = ["26", "27"]
+const DAILY_SONGS: u64 = 30
+
+/// How many polls, 50 ms apart, a question that failed waits before it is asked once more.
+const REST: u64 = 30
+
+/// Puts a question in line, once.
+pub fn ask(mut s: State, move w: Want) {
+    if (s.net.asking == .Some(w.clone()) && !s.net.halted) || waits(s, w) { return }
+    s.net.wants.push(w)
+}
+
+priv fn waits(s: State, w: Want) -> bool {
+    for x in s.net.wants { if x == w { return true } }
+    false
+}
+
+/// Asks for what the page shown lacks. What is here, on its way or failed is not asked for again; `again` does that for what failed.
+pub fn need(mut s: State) {
+    match s.page {
+        .Home => {
+            if s.net.daily.load == .None {
+                s.net.daily.load = .Coming
+                s.net.heard.load = .Coming
+                s.net.daily_left = DAILY_BOARDS.len()
+                s.net.daily_pool = Vec.new()
+                for i in 0..DAILY_BOARDS.len() { ask(mut s, .Daily(DAILY_BOARDS[i].clone())) }
+            }
+            if s.net.picks.load == .None {
+                s.net.picks.load = .Coming
+                ask(mut s, .Picks(1))
+            }
+        }
+        .Charts => if s.net.boards.load == .None {
+            s.net.boards.load = .Coming
+            ask(mut s, .Boards)
+        }
+        .Search => need_found(mut s)
+        .Square => {
+            if s.net.square.load == .None {
+                s.net.square.load = .Coming
+                ask(mut s, .Square(s.net.tag.clone(), 1))
+            }
+            if s.net.tags.load == .None {
+                s.net.tags.load = .Coming
+                ask(mut s, .Tags)
+            }
+        }
+        .Shelf => need_shelf(mut s)
+        .Remote => if s.remote_load == .None && configured(s.webdav.clone()) { open_folder(mut s, root_of(s.webdav.url.clone())) }
+        _ => {}
+    }
+}
+
+/// What the tab of the search page lacks. The suggestions go with what is typed; of the answers the songs come first, as most searches are for them.
+priv fn need_found(mut s: State) {
+    let words = s.net.find.words.clone()
+    let tab = s.find_tab
+    let typed = s.query.trim().clone()
+    if !typed.is_empty() && typed != words && typed != s.net.tips_for {
+        // Only the last letters typed matter.
+        let last: Want = .Tips(typed)
+        s.net.wants.retain(|w| !(w is .Tips(_)) || w == last)
+        ask(mut s, last)
+    }
+    if words.is_empty() {
+        if s.net.hot.load == .None {
+            s.net.hot.load = .Coming
+            ask(mut s, .Hot)
+        }
+        return
+    }
+    if (tab == .All || tab == .Songs) && s.net.find.songs.load == .None {
+        s.net.find.songs.load = .Coming
+        ask(mut s, .Songs(s.platform_id.clone(), words.clone(), 1))
+    }
+    if (tab == .All || tab == .Artists) && s.net.find.artists.load == .None {
+        s.net.find.artists.load = .Coming
+        ask(mut s, .Artists(words.clone(), 1))
+    }
+    if (tab == .All || tab == .Albums) && s.net.find.albums.load == .None {
+        s.net.find.albums.load = .Coming
+        ask(mut s, .Albums(words.clone(), 1))
+    }
+    if tab == .Lists && s.net.find.lists.load == .None {
+        s.net.find.lists.load = .Coming
+        ask(mut s, .Lists(words, 1))
+    }
+}
+
+priv fn need_shelf(mut s: State) {
+    let h = s.shelf.head.clone()
+    if h.kind == .Daily {
+        // The home page fetches them, and may have done so before the page was opened.
+        if s.net.daily.load == .Here && s.shelf.songs.load != .Here {
+            s.shelf.songs.take(s.net.daily.list.clone(), 1)
+            s.shelf.songs.ended = true
+        }
+        return
+    }
+    if s.shelf.songs.load == .None {
+        s.shelf.songs.load = .Coming
+        if h.id.is_empty() {
+            ask(mut s, .Named(h.kind, h.name.clone(), h.by.clone()))
+        } else {
+            ask(mut s, .Shelf(h.kind, h.id.clone(), 1))
+        }
+    }
+    if h.kind == .Artist && !h.id.is_empty() && s.shelf.albums.load == .None {
+        s.shelf.albums.load = .Coming
+        ask(mut s, .Works(h.id, 1))
+    }
+}
+
+/// Asks again for what failed on the page shown.
+pub fn again(mut s: State) {
+    match s.page {
+        .Home => {
+            if s.net.daily.load is .Failed(_) || s.net.heard.load is .Failed(_) {
+                s.net.daily = Paged {}
+                s.net.heard = Paged {}
+            }
+            s.net.picks.retry()
+        }
+        .Charts => s.net.boards.retry()
+        .Search => {
+            s.net.hot.retry()
+            s.net.find.songs.retry()
+            s.net.find.artists.retry()
+            s.net.find.albums.retry()
+            s.net.find.lists.retry()
+        }
+        .Square => {
+            s.net.tags.retry()
+            s.net.square.retry()
+        }
+        .Shelf => {
+            s.shelf.songs.retry()
+            s.shelf.albums.retry()
+        }
+        .Remote => if s.remote_load is .Failed(_) {
+            let to = if s.remote_next.is_empty() { root_of(s.webdav.url.clone()) } else { s.remote_next.clone() }
+            open_folder(mut s, to)
+        }
+        _ => {}
+    }
+}
+
+/// Starts a search: the page shows its answers as they come (need). The words go to the front of the last searches.
+pub fn search(mut s: State, words: str) {
+    let w = words.trim().clone()
+    if w.is_empty() { return }
+    s.query = w.clone()
+    s.net.find = Find { words: w.clone() }
+    s.net.tips = Vec.new()
+    s.net.tips_for = ""
+    let kept: Vec<str> = [w.clone()]
+    for h in s.searches { if h != w && kept.len() < SEARCHES_KEPT { kept.push(h.clone()) } }
+    s.searches = kept
+    s.config_dirty = true
+}
+
+/// How many of the last searches are kept.
+pub const SEARCHES_KEPT: u64 = 50
+
+/// Picks the platform songs are searched on: the songs found are searched there again.
+pub fn pick_platform(mut s: State, id: str) {
+    if s.platform_id == id { return }
+    s.platform_id = id.clone()
+    s.net.find.songs = Paged {}
+}
+
+/// Shows the playlists of a tag on the playlist square.
+pub fn pick_tag(mut s: State, id: str) {
+    if s.net.tag == id { return }
+    s.net.tag = id.clone()
+    s.net.square = Paged {}
+}
+
+/// Asks for the next page of the list the page ends with; the window loop calls it when that end is near (near_end).
+pub fn need_more(mut s: State) {
+    match s.page {
+        .Home => if s.net.picks.has_more() {
+            s.net.picks.load = .Coming
+            ask(mut s, .Picks(s.net.picks.page + 1))
+        }
+        .Square => if s.net.square.has_more() {
+            s.net.square.load = .Coming
+            ask(mut s, .Square(s.net.tag.clone(), s.net.square.page + 1))
+        }
+        .Shelf => {
+            let h = s.shelf.head.clone()
+            if h.kind != .Artist { return }
+            if !s.shelf.on_albums && s.shelf.songs.has_more() {
+                s.shelf.songs.load = .Coming
+                ask(mut s, .Shelf(.Artist, h.id, s.shelf.songs.page + 1))
+            } else if s.shelf.on_albums && s.shelf.albums.has_more() {
+                s.shelf.albums.load = .Coming
+                ask(mut s, .Works(h.id, s.shelf.albums.page + 1))
+            }
+        }
+        .Search => {
+            let words = s.net.find.words.clone()
+            if s.find_tab == .Songs && s.net.find.songs.has_more() {
+                s.net.find.songs.load = .Coming
+                ask(mut s, .Songs(s.platform_id.clone(), words, s.net.find.songs.page + 1))
+            } else if s.find_tab == .Artists && s.net.find.artists.has_more() {
+                s.net.find.artists.load = .Coming
+                ask(mut s, .Artists(words, s.net.find.artists.page + 1))
+            } else if s.find_tab == .Albums && s.net.find.albums.has_more() {
+                s.net.find.albums.load = .Coming
+                ask(mut s, .Albums(words, s.net.find.albums.page + 1))
+            } else if s.find_tab == .Lists && s.net.find.lists.has_more() {
+                s.net.find.lists.load = .Coming
+                ask(mut s, .Lists(words, s.net.find.lists.page + 1))
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the page is scrolled so far that less than a window's height of it is left. Not while its length is not known.
+pub fn near_end(s: State) -> bool {
+    let p = s.panes[Area.Page.ix()]
+    s.net.grown == 0 && p.most >= 0.0 && p.most - p.y < 900.0
+}
+
+/// Whether anybody still waits for the answer: the page it was for may show something else now.
+priv fn useful(s: State, w: Want) -> bool {
+    match w {
+        .Boards | .Daily(_) | .Picks(_) | .Tags | .Hot => true
+        .Square(tag, _) => tag == s.net.tag
+        .Shelf(kind, id, _) => s.shelf.head.kind == kind && s.shelf.head.id == id
+        .Works(id, _) => s.shelf.head.kind == .Artist && s.shelf.head.id == id
+        .Named(kind, name, _) => s.shelf.head.kind == kind && s.shelf.head.name == name
+        .Play(kind, id) => s.net.play is .Some(h) && h.kind == kind && h.id == id
+        .Songs(p, words, _) => p == s.platform_id && words == s.net.find.words
+        .Artists(words, _) | .Albums(words, _) | .Lists(words, _) => words == s.net.find.words
+        .Tips(typed) => typed == s.query.trim() && typed != s.net.find.words
+        .Folder(path) => path == s.remote_next
+    }
+}
+
+/// Starts the next question that somebody still waits for, when the SDK is free. True when one started.
+pub fn begin_want(mut s: State) -> bool needs { lxsdk.Native } {
+    if s.job == 12 {
+        // Nobody waits for the answer on its way any more, but somebody for another.
+        if s.net.asking is .Some(w) && !useful(s, w) && !s.net.wants.is_empty() { halt_want(mut s) }
+        return false
+    }
+    if s.job != 0 || s.net.rest > 0 { return false }
+    while s.net.wants.try_remove(0) is .Some(w) {
+        if !useful(s, w) { continue }
+        if !start_want(s, w) {
+            let _ = try s.net.wants.insert(0, w)
+            return false
+        }
+        s.job = 12
+        s.net.asking = .Some(w)
+        s.net.halted = false
+        return true
+    }
+    false
+}
+
+/// Stops the question on its way, for a song to play. It is asked again after that, if somebody still waits for it.
+pub fn halt_want(mut s: State) needs { lxsdk.Native } {
+    if s.job != 12 || s.net.halted { return }
+    s.net.halted = true
+    lxsdk.stop()
+}
+
+priv fn start_want(s: State, w: Want) -> bool needs { lxsdk.Native } {
+    match w {
+        .Boards => lxsdk.begin_boards()
+        .Daily(id) => lxsdk.begin_board(id.clone())
+        .Picks(page) => lxsdk.begin_lists("-1", "", page)
+        .Tags => lxsdk.begin_list_tags()
+        .Square(tag, page) => lxsdk.begin_lists("-1", tag.clone(), page)
+        .Shelf(kind, id, page) => begin_shelf(kind, id, page)
+        .Play(kind, id) => begin_shelf(kind, id, 1)
+        .Works(id, page) => lxsdk.begin_artist_albums(id.clone(), page)
+        .Named(kind, name, by) => if kind == .Artist { lxsdk.begin_artists(name.clone(), 1) } else { lxsdk.begin_albums("$name $by".trim().clone(), 1) }
+        .Songs(p, words, page) => begin_songs(p, words, page)
+        .Artists(words, page) => lxsdk.begin_artists(words.clone(), page)
+        .Albums(words, page) => lxsdk.begin_albums(words.clone(), page)
+        .Lists(words, page) => lxsdk.begin_list_search(words.clone(), page)
+        .Hot => lxsdk.begin_hot_words("tx")
+        .Tips(typed) => lxsdk.begin_suggestions("tx", typed.clone())
+        .Folder(path) => lxsdk.begin_webdav(url_of(s.webdav.clone(), path.clone()))
+    }
+}
+
+priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native } {
+    match kind {
+        .List => lxsdk.begin_list_songs(id.clone())
+        .Board => lxsdk.begin_board(id.clone())
+        .Album => lxsdk.begin_album(id.clone())
+        .Artist => lxsdk.begin_artist(id.clone(), false, page)
+        // The home page fetches these (Want.Daily).
+        .Daily => false
+    }
+}
+
+/// The search for songs: 5sing's, JOOX's and Soda's own (musicdl.blood), else the SDK's.
+priv fn begin_songs(platform: str, words: str, page: u64) -> bool needs { lxsdk.Native } {
+    if platform == "qs" {
+        let id = soda_track_id(words)
+        return lxsdk.begin_fetch(if id.is_empty() { soda_search_request(words) } else { soda_seo_request(id) })
+    }
+    if is_site_platform(platform) { return lxsdk.begin_fetch(site_search_request(platform, words)) }
+    lxsdk.begin_search_page(platform.clone(), words.clone(), page)
+}
+
+/// The songs a search answered with.
+priv fn poll_songs(platform: str, words: str) -> lxsdk.Answer<Vec<Track>> needs { lxsdk.Native, std.sys.Fs } {
+    if platform != "qs" && !is_site_platform(platform) {
+        return match lxsdk.poll(platform.clone()) {
+            .Pending => .Pending
+            .Songs { list } => .Ready { value: tracks_of_songs(list) }
+            .Failed { message } => .Failed { message }
+            _ => .Failed { message: "" }
+        }
+    }
+    match lxsdk.poll_text() {
+        .Pending => .Pending
+        .Failed { message } => .Failed { message }
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            if platform == "qs" && !soda_track_id(words).is_empty() {
+                let one: Vec<Track> = Vec.new()
+                if soda_song_of(body ?? "") is .Some(song) { one.push(track_of_song(song)) }
+                return .Ready { value: one }
+            }
+            .Ready { value: tracks_of_songs(site_songs(platform, body ?? "")) }
+        }
+    }
+}
+
+/// The songs of a playlist, chart, album or artist, and what its answer says about it.
+priv struct ShelfGot {
+    head: Option<Head> = .None
+    songs: Vec<Track> = Vec.new()
+}
+
+priv fn poll_shelf(kind: Kind) -> lxsdk.Answer<ShelfGot> needs { lxsdk.Native } {
+    match kind {
+        .Board => match lxsdk.poll_board_songs() {
+            .Pending => .Pending
+            .Songs { list } => .Ready { value: ShelfGot { songs: tracks_of_songs(list) } }
+            .Failed { message } => .Failed { message }
+            _ => .Failed { message: "" }
+        }
+        .List => match lxsdk.poll_list_detail() {
+            .Pending => .Pending
+            .Ready { value } => .Ready { value: ShelfGot { head: .Some(head_of_list(value.info)), songs: tracks_of_songs(value.songs) } }
+            .Failed { message } => .Failed { message }
+        }
+        .Album => match lxsdk.poll_album() {
+            .Pending => .Pending
+            .Ready { value } => .Ready { value: ShelfGot { head: .Some(head_of_album(value.info)), songs: tracks_of_songs(value.songs) } }
+            .Failed { message } => .Failed { message }
+        }
+        .Artist => match lxsdk.poll_artist() {
+            .Pending => .Pending
+            .Ready { value } => .Ready { value: ShelfGot { head: .Some(head_of_artist(value.info)), songs: tracks_of_songs(value.songs) } }
+            .Failed { message } => .Failed { message }
+        }
+        .Daily => .Failed { message: "" }
+    }
+}
+
+/// The songs of an answer, as every list of BloodLX holds them.
+pub fn tracks_of_songs(songs: [lxsdk.Song]) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for song in songs { out.push(track_of_song(song.clone())) }
+    out
+}
+
+/// Takes the answer of the question on its way (job 12). False while it is not here.
+pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs } {
+    let .Some(w) = s.net.asking.clone() else {
+        s.job = 0
+        return true
+    }
+    // The answer to a question that was stopped, or that nobody waits for any more, is read and dropped.
+    let keep = !s.net.halted && useful(s, w)
+    let why: Option<str> = .None
+    match w.clone() {
+        .Boards => match lxsdk.poll_boards() {
+            .Pending => return false
+            .Boards { list } => if keep {
+                s.net.boards.take(list, 1)
+                s.net.boards.ended = true
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Daily(id) => match lxsdk.poll_board_songs() {
+            .Pending => return false
+            .Songs { list } => if keep {
+                let songs = tracks_of_songs(list)
+                if id == DAILY_BOARDS[0] {
+                    s.net.heard.take(songs.clone(), 1)
+                    s.net.heard.ended = true
+                }
+                daily_arrived(mut s, songs, "")
+            }
+            .Failed { message } => why = .Some(message)
+            _ => why = .Some("")
+        }
+        .Picks(page) | .Square(_, page) | .Lists(_, page) => match lxsdk.poll_lists() {
+            .Pending => return false
+            .Lists { list } => {
+                let heads: Vec<Head> = Vec.new()
+                for l in list { heads.push(head_of_list(l)) }
+                if keep {
+                    if w is .Picks(_) { s.net.picks.take(heads, page) } else if w is .Square(_, _) { s.net.square.take(heads, page) } else { s.net.find.lists.take(heads, page) }
+                }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Tags => match lxsdk.poll_list_tags() {
+            .Pending => return false
+            .Ready { value } => if keep {
+                s.net.hot_tags = value.hot.clone()
+                s.net.tags.take(value.groups.clone(), 1)
+                s.net.tags.ended = true
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Shelf(kind, _, page) => match poll_shelf(kind) {
+            .Pending => return false
+            .Ready { value } => if keep {
+                if value.head is .Some(h) { s.shelf.head.fill(h) }
+                s.shelf.songs.take(value.songs.clone(), page)
+                // Only an artist's songs come in pages.
+                if kind != .Artist { s.shelf.songs.ended = true }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Play(kind, _) => match poll_shelf(kind) {
+            .Pending => return false
+            .Ready { value } => if keep {
+                let name = play_name(mut s)
+                if value.songs.is_empty() {
+                    say_failed(mut s, t(s.lang, "「$name」没有歌。", "$name has no songs."))
+                } else {
+                    play_list(mut s, value.songs.clone())
+                }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Works(_, page) | .Albums(_, page) => match lxsdk.poll_albums() {
+            .Pending => return false
+            .Ready { value } => {
+                let heads: Vec<Head> = Vec.new()
+                for a in value { heads.push(head_of_album(a)) }
+                if keep { if w is .Works(_, _) { s.shelf.albums.take(heads, page) } else { s.net.find.albums.take(heads, page) } }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Artists(_, page) => match lxsdk.poll_artists() {
+            .Pending => return false
+            .Ready { value } => {
+                let heads: Vec<Head> = Vec.new()
+                for a in value { heads.push(head_of_artist(a)) }
+                if keep { s.net.find.artists.take(heads, page) }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Named(.Artist, name, by) => match lxsdk.poll_artists() {
+            .Pending => return false
+            .Ready { value } => {
+                let heads: Vec<Head> = Vec.new()
+                for a in value { heads.push(head_of_artist(a)) }
+                if keep { named_arrived(mut s, heads, name, by) }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Named(_, name, by) => match lxsdk.poll_albums() {
+            .Pending => return false
+            .Ready { value } => {
+                let heads: Vec<Head> = Vec.new()
+                for a in value { heads.push(head_of_album(a)) }
+                if keep { named_arrived(mut s, heads, name, by) }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Songs(p, words, page) => match poll_songs(p, words) {
+            .Pending => return false
+            .Ready { value } => if keep {
+                s.net.find.songs.take(value.clone(), page)
+                // BloodLX asks the platforms it searches itself for one page.
+                if p == "qs" || is_site_platform(p) { s.net.find.songs.ended = true }
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Hot => match lxsdk.poll_hot_words() {
+            .Pending => return false
+            .Ready { value } => if keep {
+                s.net.hot.take(value.clone(), 1)
+                s.net.hot.ended = true
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Tips(typed) => match lxsdk.poll_suggestions() {
+            .Pending => return false
+            .Ready { value } => if keep {
+                s.net.tips = value.clone()
+                s.net.tips_for = typed.clone()
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Folder(path) => match lxsdk.poll_text() {
+            .Pending => return false
+            .Text { text } => if keep { folder_arrived(mut s, path, text) }
+            .Failed { message } => why = .Some(message)
+        }
+    }
+    s.job = 0
+    s.net.asking = .None
+    s.net.grown = 2
+    if s.net.halted {
+        // It made way for something more urgent, and is asked again after that.
+        s.net.halted = false
+        if useful(s, w) && !waits(s, w) { let _ = try s.net.wants.insert(0, w) }
+        return true
+    }
+    let .Some(message) = why else {
+        s.net.tried = .None
+        return true
+    }
+    if !useful(s, w) { return true }
+    if s.net.tried != .Some(w.clone()) {
+        s.net.tried = .Some(w.clone())
+        s.net.rest = REST
+        let _ = try s.net.wants.insert(0, w)
+        return true
+    }
+    s.net.tried = .None
+    failed(mut s, w, if message.is_empty() { t(s.lang, "没有收到回答", "No answer came") } else { message })
+    true
+}
+
+/// Says on the page a question was asked for that it has no answer.
+priv fn failed(mut s: State, w: Want, why: str) {
+    let bad: Load = .Failed(why.clone())
+    match w {
+        .Boards => s.net.boards.load = bad
+        .Daily(id) => {
+            if id == DAILY_BOARDS[0] { s.net.heard.load = bad }
+            daily_arrived(mut s, Vec.new(), why)
+        }
+        .Picks(_) => s.net.picks.load = bad
+        .Tags => s.net.tags.load = bad
+        .Square(_, _) => s.net.square.load = bad
+        .Shelf(_, _, _) | .Named(_, _, _) => s.shelf.songs.load = bad
+        .Works(_, _) => s.shelf.albums.load = bad
+        .Play(_, _) => {
+            let name = play_name(mut s)
+            say_failed(mut s, t(s.lang, "「$name」读取失败：$why", "Couldn't load $name: $why"))
+        }
+        .Songs(_, _, _) => s.net.find.songs.load = bad
+        .Artists(_, _) => s.net.find.artists.load = bad
+        .Albums(_, _) => s.net.find.albums.load = bad
+        .Lists(_, _) => s.net.find.lists.load = bad
+        .Hot => s.net.hot.load = bad
+        // Without suggestions the field works as before. They are not asked for again until something else is typed.
+        .Tips(typed) => {
+            s.net.tips = Vec.new()
+            s.net.tips_for = typed.clone()
+        }
+        .Folder(_) => s.remote_load = bad
+    }
+}
+
+/// The name of the card whose songs were fetched to play them, which are here or failed now.
+priv fn play_name(mut s: State) -> str {
+    match s.net.play.take() {
+        .Some(h) => h.name.clone()
+        .None => ""
+    }
+}
+
+/// The songs of one chart for the hero card. Once all charts have answered, the songs of the day are drawn from them; none at all is a failure.
+priv fn daily_arrived(mut s: State, move songs: Vec<Track>, why: str) {
+    s.net.daily_pool.append_move(songs)
+    if s.net.daily_left > 0 { s.net.daily_left -= 1 }
+    if s.net.daily_left > 0 { return }
+    let songs = daily_of(s.net.daily_pool, s.day, DAILY_SONGS)
+    s.net.daily_pool = Vec.new()
+    if songs.is_empty() {
+        s.net.daily.load = .Failed(why.clone())
+        return
+    }
+    s.net.daily.take(songs, 1)
+    s.net.daily.ended = true
+}
+
+/// `n` songs of `pool`, each once: the same ones all day, and others the next day.
+pub fn daily_of(pool: [Track], day: u64, n: u64) -> Vec<Track> {
+    let left: Vec<Track> = Vec.new()
+    let ids: Set<str> = Set.new()
+    for t in pool { if ids.insert(t.id.clone()) { left.push(t.clone()) } }
+    let out: Vec<Track> = Vec.new()
+    let seed = day % 2147483646 + 1
+    while out.len() < n && !left.is_empty() {
+        // The smallest standard generator: each step is below 2^31, so the product fits.
+        seed = seed * 48271 % 2147483647
+        if left.try_remove(seed % left.len()) is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+/// The artists or albums found for a name: the page is now for the one of that name, and by that singer, else for the first one.
+priv fn named_arrived(mut s: State, heads: [Head], name: str, by: str) {
+    let best: Option<Head> = .None
+    for h in heads {
+        if best is .None && h.name == name && (by.is_empty() || h.by.contains(by)) { best = .Some(h.clone()) }
+    }
+    if best is .None && !heads.is_empty() { best = .Some(heads[0].clone()) }
+    match best {
+        .Some(h) => {
+            s.shelf.head = h
+            s.shelf.songs.load = .None
+        }
+        .None => s.shelf.songs.load = .Failed(t(s.lang, "没有找到「$name」", "$name was not found"))
+    }
+}

@@ -1,0 +1,259 @@
+namespace bloodlx
+
+/// Songs numbered `from` up to `to`, as a chart gives them.
+priv fn numbered(from: u64, to: u64) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for i in from..to { out.push(Track { id: "tx:$i", name: "S$i", source: "tx" }) }
+    out
+}
+
+priv fn ids_of(list: [Track]) -> str {
+    let out: Vec<str> = Vec.new()
+    for t in list { out.push(t.id.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a list that comes in pages grows until an empty page ends it, and one that failed asks for the page it lacks" {
+    let p: Paged<Track> = Paged {}
+    assert !p.has_more()
+    p.take(numbered(0, 3), 1)
+    p.take(numbered(3, 5), 2)
+    assert p.list.len() == 5 && p.page == 2 && p.has_more()
+    p.load = .Failed("x")
+    assert !p.has_more()
+    p.retry()
+    assert p.load == .Here && p.has_more()
+    p.take(Vec.new(), 3)
+    assert p.list.len() == 5 && p.ended && !p.has_more()
+    // The first page starts the list anew.
+    p.take(numbered(7, 8), 1)
+    assert p.list.len() == 1 && !p.ended
+    let none: Paged<Track> = Paged { load: .Failed("x") }
+    none.retry()
+    assert none.load == .None
+}
+
+test "each page asks for what it lacks once, and for nothing that is on its way, here or failed" {
+    let s = State { page: .Home }
+    for _ in 0..3 { need(mut s) }
+    assert s.net.wants == [Want.Daily("26"), Want.Daily("27"), Want.Picks(1)]
+    s.net.picks.load = .Failed("x")
+    s.net.wants = Vec.new()
+    need(mut s)
+    assert s.net.wants.is_empty()
+    again(mut s)
+    need(mut s)
+    assert s.net.wants == [Want.Picks(1)] && s.net.picks.load == .Coming
+    let c = State { page: .Charts }
+    for _ in 0..2 { need(mut c) }
+    assert c.net.wants == [Want.Boards]
+    let q = State { page: .Square }
+    q.net.tag = "7"
+    for _ in 0..2 { need(mut q) }
+    assert q.net.wants == [Want.Square("7", 1), Want.Tags]
+    for p in [Page.Local, Page.Love, Page.Recent, Page.Mine, Page.Settings, Page.Remote] {
+        let s = State { page: p }
+        need(mut s)
+        assert s.net.wants.is_empty()
+    }
+}
+
+test "the page of a card asks for its songs, an artist's for the albums too, and one known by its name alone looks that up first" {
+    let s = State { page: .Home }
+    open_head(mut s, Head { kind: .Artist, id: "m1", name: "A" })
+    for _ in 0..2 { need(mut s) }
+    assert s.net.wants == [Want.Shelf(.Artist, "m1", 1), Want.Works("m1", 1)]
+    let b = State { page: .Local }
+    open_head(mut b, Head { kind: .Album, id: "", name: "范特西", by: "周杰伦" })
+    for _ in 0..2 { need(mut b) }
+    assert b.net.wants == [Want.Named(.Album, "范特西", "周杰伦")] && useful(b, .Named(.Album, "范特西", "周杰伦"))
+    // The album of that name by that singer is taken, not the first one found.
+    let other = Head { kind: .Album, id: "x", name: "范特西", by: "别人" }
+    let right = Head { kind: .Album, id: "y", name: "范特西", by: "周杰伦/甲", pic: "p" }
+    named_arrived(mut b, [Head { kind: .Album, id: "z", name: "范特西+1", by: "周杰伦" }, other, right], "范特西", "周杰伦")
+    assert b.shelf.head.id == "y" && b.shelf.head.pic == "p" && b.shelf.songs.load == .None
+    b.net.wants = Vec.new()
+    need(mut b)
+    assert b.net.wants == [Want.Shelf(.Album, "y", 1)]
+    // With no such name the first one found is shown, and with none found the page says so.
+    let c = State {}
+    named_arrived(mut c, [Head { kind: .Artist, id: "z", name: "Z" }], "周杰伦", "")
+    assert c.shelf.head.id == "z"
+    named_arrived(mut c, [], "周杰伦", "")
+    assert c.shelf.songs.load == .Failed("没有找到「周杰伦」")
+}
+
+test "a search asks for what its tab shows, and only the last letters typed ask for suggestions" {
+    let s = State { page: .Search, platform_id: "kw" }
+    for _ in 0..2 { need(mut s) }
+    assert s.net.wants == [Want.Hot]
+    s.query = " 周"
+    need(mut s)
+    s.query = "周杰 "
+    for _ in 0..2 { need(mut s) }
+    assert s.net.wants == [Want.Hot, Want.Tips("周杰")]
+    s.net.wants = Vec.new()
+    search(mut s, " 周杰伦 ")
+    assert s.query == "周杰伦" && s.net.find.words == "周杰伦"
+    for _ in 0..2 { need(mut s) }
+    assert s.net.wants == [Want.Songs("kw", "周杰伦", 1), Want.Artists("周杰伦", 1), Want.Albums("周杰伦", 1)]
+    s.find_tab = .Lists
+    need(mut s)
+    assert s.net.wants.len() == 4 && s.net.wants[3] == Want.Lists("周杰伦", 1)
+    // On another platform the songs are searched again, and what is on its way for the old one is for nobody.
+    s.find_tab = .Songs
+    s.net.wants = Vec.new()
+    pick_platform(mut s, "wy")
+    need(mut s)
+    assert s.net.wants == [Want.Songs("wy", "周杰伦", 1)]
+    assert !useful(s, .Songs("kw", "周杰伦", 1)) && useful(s, .Songs("wy", "周杰伦", 1)) && !useful(s, .Tips("周杰"))
+    // The lists the user made need no question.
+    let m = State { page: .Search, find_tab: .Mine }
+    search(mut m, "x")
+    need(mut m)
+    assert m.net.wants.is_empty()
+}
+
+test "a search goes to the front of the last ones, once, and only fifty are kept" {
+    let s = State {}
+    search(mut s, "  ")
+    assert s.searches.is_empty() && !s.config_dirty
+    for w in ["a", "b", " a "] { search(mut s, w) }
+    assert s.searches == ["a", "b"] && s.config_dirty
+    for i in 0..60 { search(mut s, "w$i") }
+    assert s.searches.len() == SEARCHES_KEPT && s.searches[0] == "w59"
+    provide { playback.Native } {
+        update(mut s, .ForgetSearch(0))
+        assert s.searches.len() == SEARCHES_KEPT - 1 && s.searches[0] == "w58"
+        update(mut s, .ForgetSearch(900))
+        update(mut s, .ForgetSearches)
+        assert s.searches.is_empty()
+    }
+}
+
+test "the end of a page asks for the next one, once, and not while its length is unknown" {
+    let s = State { page: .Square }
+    s.net.square.take([Head { kind: .List, id: "1", name: "L" }], 1)
+    s.panes[0].most = -1.0
+    assert !near_end(s)
+    s.panes[0].most = 5000.0
+    assert !near_end(s)
+    s.panes[0].y = 4200.0
+    assert near_end(s)
+    s.net.grown = 2
+    assert !near_end(s)
+    for _ in 0..3 { need_more(mut s) }
+    assert s.net.wants == [Want.Square("", 2)]
+    s.net.square.take(Vec.new(), 2)
+    s.net.wants = Vec.new()
+    need_more(mut s)
+    assert s.net.wants.is_empty()
+    // Another tag starts its own list.
+    pick_tag(mut s, "9")
+    need(mut s)
+    assert s.net.square.list.is_empty() && s.net.wants.contains(.Square("9", 1)) && !useful(s, .Square("", 2))
+    let a = State { page: .Shelf, shelf: Shelf { head: Head { kind: .Artist, id: "m", name: "A" }, songs: Paged { list: numbered(0, 30), page: 1, load: .Here }, albums: Paged { list: [Head { kind: .Album, id: "b", name: "B" }], page: 1, load: .Here } } }
+    need_more(mut a)
+    a.shelf.on_albums = true
+    need_more(mut a)
+    assert a.net.wants == [Want.Shelf(.Artist, "m", 2), Want.Works("m", 2)]
+}
+
+test "the songs of the day are the same all day, others the next day, and each is there once" {
+    let pool = numbered(0, 100)
+    pool.append_move(numbered(50, 120))
+    let today = daily_of(pool, 20819, DAILY_SONGS)
+    assert today.len() == DAILY_SONGS && ids_of(today) == ids_of(daily_of(pool, 20819, DAILY_SONGS))
+    assert ids_of(today) != ids_of(daily_of(pool, 20820, DAILY_SONGS))
+    let seen: Set<str> = Set.new()
+    for t in today { assert seen.insert(t.id.clone()) }
+    assert daily_of(numbered(0, 4), 1, DAILY_SONGS).len() == 4 && daily_of([], 1, DAILY_SONGS).is_empty()
+}
+
+test "the hero card waits for both charts, takes one alone when the other failed, and fails only without any" {
+    let s = State { page: .Home, day: 3 }
+    need(mut s)
+    daily_arrived(mut s, numbered(0, 40), "")
+    assert s.net.daily.load == .Coming
+    failed(mut s, .Daily("27"), "no net")
+    assert s.net.daily.load == .Here && s.net.daily.list.len() == DAILY_SONGS && !s.net.daily.has_more()
+    let none = State { page: .Home }
+    need(mut none)
+    failed(mut none, .Daily("26"), "no net")
+    failed(mut none, .Daily("27"), "no net")
+    assert none.net.daily.load == .Failed("no net") && none.net.heard.load == .Failed("no net")
+    // Asked again, both charts come anew.
+    none.net.wants = Vec.new()
+    again(mut none)
+    need(mut none)
+    assert none.net.wants == [Want.Daily("26"), Want.Daily("27")]
+}
+
+@tag("sdk-engine")
+@timeout(ms: 60000)
+test "a question makes way for a song to play and is asked again after it, and one nobody waits for any more is dropped" {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            provide { lxsdk.Native } {
+                // The server never answers, so only a stop ends the question.
+                let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move door)
+                let s = State { page: .Remote, webdav: Webdav { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}/m/" } }
+                need(mut s)
+                assert begin_want(mut s) && s.job == 12 && s.net.asking == .Some(.Folder("/m/"))
+                // The same question is not put in line a second time while it is on its way.
+                ask(mut s, .Folder("/m/"))
+                assert s.net.wants.is_empty()
+                s.queue = Queue { tracks: [track_of_song(dav_song("a"))] }
+                update(mut s, .PlayAt(0))
+                assert !begin_replay(mut s) && s.net.halted
+                for _ in 0..500 {
+                    if poll_reply(mut s) { break }
+                    playback.sleep_ms(10)
+                }
+                assert s.job == 0 && !s.net.halted && s.net.wants == [Want.Folder("/m/")] && s.remote_load == .Coming
+                assert begin_replay(mut s) && s.job == 10
+                leave_play(mut s)
+                assert !begin_replay(mut s)
+                for _ in 0..500 {
+                    if poll_reply(mut s) { break }
+                    playback.sleep_ms(10)
+                }
+                assert s.job == 0
+                // Another folder is chosen: the first one is not asked for again.
+                open_folder(mut s, "/m/b/")
+                assert begin_want(mut s) && s.net.asking == .Some(.Folder("/m/b/")) && s.net.wants.is_empty()
+                open_folder(mut s, "/m/c/")
+                assert !begin_want(mut s) && s.net.halted
+                for _ in 0..500 {
+                    if poll_reply(mut s) { break }
+                    playback.sleep_ms(10)
+                }
+                assert s.net.wants == [Want.Folder("/m/c/")]
+                tidy_up(mut s)
+            }
+        }
+    }
+}
+
+@tag("sdk-engine")
+@timeout(ms: 60000)
+test "a question that fails is asked once more after a pause, and then the page says why" {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            provide { lxsdk.Native } {
+                // Nothing listens on port 9.
+                let s = State { page: .Remote, webdav: Webdav { url: "http://127.0.0.1:9/m/" } }
+                need(mut s)
+                let asked: u64 = 0
+                for _ in 0..1500 {
+                    if s.job == 0 && s.remote_load is .Failed(_) { break }
+                    if s.job == 0 && begin_want(mut s) { asked += 1 }
+                    let _ = poll_reply(mut s)
+                    playback.sleep_ms(5)
+                }
+                assert asked == 2 && s.remote_load is .Failed(_) && s.net.wants.is_empty()
+            }
+        }
+    }
+}
