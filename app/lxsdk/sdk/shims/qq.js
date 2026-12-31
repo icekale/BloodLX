@@ -37,8 +37,8 @@ const singers = (list) => each(list, (s) => s.name)?.join('、');
 const artistPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T001R500x500M000${mid}.jpg`;
 const albumPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg`;
 
-// QQ's songs as LX shows them. LX's filter throws for the whole list when one has no file or album.
-const songs = (raw) => (Array.isArray(raw) ? songList.filterListDetail(raw.filter((s) => s?.file && s.album)) : undefined);
+// QQ's songs as LX shows them.
+const songs = (raw) => (Array.isArray(raw) ? songList.filterListDetail(raw) : undefined);
 
 export default {
   // The charts with their cards. When that fails, or takes 8 s, LX's own list, which has names only: the page is never empty.

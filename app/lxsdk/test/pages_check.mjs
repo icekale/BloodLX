@@ -11,7 +11,7 @@ const bundle = fs.readFileSync(new URL('../resources/lx-sdk.js', import.meta.url
 const call = async (answers, module, method, ...args) => {
   const request = (url, options, done) => {
     const key = Object.keys(answers).find((k) => (url + options.body).includes(k));
-    const raw = JSON.stringify(answers[key]);
+    const raw = typeof answers[key] === 'string' ? answers[key] : JSON.stringify(answers[key]);
     setTimeout(() => (key ? done(null, { statusCode: 200, headers: {}, raw }, raw) : done(new Error('curl: (7) no answer'))), 0);
     return () => {};
   };
@@ -33,10 +33,16 @@ for (const broken of [{}, charts(null), charts([]), { GetAll: { req: { code: 200
   assert.equal(value.list[0].bangid, '4');
 }
 
-// An album: its info from one answer and its songs from another; the song without a file is left out. One that QQ refuses says so.
+// The songs of a chart. In every list of songs an entry without a file is left out, and the others stay.
 const song = { mid: '001n4C3p1yv0FU', id: 97771, title: '以父之名', singer: [{ name: '周杰伦' }], album: { mid: '000MkMni19ClKG', name: '叶惠美' }, interval: 342, file: { size_128mp3: 1 } };
+const odd = { mid: '1', title: '没有文件' };
+const period = '<i class="play_cover__btn c_tx_link js_icon_play" data-listkey="top_62" data-listname="飙升榜" data-tid="top/62" data-date="2026-12-31" title="播放">播放</i>';
+const ranked = await call({ 'top.html': period, GetDetail: { code: 0, toplist: { data: { songInfoList: [song, null, odd] } } } }, 'tx.leaderboard', 'getList', '62', 1);
+assert.deepEqual(ranked.value?.list.map((s) => s.songmid), ['001n4C3p1yv0FU']);
+
+// An album: its info from one answer and its songs from another. One that QQ refuses says so.
 const detail = { req: { code: 0, data: { basicInfo: { albumName: '叶惠美', publishDate: '2003-07-31', desc: '⊙历经一年企划' }, company: { name: '杰威尔音乐有限公司' }, singer: { singerList: [{ name: '周杰伦' }] } } } };
-const album = await call({ GetAlbumDetail: detail, GetAlbumSongList: { req: { code: 0, data: { totalNum: 11, songList: [{ songInfo: song }, { songInfo: { mid: '1', title: '没有文件' } }] } } } }, 'tx.pages', 'album', '000MkMni19ClKG');
+const album = await call({ GetAlbumDetail: detail, GetAlbumSongList: { req: { code: 0, data: { totalNum: 11, songList: [{ songInfo: song }, { songInfo: odd }] } } } }, 'tx.pages', 'album', '000MkMni19ClKG');
 assert.deepEqual(album.value.list.map((s) => [s.songmid, s.name, s.singer, s.albumId]), [['001n4C3p1yv0FU', '以父之名', '周杰伦', '000MkMni19ClKG']]);
 assert.deepEqual(album.value.info, { mid: '000MkMni19ClKG', name: '叶惠美', img: 'https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg', singer: '周杰伦', date: '2003-07-31', company: '杰威尔音乐有限公司', desc: '⊙历经一年企划', song_count: 11 });
 assert.deepEqual(await call({ GetAlbum: { req: { code: 2001 } } }, 'tx.pages', 'album', '1'), failed('QQ音乐没有给出结果（2001）。'));
@@ -47,8 +53,9 @@ const hit = { albumMID: '000SZnEN36HVRI', albumName: '叶惠美', singerName: '�
 assert.equal((await call({ client_search_cp: { code: 0, data: { album: { list: [hit] } } } }, 'tx.pages', 'albums', '叶惠美', 1)).value.list[0].singer, '夜未央、小可');
 
 // An open playlist: the emoji in its name, and a number no character has, which must not lose the answer.
-const opened = await call({ fcg_ucc_getcdinfo: { code: 0, subcode: 0, cdlist: [{ dissname: '燃脂&#128293;', desc: '&#99999999;', nickname: '气象播报', visitnum: 55928, songlist: [song] }] } }, 'tx.pages', 'list', 9772431752);
-assert.deepEqual([opened.value.info.id, opened.value.info.name, opened.value.info.desc, opened.value.info.play_count, opened.value.info.total], [9772431752, '燃脂🔥', '&#99999999;', '5.5万', 1]);
+const opened = await call({ fcg_ucc_getcdinfo: { code: 0, subcode: 0, cdlist: [{ dissname: '燃脂&#128293;', desc: '&#99999999;', nickname: '气象播报', visitnum: 55928, songlist: [song, null, odd] }] } }, 'tx.pages', 'list', 9772431752);
+assert.deepEqual([opened.value.info.id, opened.value.info.name, opened.value.info.desc, opened.value.info.play_count, opened.value.info.total], [9772431752, '燃脂🔥', '&#99999999;', '5.5万', 3]);
+assert.equal(opened.value.list.length, 1);
 
 // A search for playlists that found none: QQ's answer has no data then.
 assert.deepEqual((await call({ client_music_search_songlist: { code: 0 } }, 'tx.songList', 'search', '没有', 1)).value.list, []);

@@ -2094,7 +2094,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       return requestDataObj.promise;
     },
     filterData(rawList) {
-      return rawList.map((item) => {
+      return rawList.filter((s) => s?.file && s.album).map((item) => {
         let types = [];
         let _types = {};
         if (item.file.size_128mp3 !== 0) {
@@ -2510,7 +2510,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       };
     },
     filterListDetail(rawList) {
-      return rawList.map((item) => {
+      return rawList.filter((s) => s?.file && s.album).map((item) => {
         let types = [];
         let _types = {};
         if (item.file.size_128mp3 !== 0) {
@@ -2750,7 +2750,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   var singers = (list) => each(list, (s) => s.name)?.join("\u3001");
   var artistPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T001R500x500M000${mid}.jpg`;
   var albumPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg`;
-  var songs = (raw) => Array.isArray(raw) ? songList_default.filterListDetail(raw.filter((s) => s?.file && s.album)) : void 0;
+  var songs = (raw) => Array.isArray(raw) ? songList_default.filterListDetail(raw) : void 0;
   var qq_default = {
     // The charts with their cards. When that fails, or takes 8 s, LX's own list, which has names only: the page is never empty.
     async boards() {
