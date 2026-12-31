@@ -14,21 +14,24 @@ priv fn lookup_platform(s: State) -> str { if has_extras(s.platform_id) { s.plat
 /// tries again.
 /// shortcut: the search is the file's name, which is not split into singer and name, so a file named "singer - name" rarely matches; upgrade when the tags are read.
 pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
-    let path = s.lrc_path.clone()
-    if path.is_empty() || s.lrc_local || s.job != 0 || s.online.contains(path.clone()) { return false }
+    let key = s.lrc_key.clone()
+    if key.is_empty() || s.lrc_local || s.job != 0 || s.online.contains(key.clone()) { return false }
     let track = match s.queue.current() {
         .Some(t) => t
         .None => return false
     }
     // A WebDAV song's name stays on the server, so no lyric is searched for it.
-    if track.source == "webdav" { return false }
+    if track.source == "webdav" {
+        show_online_lyric(mut s, key, OnlineLyric { lines: Vec.new(), note: t(s.lang, "网盘里的歌不在网上查找歌词。", "The words of a song on your server are not looked up online.") })
+        return false
+    }
     let own = has_extras(track.source)
     let platform = if own { track.source.clone() } else { lookup_platform(s) }
     let began = if own { lxsdk.begin_lyric(song_of_track(track)) } else { lxsdk.begin_search(platform, track.name) }
     if !began { return false }
     s.job = if own { 4 } else { 3 }
     s.job_platform = platform
-    s.online_job = path
+    s.online_job = key
     true
 }
 
@@ -71,11 +74,11 @@ pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
 /// next, and that lyric is kept for the song the search was for; it shows when that song is still on screen. True when there is
 /// nothing left to wait for.
 priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
-    let path = s.online_job.clone()
+    let key = s.online_job.clone()
     match lxsdk.poll(s.job_platform) {
         .Pending => return false
         .Songs { list } => {
-            let (name, singer) = match track_at(s.queue.tracks, path.clone()) {
+            let (name, singer) = match track_at(s.queue.tracks, key.clone()) {
                 .Some(t) => (t.name.clone(), t.singer.clone())
                 .None => ("", "")
             }
@@ -86,20 +89,20 @@ priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
                         return false
                     }
                     // shortcut: a lyric request that cannot start is kept as no lyric for the session, as a failed one is; upgrade when retries back off.
-                    show_online_lyric(mut s, path.clone(), OnlineLyric { lines: Vec.new(), note: t(s.lang, "在线歌词没有开始取。", "The online lyric did not start.") })
+                    show_online_lyric(mut s, key.clone(), OnlineLyric { lines: Vec.new(), note: t(s.lang, "在线歌词没有开始取。", "The online lyric did not start.") })
                 }
-                .None => show_online_lyric(mut s, path.clone(), OnlineLyric { lines: Vec.new(), note: t(s.lang, "${platform_label(s.job_platform.clone(), s.lang)}没有找到同名同歌手的歌曲。", "No song with the same name and singer was found on ${platform_label(s.job_platform.clone(), s.lang)}.") })
+                .None => show_online_lyric(mut s, key.clone(), OnlineLyric { lines: Vec.new(), note: t(s.lang, "${platform_label(s.job_platform.clone(), s.lang)}没有找到同名同歌手的歌曲。", "No song with the same name and singer was found on ${platform_label(s.job_platform.clone(), s.lang)}.") })
             }
         }
         .Lyrics { lyric } => {
             let lines = online_lines(lyric.text, lyric.translated)
             let note = if lines.is_empty() { t(s.lang, "在线歌词是空的。", "The online lyric is empty.") } else { "" }
-            show_online_lyric(mut s, path.clone(), OnlineLyric { lines: lines, note: note })
+            show_online_lyric(mut s, key.clone(), OnlineLyric { lines: lines, note: note })
         }
         .Failed { message } => {
             // shortcut: a failed request is kept as no lyric for the session, so the song is not tried again; upgrade when retries back off.
             let note = if s.job == 3 { t(s.lang, "在线搜索失败：${message}", "Online search failed: ${message}") } else { t(s.lang, "在线歌词失败：${message}", "Online lyric failed: ${message}") }
-            show_online_lyric(mut s, path.clone(), OnlineLyric { lines: Vec.new(), note: note })
+            show_online_lyric(mut s, key.clone(), OnlineLyric { lines: Vec.new(), note: note })
         }
     }
     s.job = 0

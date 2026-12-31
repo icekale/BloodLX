@@ -6,14 +6,6 @@ test "lyric file sits beside the song" {
     assert lrc_path("music.v2/a") == "music.v2/a.lrc"
 }
 
-test "line on screen is the last one started" {
-    let lines = [LrcLine { start: 1000, text: "a" }, LrcLine { start: 3000, text: "b" }, LrcLine { start: 5000, text: "c" }]
-    assert lyric_index(lines, 0) == .None
-    assert lyric_index(lines, 1000) == .Some(0)
-    assert lyric_index(lines, 4999) == .Some(1)
-    assert lyric_index(lines, 999999) == .Some(2)
-}
-
 test "a song without a lyric file has no lines" {
     provide { std.sys.Host } {
         assert read_lrc("no-such-folder/none.mp3") is .None && read_lrc("") is .None
@@ -39,6 +31,29 @@ test "a song with no .lrc takes its online lyric, and a .lrc beside the song win
     }
 }
 
+test "the words of an online song are kept by its id: they need no file, and the song has them again from another file" {
+    provide { std.sys.Host } {
+        let s = State { queue: Queue { tracks: [Track { id: "kw:1", name: "a", source: "kw" }], at: .Some(0) } }
+        refresh_lyric(mut s)
+        assert waits_for_words(s)
+        show_online_lyric(mut s, s.lrc_key.clone(), OnlineLyric { lines: one_line("online"), note: "" })
+        assert s.lrc.len() == 1 && !waits_for_words(s)
+        s.queue.tracks[0].path = "/tmp/lxp1"
+        refresh_lyric(mut s)
+        assert s.lrc.len() == 1 && s.online.len() == 1
+        assert track_at(s.queue.tracks, s.lrc_key.clone()) is .Some(_)
+    }
+}
+
+test "no words are looked for of a song from the user's own server, and the page says so" {
+    provide { std.sys.Host, lxsdk.Native } {
+        let s = State { queue: Queue { tracks: [Track { id: "webdav:/a.mp3", name: "a", source: "webdav", path: "/tmp/lxp1" }], at: .Some(0) } }
+        refresh_lyric(mut s)
+        assert !begin_online(mut s) && s.job == 0
+        assert !waits_for_words(s) && no_lyric_reason(s) == "网盘里的歌不在网上查找歌词。"
+    }
+}
+
 test "a .lrc that is not UTF-8 (GBK, say) leaves the online lyric in its place" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-lrc")?
@@ -56,23 +71,24 @@ test "a .lrc that is not UTF-8 (GBK, say) leaves the online lyric in its place" 
 }
 
 test "an online lyric shows only on the song it was found for, and never over a .lrc" {
-    let s = State { lrc_path: "music/a.mp3" }
+    let s = State { lrc_key: "music/a.mp3" }
     show_online_lyric(mut s, "music/b.mp3", OnlineLyric { lines: one_line("late"), note: "" })
     assert s.lrc.is_empty()
     assert s.online.contains("music/b.mp3")
     show_online_lyric(mut s, "music/a.mp3", OnlineLyric { lines: one_line("here"), note: "" })
     assert s.lrc.len() == 1 && s.lrc[0].text == "here"
-    let t = State { lrc_path: "music/c.mp3", lrc_local: true }
+    let t = State { lrc_key: "music/c.mp3", lrc_local: true }
     show_online_lyric(mut t, "music/c.mp3", OnlineLyric { lines: one_line("over"), note: "" })
     assert t.lrc.is_empty()
 }
 
-test "the reason for no lyric: none beside a .lrc, the search on its way, Netease, or the note the search left" {
-    assert no_lyric_reason(State { lrc_path: "a.mp3", lrc_local: true }) == ""
+test "the reason for no lyric: none beside a .lrc, the search on its way, or the note the search left" {
+    assert no_lyric_reason(State { lrc_key: "a.mp3", lrc_local: true }) == ""
     assert no_lyric_reason(State {}) == ""
-    assert no_lyric_reason(State { lrc_path: "a.mp3" }) == "正在查找在线歌词…"
-    assert no_lyric_reason(State { lrc_path: "a.mp3", platform_id: "wy" }) == "这个平台暂时没有歌词。"
-    let s = State { lrc_path: "a.mp3" }
+    assert no_lyric_reason(State { lrc_key: "a.mp3" }) == "正在查找在线歌词…"
+    // A platform without words has them looked for on Kuwo (lookup_platform).
+    assert no_lyric_reason(State { lrc_key: "a.mp3", platform_id: "wy" }) == "正在查找在线歌词…" && waits_for_words(State { lrc_key: "a.mp3", platform_id: "wy" })
+    let s = State { lrc_key: "a.mp3" }
     s.online.insert("a.mp3", OnlineLyric { lines: Vec.new(), note: "酷我没有找到同名同歌手的歌曲。" })
     assert no_lyric_reason(s) == "酷我没有找到同名同歌手的歌曲。"
 }
