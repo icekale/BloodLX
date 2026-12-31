@@ -151,9 +151,10 @@ pub fn show_command(path: str, os: std.os.Os) -> std.sys.Command {
 /// A toast stands for two seconds and a half, and at most three are seen: older ones wait behind them.
 const TOAST_NS: u64 = 2_500_000_000
 const TOASTS: u64 = 3
-/// One toast is 37 points high, with 8 between two.
+/// One toast is 37 points high, with 8 between two, and each more line of words makes it higher.
 const TOAST_H: f32 = 37.0
-const TOAST_PITCH: f32 = 45.0
+const TOAST_GAP: f32 = 8.0
+const TOAST_LINE: f32 = 17.29
 
 pub struct Toast {
     pub words: str
@@ -250,34 +251,49 @@ pub fn toast_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
     let night = over_play || c.is_dark
     let face = font(13.0, ui.FACE_MEDIUM)
     // As in Lilt, the edge takes its room beside that for the words.
-    let edge: f32 = if night { 0.5 } else { 1.0 }
+    let edge = 0.5f32
     let most = v.vp().w - left - 48.0
-    let widest: f32 = 0.0
-    let live = 0u64
-    let shown: Vec<(Toast, f32, f32, f32)> = Vec.new()
-    for i in 0..s.layers.toasts.len() {
+    let n = s.layers.toasts.len()
+    let texts: Vec<Vec<str>> = []
+    let high: Vec<f32> = []
+    for toast in s.layers.toasts {
+        let text = lines(mut v, toast.words, face, most - 32.0 - 2.0 * edge, 20)
+        high.push(TOAST_H + (text.len() - 1).to_f32() * TOAST_LINE)
+        texts.push(text)
+    }
+    // The room they take: the live ones, and all with those that fade.
+    let (live, widest, tallest) = (0.0f32, 0.0f32, 0.0f32)
+    // Each toast's place in the list, how much of it is to be seen, how far up it stands and how wide it is.
+    let shown: Vec<(u64, f32, f32, f32)> = Vec.new()
+    for i in 0..n {
         let toast = s.layers.toasts[i].clone()
         let place = toast_place(s, i)
-        let k = v.spring("toast-in-${toast.id}", if toast.gone is .None && place < TOASTS { 1.0 } else { 0.0 }, over(0.2))
-        let y = v.spring("toast-y-${toast.id}", place.to_f32() * TOAST_PITCH, over(0.2))
-        if toast.gone is .None && place < TOASTS { live += 1 }
+        let stays = toast.gone is .None
+        // It stands on those below it, and one that goes fades where it stood.
+        let foot = 0.0f32
+        for k in i + 1..n { if if stays { s.layers.toasts[k].gone is .None } else { k - i <= place } { foot += high[k] + TOAST_GAP } }
+        let k = v.spring("toast-in-${toast.id}", if stays && place < TOASTS { 1.0 } else { 0.0 }, over(0.2))
+        let y = v.spring("toast-y-${toast.id}", foot, over(0.2))
+        if stays && place < TOASTS { live += high[i] + TOAST_GAP }
         if k <= 0.01 { continue }
-        let w = std.num.min(std.f32.ceil(v.measure_text(toast.words, face)) + 32.0 + 2.0 * edge, most)
-        widest = std.num.max(widest, w)
+        let w = 0.0f32
+        for line in texts[i] { w = std.num.max(w, std.f32.ceil(v.measure_text(line, face)) + 32.0 + 2.0 * edge) }
         // It comes up from 6 points below, and only fades as it goes.
-        let up = if toast.gone is .None { y + 6.0 * k } else { y + 6.0 }
-        shown.push((toast, k, up, w))
+        shown.push((i, k, if stays { y + 6.0 * k } else { y + 6.0 }, std.num.min(w, most)))
+        widest = std.num.max(widest, w)
+        tallest = std.num.max(tallest, y + 6.0 + high[i])
     }
     if shown.is_empty() { return }
     let clear = v.style(ui.Style { overlay: true, blocks_input: false })
     let (fill, rim, ink) = if over_play { (rgb(0x171918u32).with_alpha(0.95), rgb(0xffffffu32).with_alpha(0.15), rgb(0xeceeedu32)) }
         else { (if c.is_dark { rgb(0x161817u32) } else { c.bg }, c.line, c.text) }
-    let at = ui.Insets { left: left, top: 0.0, right: 0.0, bottom: foot - 6.0, specified: true }
+    let up = v.spring("toast-foot", foot, over(0.2))
+    let at = ui.Insets { left: v.spring("toast-left", left, over(0.2)), top: 0.0, right: 0.0, bottom: up - 6.0, specified: true }
     v.col("toasts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: at, style: clear }) { mut v =>
-        v.stack("toast-box", ui.Box { w: .Fixed { pt: widest }, h: .Fixed { pt: TOASTS.to_f32() * TOAST_PITCH } }) { mut v =>
+        v.stack("toast-box", ui.Box { w: .Fixed { pt: widest }, h: .Fixed { pt: tallest } }) { mut v =>
             // Under the pointer, the gaps between them as well, they stand still, and a press on them reaches nothing below.
             v.col("toast-hold-at", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: foot_pad(6.0) }) { mut v =>
-                v.rect("toast-hold", ui.Box { w: .Fill, h: .Fixed { pt: std.num.max(live.to_f32() * TOAST_PITCH - 8.0, 0.0) } })
+                v.rect("toast-hold", ui.Box { w: .Fill, h: .Fixed { pt: std.num.max(live - TOAST_GAP, 0.0) } })
                 v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                     match e.kind {
                         .Move => if s.layers.held { .Pass } else { .Send(.Layer(.Hold(true))) }
@@ -288,15 +304,14 @@ pub fn toast_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
                 })
                 v.decorative()
             }
-            for (toast, k, y, w) in shown {
-                v.col_at("toast", toast.id, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: foot_pad(y) }) { mut v =>
+            for (i, k, y, w) in shown {
+                v.col_at("toast", s.layers.toasts[i].id, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: foot_pad(y) }) { mut v =>
                     let fade = v.style(ui.Style { opacity: k, transition: .Snap })
-                    v.stack("toast-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: TOAST_H }, style: fade }) { mut v =>
-                        let round = TOAST_H / 2.0
-                        cast(mut v, "shadow", 8.0, 24.0, 4.0, round, if night { 0.4 } else { 0.14 })
+                    v.stack("toast-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: high[i] }, style: fade }) { mut v =>
+                        cast(mut v, "shadow", 8.0, 24.0, 4.0, high[i] / 2.0, if night { 0.4 } else { 0.14 })
                         let look = v.style(ui.Style { bg: .Some(fill), border: .Some(rim), border_w: edge, radius: 999.0 })
-                        v.row("toast-pill", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(16.0 + edge, 0.0), style: look }) { mut v =>
-                            words(mut v, "words", toast.words, 13.0, ui.FACE_MEDIUM, ink)
+                        v.col("toast-pill", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.xy(16.0 + edge, 0.0), style: look }) { mut v =>
+                            for k in 0..texts[i].len() { words(mut v, "words-$k", texts[i][k], 13.0, ui.FACE_MEDIUM, ink) }
                         }
                     }
                 }

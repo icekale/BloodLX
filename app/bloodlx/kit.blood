@@ -258,32 +258,46 @@ pub fn black(alpha: f32) -> ui.Color {
     ui.Color.srgb(0u8, 0u8, 0u8, 1.0 - ui.Color.srgb(g, g, g, 1.0).r)
 }
 
-/// Words broken into lines `width` points wide, at most `most` of them; the last one holds what is left. A line breaks between two Chinese
-/// characters, or after a space.
+/// Words broken into lines `width` points wide, at most `most` of them; the last one holds what is left. A line breaks after a space and between
+/// two Chinese characters, but not before a mark that closes or after one that opens. A word that is longer than a line breaks anywhere.
 pub fn lines(mut v: ui.View<Msg>, text: str, face: ui.Font, width: f32, most: u64) -> Vec<str> {
     if most < 2 || v.measure_text(text, face) <= width { return [text.clone()] }
     let out: Vec<str> = []
     let bytes: [u8] = text
-    let from = 0u64
-    let at = 0u64
-    let wide: f32 = 0.0
-    while at < text.len && out.len() + 1u64 < most {
+    // The line's start, the last place it may break at, the character before this one, and this one.
+    let (from, stop, last, at) = (0u64, 0u64, 0u64, 0u64)
+    // How wide the line is up to `at`, and up to `stop`.
+    let (wide, kept) = (0.0f32, 0.0f32)
+    while at < text.len && out.len() + 1 < most {
         let end = ui.next_utf8_cluster(bytes, at, text.len)
-        // A word of a language with spaces stays whole.
-        if bytes[at] < 0xE3u8 { while end < text.len && bytes[end] < 0xE3u8 && bytes[end - 1u64] != ' ' { end = ui.next_utf8_cluster(bytes, end, text.len) } }
-        wide += v.measure_text(text[at..end], face)
-        let blank = if bytes[end - 1u64] == ' ' { v.measure_text(" ", face) } else { 0.0 }
-        if wide - blank > width && at > from {
-            out.push(text[from..at].trim().clone())
-            from = at
-            wide = 0.0
+        let one = text[at..end]
+        if at > from && (text[last..at] == " " || (bytes[last] >= 0xE3u8 || bytes[at] >= 0xE3u8) && !OPENING.contains(text[last..at]) && !CLOSING.contains(one)) {
+            stop = at
+            kept = wide
+        }
+        let more = v.measure_text(one, face)
+        // A space may hang over the end.
+        if wide + more > width && one != " " && at > from {
+            if stop == from {
+                stop = at
+                kept = wide
+            }
+            out.push(text[from..stop].trim().clone())
+            from = stop
+            wide -= kept
             continue
         }
+        wide += more
+        last = at
         at = end
     }
     if from < text.len { out.push(text[from..text.len].trim().clone()) }
     out
 }
+
+/// The marks no line ends with, and those none begins with.
+priv const OPENING: str = "“‘（《「『【〈([{"
+priv const CLOSING: str = "”’）》」』】〉。，、；：？！…—·～)]},.;:?!%"
 
 /// A shadow as CSS writes it, `0 dy blur -inset`, behind what follows it in the same stack: a box without a fill, `r` its corners. Where the shadow is
 /// more than twice as soft as they are round it has square ones, as a rounded box's own shows a seam where the corners begin.
