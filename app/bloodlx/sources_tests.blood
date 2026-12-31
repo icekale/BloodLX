@@ -312,15 +312,19 @@ test "a downloaded URL script is copied into the sources folder and imported, an
             provide { std.sys.Host } {
                 let t = std.r#test.TempDir.with_prefix("bloodlx-url")?
                 defer std.r#test.TempDir.close_quiet(move t)
-                let file = std.path.join(t.path(), "src.js")
-                std.sys.write_text(file.clone(), "/*!\n * @name 本地副本\n */\nlx.on(lx.EVENT_NAMES.request, function () { return Promise.resolve('http://127.0.0.1/1'); });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });\n")?
-                let p = file.replace("\\", "/")
-                let url = if p.starts_with("/") { "file://${p}" } else { "file:///${p}" }
+                let script = "/*!\n * @name 本地副本\n */\nlx.on(lx.EVENT_NAMES.request, function () { return Promise.resolve('http://127.0.0.1/1'); });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });\n"
+                let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move door)
                 provide { std.sys.Env.Test } {
                     std.sys.Env.TestControl.set("APPDATA", t.path())
                     let s = State {}
                     s.job = 11
-                    assert lxsdk.begin_fetch(url)
+                    assert lxsdk.begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/src.js")
+                    // The one request is answered here, while the download waits on its own thread.
+                    let peer = std.sys.Net.accept(door)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+                    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${script.len()}\r\n\r\n$script"))?
                     let rounds: u64 = 0
                     while !poll_sources(mut s) && rounds < 6000 {
                         playback.sleep_ms(10)

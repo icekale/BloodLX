@@ -15,18 +15,22 @@ trap 'rm -rf "$dir"' EXIT
 printf payload > "$dir/x"
 printf payload > "$dir/a\"b\\c"
 
-# The line itself: a plain URL, then the characters that must be escaped.
-check "$("$tool" 'http://u:p@h/a.wav')" 'url = "http://u:p@h/a.wav"' "plain url"
-check "$("$tool" 'http://h/a"b\c')" 'url = "http://h/a\"b\\c"' "quote and backslash"
-check "$("$tool" "$(printf 'http://h/a\nb\rc')")" 'url = "http://h/a\nb\rc"' "line breaks"
+# Only web addresses open, also after a redirect.
+check "$("$tool" 'http://h/' | head -2)" "$(printf 'proto = "=http,https"\nproto-redir = "=http,https"')" "only http and https"
+check "$(curl -sS -K <("$tool" "file://$dir/x") 2>/dev/null || echo "exit $?")" "exit 1" "a file address is refused"
 
-# curl reads back the file whose name has a quote and a backslash.
-got=$(curl -sS -K <("$tool" "file://$dir/a\"b\\c"))
+# The line itself: a plain URL, then the characters that must be escaped.
+check "$("$tool" 'http://u:p@h/a.wav' | tail -1)" 'url = "http://u:p@h/a.wav"' "plain url"
+check "$("$tool" 'http://h/a"b\c' | tail -1)" 'url = "http://h/a\"b\\c"' "quote and backslash"
+check "$("$tool" "$(printf 'http://h/a\nb\rc')" | tail -1)" 'url = "http://h/a\nb\rc"' "line breaks"
+
+# curl reads back the file whose name has a quote and a backslash (file addresses are allowed for these two checks only).
+got=$(curl -sS -K <("$tool" "file://$dir/a\"b\\c") --proto =file)
 check "$got" "payload" "curl reads the URL back"
 
 # A line break in a URL must not start another option: no output file may be written.
 "$tool" "$(printf 'file://%s/x\n-o %s/pwned' "$dir" "$dir")" > "$dir/cfg"
-curl -sS -K "$dir/cfg" >/dev/null 2>&1 || true
+curl -sS -K "$dir/cfg" --proto =file >/dev/null 2>&1 || true
 check "$(test -e "$dir/pwned" && echo written || echo absent)" "absent" "a line break cannot add -o"
 
 # The control: the same option on its own line does write the file, so the check above can fail.

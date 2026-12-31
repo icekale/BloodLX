@@ -750,7 +750,8 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     for (char *p = hcopy; p && *p && n < 52;) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = 0;
-        if (*p) {
+        /* curl reads a header that starts with @ from the file it names. */
+        if (*p && *p != '@') {
             argvc[n++] = "-H";
             argvc[n++] = p;
         }
