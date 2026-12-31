@@ -62,6 +62,26 @@ pub fn task_failed(mut s: State, why: str) {
     say_failed(mut s, why)
 }
 
+/// Reads how much of the song on its way has come. Only job 10 fetches the song, the others ask for its link, its words or its cover.
+pub fn look_task(mut s: State) needs { lxsdk.Native } {
+    let (got, whole) = if s.saving && s.job == 10 { lxsdk.fetched() } else { (0u64, 0u64) }
+    s.local.got = got
+    s.local.whole = whole
+}
+
+/// How far the song on its way is: in words, and as a part of its bar. No number stands there that is not known.
+priv fn way_of(s: State) -> (str, f32) {
+    let (got, whole) = (s.local.got, s.local.whole)
+    if s.job != 10 || got == 0 {
+        let step = if s.download_note.is_empty() { t(s.lang, "正在下载…", "Downloading…") } else { s.download_note.clone() }
+        // From job 24 on the file is there.
+        return (step, if s.job >= 24 && s.job <= 26 { 1.0 } else { 0.0 })
+    }
+    if whole == 0 { return (size_text(got), 0.0) }
+    let part = std.num.min(got.to_f32() / whole.to_f32(), 1.0)
+    ("${(part * 100.0 + 0.5).to_u64()}% · ${size_text(got)} / ${size_text(whole)}", part)
+}
+
 /// Lets go of the song on its way: its request is stopped and what it brings is dropped, as with a play that was left (begin_replay). False once
 /// the song is saved, while its words and its cover still come.
 priv fn leave_download(mut s: State) -> bool {
@@ -191,6 +211,7 @@ priv fn task_row(s: State, mut v: ui.View<Msg>, c: Palette, k: Task, i: u64) {
     let cancel = t(l, "取消", "Cancel")
     let face = font(12.0, ui.FACE_SEMIBOLD)
     let ways = std.f32.ceil(v.measure_text(again, face)) + std.f32.ceil(v.measure_text(cancel, face)) + 2.0 * 37.0 + 6.0
+    let (way, part) = if k.state is .Running { way_of(s) } else { ("", 0.0f32) }
     let room = v.vp().w - SIDEBAR_W - 1.0 - 2.0 * (ROW_OUT + ROW_IN) - 42.0 - 2.0 * 14.0 - ways
     let ground = if v.hover_within(v.id_at("task", i)) { c.hover } else { c.bg }
     let look = v.style(ui.Style { bg: .Some(ground), radius: 10.0 })
@@ -213,7 +234,7 @@ priv fn task_row(s: State, mut v: ui.View<Msg>, c: Palette, k: Task, i: u64) {
             v.row("second", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 let how = match k.state {
                     .Waiting => t(l, "等待中", "Waiting")
-                    .Running => if s.download_note.is_empty() { t(l, "正在下载…", "Downloading…") } else { s.download_note.clone() }
+                    .Running => way.clone()
                     .Paused => t(l, "已暂停", "Paused")
                     .Failed => if k.why.is_empty() { t(l, "下载失败", "Download failed") } else { k.why.clone() }
                 }
@@ -222,7 +243,10 @@ priv fn task_row(s: State, mut v: ui.View<Msg>, c: Palette, k: Task, i: u64) {
                 let _ = line_of(mut v, "state", how, 11.5, ui.FACE_REGULAR, if k.state is .Failed { c.red(10) } else { c.faint }, room - by - 10.0)
             }
             let bar = v.style(ui.Style { bg: .Some(if k.state is .Failed { c.red(9) } else { c.hover }), radius: 999.0 })
-            v.rect("bar", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: bar })
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: bar }) { mut v =>
+                let done = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0 })
+                if part > 0.0 { v.rect("done", ui.Box { w: .Fixed { pt: part * room }, h: .Fill, style: done }) }
+            }
         }
         v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
             task_button(s, mut v, c, "again", again, k.track.name, icon, ink, .Local(.Task(move msg)))
