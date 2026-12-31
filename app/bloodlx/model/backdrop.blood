@@ -1,8 +1,8 @@
 /// The picture behind the play page: the song's cover, blurred, darkened and lit by three soft glows of its own colours, and all of it turning slowly
 /// while the song plays. The blur, the colours and the movement are ported from Lilt (internal/app/artwork.go, blurImage and boxBlur;
 /// internal/app/backdrop.go); see NOTICE.
-/// shortcut: Lilt paints it anew for every pixel 30 times a second and lays a fine grain over it; here a small picture is stretched over the window and
-/// the next one, half a second of the clock on, comes up over it, upgrade when pkg/ui runs a shader of the app.
+/// shortcut: Lilt paints it anew for every pixel 30 times a second; here a small picture is stretched over the window and the next one, half a second of
+/// the clock on, comes up over it, upgrade when pkg/ui runs a shader of the app. The fine grain Lilt mixes in lies over it as a picture of its own.
 namespace bloodlx
 
 /// The pixels the blurred cover is across.
@@ -311,3 +311,38 @@ priv fn drop_flow(mut p: FlowPic, host: u64) needs { ui.WindowHost } {
     if p.id is .Some(id) { release_picture(host, id) }
     p = FlowPic {}
 }
+
+// ---- The grain ----
+
+/// The side of a tile of the grain, in points: a whole number of pixels at every scale of a screen that is given in whole percents.
+pub const GRAIN_SIDE: f32 = 400.0
+
+/// What `n` is above the whole number below it, as a shader has it; `fract` goes towards nought.
+priv fn part_of(n: f64) -> f64 { n - n.floor() }
+
+/// What Lilt adds to the pixel x, y of its wide coloured grounds, in steps of 255: between 3 darker and 3 lighter.
+priv fn grain_at(x: f64, y: f64) -> f64 {
+    let smooth = part_of(52.9829189 * part_of(0.06711056 * x + 0.00583715 * y)) - part_of(52.9829189 * part_of(-0.00583715 * (x + 17.0) + 0.06711056 * (y + 31.0)))
+    let (a, b, c) = (part_of(x * 0.1031), part_of(y * 0.1030), part_of(x * 0.0973))
+    let q = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33)
+    smooth + 2.0 * (2.0 * part_of((a + b + 2.0 * q) * (c + q)) - 1.0)
+}
+
+/// A tile of the grain, `side` pixels across: white where it lightens and black where it darkens, seen through at `GRAIN_INK`. The window mixes
+/// colours in linear light, where the same share of white shows far more than of black on all but the brightest ground, so the white is fainter.
+/// shortcut: it moves a dark ground by up to a third more than Lilt's and a middle one by a tenth less, upgrade when pkg/ui runs a shader of the app.
+pub fn grain_tile(side: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(side.to_u64() * side.to_u64() * 4)
+    for y in 0..side {
+        for x in 0..side {
+            let n = grain_at(x.to_f64(), y.to_f64()) / 3.0
+            let ink: u8 = if n > 0.0 { 255 } else { 0 }
+            for _ in 0..3 { pixels.push(ink) }
+            pixels.push((if n > 0.0 { 15.0 * n } else { -255.0 * n }).round().to_u8())
+        }
+    }
+    image.Image { w: side, h: side, pixels }
+}
+
+/// How much of a tile shows.
+pub const GRAIN_INK: f32 = 0.08

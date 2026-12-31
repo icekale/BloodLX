@@ -7,12 +7,14 @@ priv fn near(a: f32, b: f32, tol: f32) -> bool {
 test "the parts of the play page keep Lilt's places in windows from the smallest to a large one" {
     // The window, and in it the cover's side, the column's, its left end, the cover's top, and where the pane starts and how wide it is.
     for (w, h, want) in [
-        (880.0f32, 580.0f32, [144.0f32, 280.0, 72.0, 97.87, 424.0, 384.0])
-        (960.0, 640.0, [204.0, 280.0, 72.0, 97.87, 424.0, 464.0])
-        (1174.0, 856.0, [420.0, 420.0, 72.0, 97.87, 564.0, 538.0])
-        (1180.0, 780.0, [344.0, 344.0, 72.0, 97.87, 488.0, 620.0])
-        (1440.0, 900.0, [440.0, 440.0, 80.0, 109.87, 592.0, 768.0])
-        (1920.0, 1080.0, [440.0, 440.0, 320.0, 199.87, 832.0, 768.0])
+        (880.0f32, 580.0f32, [144.0f32, 280.0, 72.0, 104.25, 424.0, 384.0])
+        (960.0, 640.0, [204.0, 280.0, 72.0, 104.25, 424.0, 464.0])
+        // The window of the user's picture.
+        (1062.0, 743.5, [307.5, 307.5, 72.0, 104.25, 451.5, 538.5])
+        (1174.0, 856.0, [420.0, 420.0, 72.0, 104.25, 564.0, 538.0])
+        (1180.0, 780.0, [344.0, 344.0, 72.0, 104.25, 488.0, 620.0])
+        (1440.0, 900.0, [440.0, 440.0, 80.0, 116.25, 592.0, 768.0])
+        (1920.0, 1080.0, [440.0, 440.0, 320.0, 206.25, 832.0, 768.0])
     ] {
         let p = now_places(w, h)
         let got: [f32; 6] = [p.cover, p.side, p.x, p.y, p.pane_x, p.pane_w]
@@ -238,6 +240,30 @@ test "the speaker silences the song and gives its volume back, half of the whole
     }
 }
 
+test "the mark between the times says what the file that plays keeps, not what its name says" {
+    provide { playback.Native } {
+        let s = with_two()?
+        assert s.bits == 0
+        update(mut s, .PlayAt(1))
+        assert s.bits == 16
+        finish(mut s)
+        assert s.bits == 0
+    }
+    let badge = now_id().child("now-times-at").child("now-times").child("times").child("badge")
+    for (bits, tall) in [(0u32, 0.0f32), (16, 13.4), (24, 13.4)] {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = page_state(.Lyrics, 2)
+        s.queue.tracks[0].path = "/songs/a.flac"
+        s.bits = bits
+        for at in [0u64, 20, 500] { draw_at(mut w, mut sh, s, at) }
+        match w.rect_of(badge) {
+            .Some(r) => assert bits > 0 && near(r.h, tall, 0.02)
+            .None => assert bits == 0
+        }
+    }
+}
+
 test "the backdrop stays the last song's until the next one's cover has come or failed, and the page draws on meanwhile" {
     provide { ui.WindowHost } {
         let s = page_state(.Lyrics, 2)
@@ -317,5 +343,81 @@ test "the cover goes aside with the pointer and shows the next song, whose cover
         now_tick(mut s, 0, 2_000_000)
         draw_at(mut w, mut sh, s, 2020)
         assert w.rect_of(face) is .Some(r) && near(r.x, at.x - 0.46 * at.w, 0.5)
+    }
+}
+
+/// The play page with the pointer on it, drawn anew after what is over it has changed.
+priv fn fresh_page(mut s: State) -> (ui.Scene<Msg>, ui.Window) needs { playback.Native } {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    wake_header(mut w, mut sh, mut s)
+    (w, sh)
+}
+
+test "the stage's styles open as their button goes down, by the pointer and by the keys, and each choice closes them" {
+    provide { playback.Native } {
+        let s = page_state(.Stage, 3)
+        // A row of the styles in the window, three of them and the sparks.
+        let (x, rows) = (WINDOW_W - head_right() - 100.0, [98.0f32, 138.0, 178.0, 227.0])
+        for i in 0u64..4 { assert style_under(WINDOW_W, x, rows[i]) == .Some(i) }
+        assert style_under(WINDOW_W, x - 105.0, 98.0) is .None && style_under(WINDOW_W, x, 200.0) is .None
+        let (w, sh) = fresh_page(mut s)
+        let .Some(at) = w.rect_of(now_id().child("now-head").child("now-tool-at").child("now-tool")) else { assert false; return }
+        let (bx, by) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+        send(mut w, mut s, ui.Input.Down { x: bx, y: by })
+        assert s.now.pop
+        for t in [510u64, 900] { draw_at(mut w, mut sh, s, t) }
+        // The button stays down until the pointer is on a row.
+        send(mut w, mut s, ui.Input.Move { x, y: rows[1] })
+        assert s.now.mark == .Some(1)
+        send(mut w, mut s, ui.Input.Up { x, y: rows[1] })
+        assert s.stage_style == STYLE_STEPS && !s.now.pop && s.now.mark is .None
+        // A click leaves them open; a second one chooses.
+        let (w, sh) = fresh_page(mut s)
+        send(mut w, mut s, ui.Input.Down { x: bx, y: by })
+        send(mut w, mut s, ui.Input.Up { x: bx, y: by })
+        assert s.now.pop
+        let (w, sh) = fresh_page(mut s)
+        send(mut w, mut s, ui.Input.Move { x, y: rows[3] })
+        send(mut w, mut s, ui.Input.Down { x, y: rows[3] })
+        send(mut w, mut s, ui.Input.Up { x, y: rows[3] })
+        assert s.now.sparks && !s.now.pop
+        // The keys go round the rows. Space is theirs, not the music's.
+        for (keys, style) in [([ui.KeyIn.Down, .Down, .Down, ui.KeyIn.Enter], STYLE_TILT), ([.Up, .Up, .PageUp, .Space], STYLE_FLOW), ([.End, .Down, .Down, .Space], STYLE_STEPS)] {
+            s.now.pop = true
+            let (w, sh) = fresh_page(mut s)
+            for key in keys {
+                send(mut w, mut s, ui.Input.Key { key })
+                lay_out(mut w, mut sh, s)
+            }
+            assert s.stage_style == style && !s.now.pop && !s.playing
+        }
+        for key in [ui.KeyIn.Tab, .Escape] {
+            s.now.pop = true
+            let (w, sh) = fresh_page(mut s)
+            send(mut w, mut s, ui.Input.Key { key })
+            assert !s.now.pop && s.now_open
+        }
+        // Shut, they take no press.
+        let (w, sh) = fresh_page(mut s)
+        assert press_sends(s, x, rows[0]) == "pull"
+    }
+}
+
+test "the longest lines of the stage stay within what Windows draws in one picture" {
+    let words = ""
+    for i in 0u64..70 { words = "$words${if i % 3 == 0 { "harbor " } else { "lights " }}" }
+    for style in [STYLE_FLOW, STYLE_STEPS, STYLE_TILT] {
+        let s = page_state(.Stage, 3)
+        s.lrc = [LrcLine { start: 0, text: words.clone() }, LrcLine { start: 6000, text: words.clone() }]
+        s.stage_style = style
+        s.now.sparks = true
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        for n in 0u64..30 {
+            s.position_ms = 400 + 317 * n
+            draw_at(mut w, mut sh, s, 20 * n)
+            assert sh.core.fb.quads.len() < 4096u64 && sh.core.fb.tris.len() < 4096u64 && sh.core.fb.strokes.len() < 4096u64
+        }
     }
 }

@@ -35,7 +35,8 @@ priv const LENS_TRAIL: motion.Token = motion.Token {
 /// The bar of the song, `w` by `h` points, in `ink` over `rest`. A drag points at a place, and letting go plays from there. `c.bg` is about what lies behind it.
 pub fn seek_bar(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32, h: f32, ink: ui.Color, rest: ui.Color) {
     let held = s.scrub is .Some(_)
-    let r = if s.length_ms == 0 { 0.0f32 } else { clamp01(shown_ms(s).to_f32() / s.length_ms.to_f32()) }
+    let len = song_length(s)
+    let r = if len == 0 { 0.0f32 } else { clamp01(shown_ms(s).to_f32() / len.to_f32()) }
     let hot = clamp01(v.spring("${key}-warm", if held || touched(s, mut v, key) { 1.0 } else { 0.0 }, SNAPPY))
     let amp = v.spring("${key}-swell", if s.playing { 1.0 } else { 0.0 }, SWELL)
     let press = v.spring("${key}-press", if held { 1.0 } else { 0.0 }, HOLD)
@@ -49,7 +50,7 @@ pub fn seek_bar(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32, h: 
     }) { mut cx =>
         if s.wave { wave_line(mut cx, w, h, look, amp, now) } else { glass_line(mut cx, c.bg, w, h, look, press, speed_of(w * r - behind)) }
     }
-    let known = s.length_ms > 0
+    let known = len > 0
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         match e.kind {
             .Move => if known { .Send(.Now(.Peek(.Some(clamp01(e.x / e.rect.w))))) } else { .Pass }
@@ -66,7 +67,7 @@ pub fn bar_time(s: State) -> (u64, bool) {
         (.None, .Some(r)) => ratio_ms(s, r)
         (.None, .None) => return (s.position_ms, false)
     }
-    (before_end(s.length_ms, ms), true)
+    (before_end(song_length(s), ms), true)
 }
 
 /// A place the bar may go to: the last second of a song is not one, or the next song would start at once.
@@ -76,7 +77,9 @@ pub fn before_end(len: u64, ms: u64) -> u64 { std.num.min(ms, len - std.num.min(
 pub fn volume_bar(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32, h: f32) {
     let held = s.pressed == v.scope_id().child("${key}-track")
     let hot = clamp01(v.spring("${key}-warm", if held || touched(s, mut v, key) { 1.0 } else { 0.0 }, over(0.14)))
-    let (thick, mid, ink) = (4.0 + hot, h / 2.0, wash(c.bg, c.text, 0.7 + 0.3 * hot))
+    let (thick, mid) = (4.0 + hot, h / 2.0)
+    // Lilt lays it over the whole line, which shows through it.
+    let ink = c.bg.over_srgb(c.text, 0.18).over_srgb(c.text, 0.7 + 0.3 * hot)
     slider(mut v, key, t(s.lang, "音量", "Volume"), w, h, s.volume, |r| .SetVolume(r), |e| match e.kind {
         .Start | .Move => .Some(.SetVolume(drag_ratio(e)))
         _ => .None
