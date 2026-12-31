@@ -30,6 +30,9 @@ const search = async (type, keyword, page) => {
 
 const each = (list, read) => (Array.isArray(list) ? list.filter(Boolean).map(read) : undefined);
 
+// LX's formatSingerName, but an entry that is null does not throw.
+const singers = (list) => each(list, (s) => s.name)?.join('、');
+
 // QQ names a picture by the mid of its artist or album.
 const artistPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T001R500x500M000${mid}.jpg`;
 const albumPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg`;
@@ -69,7 +72,7 @@ export default {
   },
   async albums(keyword, page) {
     const { album } = await search(8, keyword, page);
-    return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: a.singerName, date: a.publicTime, song_count: a.song_count })) };
+    return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: singers(a.singer_list), date: a.publicTime, song_count: a.song_count })) };
   },
   // An artist with one page of the songs, the hottest or the latest first.
   async artist(mid, latest, page) {
@@ -93,7 +96,7 @@ export default {
         mid,
         name: d.basicInfo?.albumName,
         img: albumPicture(mid),
-        singer: each(d.singer?.singerList, (s) => s.name)?.join('、'),
+        singer: singers(d.singer?.singerList),
         date: d.basicInfo?.publishDate,
         company: d.company?.name,
         desc: d.basicInfo?.desc,

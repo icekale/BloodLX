@@ -277,17 +277,17 @@
 
   // lx-music/src/renderer/utils/musicSdk/utils.js
   var toMD5 = (str) => crypto_default.createHash("md5").update(str).digest("hex");
-  var formatSingerName = (singers, nameKey = "name", join2 = "\u3001") => {
-    if (Array.isArray(singers)) {
+  var formatSingerName = (singers2, nameKey = "name", join2 = "\u3001") => {
+    if (Array.isArray(singers2)) {
       const singer = [];
-      singers.forEach((item) => {
+      singers2.forEach((item) => {
         let name = item[nameKey];
         if (!name) return;
         singer.push(name);
       });
       return decodeName(singer.join(join2));
     }
-    return decodeName(String(singers ?? ""));
+    return decodeName(String(singers2 ?? ""));
   };
 
   // lx-music/src/renderer/utils/musicSdk/kw/util.js
@@ -893,9 +893,9 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   };
 
   // lx-music/src/renderer/utils/musicSdk/tx/musicInfo.js
-  var getSinger = (singers) => {
+  var getSinger = (singers2) => {
     let arr = [];
-    singers.forEach((singer) => {
+    singers2.forEach((singer) => {
       arr.push(singer.name);
     });
     return arr.join("\u3001");
@@ -2747,6 +2747,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return checked(body, statusCode);
   };
   var each = (list, read) => Array.isArray(list) ? list.filter(Boolean).map(read) : void 0;
+  var singers = (list) => each(list, (s) => s.name)?.join("\u3001");
   var artistPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T001R500x500M000${mid}.jpg`;
   var albumPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg`;
   var songs = (raw) => Array.isArray(raw) ? songList_default.filterListDetail(raw.filter((s) => s?.file && s.album)) : void 0;
@@ -2783,7 +2784,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     },
     async albums(keyword, page) {
       const { album } = await search(8, keyword, page);
-      return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: a.singerName, date: a.publicTime, song_count: a.song_count })) };
+      return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: singers(a.singer_list), date: a.publicTime, song_count: a.song_count })) };
     },
     // An artist with one page of the songs, the hottest or the latest first.
     async artist(mid, latest, page) {
@@ -2807,7 +2808,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
           mid,
           name: d.basicInfo?.albumName,
           img: albumPicture(mid),
-          singer: each(d.singer?.singerList, (s) => s.name)?.join("\u3001"),
+          singer: singers(d.singer?.singerList),
           date: d.basicInfo?.publishDate,
           company: d.company?.name,
           desc: d.basicInfo?.desc,

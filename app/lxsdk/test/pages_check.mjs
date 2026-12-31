@@ -42,6 +42,10 @@ assert.deepEqual(album.value.info, { mid: '000MkMni19ClKG', name: '叶惠美', i
 assert.deepEqual(await call({ GetAlbum: { req: { code: 2001 } } }, 'tx.pages', 'album', '1'), failed('QQ音乐没有给出结果（2001）。'));
 assert.deepEqual(await call({}, 'tx.pages', 'artists', '张惠妹', 1), failed('curl: (7) no answer'));
 
+// An album of a search has all its singers, of which its singerName is the first.
+const hit = { albumMID: '000SZnEN36HVRI', albumName: '叶惠美', singerName: '夜未央', singer_list: [{ name: '夜未央' }, { name: '小可' }], publicTime: '2019-12-26', song_count: 1 };
+assert.equal((await call({ client_search_cp: { code: 0, data: { album: { list: [hit] } } } }, 'tx.pages', 'albums', '叶惠美', 1)).value.list[0].singer, '夜未央、小可');
+
 // An open playlist: the emoji in its name, and a number no character has, which must not lose the answer.
 const opened = await call({ fcg_ucc_getcdinfo: { code: 0, subcode: 0, cdlist: [{ dissname: '燃脂&#128293;', desc: '&#99999999;', nickname: '气象播报', visitnum: 55928, songlist: [song] }] } }, 'tx.pages', 'list', 9772431752);
 assert.deepEqual([opened.value.info.id, opened.value.info.name, opened.value.info.desc, opened.value.info.play_count, opened.value.info.total], [9772431752, '燃脂🔥', '&#99999999;', '5.5万', 1]);
