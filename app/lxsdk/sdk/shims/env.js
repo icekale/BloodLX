@@ -7,7 +7,8 @@
     return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (whole, name) => {
       if (name[0] === '#') {
         const code = name[1] === 'x' || name[1] === 'X' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : whole;
+        // One name with a number past the last character must not lose the whole answer.
+        return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
       }
       return Object.prototype.hasOwnProperty.call(NAMED, name) ? NAMED[name] : whole;
     });

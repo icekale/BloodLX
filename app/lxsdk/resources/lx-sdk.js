@@ -7,7 +7,8 @@
     return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (whole, name) => {
       if (name[0] === '#') {
         const code = name[1] === 'x' || name[1] === 'X' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : whole;
+        // One name with a number past the last character must not lose the whole answer.
+        return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
       }
       return Object.prototype.hasOwnProperty.call(NAMED, name) ? NAMED[name] : whole;
     });
@@ -2391,7 +2392,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
           author: basic.creator?.nick,
           name: basic.title,
           // time: basic.publish_time,
-          img: basic.cover?.medium_url || basic.cover?.default_url,
+          img: basic.cover?.medium_url || basic.cover?.default_url, total: basic.song_cnt,
           // grade: basic.favorcnt / 10,
           desc: decodeName(basic.desc).replace(/<br>/g, "\n"),
           source: "tx"
@@ -2500,7 +2501,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
         total: cdlist.songlist.length,
         source: "tx",
         info: {
-          name: cdlist.dissname,
+          name: decodeName(cdlist.dissname),
           img: cdlist.logo,
           desc: decodeName(cdlist.desc).replace(/<br>/g, "\n"),
           author: cdlist.nickname,
@@ -2577,11 +2578,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       }).promise.then(({ body }) => {
         if (body.code != 0) return this.search(text, page, limit, ++retryNum);
         return {
-          list: body.data.list.map((item) => {
+          list: (body.data?.list || []).map((item) => {
             return {
               play_count: formatPlayCount(item.listennum),
               id: String(item.dissid),
-              author: decodeName(item.creator.name),
+              author: decodeName(item.creator?.name),
               name: decodeName(item.dissname),
               time: dateFormat(item.createtime, "Y-M-D"),
               img: item.imgurl,
@@ -2592,7 +2593,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
             };
           }),
           limit,
-          total: body.data.sum,
+          total: body.data?.sum,
           source: "tx"
         };
       });
@@ -2725,6 +2726,96 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
   var tx_default = tx;
+
+  // shims/qq.js
+  var PAGE = 30;
+  var checked = (answer, status) => {
+    if (answer?.code !== 0) throw new Error(`QQ\u97F3\u4E50\u6CA1\u6709\u7ED9\u51FA\u7ED3\u679C\uFF08${answer?.code ?? status}\uFF09\u3002`);
+    return answer.data || {};
+  };
+  var ask = async (module, method, param, timeout) => {
+    const { statusCode, body } = await httpFetch("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+      method: "POST",
+      timeout,
+      body: { comm: { ct: 24, cv: 0, format: "json", uin: 0 }, req: { module, method, param } }
+    }).promise;
+    return checked(body?.req, statusCode);
+  };
+  var search = async (type, keyword, page) => {
+    const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=${type}&p=${page}&n=${PAGE}&w=${encodeURIComponent(keyword)}&format=json&inCharset=utf8&outCharset=utf-8&cr=1&new_json=1`;
+    const { statusCode, body } = await httpFetch(url, { headers: { Referer: "https://y.qq.com/" } }).promise;
+    return checked(body, statusCode);
+  };
+  var each = (list, read) => Array.isArray(list) ? list.filter(Boolean).map(read) : void 0;
+  var artistPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T001R500x500M000${mid}.jpg`;
+  var albumPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg`;
+  var songs = (raw) => Array.isArray(raw) ? songList_default.filterListDetail(raw.filter((s) => s?.file && s.album)) : void 0;
+  var qq_default = {
+    // The charts with their cards. When that fails, or takes 8 s, LX's own list, which has names only: the page is never empty.
+    async boards() {
+      try {
+        const { group } = await ask("musicToplist.ToplistInfoServer", "GetAll", {}, 8e3);
+        const list = group.flatMap((g) => g.toplist).filter((t) => t?.topId && t.title).map((t) => ({
+          bangid: t.topId,
+          name: t.title,
+          img: t.headPicUrl,
+          update: t.updateTips,
+          songs: each(t.song, (s) => ({ name: s.title, singer: s.singerName }))
+        }));
+        if (list.length) return { list };
+      } catch {
+      }
+      return leaderboard_default.getBoards();
+    },
+    // The tag groups, and the hot tags of QQ's web page: none when that page does not answer.
+    async tags() {
+      const [groups, hot2] = await Promise.all([songList_default.getTag(), songList_default.getHotTag().catch(() => [])]);
+      return { groups, hot: hot2 };
+    },
+    // A playlist's songs, and its info as a playlist card has it.
+    async list(id) {
+      const { list, info, total } = await songList_default.getListDetail(id);
+      return { list, info: { ...info, id, total } };
+    },
+    async artists(keyword, page) {
+      const { singer } = await search(9, keyword, page);
+      return { list: each(singer?.list, (a) => ({ mid: a.singerMID, name: a.singerName, img: artistPicture(a.singerMID), song_count: a.songNum, album_count: a.albumNum })) };
+    },
+    async albums(keyword, page) {
+      const { album } = await search(8, keyword, page);
+      return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: a.singerName, date: a.publicTime, song_count: a.song_count })) };
+    },
+    // An artist with one page of the songs, the hottest or the latest first.
+    async artist(mid, latest, page) {
+      const d = await ask("music.web_singer_info_svr", "get_singer_detail_info", { singermid: mid, sort: latest ? 2 : 5, sin: PAGE * (page - 1), num: PAGE });
+      return { list: songs(d.songlist), info: { mid, name: d.singer_info?.name, img: artistPicture(mid), desc: d.singer_brief, song_count: d.total_song, album_count: d.total_album } };
+    },
+    // One page of an artist's albums, the latest first. QQ does not say here how many songs they have.
+    async artistAlbums(mid, page) {
+      const { albumList } = await ask("music.musichallAlbum.AlbumListServer", "GetAlbumList", { singerMid: mid, order: 0, begin: PAGE * (page - 1), num: PAGE });
+      return { list: each(albumList, (a) => ({ mid: a.albumMid, name: a.albumName, img: albumPicture(a.albumMid), singer: a.singerName, date: a.publishDate })) };
+    },
+    // shortcut: the first 500 songs of an album, upgrade with pages when a longer one (an audio book) must be whole.
+    async album(mid) {
+      const [d, tracks] = await Promise.all([
+        ask("music.musichallAlbum.AlbumInfoServer", "GetAlbumDetail", { albumMid: mid }),
+        ask("music.musichallAlbum.AlbumSongList", "GetAlbumSongList", { albumMid: mid, albumID: 0, begin: 0, num: 500, order: 2 })
+      ]);
+      return {
+        list: songs(each(tracks.songList, (s) => s.songInfo)),
+        info: {
+          mid,
+          name: d.basicInfo?.albumName,
+          img: albumPicture(mid),
+          singer: each(d.singer?.singerList, (s) => s.name)?.join("\u3001"),
+          date: d.basicInfo?.publishDate,
+          company: d.company?.name,
+          desc: d.basicInfo?.desc,
+          song_count: tracks.totalNum
+        }
+      };
+    }
+  };
 
   // lx-music/src/renderer/utils/musicSdk/kg/musicSearch.js
   var musicSearch_default3 = {
@@ -3637,15 +3728,57 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
+  // shims/words.js
+  var hot = {
+    kw: ["https://hotword.kuwo.cn/hotword.s?corp=kuwo&newver=2&rformat=json&encoding=utf8&tabid=1", (b) => b.tagvalue.map((w) => w?.key)],
+    // Kugou's real list wants a device id: this one is a handful of topics.
+    kg: ["http://mobilecdn.kugou.com/api/v3/search/hot?format=json&plat=0&count=30", (b) => b.data.info.map((w) => w?.keyword)],
+    mg: ["https://jadeite.migu.cn/music_search/v3/search/hotword", (b) => b.data.hotwords[0].hotwordList.map((w) => w?.word)],
+    wy: ["https://music.163.com/api/hotsearchlist/get", (b) => b.data.map((w) => w?.searchWord)]
+  };
+  var entries = (kind, list, name, detail = () => "") => (list || []).filter(Boolean).map((x) => ({ kind, name: x[name], detail: detail(x), mid: x.mid }));
+  var suggest = {
+    kw: ["https://tips.kuwo.cn/t.s?corp=kuwo&newver=3&p2p=1&notrace=0&c=mbox&encoding=utf8&rformat=json&w=", (b) => entries("text", b.WORDITEMS, "RELWORD")],
+    tx: [
+      "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?is_xml=0&format=json&key=",
+      ({ data }) => ["song", "singer", "album"].sort((a, b) => data[a]?.order - data[b]?.order).flatMap((kind) => entries(kind, data[kind]?.itemlist, "name", (x) => kind === "singer" ? "" : x.singer)),
+      { Referer: "https://y.qq.com/" }
+    ],
+    kg: ["https://searchtip.kugou.com/getSearchTip?MusicTipCount=10&keyword=", (b) => entries("text", b.data[0]?.RecordDatas, "HintInfo"), { Referer: "https://www.kugou.com/" }],
+    mg: ["https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_suggest.do?text=", (b) => [
+      ...entries("song", b.songSuggests, "name", (x) => x.singerName),
+      ...entries("singer", b.singerSuggests, "name"),
+      ...entries("album", b.albumSuggests, "name", (x) => x.singerName)
+    ]],
+    wy: ["https://music.163.com/api/search/suggest/web?limit=8&s=", ({ result }) => [
+      ...entries("song", result.songs, "name", (x) => x.artists?.map((a) => a?.name).join("\u3001")),
+      ...entries("singer", result.artists, "name"),
+      ...entries("album", result.albums, "name", (x) => x.artist?.name)
+    ]]
+  };
+  var fetched = async ([url, read, headers], typed = "") => {
+    const { body } = await httpFetch(url + encodeURIComponent(typed), { headers }).promise;
+    try {
+      return { list: read(body) };
+    } catch {
+      return {};
+    }
+  };
+  var words_default = {
+    hot: (platform) => platform === "tx" ? hotSearch_default.getList() : fetched(hot[platform]),
+    suggest: (platform, typed) => fetched(suggest[platform], typed)
+  };
+
   // build/entry.js
   globalThis.lxSdk = {
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
-    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default },
+    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default, pages: qq_default },
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
     mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: mg_pic_default },
     wy: { musicSearch: wy_search_default },
     image: { fetch: image_default },
-    webdav: { folder: webdav_default }
+    webdav: { folder: webdav_default },
+    search: { words: words_default }
   };
   globalThis.__sdkResult = null;
   globalThis.__sdkCall = function(req) {
