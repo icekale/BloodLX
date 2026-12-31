@@ -35,8 +35,7 @@ const modules = {
   kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js'), pic: path.join(sdkRoot, 'kw/pic.js') },
   tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), leaderboard: path.join(sdkRoot, 'tx/leaderboard.js'), songList: path.join(sdkRoot, 'tx/songList.js'), pages: shim('qq.js') },
   kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js'), lyric: path.join(sdkRoot, 'kg/lyric.js'), pic: path.join(sdkRoot, 'kg/pic.js') },
-  // mg's pic is ours (shims/mg-pic.js): LX's own fails, see that file.
-  mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(here, 'shims', 'mg-pic.js') },
+  mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(sdkRoot, 'mg/pic.js') },
   wy: { musicSearch: path.join(here, 'wy-search.js') },
   image: { fetch: path.join(here, 'shims', 'image.js') },
   webdav: { folder: path.join(here, 'shims', 'webdav.js') },
@@ -124,10 +123,12 @@ await esbuild.build({
 // play count that is missing is empty, where LX writes undefined; a category's lists keep their number of songs, which LX drops; and an
 // emoji in the name of an open list comes as &#128293;, which LX leaves so. QQ's songs in a list or a chart: one without a file or an album
 // is left out, where LX throws for all of them. Kugou's search: its code 149 is a page past the 480 songs it gives of a search, which has no
-// songs, where LX tries again and then fails. QQ's search: its code 2001 comes in bursts, so a try that fails waits one second more than the
+// songs, where LX tries again and then fails. Migu's cover and words of a song by its id: LX hands Promise.all a promise for a list, which
+// always fails. QQ's search: its code 2001 comes in bursts, so a try that fails waits one second more than the
 // last before the next, where LX tries at once.
 // shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them.
 const lxFixes = [
+  ['await Promise.all(createGetMusicInfosTask(copyrightIds)).then(', 'await createGetMusicInfosTask(copyrightIds).then('],
   ['return this.musicSearch(str, page, limit, ++retryNum);', 'return new Promise((r) => setTimeout(r, 1000 * ++retryNum)).then(() => this.musicSearch(str, page, limit, retryNum));'],
   ['id: String(Playlist.basic.tid),', 'id: String(Playlist.basic.tid || ""),'],
   ['author: decodeName(Playlist.basic.creator.nick),', 'author: decodeName(Playlist.basic.creator?.nick),'],
