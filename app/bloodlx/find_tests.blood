@@ -237,6 +237,25 @@ test "typing opens the suggestions, the arrows move their light, and Escape clos
     }
 }
 
+test "a press into the field asks what goes with the letters in it, as typing does" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = after_search(3, 0, 0)
+        settle_page(mut w, mut sh, mut s)
+        assert !wants_clock(s) && tips_wait(mut s) is .None
+        let (x, y) = middle(w, search_field_id())
+        live_click(mut w, mut sh, mut s, x, y)
+        // The press is no message, so the window loop sends itself one, which starts the wait.
+        assert s.finder.open && wants_clock(s)
+        let .Some(run) = tips_wait(mut s) else { assert false; return }
+        assert !wants_clock(s) && tips_wait(mut s) is .None
+        update(mut s, .Find(.Rest(run)))
+        need(mut s)
+        assert s.net.wants.contains(.Tips("x"))
+    }
+}
+
 test "a suggestion taken searches or opens its page, for the pointer and for the keyboard, and closes the list" {
     provide { playback.Native } {
         for (row, want) in [
@@ -406,13 +425,13 @@ test "a song of the user's own leads to its list, which has it in its middle and
             search(mut s, "far")
             let id = s.finder.mine[0].id.clone()
             let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
-            w.prefer(ui.MotionPref.Instant)
             let sh = ui.Window.headless(ui.tokens.Theme.Dark)
             settle_page(mut w, mut sh, mut s)
             let (x, y) = middle(w, row_id(0).child("source").child("pill"))
             live_click(mut w, mut sh, mut s, x, y)
             settle_page(mut w, mut sh, mut s)
-            assert stands(s) == "$want: far []" && table_track(s, at) is .Some(tr) && tr.id == id && s.panes[0].slow
+            // It stands there at once, as no time has passed here. The light needs a clock, which nothing else has started while no song plays.
+            assert stands(s) == "$want: far []" && table_track(s, at) is .Some(tr) && tr.id == id && wants_clock(s)
             let .Some(r) = w.rect_of(row_id(at)) else { assert false; return }
             let .Some(view) = w.rect_of(Area.Page.id()) else { assert false; return }
             let off = r.y + r.h / 2.0 - view.y - view.h / 2.0
@@ -420,9 +439,13 @@ test "a song of the user's own leads to its list, which has it in its middle and
             assert if at == 0 { off < 0.0 && s.panes[0].y == 0.0 } else if at == 99 { off > 0.0 && pane_ends(s.panes[0]) } else { std.f32.abs(off) < 1.0 }
             assert lit_share(s, id, 5) == 1.0 && lit_share(s, "own1", 5) == 0.0
             find_tick(mut s, 1_000_000_000)
-            assert lit_share(s, id, 1_750_000_000) == 0.5
+            assert lit_share(s, id, 1_750_000_000) == 0.5 && !wants_clock(s)
             find_tick(mut s, 2_600_000_000)
             assert s.finder.lit_at == 0 && lit_share(s, id, 2_600_000_000) == 0.0 && s.finder.jump.is_empty()
+            // Another page has no light, and the list has none when it is opened again.
+            s.finder.lit_at = 1
+            update(mut s, .Go(.Home))
+            assert !wants_clock(s)
         }
     }
 }
