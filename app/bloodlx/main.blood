@@ -80,14 +80,13 @@ pub enum Msg {
     Stay
     /// Windows: the output is exclusive, or shared.
     ToggleExclusive
-    /// Settings: the look picked. It shows at the next start.
+    /// Settings: the look picked. It shows at once.
     SetTheme(ThemeMode)
     /// Settings: the interface language picked. It shows at once.
     SetLang(Lang)
-    /// Settings: the group shown, the start page picked, the play mode picked, and the move on after a song that will not play switched.
-    SettingsGroup(u64)
-    /// The discover page's button to Settings › Sources: opens the settings page on its sources group.
+    /// Opens the settings page at its sources.
     OpenSources
+    /// Settings: the start page picked, the play mode picked, and the move on after a song that will not play switched.
     SetStartPage(u64)
     SetMode(PlayMode)
     ToggleNextOnError
@@ -95,7 +94,6 @@ pub enum Msg {
     WebdavUrl(str)
     WebdavUser(str)
     WebdavPassword(str)
-    WebdavPassEdit(bool)
     /// Search: the text typed, the platform chip picked, and the search started.
     Query(str)
     PlatformAt(u64)
@@ -151,7 +149,7 @@ pub enum Msg {
     /// Every song of the page that can be downloaded is put in the download queue (download_songs); StopDownloads empties the queue.
     DownloadAll
     StopDownloads
-    /// The download folder typed in Settings › General.
+    /// The download folder typed in Settings.
     DownloadDir(str)
     /// The music folder typed in Settings; Enter in its field reads it (ReadMusicDir).
     MusicDir(str)
@@ -194,6 +192,8 @@ pub enum Msg {
     RowMenu(Area, u64, f32, f32)
     /// Batch selection (marks.blood).
     Mark(MarkMsg)
+    /// The settings page and its controls (settings.blood).
+    Prefs(PrefsMsg)
     /// What lies over the page: toasts, questions, menus and the bars of batch selection (layers.blood).
     Layer(LayerMsg)
     /// The card of the day (daily.blood).
@@ -243,7 +243,7 @@ pub struct State {
     pub length_ms: u64 = 0
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
-    /// The look the settings choose, and whether the window is drawn dark. The look is read once at start, so a change shows at the next start.
+    /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
     pub theme: ThemeMode = .System
     pub is_dark: bool = true
     /// Whether the system's material shows through the sidebar (tray.glass).
@@ -266,10 +266,9 @@ pub struct State {
     pub flow: bool = true
     pub wave: bool = true
     /// The ten equalizer bands' gains in dB, EQ_MIN to EQ_MAX; 0 leaves a band alone.
-    pub webdav_pass_edit: bool = false
     pub eq: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    /// The settings group shown: 0 general, 1 playback, 2 lyric, 3 remote, 4 keys, 5 equalizer. Not kept across runs.
-    pub settings_group: u64 = 0
+    /// What the settings page and its controls remember (settings.blood). Not kept across runs.
+    pub prefs: Prefs = Prefs {}
     /// What went wrong last, for the status line; "" when nothing has.
     pub problem: str = ""
     /// Which timer chain is current; ticks from older chains stop.
@@ -355,9 +354,9 @@ pub struct State {
     /// The songs waiting to be downloaded, the first next (next_download), and the step the one on its way is at.
     pub downloads: Vec<Track> = Vec.new()
     pub download_note: str = ""
-    /// The download folder set in Settings › General; "" for Music/BloodLX in the user's folder (download_folder).
+    /// The download folder set in Settings; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
-    /// The music folder set in Settings › General; "" for none. At start, its songs are the library unless a folder is given on the command line.
+    /// The music folder set in Settings; "" for none. At start, its songs are the library unless a folder is given on the command line.
     pub music_dir: str = ""
     /// The songs of the local page. Separate from the queue: a row played here makes the library the queue, and the saved queue stays until then.
     pub library: Vec<Track> = []
@@ -527,7 +526,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.webdav.password = p.clone()
             forget_remote(mut s)
         }
-        .WebdavPassEdit(on) => s.webdav_pass_edit = on
         .Import => {}
         .ToggleSource(i) => toggle_source(mut s, i)
         .SourceUp(i) => move_source(mut s, i, true)
@@ -556,11 +554,11 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.source_note = ""
             s.download_note = ""
         }
-        .SettingsGroup(g) => s.settings_group = g
         .OpenSources => {
             update(mut s, .Go(.Settings))
-            s.settings_group = 1
+            s.prefs.to_group = "sources"
         }
+        .Prefs(m) => update_prefs(mut s, m)
         .SetStartPage(k) => s.start_page = k
         .SetMode(m) => s.queue.mode = m
         .ToggleNextOnError => s.next_on_error = !s.next_on_error
@@ -953,15 +951,15 @@ pub fn eq_ratio(db: f32) -> f32 {
     clamp01((round_db(db) - EQ_MIN) / (EQ_MAX - EQ_MIN))
 }
 
-/// A gain as the settings show it: "+3.0 dB", "-1.5 dB", "0.0 dB".
+/// A gain in dB as the settings show it: "+3.0", "−1.5", "0.0".
 pub fn eq_db_label(db: f32) -> str {
     let x = db * 10.0
     let t = if x < 0.0 { (x - 0.5).to_i64() } else { (x + 0.5).to_i64() }
     let a = if t < 0 { -t } else { t }
-    let sign = if t > 0 { "+" } else if t < 0 { "-" } else { "" }
+    let sign = if t > 0 { "+" } else if t < 0 { "−" } else { "" }
     let whole = a / 10
     let frac = a % 10
-    "${sign}${whole}.${frac} dB"
+    "${sign}${whole}.${frac}"
 }
 
 /// Sets one equalizer band's gain, on the state and on the open output.
@@ -1233,12 +1231,7 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         match s.page {
             .Home | .Charts | .Square => cards_page(s, mut v, c)
-            .Settings => {
-                v.col("settings-page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 0.0, specified: true } }) { mut v =>
-                    page_top(s, mut v, c)
-                    settings(s, mut v, c)
-                }
-            }
+            .Settings => settings_page(s, mut v, c)
             _ => track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () { page_head(s, mut v, c) }, |mut v: ui.View<Msg>| -> () { page_foot(s, mut v, c) })
         }
     }
@@ -1317,149 +1310,6 @@ priv fn no_source_entry(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-priv fn theme_at(i: u64) -> ThemeMode {
-    if i == 0 { .System } else if i == 1 { .Light } else { .Dark }
-}
-
-priv fn theme_label(mode: ThemeMode, lang: Lang) -> str {
-    match mode {
-        .System => t(lang, "跟随系统", "System")
-        .Light => t(lang, "浅色", "Light")
-        .Dark => t(lang, "深色", "Dark")
-    }
-}
-
-priv fn settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-        settings_nav(s, mut v, c)
-        v.scroll("settings-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if s.settings_group == 0 {
-                general_settings(s, mut v, c)
-            } else if s.settings_group == 1 {
-                sources_page(s, mut v, c)
-            } else if s.settings_group == 2 {
-                playback_settings(s, mut v, c)
-            } else if s.settings_group == 3 {
-                lyric_settings(s, mut v, c)
-            } else if s.settings_group == 4 {
-                remote_settings(s, mut v, c)
-            } else if s.settings_group == 5 {
-                key_settings(s, mut v, c)
-            } else {
-                eq_settings(s, mut v, c)
-            }
-        }
-    }
-}
-
-priv fn settings_group_label(i: u64, lang: Lang) -> str {
-    if i == 0 { t(lang, "通用", "General") } else if i == 1 { t(lang, "音源", "Sources") } else if i == 2 { t(lang, "播放", "Playback") } else if i == 3 { t(lang, "歌词", "Lyrics") } else if i == 4 { t(lang, "远程", "Remote") } else if i == 5 { t(lang, "快捷键", "Shortcuts") } else { t(lang, "均衡器", "Equalizer") }
-}
-
-/// The groups of the settings as a row of chips: the one shown is filled.
-priv fn settings_nav(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let word_on = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let word = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let picked = v.style(ui.Style { bg: .Some(c.press), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 0.0) })
-    let plain = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 0.0) })
-    v.row("settings-nav", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center }) { mut v =>
-        for g in 0u64..7u64 {
-            let on = s.settings_group == g
-            v.row("settings-group-$g", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, style: if on { picked } else { plain } }) { mut v =>
-                v.on_click(.SettingsGroup(g))
-                v.text("settings-group-name-$g", settings_group_label(g, s.lang), if on { word_on } else { word })
-            }
-        }
-    }
-}
-
-/// A hairline between two sections of a settings group, as bloodify draws between its rows.
-priv fn settings_rule(mut v: ui.View<Msg>, key: str, c: Palette) {
-    let line = v.style(ui.Style { bg: .Some(c.line) })
-    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
-}
-
-/// An on or off switch, 40 by 22 pt, its knob at the right when on. The caller puts the click on it.
-pub fn switch_control(mut v: ui.View<Msg>, c: Palette, key: str, on: bool) {
-    let track = v.style(ui.Style { bg: .Some(if on { c.text } else { c.press }), radius: 999.0 })
-    let knob = v.style(ui.Style { bg: .Some(if on { c.bg } else { c.muted }), radius: 999.0 })
-    v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: if on { ui.Justify.End } else { ui.Justify.Start }, pad: ui.Insets.xy(3.0, 0.0), style: track }) { mut v =>
-        v.rect("${key}-knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
-    }
-}
-
-priv fn start_label(i: u64, lang: Lang) -> str {
-    if i == 0 { t(lang, "推荐", "Discover") } else if i == 1 { t(lang, "本地音乐", "Local music") } else { t(lang, "上次打开的页面", "Last page opened") }
-}
-
-priv fn mode_at(i: u64) -> PlayMode {
-    if i == 0 { .Sequence } else if i == 1 { .SingleLoop } else if i == 2 { .ListLoop } else { .Random }
-}
-
-priv fn quality_label(i: u64, lang: Lang) -> str {
-    if i == 0 { "128K" } else if i == 1 { "320K" } else if i == 2 { "FLAC" } else { t(lang, "FLAC 24 位", "FLAC 24-bit") }
-}
-
-/// The look and the start page.
-priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let pill = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let picked = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text), bg: .Some(c.press), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    v.col("settings-general", ui.Box { gap: 12.0 }) { mut v =>
-        v.text("theme-label", t(s.lang, "外观", "Appearance"), row)
-        v.row("theme-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            for i in 0..3 {
-                let mode = theme_at(i)
-                v.row("theme-$i", ui.Box { w: .Hug, align: .Center, style: if mode == s.theme { picked } else { pill } }) { mut v =>
-                    v.on_click(.SetTheme(mode))
-                    v.text("theme-name-$i", theme_label(mode, s.lang), row)
-                }
-            }
-        }
-        v.text("theme-note", t(s.lang, "外观在启动时确定，改动后重启 BloodLX 生效。跟随系统时，启动时读取一次系统设置。", "Appearance is set at start; restart BloodLX after changing it. System reads the system setting once at start."), note)
-        settings_rule(mut v, "rule-lang", c)
-        v.text("lang-label", t(s.lang, "语言", "Language"), row)
-        v.row("lang-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            for i in 0..2u64 {
-                let l: Lang = if i == 0 { .Zh } else { .En }
-                v.row("lang-$i", ui.Box { w: .Hug, align: .Center, style: if l == s.lang { picked } else { pill } }) { mut v =>
-                    v.on_click(.SetLang(l))
-                    v.text("lang-name-$i", if i == 0 { "中文" } else { "English" }, row)
-                }
-            }
-        }
-        settings_rule(mut v, "rule-start", c)
-        v.text("start-label", t(s.lang, "启动页面", "Start page"), row)
-        v.row("start-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            for i in 0..3 {
-                v.row("start-$i", ui.Box { w: .Hug, align: .Center, style: if i == s.start_page { picked } else { pill } }) { mut v =>
-                    v.on_click(.SetStartPage(i))
-                    v.text("start-name-$i", start_label(i, s.lang), row)
-                }
-            }
-        }
-        v.text("start-note", t(s.lang, "下次启动时打开这里选的页面。", "The next start opens the page chosen here."), note)
-        settings_rule(mut v, "rule-download", c)
-        v.text("download-label", t(s.lang, "下载文件夹", "Download folder"), row)
-        v.field("download-dir-field", "", s.download_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .DownloadDir(d) })
-        keep_arrows(mut v)
-        v.text("download-note", t(s.lang, "歌曲菜单、榜单和歌单的“下载”存到这里；留空时存到用户文件夹下的 Music/BloodLX。酷我、QQ音乐、酷狗和咪咕的歌同时存同名的歌词（.lrc）和封面。", "Downloads from the song menu, leaderboards and playlists go here; left empty, they go to Music/BloodLX in your user folder. Kuwo, QQ Music, Kugou and Migu songs also get a lyric (.lrc) and a cover of the same name."), note)
-        settings_rule(mut v, "rule-music", c)
-        v.text("music-label", t(s.lang, "音乐文件夹", "Music folder"), row)
-        v.field("music-dir-field", "", s.music_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .MusicDir(d) })
-        keep_arrows(mut v)
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ReadMusicDir)
-        if has_dialogs() {
-            v.row("music-pick", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
-                v.on_click(.PickMusicDir)
-                v.text("music-pick-label", t(s.lang, "选择文件夹…", "Choose folder…"), row)
-            }
-        }
-        v.text("music-note", t(s.lang, "输入路径后按回车，这个文件夹里的歌马上成为音乐库，以后每次启动都会重新扫描；启动时命令行给的文件夹优先。留空则用上次的队列。文件夹打不开时，状态栏会说明。", "Press Enter after typing a path: the songs in this folder become the library at once, and each start scans it again; a folder given on the command line comes first. Left empty, the library is the saved queue. If the folder cannot be opened, the status bar says so."), note)
-    }
-}
-
 /// Whether this system has dialogs for files and folders: macOS and Windows do; elsewhere paths are typed or given at start.
 priv fn has_dialogs() -> bool {
     std.os.macos() || std.os.target() is .Windows
@@ -1491,207 +1341,6 @@ priv fn rescan_music_dir(mut s: State) needs { std.sys.Fs } {
         return
     }
     load_music_dir(mut s)
-}
-
-/// The output, the qualities in the order a play tries them, the play mode, and the move on after a song that will not play.
-priv fn playback_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let pill = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let picked = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text), bg: .Some(c.press), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let rows = quality_rows(s.play_qualitys.clone())
-    v.col("settings-playback", ui.Box { gap: 12.0 }) { mut v =>
-        if std.os.target() is .Windows {
-            v.row("exclusive-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.text("exclusive-label", t(s.lang, "独占输出", "Exclusive output"), row)
-                v.row("exclusive-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                    v.on_click(.ToggleExclusive)
-                    v.describe(if s.exclusive { ui.CHECKED } else { 0u8 }, t(s.lang, "独占输出", "Exclusive output"))
-                    switch_control(mut v, c, "exclusive", s.exclusive)
-                }
-            }
-            let refused = s.exclusive && s.out is .Some(e) && e.fell_back()
-            let about = if refused {
-                t(s.lang, "声音设备没有接受这首歌的独占输出，正在用共享输出。", "The sound device refused exclusive output for this song. It plays through the shared output.")
-            } else {
-                t(s.lang, "开启后，每首歌按自己的采样率和位深独占输出，切歌时有短暂间隔。", "When on, each song takes the output exclusively at its own rate and bit depth, with a short gap between songs.")
-            }
-            v.text("exclusive-note", about, note)
-        } else {
-            v.text("exclusive-note", t(s.lang, "独占输出目前只在 Windows 上可用。", "Exclusive output is available on Windows only."), note)
-        }
-        settings_rule(mut v, "rule-quality", c)
-        v.text("quality-label", t(s.lang, "优先音质", "Preferred quality"), row)
-        v.col("qualitys", ui.Box { gap: 8.0 }) { mut v =>
-            for k in 0..4 {
-                let i = rows[k]
-                let on = has_quality(s.play_qualitys.clone(), quality_at(i))
-                v.row("quality-$k", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
-                    v.row("quality-toggle-$k", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                        v.on_click(.ToggleQuality(i))
-                        v.describe(if on { ui.CHECKED } else { 0u8 }, t(s.lang, "优先 ${quality_label(i, s.lang)}", "Prefer ${quality_label(i, s.lang)}"))
-                        switch_control(mut v, c, "quality-$k", on)
-                    }
-                    v.row("quality-name-$k", ui.Box { w: .Fixed { pt: 120.0 }, align: .Center }) { mut v =>
-                        v.text("quality-text-$k", quality_label(i, s.lang), row)
-                    }
-                    // Each arrow keeps its slot, so the names line up; the first and last qualities have no arrow past them.
-                    v.row("quality-up-slot-$k", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
-                        if on && k > 0 {
-                            v.row("quality-up-$k", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
-                                v.on_click(.QualityUp(i))
-                                v.text("quality-up-name-$k", t(s.lang, "上移", "Up"), row)
-                            }
-                        }
-                    }
-                    v.row("quality-down-slot-$k", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
-                        if on && k + 1 < s.play_qualitys.len() {
-                            v.row("quality-down-$k", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
-                                v.on_click(.QualityDown(i))
-                                v.text("quality-down-name-$k", t(s.lang, "下移", "Down"), row)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        v.text("quality-note", t(s.lang, "排在前面的先取：音源有这一档就用它。都没有的音源不能播放。", "The first one is tried first: a source with that tier uses it. A source with none of them cannot play."), note)
-        settings_rule(mut v, "rule-mode", c)
-        v.text("mode-label", t(s.lang, "默认播放模式", "Default play mode"), row)
-        v.row("mode-picks", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            for i in 0..4 {
-                let mode = mode_at(i)
-                v.row("mode-$i", ui.Box { w: .Hug, align: .Center, style: if mode == s.queue.mode { picked } else { pill } }) { mut v =>
-                    v.on_click(.SetMode(mode))
-                    v.text("mode-name-$i", PlayMode.label(mode, s.lang), row)
-                }
-            }
-        }
-        v.text("mode-note", t(s.lang, "选择后会记住，下次启动仍是这个模式。顺序播放会在最后一首后停止。", "The choice is kept for the next start. In order stops after the last song."), note)
-        settings_rule(mut v, "rule-next", c)
-        v.row("next-error-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.text("next-error-label", t(s.lang, "出错后下一首", "Next song on error"), row)
-            v.row("next-error-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                v.on_click(.ToggleNextOnError)
-                v.describe(if s.next_on_error { ui.CHECKED } else { 0u8 }, t(s.lang, "出错后下一首", "Next song on error"))
-                switch_control(mut v, c, "next-error", s.next_on_error)
-            }
-        }
-        v.text("next-error-note", t(s.lang, "一首歌无法播放时，播放下一首，并在状态栏说明。", "When a song will not play, play the next one and say so on the status line."), note)
-    }
-}
-
-/// The lyric: whether a line shows its translation. Its size is set on the play page, beside the tabs.
-priv fn lyric_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    v.col("settings-lyric", ui.Box { gap: 12.0 }) { mut v =>
-        v.row("translation-row", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.text("translation-label", t(s.lang, "显示译文", "Show translation"), row)
-            v.row("translation-toggle", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                v.on_click(.ToggleTranslation)
-                v.describe(if s.show_translation { ui.CHECKED } else { 0u8 }, t(s.lang, "显示译文", "Show translation"))
-                switch_control(mut v, c, "translation", s.show_translation)
-            }
-        }
-        v.text("translation-note", t(s.lang, "有译文时显示在歌词下面，歌词和舞台标签都按这里。歌词字号在播放页的标签旁边调整。", "Shows a translation under the lyric when there is one, on the lyrics and stage tabs. Lyric size is set beside the tabs on the play page."), note)
-    }
-}
-
-/// The equalizer: ten bands from 31 Hz to 16 kHz, each from -12 to +12 dB, and a reset to flat.
-priv fn eq_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let pill = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let names = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"]
-    v.col("settings-eq", ui.Box { gap: 12.0 }) { mut v =>
-        v.row("eq-head", ui.Box { w: .Fill, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.text("eq-title", t(s.lang, "10 段均衡器", "10-band equalizer"), row)
-            v.row("eq-reset", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
-                v.on_click(.ResetEq)
-                v.text("eq-reset-name", t(s.lang, "全部归零", "Reset all"), row)
-            }
-        }
-        for b in 0..EQ_BANDS {
-            v.row("eq-row-$b", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
-                v.row("eq-band-slot-$b", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
-                    v.text("eq-band-$b", names[b], row)
-                }
-                ratio_slider(mut v, c, "eq-$b", 220.0, eq_ratio(s.eq[b]), names[b], |r: f32| -> Msg { .SetEq(b, eq_db_at(r)) })
-                v.row("eq-value-slot-$b", ui.Box { w: .Fixed { pt: 72.0 }, align: .Center, justify: ui.Justify.End }) { mut v =>
-                    v.text("eq-value-$b", eq_db_label(s.eq[b]), row)
-                }
-            }
-        }
-        v.text("eq-note", t(s.lang, "每段 −12 到 +12 dB，中间是 0.0，不动。改动能听到，切歌后保持，也会记住。", "Each band runs −12 to +12 dB; the middle, 0.0, leaves it alone. Changes are heard at once, kept across songs and saved."), note)
-    }
-}
-
-/// The window's keys, as shortcuts binds them.
-priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let key = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted) })
-    let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let acts = [t(s.lang, "播放和暂停", "Play and pause"), t(s.lang, "上一首、下一首", "Previous, next"), t(s.lang, "快退、快进 5 秒", "Back, forward 5 s"), t(s.lang, "音量增大、减小 5%", "Volume up, down 5%"), t(s.lang, "搜索（正在播放的全屏页里不可用）", "Search (not on the full-screen Now Playing page)"), t(s.lang, "打开或收起播放页", "Open or close the play page"), t(s.lang, "列表里选上一行、下一行", "Select the row above or below in a list"), t(s.lang, "播放、喜欢或打开菜单选中的一行", "Play, like or open the menu of the selected row"), t(s.lang, "歌单里上移、下移选中的一行", "Move the selected row up or down in a playlist")]
-    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "Ctrl/⌘ + ↑ 和 ↓", "Ctrl/⌘ + ↑ and ↓"), "Ctrl/⌘ + F", "Ctrl/⌘ + L", t(s.lang, "↑ 和 ↓", "↑ and ↓"), t(s.lang, "Enter、L、M", "Enter, L, M"), "Alt/⌥ + ↑ 和 ↓"]
-    v.col("settings-keys", ui.Box { gap: 12.0 }) { mut v =>
-        for i in 0u64..9u64 {
-            v.row("key-row-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.text("key-act-$i", acts[i], row)
-                v.text("key-name-$i", keys[i], key)
-            }
-        }
-        v.text("keys-note", t(s.lang, "输入框里打字时，空格、方向键、Enter、L、M 和 [ ] 留给输入框，不算快捷键。没有列表的页面上，↑ 和 ↓ 调音量。", "While typing in a text field, Space, the arrow keys, Enter, L, M and [ ] belong to the field, not the shortcuts. Where no list is on the page, ↑ and ↓ change the volume."), note)
-    }
-}
-
-/// The WebDAV server: its address, login and password.
-priv fn remote_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    v.col("settings-remote", ui.Box { gap: 12.0 }) { mut v =>
-        v.text("webdav-label", t(s.lang, "远程列表（WebDAV）", "Remote library (WebDAV)"), row)
-        v.col("webdav-url", ui.Box { gap: 6.0 }) { mut v =>
-            v.text("webdav-url-label", t(s.lang, "地址", "Address"), note)
-            v.field("webdav-url-field", "", s.webdav.url.clone(), ui.FieldSpec {}, |move u: str| -> Msg { .WebdavUrl(u) })
-            keep_arrows(mut v)
-        }
-        v.col("webdav-user", ui.Box { gap: 6.0 }) { mut v =>
-            v.text("webdav-user-label", t(s.lang, "账号", "User"), note)
-            v.field("webdav-user-field", "", s.webdav.user.clone(), ui.FieldSpec {}, |move u: str| -> Msg { .WebdavUser(u) })
-            keep_arrows(mut v)
-        }
-        // shortcut: the password shows as dots until Change is pressed, since the field has no hidden mode; upgrade when ui.FieldSpec gets one.
-        v.col("webdav-password", ui.Box { gap: 6.0 }) { mut v =>
-            v.text("webdav-password-label", t(s.lang, "密码", "Password"), note)
-            if s.webdav_pass_edit {
-                v.field("webdav-password-field", "", s.webdav.password.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .WebdavPassword(p) })
-                keep_arrows(mut v)
-                pill_button(mut v, c, "webdav-password-done", t(s.lang, "完成", "Done"), .WebdavPassEdit(false))
-            } else {
-                v.row("webdav-password-shown", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 12.0, align: .Center }) { mut v =>
-                    v.text("webdav-password-dots", webdav_pass_mask(s.webdav.password.clone(), s.lang), row)
-                    pill_button(mut v, c, "webdav-password-change", t(s.lang, "修改", "Change"), .WebdavPassEdit(true))
-                }
-            }
-        }
-        v.text("webdav-note", t(s.lang, "地址以 http:// 或 https:// 开头，可以带文件夹。账号和密码明文保存在 config.json 里，改动后立即生效。", "The address starts with http:// or https:// and may include a folder. The user and password are saved as plain text in config.json and take effect at once."), note)
-    }
-}
-
-/// The password row's text while it is not edited: dots, which show neither the password nor its length. Empty reads as "Not set".
-pub fn webdav_pass_mask(typed: str, lang: Lang) -> str {
-    if typed.is_empty() { t(lang, "未设置", "Not set") } else { "••••••••" }
-}
-
-/// A pill button in a row that sends `msg` on a click, as the discover page's button to Settings does.
-priv fn pill_button(mut v: ui.View<Msg>, c: Palette, key: str, words: str, move msg: Msg) {
-    let button = v.style(ui.Style { bg: .Some(c.press), hover_bg: .Some(c.card), radius: 999.0, pad: ui.Insets.xy(14.0, 0.0) })
-    let word = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: button }) { mut v =>
-        v.on_click(msg)
-        v.text("${key}-text", words, word)
-    }
 }
 
 priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
@@ -1731,8 +1380,8 @@ priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.text("empty-title", t(s.lang, "还没有本地音乐", "No local music yet"), big)
         if has_dialogs() {
             v.row("empty-actions", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-                pill_button(mut v, c, "empty-open", t(s.lang, "打开文件…", "Open files…"), .PickFiles)
-                pill_button(mut v, c, "empty-folder", t(s.lang, "选择文件夹…", "Choose folder…"), .PickMusicDir)
+                button(s, mut v, c, "empty-open", t(s.lang, "打开文件…", "Open files…"), false, .PickFiles)
+                button(s, mut v, c, "empty-folder", t(s.lang, "选择文件夹…", "Choose folder…"), false, .PickMusicDir)
             }
             if std.os.target() is .Windows {
                 v.text("empty-drop", t(s.lang, "也可以把文件或文件夹拖进窗口", "Or drop files or a folder on the window"), small)
@@ -1761,7 +1410,7 @@ priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, sh
                 draw_icon(mut v, c, "shuffle-all-icon", .Shuffle, 17.0, c.text)
                 v.text("shuffle-all-label", t(s.lang, "随机播放", "Shuffle"), ink)
             }
-            if has_dialogs() { pill_button(mut v, c, "open-files", t(s.lang, "打开文件…", "Open files…"), .PickFiles) }
+            if has_dialogs() { button(s, mut v, c, "open-files", t(s.lang, "打开文件…", "Open files…"), false, .PickFiles) }
         }
         // The liked and recent shelves hold platform songs, which can be downloaded together.
         if shelf { download_all_button(s, mut v, c, "download-all") }
@@ -1830,7 +1479,10 @@ priv fn begin_next(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.
 priv fn answer(mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>, host: u64) -> ui.Cmds<Msg>
 needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Native, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process }
 {
-    let msg = sent
+    let c = cmds
+    // A select's list that goes gives the focus back to its select.
+    if sent is .Prefs(p) && (p is .Pick(_, _) || p is .Shut(_)) { c.focus(st.prefs.list.of) }
+    let msg = taken(mut st, sent)
     let was = st.playing
     let ticked = match msg.clone() {
         .Tick(_) => true
@@ -1840,7 +1492,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         .Tick(g) => g != st.timer
         _ => false
     }
-    if stale { return cmds }
+    if stale { return c }
     if saves_config(msg.clone()) { st.config_dirty = true }
     match msg.clone() {
         .SetLang(l) => tray.set_english(l is .En)
@@ -1859,9 +1511,16 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             let paths = dialog_paths(mut st, picked)
             open_paths(mut st, paths)
         }
+        .Prefs(.PickDownloadDir) => {
+            let picked = folderpick.choose(st.download_dir, "")
+            let paths = dialog_paths(mut st, picked)
+            if !paths.is_empty() { st.download_dir = paths[0].clone() }
+        }
+        .Prefs(.OpenSite(path)) => {
+            if !open_site(path) { say_failed(mut st, t(st.lang, "浏览器没有打开。地址是 $SITE$path", "The browser did not open. The address is $SITE$path")) }
+        }
         _ => {}
     }
-    let c = cmds
     match msg.clone() {
         .Hint(words, x, y, w, h) => {
             update(mut st, .Hint(words, x, y, w, h))
@@ -1926,7 +1585,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
         .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) => {}
-        .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) => {}
+        .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) | .Prefs(.Over(_, _, _)) => {}
         _ => {
             st.hint.shown = false
             st.hint.run += 1
@@ -1985,7 +1644,9 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         // Tab came to a control near the part's edge, or half behind it: the part jumps until the one after it shows too, as Tab finds only what
         // shows. It does not glide there, so a Tab held down does not run ahead of it.
         if came && at is .Some(r) && r.h < view.h / 3.0 && stands_in(scene, ring, list) {
-            let (above, below) = (r.y - r.h - view.y, r.y + 2.0 * r.h - view.y - view.h)
+            // How far the next control is off: on the settings it is far, elsewhere as far as this one is high.
+            let room = if a is .Page && s.page == .Settings { REVEAL } else { r.h }
+            let (above, below) = (r.y - room - view.y, r.y + r.h + room - view.y - view.h)
             let by = if above < 0.0 && r.y + r.h > view.y { above } else if below > 0.0 && r.y < view.y + view.h { below } else { 0.0f32 }
             if by != 0.0 {
                 p.take(.To(view.y - body.y + by))
@@ -1994,13 +1655,12 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         }
         s.panes[a.ix()] = p
     }
-    // The name a question asks for shows by its edge that it is typed in.
-    let ring_at = if is_row(s, ring) || ring == dialog_id().child("name") { Option<ui.Rect>.None } else { at }
+    let ring_at = if !is_row(s, ring) && wants_ring(scene, ring) { at } else { Option<ui.Rect>.None }
     if ring_at != s.ring_at {
         s.ring_at = ring_at
         news = true
     }
-    news
+    find_group(mut s, scene) || news
 }
 
 pub fn main() -> u8 {
@@ -2011,6 +1671,7 @@ pub fn main() -> u8 {
     let dir = provide { std.sys.Host } { if given.len() == 1 && is_dir(given[0]) { given[0].clone() } else { "" } }
     let s = provide { std.sys.Host } { start_state(dir) }
     if dir.is_empty() { s.given = given }
+    s.prefs.dialogs = has_dialogs()
     // A failure here shows later, when a save cannot be written.
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
     s.sources = provide { std.sys.Host } { load_saved() }
