@@ -1,3 +1,5 @@
+<img src="app/bloodlx/icon/logo.svg" width="112" alt="BloodLX 的图标：一滴血，也是一个音符">
+
 # BloodLX
 
 LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的 Blood 重写版。

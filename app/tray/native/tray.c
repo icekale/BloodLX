@@ -72,14 +72,20 @@ static HWND find_window(BOOL other) {
     return c.found;
 }
 
+/* BloodLX's icon, in the size of a system metric. build-windows.ps1 puts it into the exe as resource 1; a plain `blood build` has none and gets
+ * the generic one. */
+static HICON app_icon(int metric) {
+    int size = GetSystemMetrics(metric);
+    HICON icon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, 0u);
+    return icon ? icon : LoadIconW(NULL, MAKEINTRESOURCEW(32512));
+}
+
 static BOOL tray_icon_add(void) {
     nid.cbSize = sizeof nid;
     nid.hWnd = main_hwnd;
     nid.uID = BL_TRAY_UID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = BL_TRAY_MSG;
-    /* shortcut: the generic application icon, not BloodLX's own, upgrade when the exe carries an icon resource */
-    nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
     lstrcpynW(nid.szTip, L"BloodLX", (int)(sizeof nid.szTip / sizeof nid.szTip[0]));
     added = Shell_NotifyIconW(NIM_ADD, &nid);
     return added;
@@ -206,7 +212,7 @@ uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
     return 0u;
 }
 
-/* Shows the icon and takes over the window's messages. 1 when the icon is shown, 0 when it is not; the close button then closes the window as usual. */
+/* Gives the window its icon, shows it in the notification area and takes over the window's messages. 1 when the icon is shown, 0 when it is not; the close button then closes the window as usual. */
 uint32_t bl_tray_add(uint32_t en) {
     english = en != 0u;
     main_hwnd = find_window(FALSE);
@@ -215,6 +221,9 @@ uint32_t bl_tray_add(uint32_t en) {
     prev_proc = (WNDPROC)SetWindowLongPtrW(main_hwnd, GWLP_WNDPROC, (LONG_PTR)tray_proc);
     if (!prev_proc) return 0u;
     DragAcceptFiles(main_hwnd, TRUE);
+    nid.hIcon = app_icon(SM_CXSMICON);
+    SendMessageW(main_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)nid.hIcon);
+    SendMessageW(main_hwnd, WM_SETICON, ICON_BIG, (LPARAM)app_icon(SM_CXICON));
     return tray_icon_add() ? 1u : 0u;
 }
 

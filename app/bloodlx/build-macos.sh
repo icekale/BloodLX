@@ -11,6 +11,14 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build --release bloodlx.main -o "$app/Contents/MacOS/BloodLX"
 cp -R LICENSE NOTICE licenses "$app/Contents/Resources/"
 
+icons=$(mktemp -d)/BloodLX.iconset
+mkdir "$icons"
+for s in 16 32 128 256 512; do
+  sips -z $s $s app/bloodlx/icon/logo-macos.png --out "$icons/icon_${s}x$s.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) app/bloodlx/icon/logo-macos.png --out "$icons/icon_${s}x$s@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/BloodLX.icns"
+
 cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -19,6 +27,7 @@ cat > "$app/Contents/Info.plist" <<P
   <key>CFBundleName</key><string>BloodLX</string>
   <key>CFBundleDisplayName</key><string>BloodLX</string>
   <key>CFBundleExecutable</key><string>BloodLX</string>
+  <key>CFBundleIconFile</key><string>BloodLX</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
