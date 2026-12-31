@@ -31,7 +31,7 @@ pub struct Song {
     pub lrc_url: str
     pub mrc_url: str
     pub trc_url: str
-    /// The album id, which Kugou's and Tencent's pictures need; "" on other platforms.
+    /// The album id, which Kugou's and Tencent's pictures need, and Tencent's is what begin_album takes; "" on other platforms.
     pub album_id: str = ""
     /// The address of its picture, which QQ Music and Migu give with a song; "" on other platforms, where begin_picture asks for it.
     pub img: str = ""
@@ -675,6 +675,94 @@ priv fn read_suggestion(v: std.json.Value) -> Suggestion {
     let named_kind = text_of(v, "kind")
     let kind = if named_kind == "song" { SuggestionKind.Song } else if named_kind == "singer" { SuggestionKind.Singer } else if named_kind == "album" { SuggestionKind.Album } else { SuggestionKind.Text }
     Suggestion { kind, name: text_of(v, "name"), detail: text_of(v, "detail"), mid: text_of(v, "mid") }
+}
+
+/// An artist of QQ Music: the mid its page is asked by, its name, the address of its picture, its description, and how many songs and albums
+/// it has. What QQ does not say is ""; a search never gives the description.
+pub struct Artist {
+    pub mid: str
+    pub name: str
+    pub img: str
+    pub desc: str
+    pub song_count: str
+    pub album_count: str
+}
+
+/// An album of QQ Music: the mid its page is asked by, its name, the address of its picture, its singers, the day it came out (2003-07-31),
+/// its record company, its description, and how many songs it has. What QQ does not say is ""; only the album's own page has the company and
+/// the description.
+pub struct Album {
+    pub mid: str
+    pub name: str
+    pub img: str
+    pub singer: str
+    pub date: str
+    pub company: str
+    pub desc: str
+    pub song_count: str
+}
+
+/// Starts one page of a search for artists in the background, 30 of them, the first page is 1. False when another request is still running.
+pub fn begin_artists(keyword: str, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "artists", "${json_string(keyword)},$page"))
+}
+
+/// Starts one page of a search for albums in the background, as begin_artists does; poll_albums gives them.
+pub fn begin_albums(keyword: str, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "albums", "${json_string(keyword)},$page"))
+}
+
+/// Starts an artist's info and one page of its songs in the background, 30 of them, the first page is 1: the latest first, or the hottest.
+/// Past the last page QQ gives neither songs nor info: the first page's info is the one to keep. False when another request is still running.
+pub fn begin_artist(mid: str, latest: bool, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "artist", "${json_string(mid)},$latest,$page"))
+}
+
+/// Starts one page of an artist's albums in the background, the latest first, 30 of them; poll_albums gives them. False as with begin_artist.
+pub fn begin_artist_albums(mid: str, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "artistAlbums", "${json_string(mid)},$page"))
+}
+
+/// Starts an album's info and songs in the background. False when another request is still running.
+pub fn begin_album(mid: str) -> bool needs { Native } {
+    host_start(request("tx.pages", "album", json_string(mid)))
+}
+
+/// The artists of a search's answer, none when it found none, or the reason it failed.
+pub fn artists_of(answer: str) -> Answer<Vec<Artist>> { answered(try list_in(answer, "mid", "没有歌手列表。", read_artist)) }
+
+/// The albums of a search's answer or an artist's, none when there are none, or the reason it failed.
+pub fn albums_of(answer: str) -> Answer<Vec<Album>> { answered(try list_in(answer, "mid", "没有专辑列表。", read_album)) }
+
+/// The info and the songs of an artist's answer, or the reason it failed.
+pub fn artist_of(answer: str) -> Answer<Detail<Artist>> { answered(try detail_in(answer, read_artist)) }
+
+/// The info and the songs of an album's answer, or the reason it failed.
+pub fn album_of(answer: str) -> Answer<Detail<Album>> { answered(try detail_in(answer, read_album)) }
+
+/// What the background request for artists has come to.
+pub fn poll_artists() -> Answer<Vec<Artist>> needs { Native } { polled(artists_of) }
+
+/// What the background request for albums, a search's or an artist's, has come to.
+pub fn poll_albums() -> Answer<Vec<Album>> needs { Native } { polled(albums_of) }
+
+/// What the background request for an artist has come to.
+pub fn poll_artist() -> Answer<Detail<Artist>> needs { Native } { polled(artist_of) }
+
+/// What the background request for an album has come to.
+pub fn poll_album() -> Answer<Detail<Album>> needs { Native } { polled(album_of) }
+
+priv fn read_artist(v: std.json.Value) -> Artist {
+    Artist { mid: text_of(v, "mid"), name: text_of(v, "name"), img: text_of(v, "img"), desc: text_of(v, "desc"), song_count: count_of(v, "song_count"), album_count: count_of(v, "album_count") }
+}
+
+priv fn read_album(v: std.json.Value) -> Album {
+    // QQ's words for a company it does not know, and its dates for a day it does not know: 1970-01-01, or a year that begins with 0.
+    let company = text_of(v, "company")
+    if company == "未确定" || company == "未確定" { company = "" }
+    let date = text_of(v, "date")
+    if date == "1970-01-01" || date.starts_with("0") { date = "" }
+    Album { mid: text_of(v, "mid"), name: text_of(v, "name"), img: text_of(v, "img"), singer: text_of(v, "singer"), date, company, desc: text_of(v, "desc"), song_count: count_of(v, "song_count") }
 }
 
 /// A count as text; "" for 0, which QQ also gives for a count it does not know.

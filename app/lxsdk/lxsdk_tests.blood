@@ -474,6 +474,27 @@ test "hot words are plain words, and a suggestion says what it names" {
     assert ready(suggestions_of(r#"{"ok":true,"value":{"list":[]}}"#))?.is_empty()
 }
 
+test "artists and albums of a search have what their cards show, and a day or a count QQ does not know is empty" {
+    let artists = ready(artists_of(r#"{"ok":true,"value":{"list":[{"mid":"003JGrNQ3RjelA","name":"张惠妹","img":"https://y.gtimg.cn/a.jpg","song_count":686,"album_count":59},{"name":"没有编号"}]}}"#))?
+    assert artists.len() == 1 && artists[0].mid == "003JGrNQ3RjelA" && artists[0].name == "张惠妹" && artists[0].img == "https://y.gtimg.cn/a.jpg"
+    assert artists[0].song_count == "686" && artists[0].album_count == "59" && artists[0].desc.is_empty()
+    let albums = ready(albums_of(r#"{"ok":true,"value":{"list":[{"mid":"0024bjiL2aocxT","name":"十一月的萧邦","img":"https://y.gtimg.cn/a.jpg","singer":"周杰伦","date":"2005-11-01","song_count":12},{"mid":"1","name":"a","date":"1970-01-01","song_count":0},{"mid":"2","name":"b","date":"0002-11-30"},{"mid":"3","name":"c","date":"1969-09-26"}]}}"#))?
+    assert albums.len() == 4
+    assert albums[0].name == "十一月的萧邦" && albums[0].singer == "周杰伦" && albums[0].date == "2005-11-01" && albums[0].song_count == "12"
+    assert albums[1].date.is_empty() && albums[1].song_count.is_empty() && albums[2].date.is_empty() && albums[3].date == "1969-09-26"
+}
+
+test "the page of an artist or an album has its info beside its songs" {
+    let artist = ready(artist_of(r#"{"ok":true,"value":{"list":[{"songmid":"003gFqZ80mpSik","name":"到底","singer":"张惠妹","albumName":"偷故事的人"}],"info":{"mid":"003JGrNQ3RjelA","name":"张惠妹","img":"https://y.gtimg.cn/a.jpg","desc":"张惠妹（A Mei），中国台湾著名女歌手","song_count":686,"album_count":59}}}"#))?
+    assert artist.info.name == "张惠妹" && artist.info.desc.starts_with("张惠妹（A Mei）") && artist.info.song_count == "686"
+    assert artist.songs.len() == 1 && artist.songs[0].name == "到底" && artist.songs[0].platform == "tx"
+    let album = ready(album_of(r#"{"ok":true,"value":{"list":[{"songmid":"001n4C3p1yv0FU","name":"以父之名","singer":"周杰伦"}],"info":{"mid":"000MkMni19ClKG","name":"叶惠美","img":"https://y.gtimg.cn/a.jpg","singer":"周杰伦","date":"2003-07-31","company":"杰威尔音乐有限公司","desc":"⊙历经一年企划","song_count":11}}}"#))?
+    assert album.info.name == "叶惠美" && album.info.singer == "周杰伦" && album.info.date == "2003-07-31"
+    assert album.info.company == "杰威尔音乐有限公司" && album.info.song_count == "11" && album.info.desc == "⊙历经一年企划"
+    assert album.songs.len() == 1 && album.songs[0].songmid == "001n4C3p1yv0FU"
+    assert ready(album_of(r#"{"ok":true,"value":{"list":[],"info":{"mid":"1","name":"a","company":"未确定"}}}"#))?.info.company.is_empty()
+}
+
 /// The message of an answer that failed; "" for any other.
 priv fn failure<T>(answer: Answer<T>) -> str {
     match answer {
@@ -490,10 +511,16 @@ test "an answer without its list, or with nothing usable in it, fails with the r
         assert failure(list_tags_of(answer)) == "没有歌单标签。"
         assert failure(hot_words_of(answer)) == "没有热搜词。"
         assert failure(suggestions_of(answer)) == "没有搜索建议。"
+        assert failure(artists_of(answer)) == "没有歌手列表。"
+        assert failure(albums_of(answer)) == "没有专辑列表。"
         if !value.contains("[null") {
             assert failure(list_detail_of(answer)) == "没有歌曲列表。"
+            assert failure(artist_of(answer)) == "没有歌曲列表。"
+            assert failure(album_of(answer)) == "没有歌曲列表。"
         }
     }
+    let refused = r#"{"ok":false,"error":"QQ音乐没有给出结果（2001）。"}"#
+    assert failure(artists_of(refused)) == "QQ音乐没有给出结果（2001）。" && failure(album_of(refused)) == "QQ音乐没有给出结果（2001）。"
     assert failure(hot_words_of("")) == "the SDK's answer is not JSON"
 }
 
@@ -502,6 +529,47 @@ priv fn wait_answer() -> str needs { Native, std.sys.Clock } {
     std.time.sleep(std.time.millis(1000))
     while Native.sdk_poll() != 1 { std.time.sleep(std.time.millis(20)) }
     Native.sdk_take().to_str() ?? ""
+}
+
+// Live: QQ Music's public answers, each request once, with the ids of the answer before it.
+@tag("sdk-engine")
+@timeout(ms: 120000)
+test "QQ Music's charts, song lists, artists and albums answer" {
+    provide { std.sys.Host, Native } {
+        assert begin_boards()
+        let boards = match boards_of(wait_answer()) { .Boards { list } => list, _ => Vec.new() }
+        // LX's own list, which stands in when QQ does not answer, has no songs.
+        assert !boards.is_empty() && boards[0].songs.len() == 3 && !boards[0].img.is_empty()
+        assert begin_board(boards[0].bangid)
+        assert board_songs_of(wait_answer()) is .Songs(songs) && songs.len() > 3
+
+        assert begin_list_tags()
+        let tags = ready(list_tags_of(wait_answer()))?
+        assert tags.groups.len() > 3 && !tags.hot.is_empty()
+        assert begin_lists("-1", tags.hot[0].id, 2)
+        assert lists_of(wait_answer()) is .Lists(lists) && !lists.is_empty()
+        assert begin_list_search("张惠妹", 1)
+        let found = match lists_of(wait_answer()) { .Lists { list } => list, _ => Vec.new() }
+        assert !found.is_empty()
+        assert begin_list_songs(found[0].id)
+        let list = ready(list_detail_of(wait_answer()))?
+        assert list.info.name == found[0].name && !list.songs.is_empty()
+
+        assert begin_artists("张惠妹", 1)
+        let artists = ready(artists_of(wait_answer()))?
+        assert !artists.is_empty()
+        assert begin_artist(artists[0].mid, true, 1)
+        let artist = ready(artist_of(wait_answer()))?
+        assert artist.info.name == artists[0].name && !artist.info.desc.is_empty() && !artist.songs.is_empty()
+        assert begin_artist_albums(artists[0].mid, 1)
+        assert !ready(albums_of(wait_answer()))?.is_empty()
+        assert begin_albums("叶惠美", 1)
+        let albums = ready(albums_of(wait_answer()))?
+        assert !albums.is_empty()
+        assert begin_album(albums[0].mid)
+        let album = ready(album_of(wait_answer()))?
+        assert album.info.name == albums[0].name && !album.info.date.is_empty() && !album.songs.is_empty()
+    }
 }
 
 // Live: every platform once.
