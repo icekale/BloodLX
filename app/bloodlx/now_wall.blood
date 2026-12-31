@@ -52,7 +52,9 @@ pub fn move_wall(mut s: State, move msg: WallMsg) needs { playback.Native } {
             s.now.wall.hand = .None
             if !h.far {
                 s.now.wall.at = .Some(p.hold(at))
-                if tile is .Some(i) && s.queue.at != tile && i < s.queue.tracks.len() && can_play(s, s.queue.tracks[i]) { update(mut s, .PlayAt(i)) }
+                let order = wall_order(s.queue)
+                let i = if tile is .Some(k) && k < order.len() { order[k] } else { return }
+                if s.queue.at != .Some(i) && can_play(s, s.queue.tracks[i]) { update(mut s, .PlayAt(i)) }
                 return
             }
             s.now.wall.glides = true
@@ -71,9 +73,16 @@ priv fn pulled(p: WallPlan, at: WallAt, h: WallHand) -> WallAt {
     WallAt { x: rubber(at.x + h.x.by, p.low.x, p.high.x, p.w), y: rubber(at.y + h.y.by, p.low.y, p.high.y, p.h) }
 }
 
+/// The song of each cover, by its place in the queue. The wall keeps the order the songs were given in, so shuffle does not move the covers.
+priv fn wall_order(q: Queue) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(q.tracks.len(), 0)
+    for i in 0..out.len() { out[if q.home.is_empty() { i } else { q.home[i] }] = i }
+    out
+}
+
 /// Where the wall rests or glides to. A song that starts out of sight is brought to the middle, and so is the one that plays as the wall opens.
 pub fn wall_rest(s: State, p: WallPlan) -> WallAt {
-    let i = s.queue.at ?? 0
+    let i = s.queue.given_at() ?? 0
     match s.now.wall.at {
         .Some(at) if !s.now.fresh || p.shows(i, p.hold(at)) => p.hold(at)
         _ => p.centre(i)
@@ -87,11 +96,12 @@ pub fn wall_songs(s: State, win: ui.Size) -> Vec<u64> {
     let p = wall_in(s, win.w, win.h)
     let at = match (s.now.wall.hand, s.now.wall.at) { (.Some(h), .Some(at)) => pulled(p, at, h), _ => wall_rest(s, p) }
     let (top, foot, left, right) = p.sight(at)
+    let order = wall_order(s.queue)
     let out: Vec<u64> = Vec.new()
     for more in [0u64, 1] {
         for row in top.saturating_sub(more)..std.num.min(foot + more, p.rows) {
             for col in left.saturating_sub(more)..std.num.min(right + more, p.cols) {
-                if row * p.cols + col < p.n { out.push(row * p.cols + col) }
+                if row * p.cols + col < p.n { out.push(order[row * p.cols + col]) }
             }
         }
     }
@@ -150,6 +160,7 @@ priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32) {
     v.row("covers", ui.Box { w: .Fill, h: .Fill, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         // A padding cannot be negative, so the rows hang in a reel that reaches past the pane by more than a cover on every side.
         let more: f32 = 200.0
+        let order = wall_order(s.queue)
         v.col("covers-reel", ui.Box { w: .Fixed { pt: p.w + 2.0 * more }, h: .Fill, justify: .Center }) { mut v =>
             v.stack("covers-in", ui.Box { w: .Fill, h: .Fixed { pt: p.h + 2.0 * more } }) { mut v =>
                 let (top, foot, left, right) = p.sight(at)
@@ -158,7 +169,7 @@ priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32) {
                     v.row_at("covers-row", row, ui.Box { w: .Hug, h: .Hug, gap: WALL_PITCH - WALL_TILE, pad: at_point(more + x, more + y) }) { mut v =>
                         for col in left..right {
                             let i = row * p.cols + col
-                            if i < p.n { wall_cover(s, mut v, i, hot == .Some(i), w.hand is .Some(_)) }
+                            if i < p.n { wall_cover(s, mut v, i, order[i], hot == .Some(i), w.hand is .Some(_)) }
                         }
                     }
                 }
@@ -168,7 +179,7 @@ priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32) {
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         let to = WallAt { x: e.x, y: e.y }
         match e.kind {
-            .Down { button, .. } if button is .Right => match p.pick(at, to, now, sway) { .Some(i) => .Send(.RowMenu(.Queue, i, e.rect.x + e.x, e.rect.y + e.y)), .None => .Pass }
+            .Down { button, .. } if button is .Right => match p.pick(at, to, now, sway) { .Some(i) => .Send(.RowMenu(.Queue, wall_order(s.queue)[i], e.rect.x + e.x, e.rect.y + e.y)), .None => .Pass }
             .Down { button, .. } if button is .Left && p.has(at, to) => .Send(.Now(.Wall(.Hold(at, to, e.time_ns))))
             .Move if w.hand is .Some(_) => .Send(.Now(.Wall(.Move(to, e.time_ns))))
             .Move if s.now.held is .None => if w.over == .Some(to) { .Pass } else { .Send(.Now(.Wall(.Over(.Some(to))))) }
@@ -185,15 +196,15 @@ priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32) {
     })
 }
 
-/// The cover of song `i`. The one that plays stands out; the one under the pointer says what it is.
-priv fn wall_cover(s: State, mut v: ui.View<Msg>, i: u64, hot: bool, down: bool) {
+/// Cover `k` of the wall, of the song at `i` in the queue. The one that plays stands out; the one under the pointer says what it is.
+priv fn wall_cover(s: State, mut v: ui.View<Msg>, k: u64, i: u64, hot: bool, down: bool) {
     let .Some(tr) = s.queue.tracks.get_cloned(i) else { return }
     let on = s.queue.at == .Some(i)
-    let lift = v.spring("cover-lift-$i", if on { 1.08 } else if !hot { 1.0 } else if down { 0.96 } else { 1.04 }, springy(0.4, 0.2))
+    let lift = v.spring("cover-lift-$k", if on { 1.08 } else if !hot { 1.0 } else if down { 0.96 } else { 1.04 }, springy(0.4, 0.2))
     let own = picture_of(s.pics, cover_of(tr), .Tile)
     let pic = if own.is_none() { song_pic(s, tr, on) } else { Option.Some(own) }
     let look = v.style(ui.Style { scale: lift, anchor_x: 0.5, anchor_y: 0.5, opacity: if can_play(s, tr) { 1.0 } else { 0.4 }, transition: .Snap })
-    v.stack_at("cover", i, ui.Box { w: .Fixed { pt: WALL_TILE }, h: .Fixed { pt: WALL_TILE }, style: look }) { mut v =>
+    v.stack_at("cover", k, ui.Box { w: .Fixed { pt: WALL_TILE }, h: .Fixed { pt: WALL_TILE }, style: look }) { mut v =>
         v.describe_image(tr.name)
         if on { cast(mut v, "shade", 14.0, 30.0, 8.0, 12.0, 0.6) }
         art(mut v, palette(s.is_dark), "art", pic, WALL_TILE, 12.0)
