@@ -267,6 +267,13 @@ uint32_t bl_tray_add(uint32_t en) {
     return tray_icon_add() ? 1u : 0u;
 }
 
+/* 1 when the system has Mica: build 22621, Windows 11 22H2, and later. GetVersion would name an older system than there is. */
+uint32_t bl_tray_glass(void) {
+    LONG (WINAPI *version)(OSVERSIONINFOW *) = (LONG (WINAPI *)(OSVERSIONINFOW *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    OSVERSIONINFOW v = { .dwOSVersionInfoSize = sizeof v };
+    return version && version(&v) == 0 && v.dwBuildNumber >= 22621u ? 1u : 0u;
+}
+
 /* The left button went down on a place that moves the window: moves it with the pointer, as a press on a title bar does, and the second press
  * of a double click fills the screen or goes back. The presses are counted here, as the toolkit starts over when the system moves the window. */
 void bl_tray_drag(void) {
@@ -320,6 +327,10 @@ uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
 
 uint32_t bl_tray_add(uint32_t en) {
     (void)en;
+    return 0u;
+}
+
+uint32_t bl_tray_glass(void) {
     return 0u;
 }
 
