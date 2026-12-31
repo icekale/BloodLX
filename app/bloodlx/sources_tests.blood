@@ -467,3 +467,112 @@ test "discover counts a source ready only when it is enabled and has no error" {
     let good = Source { path: "/x/good.js", name: "可用", offers: [] }
     assert any_source_ready([off, broken, good])
 }
+
+test "the next source asked skips the ones this play has asked, and the ones that are off or lack the platform" {
+    let a = Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+    let off = Source { path: "off.js", name: "丙", enabled: false, offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+    let b = Source { path: "b.js", name: "乙", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+    let c = Source { path: "c.js", name: "丁", offers: [lxsdk.Offer { platform: "wy", qualitys: ["320k"] }] }
+    let list = [a, off, b, c]
+    assert source_offering_after(list.clone(), "kw", ["320k"], []) == .Some(0)
+    assert source_offering_after(list.clone(), "kw", ["320k"], ["a.js"]) == .Some(2)
+    assert source_offering_after(list.clone(), "kw", ["320k"], ["a.js", "b.js"]).is_none()
+    assert source_offering_after(list, "wy", ["320k"], ["c.js"]).is_none()
+}
+
+test "a play whose every source has failed says why each one failed, and each keeps its own error" {
+    provide { lxsdk.Native } {
+        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let a = Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+        let b = Source { path: "b.js", name: "乙", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+        // Both sources were asked and the first one failed; the second now fails at decode, and no source is left to ask.
+        let s = State { sources: [a, b], play_hit: .Some(song), play_from: "b.js", play_tries: ["a.js", "b.js"], play_fails: ["甲（取地址：没有返回可用的播放地址。）"], play_qualitys: ["320k"], job: 9 }
+        s.sources[0].last_error = "播放失败（取地址）：没有返回可用的播放地址。"
+        assert attempt_failed(mut s, "解码", "不能解码。")
+        assert s.job == 0 && s.play_hit.is_none() && s.play_tries.is_empty() && s.play_fails.is_empty()
+        assert s.sources[0].last_error == "播放失败（取地址）：没有返回可用的播放地址。"
+        assert s.sources[1].last_error == "播放失败（解码）：不能解码。"
+        assert s.note == "播放失败：甲（取地址：没有返回可用的播放地址。）；乙（解码：不能解码。）"
+    }
+}
+
+test "a self-test that fails asks no other source, and the play's tries and failures are cleared when it ends" {
+    provide { lxsdk.Native } {
+        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let a = Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+        let b = Source { path: "b.js", name: "乙", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+        let s = State { sources: [a, b], play_hit: .Some(song), play_from: "a.js", play_tries: ["a.js"], checking: true, job: 9 }
+        assert attempt_failed(mut s, "取固定歌曲", "没有。")
+        assert s.job == 0 && !s.checking && s.play_tries.is_empty() && s.sources[1].last_error.is_empty()
+        s.play_fails = ["甲（取地址：x）"]
+        play_done(mut s, "")
+        assert s.play_fails.is_empty() && s.play_tries.is_empty()
+    }
+}
+
+@tag("sdk-engine")
+test "a play whose first source cannot give a link asks the next one, and a play with none left says why" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                let a = Source { path: "/nonexistent/bloodlx-a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+                let b = Source { path: "/nonexistent/bloodlx-b.js", name: "乙", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k"] }] }
+                let s = State { sources: [a, b], play_qualitys: ["320k"], hits: [song] }
+                assert begin_play(mut s, 0)
+                assert s.job == 9 && s.play_from == "/nonexistent/bloodlx-a.js"
+                // Both scripts are missing, so each link request fails within a few polls.
+                let rounds: u64 = 0
+                while !poll_sources(mut s) && rounds < 6000 {
+                    playback.sleep_ms(10)
+                    rounds += 1
+                }
+                assert s.job == 0 && s.play_tries.is_empty() && s.play_hit.is_none()
+                assert s.sources[0].last_error.starts_with("播放失败（取地址）") && s.sources[1].last_error.starts_with("播放失败（取地址）")
+                assert s.note.starts_with("播放失败：甲（取地址") && s.note.contains("乙（取地址")
+            }
+        }
+    }
+}
+
+test "a source play abandoned by a track change drops its reply: its decodable file is deleted, nothing is queued or said" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-abandon")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                let file = std.path.join(t.path(), "tone.wav")
+                std.sys.Fs.write(file.clone(), std.sys.Fs.read("app/playback/testdata/tone.wav")?)?
+                let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                let s = State { sources: [Source { path: "a.js", name: "甲" }], play_from: "a.js", play_hit: .Some(song), play_tries: ["a.js"], job: 10 }
+                abandon_source_play(mut s)
+                assert s.play_hit.is_none()
+                assert add_and_play(mut s, file.clone())
+                assert s.job == 0 && s.queue.tracks.is_empty() && s.note.is_empty()
+                assert !std.sys.Fs.exists(file)?
+            }
+        }
+    }
+}
+
+test "only a source play on its way is abandoned: a self-test, a download to the folder, a builtin play and a finished play keep their song" {
+    let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    let s = State { play_from: "a.js", play_hit: .Some(song.clone()), job: 9, checking: true }
+    abandon_source_play(mut s)
+    assert s.play_hit.is_some()
+    s.checking = false
+    s.saving = true
+    abandon_source_play(mut s)
+    assert s.play_hit.is_some()
+    s.saving = false
+    s.play_from = ""
+    abandon_source_play(mut s)
+    assert s.play_hit.is_some()
+    s.play_from = "a.js"
+    s.job = 0
+    abandon_source_play(mut s)
+    assert s.play_hit.is_some()
+    s.job = 9
+    abandon_source_play(mut s)
+    assert s.play_hit.is_none()
+}

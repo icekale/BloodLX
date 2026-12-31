@@ -144,10 +144,22 @@ pub fn any_source_ready(sources: [Source]) -> bool {
 
 /// The first enabled source, by its place in the list, that offers the platform at a checked quality; None when there is none.
 pub fn source_offering(sources: [Source], platform: str, prefs: [str]) -> Option<u64> {
+    source_offering_after(sources, platform, prefs, [])
+}
+
+/// As source_offering, but a source whose path is in `tried` is passed over: a play asks each source at most once.
+pub fn source_offering_after(sources: [Source], platform: str, prefs: [str], tried: [str]) -> Option<u64> {
     for i in 0..sources.len() {
-        if sources[i].enabled && !quality_on(sources[i].offers.clone(), platform.clone(), prefs).is_empty() { return .Some(i) }
+        if sources[i].enabled && !has_path(tried.clone(), sources[i].path.clone()) && !quality_on(sources[i].offers.clone(), platform.clone(), prefs).is_empty() { return .Some(i) }
     }
     .None
+}
+
+priv fn has_path(paths: [str], path: str) -> bool {
+    for i in 0..paths.len() {
+        if paths[i] == path { return true }
+    }
+    false
 }
 
 /// A link a source gives is an http or https address of at most 2048 bytes, as LX's spec allows.
@@ -551,6 +563,8 @@ pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lx
     set_note(mut s, t(s.lang, "正在取播放地址…", "Getting the play address…"))
     s.play_hit = .Some(song.clone())
     s.play_from = s.sources[k].path.clone()
+    s.play_tries = [s.play_from.clone()]
+    s.play_fails = Vec.new()
     true
 }
 
@@ -648,13 +662,13 @@ priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
     match lxsdk.poll_text() {
         .Pending => false
         .Text { text } => if s.job == 9 { fetch_link(mut s, text) } else { add_and_play(mut s, text) }
-        .Failed { message } => failed_at(mut s, if s.job == 9 { t(s.lang, "取地址", "Get address") } else { t(s.lang, "下载", "Download") }, message)
+        .Failed { message } => attempt_failed(mut s, if s.job == 9 { t(s.lang, "取地址", "Get address") } else { t(s.lang, "下载", "Download") }, message)
     }
 }
 
 /// Downloads the link of the song to play. False while the download is on its way.
 priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
-    if !valid_link(url.clone()) { return failed_at(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "没有返回可用的播放地址。", "No usable play address was returned.")) }
+    if !valid_link(url.clone()) { return attempt_failed(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "没有返回可用的播放地址。", "No usable play address was returned.")) }
     if !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
     s.job = 10
     progress(mut s, t(s.lang, "正在下载…", "Downloading…"))
@@ -733,9 +747,8 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
     match try playback.file_info(path.clone()) {
         .Ok(_) => {}
         .Err(_) => {
-            let _ = s.play_hit.take()
             let _ = lxsdk.delete_file(path)
-            return failed_at(mut s, t(s.lang, "解码", "Decode"), t(s.lang, "下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。", "The downloaded file did not decode (HE-AAC, Ogg and some other formats are not supported)."))
+            return attempt_failed(mut s, t(s.lang, "解码", "Decode"), t(s.lang, "下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。", "The downloaded file did not decode (HE-AAC, Ogg and some other formats are not supported)."))
         }
     }
     match s.play_hit.take() {
@@ -751,7 +764,10 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
                 }
             }
         }
-        .None => {}
+        // The play was abandoned (abandon_source_play): its file is not queued, so nothing keeps it.
+        .None => {
+            let _ = lxsdk.delete_file(path)
+        }
     }
     set_source_error(mut s, "")
     play_done(mut s, "")
@@ -797,6 +813,8 @@ priv fn play_done(mut s: State, note: str) -> bool {
     s.play_from = ""
     s.saving = false
     s.replay = .None
+    s.play_tries = Vec.new()
+    s.play_fails = Vec.new()
     if s.checking { s.source_note = note.clone(); s.import_step = 6 } else { set_note(mut s, note.clone()) }
     s.checking = false
     true
@@ -808,6 +826,57 @@ priv fn failed_at(mut s: State, step: str, why: str) -> bool {
     let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
     set_source_error(mut s, note.clone())
     play_done(mut s, note)
+}
+
+/// A step of a play that asked a source failed. The source keeps why as its own last error, and the next enabled source that offers the
+/// platform is asked (ask_next); the play fails only when none is left, and then says why each source failed. A self-test never asks another source.
+priv fn attempt_failed(mut s: State, step: str, why: str) -> bool needs { lxsdk.Native } {
+    if s.checking || s.play_from.is_empty() { return failed_at(mut s, step, why) }
+    let kind = if s.saving { t(s.lang, "下载", "Download") } else { t(s.lang, "播放", "Play") }
+    let name = source_name(s.sources.clone(), s.play_from.clone())
+    let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
+    set_source_error(mut s, note.clone())
+    // An abandoned play reports nothing more: the user has moved on to another track.
+    if s.play_hit.is_none() { return play_done(mut s, "") }
+    s.play_fails.push(t(s.lang, "${name}（${step}：${why}）", "${name} (${step}: ${why})"))
+    if ask_next(mut s) { return false }
+    let text = if s.play_fails.len() > 1 { t(s.lang, "${kind}失败：${std.text.join(s.play_fails.clone(), "；")}", "${kind} failed: ${std.text.join(s.play_fails.clone(), "; ")}") } else { note }
+    play_done(mut s, text)
+}
+
+/// A source play still on its way when the user starts another track is abandoned: its reply is dropped, so it cannot start its own song over
+/// the one chosen. A self-test and a download to the folder are not abandoned, and neither is a play that asked no source.
+pub fn abandon_source_play(mut s: State) {
+    if (s.job == 9 || s.job == 10) && !s.play_from.is_empty() && !s.checking && !s.saving { s.play_hit = .None }
+}
+
+/// Asks the next enabled source, in the list's order, that offers the song's platform at a checked quality and that this play has not asked.
+/// Its link request takes over the play's job. False when there is none left, or the request could not start.
+priv fn ask_next(mut s: State) -> bool needs { lxsdk.Native } {
+    let song = match s.play_hit.clone() {
+        .Some(x) => x
+        .None => return false
+    }
+    let k = match source_offering_after(s.sources.clone(), song.platform.clone(), s.play_qualitys.clone(), s.play_tries.clone()) {
+        .Some(k) => k
+        .None => return false
+    }
+    let path = s.sources[k].path.clone()
+    let quality = quality_on(s.sources[k].offers.clone(), song.platform.clone(), s.play_qualitys.clone())
+    if !lxsdk.begin_resolve(path.clone(), song, quality) { return false }
+    s.play_tries.push(path.clone())
+    s.play_from = path
+    s.job = 9
+    set_note(mut s, t(s.lang, "正在换下一个音源…", "Trying the next source…"))
+    true
+}
+
+/// The name of the source at `path`; "" when it is not in the list.
+priv fn source_name(sources: [Source], path: str) -> str {
+    for i in 0..sources.len() {
+        if sources[i].path == path { return sources[i].name.clone() }
+    }
+    ""
 }
 
 /// Keeps `reason` as the last error of the source the play asked (`play_from`); "" once one of its plays goes through.
