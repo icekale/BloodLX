@@ -128,7 +128,7 @@ pub enum Msg {
     StageStyle(u64)
     /// A tick while the wall holds its pictures, 50 ms apart.
     Wall
-    /// Sources: the path typed, the import started (Enter or the button), a source switched on, off or deleted, and the checked
+    /// Sources: the path typed, the import started (Enter or the button), a source switched on or off or moved, and the checked
     /// source installed or cancelled.
     SourcePath(str)
     Import
@@ -139,7 +139,6 @@ pub enum Msg {
     /// Settings: a checked quality moved up or down the order a play tries them in.
     QualityUp(u64)
     QualityDown(u64)
-    DeleteSource(u64)
     InstallImport
     CancelImport
     /// A playlist of the user's opened from the sidebar.
@@ -302,26 +301,20 @@ pub struct State {
     /// The online lyric of each song played with no .lrc beside it, by song_key, for the session.
     /// shortcut: not kept across runs, so a song is searched again when the app starts; upgrade when a cache file exists.
     pub online: Map<str, OnlineLyric> = Map.new()
-    /// The song whose picture the background request (jobs 5 to 7) is for; "" when none.
+    /// The song whose cover the background request (jobs 5 and 6) is for, by song_key; "" when none.
     pub cover_job: str = ""
-    /// The picture found online for each song played with no picture of its own, by song path, for the session: its bytes, or empty
-    /// when none matched or it could not be had.
-    /// shortcut: the pictures kept have no size limit, upgrade when a long session's pictures take too much memory.
-    pub online_covers: Map<str, Vec<u8>> = Map.new()
+    /// The songs whose cover was looked for online in this run, by song_key.
+    pub cover_looked: Set<str> = Set.new()
     /// The covers of rows, cards and the play page, by address (pics.blood).
     pub pics: Pics = Pics {}
     /// The play page lies over the window.
     pub now_open: bool = false
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
     pub stage_style: u64 = 0
-    /// The picture of the song that plays, as the window holds it: the song it is for ("" when none), and its image when it has one.
-    pub cover_path: str = ""
-    pub cover: Option<ui.ImageId> = .None
-    /// The wall's pictures, by song path: the picture beside each song, or the one found online for it, shrunk to the tile. A song with none is not in it.
+    /// The wall's pictures, by song path: the picture beside each song, shrunk to the tile. A song with none is not in it.
     pub wall_pics: Map<str, ui.ImageId> = Map.new()
-    /// The songs the wall has looked for a picture beside, and whose online picture it has held, by path: each is looked at once.
+    /// The songs the wall has looked for a picture beside, by path: each is looked at once.
     pub wall_looked: Set<str> = Set.new()
-    pub wall_online: Set<str> = Set.new()
     /// Whether a Wall tick is on its way; the wall holds its pictures one a tick.
     pub wall_timer: bool = false
     /// The sources imported, in order, the path typed to import one, and what the last import said.
@@ -541,7 +534,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ToggleQuality(i) => toggle_quality(mut s, i)
         .QualityUp(i) => move_quality(mut s, i, true)
         .QualityDown(i) => move_quality(mut s, i, false)
-        .DeleteSource(i) => delete_source(mut s, i)
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
         .DownloadAll => download_songs(mut s, table_list(s))
@@ -1522,8 +1514,6 @@ priv fn answer(mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>, host: u64
 needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Native, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process }
 {
     let c = cmds
-    // A select's list that goes gives the focus back to its select.
-    if sent is .Prefs(p) && (p is .Pick(_, _) || p is .Shut(_)) { c.focus(st.prefs.list.of) }
     let msg = taken(mut st, sent)
     let was = st.playing
     let ticked = match msg.clone() {
@@ -1558,10 +1548,6 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             let paths = dialog_paths(mut st, picked)
             if !paths.is_empty() { st.download_dir = paths[0].clone() }
         }
-        .Prefs(.ClearCovers) => {
-            tidy_pics(covers_dir(), 0)
-            say(mut st, t(st.lang, "缓存已清除", "The cache is cleared"))
-        }
         .Prefs(.OpenSite(path)) => {
             if !open_site(path) { say_failed(mut st, t(st.lang, "浏览器没有打开。地址是 $SITE$path", "The browser did not open. The address is $SITE$path")) }
         }
@@ -1595,6 +1581,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         .Import => {
             let _ = begin_import(mut st)
         }
+        .Prefs(.Letter(ch)) => st.prefs.list.type_in(ch, std.sys.Clock.now())
         .InstallImport => {
             if install_import(mut st) {
                 let last = st.sources.len() - 1
@@ -1623,7 +1610,6 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         persist_config(mut st)
     }
     refresh_lyric(mut st)
-    refresh_cover(mut st, host)
     now_tick(mut st, host, ui.WindowHost.now_ns())
     st.popped.tick(ui.WindowHost.now_ns())
     if wall_tick(mut st, host) { c.after(std.time.millis(50), .Wall) }
@@ -1674,6 +1660,11 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let was = s.ring
     let news = learn_focus(mut s, scene.focused(), scene.focus_visible()) || scene.pressed() != s.pressed
     s.pressed = scene.pressed()
+    // A press on segments or a select is over, however it ended.
+    if s.prefs.held && scene.eph.input_grip is .None {
+        s.prefs.held = false
+        news = true
+    }
     let ring = s.ring
     let came = ring != was && !ring.is_none()
     let at = scene.rect_of(ring)
@@ -1779,7 +1770,7 @@ pub fn main() -> u8 {
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
             let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
-            let covers = covers_dir()
+            let covers = std.path.join(config_dir(), "covers")
             let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
             defer asks.release()
             let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
