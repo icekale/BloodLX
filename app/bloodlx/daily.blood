@@ -33,10 +33,8 @@ priv fn run_on(r: Run, to: f64, ease: f64, dt: f64) -> Run {
     Run { at: r.at + speed * dt, speed }
 }
 
-/// The songs of the day, and how far what moves on their card has come. The fields after `on` are its own.
+/// How far what moves on the card of the day has come. Its songs are Net.daily (wants.blood).
 pub struct Daily {
-    pub songs: Vec<Track> = Vec.new()
-    pub date: Option<std.time.Date> = .None
     /// The card, while the pointer is on it.
     pub on: Option<ui.Id> = .None
     /// The record, and the colours of the ground.
@@ -54,7 +52,7 @@ pub enum DailyMsg {
     /// The pointer came to the card, or left it.
     Over(ui.Id)
     Out
-    /// Play the songs of the day from this one on.
+    /// Play the songs of the day from this one on; PlayHead plays them from the first.
     Play(u64)
 }
 
@@ -67,8 +65,8 @@ pub fn take_daily(mut s: State, m: DailyMsg) needs { playback.Native } {
             s.daily.on = .Some(card)
         }
         .Out => s.daily.on = .None
-        .Play(i) => if i < s.daily.songs.len() {
-            s.queue.tracks = s.daily.songs.clone()
+        .Play(i) => if i < s.net.daily.list.len() {
+            s.queue.tracks = s.net.daily.list.clone()
             s.queue.at = .Some(i)
             start_current(mut s)
         }
@@ -93,8 +91,10 @@ pub fn Daily.moves(d: Daily) -> bool { d.on is .Some(_) || d.spin.speed > 0.0 ||
 
 /// Whether the queue holds the songs of the day: a press on the card's button then stops them, or goes on with them.
 pub fn day_ours(s: State) -> bool {
-    let (n, m) = (s.daily.songs.len(), s.queue.tracks.len())
-    n > 0 && n == m && s.queue.at is .Some(_) && s.daily.songs[0].id == s.queue.tracks[0].id && s.daily.songs[n - 1].id == s.queue.tracks[n - 1].id
+    let day = s.net.daily.list
+    let queue = s.queue.tracks
+    let n = day.len()
+    n > 0 && n == queue.len() && s.queue.at is .Some(_) && day[0].id == queue[0].id && day[n - 1].id == queue[n - 1].id
 }
 
 // ---- Its words ----
@@ -113,7 +113,8 @@ pub fn day_singers(songs: [Track], lang: Lang) -> str {
         let end = song.singer.len()
         for mark in ["、", "/", "&", ",", "，", ";"] { end = std.num.min(end, song.singer.find(mark) ?? end) }
         let name = song.singer[0..end].trim()
-        if names.len() < 3 && !name.is_empty() && !names.contains("$name") { names.push("$name") }
+        if !name.is_empty() && !names.contains("$name") { names.push("$name") }
+        if names.len() == 3 { break }
     }
     let n = songs.len()
     if names.is_empty() { return t(lang, "今日 $n 首", "$n songs today") }
@@ -414,24 +415,28 @@ priv fn day_fan(s: State, mut v: ui.View<Msg>, a: Aura, record: f32, fan: f32) {
     let blank = colour(mixed(a.inks[0], PALE, 0.12))
     let (x, y) = (a.w - 190.0, DAILY_H / 2.0)
     for (i, t) in [(2u64, Turn.Far), (1, .Behind)] {
-        if i >= s.daily.songs.len() { continue }
+        if i >= s.net.daily.list.len() { continue }
         let n = i.to_f32()
         let (left, top, k) = (x - (39.0 + 10.0 * fan) * n, y + 2.0 - 4.0 * fan, 1.0 - 0.12 * n)
         placed(mut v, "shade-$i", left, top, poses_of(t).side) { mut v => cast(mut v, "shade", 10.0, 22.0, 6.0, 10.0, 0.45 * k) }
-        turned(s, mut v, "cover-$i", s.daily.songs[i].img, t, left, top, (-5.0 - 4.0 * fan) * n, k, .Some(blank))
+        turned(s, mut v, "cover-$i", s.net.daily.list[i].img, t, left, top, (-5.0 - 4.0 * fan) * n, k, .Some(blank))
     }
     day_record(s, mut v, record, y)
     placed(mut v, "shade-0", x, y - 3.0 * fan, 156.0) { mut v => cast(mut v, "shade", 16.0, 30.0, 8.0, 12.0, 0.5) }
-    turned(s, mut v, "cover-0", s.daily.songs[0].img, .Sleeve, x, y - 3.0 * fan, -2.0 * fan, 1.0, .Some(blank))
+    turned(s, mut v, "cover-0", s.net.daily.list[0].img, .Sleeve, x, y - 3.0 * fan, -2.0 * fan, 1.0, .Some(blank))
 }
 
-priv fn day_title(lang: Lang) -> str { t(lang, "每日推荐", "Today's picks") }
+/// The page with all of the day's songs.
+pub fn day_page(lang: Lang) -> Head { Head { kind: .Daily, id: "", name: t(lang, "每日推荐", "Today's picks") } }
+
+/// The day today, or "" before the clock was read.
+priv fn today(s: State) -> str { if s.day == 0 { "" } else { day_words(std.time.civil_from_days(s.day.to_i64()), s.lang) } }
 
 /// How wide the title is, and the pill with the date beside it: 0 without a date, or when there is no room for it in `w` points.
 priv fn day_title_w(s: State, mut v: ui.View<Msg>, w: f32) -> (f32, f32) {
-    let title = v.measure_text(day_title(s.lang), font(30.0, ui.FACE_BOLD))
-    let .Some(date) = s.daily.date else { return (title, 0.0) }
-    let pill = v.measure_text(day_words(date, s.lang), font(11.5, ui.FACE_SEMIBOLD)) + 20.0
+    let title = v.measure_text(day_page(s.lang).name, font(30.0, ui.FACE_BOLD))
+    if s.day == 0 { return (title, 0.0) }
+    let pill = v.measure_text(today(s), font(11.5, ui.FACE_SEMIBOLD)) + 20.0
     (title, if title + 10.0 + pill <= w { pill } else { 0.0 })
 }
 
@@ -440,20 +445,20 @@ priv fn day_head(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], w:
     let (_, day_w) = day_title_w(s, mut v, w)
     v.col("words", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 10.0, align: .Center }) { mut v =>
-            v.text("title", day_title(s.lang), v.style(ui.Style { font: font(30.0, ui.FACE_BOLD), color: .Some(colour(PALE)) }))
-            if day_w > 0.0 && s.daily.date is .Some(date) {
+            v.text("title", day_page(s.lang).name, v.style(ui.Style { font: font(30.0, ui.FACE_BOLD), color: .Some(colour(PALE)) }))
+            if day_w > 0.0 {
                 let look = v.style(ui.Style {
                     bg: .Some(light(ground, PALE, 0.12)), border: .Some(light(ground, PALE, 0.14)), border_w: 1.0, radius: 999.0
                 })
                 let ink = light(ground, PALE, 0.84)
                 v.row("day", ui.Box { w: .Fixed { pt: day_w }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
-                    v.text("words", day_words(date, s.lang), v.style(ui.Style { font: font(11.5, ui.FACE_SEMIBOLD), color: .Some(ink) }))
+                    v.text("words", today(s), v.style(ui.Style { font: font(11.5, ui.FACE_SEMIBOLD), color: .Some(ink) }))
                 }
             }
         }
         v.spacer("a", .Fill, .Fixed { pt: 6.0 })
         v.row("singers", ui.Box { w: .Fill, h: .Fixed { pt: 17.33 }, align: .Center }) { mut v =>
-            words(mut v, "words", day_singers(s.daily.songs, s.lang), 13.0, ui.FACE_REGULAR, light(ground, PALE, 0.78))
+            words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, light(ground, PALE, 0.78))
         }
         v.spacer("b", .Fill, .Fixed { pt: 22.0 })
         day_button(s, mut v, c, ours)
@@ -472,7 +477,7 @@ priv fn day_button(s: State, mut v: ui.View<Msg>, c: Palette, ours: bool) {
     // Held down it is 0.97 of its size, whether the pointer is on it or not.
     let scale = (1.0 + 0.03 * k) * squeeze(s, mut v, "play", 0.942, SNAPPY)
     v.stack("play", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 40.0 }, style: v.style(ui.Style { scale, transition: .Snap }) }) { mut v =>
-        v.on_click(if ours { .Toggle } else { .Daily(.Play(0)) })
+        v.on_click(if ours { .Toggle } else { .PlayHead(day_page(s.lang)) })
         v.describe(0u8, does)
         cast(mut v, "shade", 6.0, 16.0, 6.0, 20.0, 0.175)
         let face = v.style(ui.Style { bg: .Some(colour(PALE).mix_srgb(step(SAGE, false, 3), k)), radius: 20.0, transition: .Snap })
@@ -489,7 +494,7 @@ priv fn day_button(s: State, mut v: ui.View<Msg>, c: Palette, ours: bool) {
 
 /// The first three songs. A press plays the day's songs from that one on; of the one that plays it stops or goes on.
 priv fn day_picks(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], ours: bool) {
-    let n = std.num.min(s.daily.songs.len(), 3)
+    let n = std.num.min(s.net.daily.list.len(), 3)
     let high = 47.6
     v.stack("picks", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fixed { pt: (high + 2.0) * n.to_f32() - 2.0 } }) { mut v =>
         // One light glides behind the row the pointer is on: it lies between those that it goes from and to.
@@ -513,7 +518,7 @@ priv fn day_picks(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], o
 }
 
 priv fn day_pick(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], i: u64, now: bool, high: f32) {
-    let song = s.daily.songs[i]
+    let song = s.net.daily.list[i]
     let hot = v.hover_within(v.scope_id().child("pick-$i"))
     // The triangle waits until the pointer has rested for an eighth of a second, then takes the number's place.
     let near = clamp01(2.0 * v.spring("near-$i", if hot { 1.0 } else { 0.0 }, over(0.24)) - 1.0)
@@ -556,7 +561,7 @@ priv fn day_pick(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], i:
 /// The covers the card wants from the store in `w` points, the most important first.
 pub fn daily_wants(s: State, w: f32) -> Vec<Wanted> {
     let out: Vec<Wanted> = Vec.new()
-    let songs = s.daily.songs
+    let songs = s.net.daily.list
     let turns = [Turn.Sleeve, .Behind, .Far]
     for i in 0..std.num.min(songs.len(), 3) {
         out.push(Wanted { img: songs[i].img.clone(), size: .Tones })
@@ -570,12 +575,12 @@ pub fn daily_wants(s: State, w: f32) -> Vec<Wanted> {
 /// The cover on the record: that of the song that plays, or the first one's.
 priv fn label_of(s: State) -> str {
     if s.queue.current() is .Some(song) && !song.img.is_empty() { return song.img.clone() }
-    if s.daily.songs.is_empty() { "" } else { s.daily.songs[0].img.clone() }
+    if s.net.daily.list.is_empty() { "" } else { s.net.daily.list[0].img.clone() }
 }
 
-/// The card, `w` points wide and DAILY_H high; `open` is what a press on it sends. Without songs it is not there. Beat keeps it moving (main.blood).
-pub fn daily_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32, move open: Msg) {
-    if s.daily.songs.is_empty() { return }
+/// The card, `w` points wide and DAILY_H high. Without songs it is not there. Beat keeps it moving (main.blood).
+pub fn daily_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32) {
+    if s.net.daily.list.is_empty() { return }
     let card = v.scope_id().child(key)
     let hot = v.hover_within(card)
     let ours = day_ours(s)
@@ -586,24 +591,24 @@ pub fn daily_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32, m
     // The record's middle; a narrow card has only the rings round it.
     let record = if w >= DAY_FAN_MIN { w - 160.0 + 46.0 * out } else { w - 152.0 }
     let tints: [Option<[f32; 3]>; 3] = [.None, .None, .None]
-    for i in 0..std.num.min(s.daily.songs.len(), 3) {
-        if tones_at(s.pics, s.daily.songs[i].img) is .Some(tones) { tints[i] = .Some(tones.tint) }
+    for i in 0..std.num.min(s.net.daily.list.len(), 3) {
+        if tones_at(s.pics, s.net.daily.list[i].img) is .Some(tones) { tints[i] = .Some(tones.tint) }
     }
     let inks = aura_inks(tints)
     for i in 0u64..4 { for k in 0u64..3 { inks[i][k] = v.spring("${key}-ink-$i-$k", inks[i][k], over(0.5)) } }
-    let first = tones_at(s.pics, s.daily.songs[0].img)
+    let first = tones_at(s.pics, s.net.daily.list[0].img)
     let cover = v.spring("${key}-cover", if first is .Some(_) { 1.0 } else { 0.0 }, over(0.5))
     let none: [[f32; 3]; 0] = []
     let soft: [[f32; 3]] = match first { .Some(tones) => tones.soft, .None => none }
     let side = (if w >= DAY_FAN_MIN { 328.0 } else { 0.0 }) + (if w >= DAY_PICKS_MIN { 264.0 } else { 0.0 })
     let room = w - 64.0 - side
     let (title, day) = day_title_w(s, mut v, room)
-    let singers = std.num.min(v.measure_text(day_singers(s.daily.songs, s.lang), font(13.0, ui.FACE_REGULAR)), room)
+    let singers = std.num.min(v.measure_text(day_singers(s.net.daily.list, s.lang), font(13.0, ui.FACE_REGULAR)), room)
     let words_end = 32.0 + std.num.max(singers, title + 10.0 + day)
     let aura = readable(aura_of(w, inks, record / w, lit, s.daily.drift.at.to_f32(), cover), soft, words_end)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: DAILY_H } }) { mut v =>
-        v.on_click(move open)
-        v.describe(0u8, day_title(s.lang))
+        v.on_click(.Open(day_page(s.lang)))
+        v.describe(0u8, day_page(s.lang).name)
         if c.is_dark {
             cast(mut v, "shade", 14.0 + 8.0 * up, 34.0 + 12.0 * up, 14.0, 24.0, 0.5)
         } else {
