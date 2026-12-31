@@ -78,14 +78,12 @@ test "next and prev move and keep playing" {
     }
 }
 
-test "next at the end of a sequence stops and says so" {
+test "next after the last song goes on with the first, repeat or not" {
     provide { playback.Native } {
         let s = with_two()?
-        s.queue.mode = .Sequence
         update(mut s, .PlayAt(1))
         update(mut s, .Next)
-        assert s.queue.at == .Some(1)
-        assert s.problem == "已是最后一首。"
+        assert s.queue.at == .Some(0) && s.playing && s.problem.is_empty()
         finish(mut s)
     }
 }
@@ -113,25 +111,60 @@ test "pages switch" {
 test "play all starts at the first song in list order" {
     provide { playback.Native } {
         let s = with_two()?
-        s.queue.mode = .Random
+        s.queue.repeat = .All
+        update(mut s, .SetShuffle(true))
         s.problem = "队列里没有可播放的歌，请先选一首歌。"
         update(mut s, .PlayAll)
         assert s.playing
         assert s.queue.at == .Some(0)
-        assert s.queue.mode == .ListLoop
+        assert !s.queue.shuffle && s.queue.repeat == .All && s.queue.holds(s.library)
         assert s.problem.is_empty()
         finish(mut s)
     }
 }
 
-test "shuffle switches to random and starts playing" {
+test "shuffle play turns shuffle on and starts with the first song that can play" {
     provide { playback.Native } {
         let s = with_two()?
+        // Without a source for JOOX its songs give no link.
+        s.library.insert(0, Track { id: "jx:1", name: "J", source: "jx" })?
         update(mut s, .Shuffle)
-        assert s.playing
-        assert s.queue.mode == .Random
-        assert s.queue.at is .Some(_)
+        assert s.playing && s.queue.shuffle && s.queue.tracks.len() == 3
+        assert s.queue.at == .Some(0) && s.queue.tracks[0].id == s.library[1].id
+        update(mut s, .PlayAll)
+        assert !s.queue.shuffle && s.queue.at == .Some(1) && s.queue.holds(s.library)
         finish(mut s)
+    }
+}
+
+test "shuffle and repeat are two buttons: one leaves the other as it is, and the song plays on" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(1))
+        let id = s.queue.tracks[1].id.clone()
+        update(mut s, .SetRepeat(.One))
+        update(mut s, .SetShuffle(true))
+        assert s.queue.shuffle && s.queue.repeat == .One && s.playing && s.queue.at == .Some(0) && s.queue.tracks[0].id == id
+        update(mut s, .SetShuffle(false))
+        assert s.queue.repeat == .One && s.queue.at == .Some(1) && s.queue.tracks[1].id == id
+        finish(mut s)
+    }
+}
+
+test "a song on its way is waited for at its new place when the queue is mixed or loses a song before it" {
+    provide { playback.Native } {
+        for asked in [false, true] {
+            let s = State { queue: Queue { tracks: [qq_song(0), qq_song(1), qq_song(2), qq_song(3)], at: .Some(2) } }
+            if asked { s.replay = .Some(2) } else { s.replay_wait = .Some(2) }
+            update(mut s, .SetShuffle(true))
+            assert s.queue.at == .Some(0) && s.queue.tracks[0].id == "tx:m2"
+            assert if asked { s.replay == .Some(0) && s.replay_wait is .None } else { s.replay_wait == .Some(0) && s.replay is .None }
+            update(mut s, .SetShuffle(false))
+            assert if asked { s.replay == .Some(2) } else { s.replay_wait == .Some(2) }
+            drop_queued(mut s, 0)
+            assert s.queue.at == .Some(1) && s.queue.tracks[1].id == "tx:m2"
+            assert if asked { s.replay == .Some(1) } else { s.replay_wait == .Some(1) }
+        }
     }
 }
 
@@ -403,7 +436,7 @@ test "with the move on set, several songs that will not play are all passed, and
 
 test "a file the decoder cannot open says its format is not supported, not that the device failed" {
     provide { playback.Native } {
-        let s = State { library: [Track { id: "x", name: "X", path: "app/bloodlx/testdata/broken.ogg" }], queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/bloodlx/testdata/broken.ogg" }], mode: .ListLoop } }
+        let s = State { library: [Track { id: "x", name: "X", path: "app/bloodlx/testdata/broken.ogg" }], queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/bloodlx/testdata/broken.ogg" }], repeat: .All } }
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .PlayAt(0))
         assert !s.playing && s.queue.at == .Some(0)
@@ -414,7 +447,7 @@ test "a file the decoder cannot open says its format is not supported, not that 
 
 test "an output that will not open says the device failed, and the song does not play" {
     provide { playback.Native } {
-        let s = State { library: [Track { id: "a", name: "A", path: song() }], queue: Queue { tracks: [Track { id: "a", name: "A", path: song() }], mode: .ListLoop } }
+        let s = State { library: [Track { id: "a", name: "A", path: song() }], queue: Queue { tracks: [Track { id: "a", name: "A", path: song() }], repeat: .All } }
         playback.fail_device_opens(true)
         defer playback.fail_device_opens(false)
         update(mut s, .PlayAt(0))
@@ -515,7 +548,7 @@ test "a song picked on the local page plays from the library, and the library be
 
 test "a one-song list that will not play stops with its error" {
     provide { playback.Native } {
-        let s = State { library: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }], queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }], mode: .ListLoop }, next_on_error: true }
+        let s = State { library: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }], queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }], repeat: .All }, next_on_error: true }
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .PlayAt(0))
         assert s.queue.at == .Some(0) && !s.playing
@@ -756,7 +789,7 @@ test "the icon-only buttons and the song rows' buttons have the names a screen r
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         // `speak` keeps ASCII only, so the names are checked in English.
-        let s = State { library: many_songs(3), queue: Queue { tracks: many_songs(3), at: .Some(0) }, lang: .En }
+        let s = State { library: many_songs(3), queue: Queue { tracks: many_songs(3), at: .Some(0), repeat: .All }, lang: .En }
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         let controls = bar_id().child("center").child("controls-at").child("controls")
         assert w.a11y.speak(controls.child("shuffle")).contains("Shuffle")

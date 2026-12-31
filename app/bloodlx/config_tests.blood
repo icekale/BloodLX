@@ -11,7 +11,8 @@ test "settings, loved songs and the queue come back from the file" {
         s.platform_id = "tx"
         s.stage_style = 2
         provide { playback.Native } { for msg in [NowMsg.Pane(.Stage), .Sparks, .Pane(.Wall)] { update(mut s, .Now(msg)) } }
-        s.queue.mode = .Random
+        s.queue.shuffle = true
+        s.queue.home = [1, 0]
         s.queue.tracks = [Track { id: "a", name: "甲\t\"x\"", singer: "乙", interval_ms: 215000, path: "/m/a.flac" }, Track { id: "b", name: "B", source: "kw" }]
         s.queue.at = .Some(1)
         s.loved = [s.queue.tracks[0].clone()]
@@ -22,7 +23,7 @@ test "settings, loved songs and the queue come back from the file" {
         assert back.volume == 0.35 && back.exclusive && back.platform_id == "tx" && back.stage_style == 2
         // The page opens on the stage or the lyrics, whichever was used last, and never on the wall.
         assert back.now.sparks && back.now.pane is .Stage
-        assert back.queue.mode == .Random && back.queue.tracks.len() == 2
+        assert back.queue.shuffle && back.queue.home == [1, 0] && back.queue.repeat == .Off && back.queue.tracks.len() == 2
         assert back.queue.tracks[0].name == "甲\t\"x\"" && back.queue.tracks[0].interval_ms == 215000 && back.queue.tracks[1].source == "kw"
         if back.queue.at is .Some(i) {
             assert i == 1
@@ -99,10 +100,10 @@ test "a missing or broken file keeps the defaults, and bad values are clamped or
         assert s.volume == 0.8 && s.queue.tracks.is_empty() && s.loved.is_empty()
         std.sys.write_text(file.clone(), "{not json")?
         load_config(file.clone(), mut s)
-        assert s.volume == 0.8 && s.queue.mode == .ListLoop
+        assert s.volume == 0.8 && s.queue.repeat == .Off && !s.queue.shuffle
         std.sys.write_text(file.clone(), "{\"volume\":250,\"mode\":7,\"lyric_size\":99,\"stage_style\":9,\"platform\":\"zz\",\"loved\":[{\"name\":\"no id\"}],\"queue\":[{\"name\":\"no id\",\"interval_ms\":9000000000000000000}],\"queue_at\":5}")?
         load_config(file, mut s)
-        assert s.volume == 1.0 && s.queue.mode == .ListLoop && s.stage_style == 0 && s.platform_id == "kw" && s.lyric_size == 30
+        assert s.volume == 1.0 && s.queue.repeat == .All && !s.queue.shuffle && s.stage_style == 0 && s.platform_id == "kw" && s.lyric_size == 30
         assert s.queue.tracks.len() == 1 && s.queue.tracks[0].interval_ms == 86400000 && s.queue.at.is_none()
         assert s.loved.is_empty()
     }
@@ -235,7 +236,7 @@ test "the start page, the page last open, the move on after an error, the play m
         s.flow = false
         s.wave = false
         s.lyric_size = 36
-        s.queue.mode = .Sequence
+        s.queue.repeat = .One
         s.play_qualitys = ["flac", "128k"]
         s.download_dir = "D:\\歌 \"x\""
         assert save_config(file.clone(), s)
@@ -243,7 +244,7 @@ test "the start page, the page last open, the move on after an error, the play m
         load_config(file, mut back)
         assert back.start_page == 2 && back.page == .Home && back.next_on_error && back.download_dir == "D:\\歌 \"x\""
         assert !back.show_translation && back.lyric_size == 36 && !back.flow && !back.wave
-        assert back.queue.mode == .Sequence && back.play_qualitys.len() == 2 && back.play_qualitys[0] == "flac" && back.play_qualitys[1] == "128k"
+        assert back.queue.repeat == .One && !back.queue.shuffle && back.play_qualitys.len() == 2 && back.play_qualitys[0] == "flac" && back.play_qualitys[1] == "128k"
     }
 }
 
@@ -310,7 +311,7 @@ test "the changes the settings file keeps save it, and a playback tick does not"
     assert saves_config(.SetEq(0, 1.0))
     assert saves_config(.ResetEq)
     assert saves_config(.SetStartPage(0))
-    assert saves_config(.SetMode(.Sequence))
+    assert saves_config(.SetRepeat(.One)) && saves_config(.SetShuffle(true))
     assert saves_config(.SetLang(.En))
     assert saves_config(.ToggleNextOnError)
     assert saves_config(.QualityUp(1))
@@ -357,5 +358,24 @@ test "settings that can be neither read nor moved are not written over in that r
         load_config(file.clone(), mut s)
         assert s.config_off && s.problem.contains("config.json")
         assert !save_config(file.clone(), s) && std.sys.Fs.read_text(file)? == "{"
+    }
+}
+
+test "the four play modes of older files become shuffle and repeat, and their songs are mixed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-modes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        let modes = [(0u64, Repeat.All, false), (1, .One, false), (2, .All, true), (3, .Off, false)]
+        for (mode, repeat, mixed) in modes {
+            let songs: Vec<str> = []
+            for i in 0u64..5 { songs.push("{\"id\":\"$i\",\"name\":\"n\"}") }
+            std.sys.write_text(file.clone(), "{\"mode\":$mode,\"queue\":[${std.text.join(songs, ",")}],\"queue_at\":3}")?
+            let s = start_state("")
+            load_config(file.clone(), mut s)
+            assert s.queue.repeat == repeat && s.queue.shuffle == mixed && s.queue.tracks.len() == 5
+            assert s.queue.current() is .Some(tr) && tr.id == "3"
+            assert s.queue.at == .Some(if mixed { 0u64 } else { 3u64 }) && s.queue.home.len() == (if mixed { 5u64 } else { 0u64 })
+        }
     }
 }
