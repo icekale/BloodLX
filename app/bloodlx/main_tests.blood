@@ -454,6 +454,45 @@ test "a changed music folder fills the library at once, with no restart" {
     }
 }
 
+test "typing a music folder scans nothing, and Enter in its field reads the folder" {
+    provide { playback.Native } {
+        let s = State { page: .Settings, library: [Track { id: "x", name: "X", path: "x.mp3" }] }
+        update(mut s, .MusicDir("app/bloodlx/testdata"))
+        assert s.music_dir == "app/bloodlx/testdata" && s.library.len() == 1 && s.library[0].id == "x"
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        let read = false
+        for _ in 0..60 {
+            w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
+            lay_out(mut w, mut sh, s)
+            if w.field_route(w.focused()) is .None { continue }
+            w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                if msg is .ReadMusicDir { st.problem = "read" }
+                cmds
+            })
+            read = s.problem == "read"
+            if read { break }
+        }
+        assert read
+    }
+}
+
+test "reading the music folder clears an older error, and an emptied folder gives back the queue's songs" {
+    provide { std.sys.Host } {
+        let s = State { queue: Queue { tracks: [Track { id: "q", name: "Q", path: "q.mp3" }] } }
+        s.music_dir = "app/bloodlx/testdata/no-such-folder"
+        rescan_music_dir(mut s)
+        assert !s.problem.is_empty()
+        s.music_dir = "app/bloodlx/testdata"
+        rescan_music_dir(mut s)
+        assert s.problem.is_empty() && s.library.len() == 1 && s.library[0].name == "broken"
+        s.music_dir = ""
+        rescan_music_dir(mut s)
+        assert s.library.len() == 1 && s.library[0].id == "q"
+    }
+}
+
 test "a music folder picked from the dialog is set, and a cancelled one keeps the folder" {
     // The dialog itself is not opened here: a test would block on it.
     let s = State {}

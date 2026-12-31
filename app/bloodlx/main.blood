@@ -152,7 +152,9 @@ pub enum Msg {
     StopDownloads
     /// The download folder typed in Settings › General.
     DownloadDir(str)
+    /// The music folder typed in Settings; Enter in its field reads it (ReadMusicDir).
     MusicDir(str)
+    ReadMusicDir
     /// The music folder picked in the system's folder dialog.
     PickMusicDir
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
@@ -498,7 +500,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .StopDownloads => s.downloads = Vec.new()
         .DownloadDir(d) => s.download_dir = d.clone()
         .MusicDir(d) => s.music_dir = d.clone()
-        .PickMusicDir => {}
+        .PickMusicDir | .ReadMusicDir => {}
         .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
@@ -1788,13 +1790,14 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.text("music-label", t(s.lang, "音乐文件夹", "Music folder"), row)
         v.field("music-dir-field", "", s.music_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .MusicDir(d) })
         keep_arrows(mut v)
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ReadMusicDir)
         if can_pick_folder() {
             v.row("music-pick", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
                 v.on_click(.PickMusicDir)
                 v.text("music-pick-label", t(s.lang, "选择文件夹…", "Choose folder…"), row)
             }
         }
-        v.text("music-note", t(s.lang, "下次启动时，这个文件夹里的歌代替上次的队列成为音乐库；启动时命令行给的文件夹优先。留空则不扫描。文件夹打不开时，状态栏会说明。", "At the next start, the songs in this folder replace the saved queue as the library; a folder given on the command line comes first. Left empty, nothing is scanned. If the folder cannot be opened, the status bar says so."), note)
+        v.text("music-note", t(s.lang, "输入路径后按回车，这个文件夹里的歌马上成为音乐库，以后每次启动都会重新扫描；启动时命令行给的文件夹优先。留空则用上次的队列。文件夹打不开时，状态栏会说明。", "Press Enter after typing a path: the songs in this folder become the library at once, and each start scans it again; a folder given on the command line comes first. Left empty, the library is the saved queue. If the folder cannot be opened, the status bar says so."), note)
     }
 }
 
@@ -1814,10 +1817,13 @@ priv fn set_music_dir(mut s: State, move d: str) {
     if !d.is_empty() { s.music_dir = d }
 }
 
-/// Reads the music folder into the library at once, so a change shows without a restart. Empty means nothing to read.
-// shortcut: each key of a typed path rescans the folder, where a commit on Enter would scan once, upgrade when the field can say when editing ends.
+/// Reads the music folder into the library at once, so a change shows without a restart. With no folder set, the library is the queue again.
 priv fn rescan_music_dir(mut s: State) needs { std.sys.Fs } {
-    if s.music_dir.is_empty() { return }
+    s.problem = ""
+    if s.music_dir.is_empty() {
+        s.library = s.queue.tracks.clone()
+        return
+    }
     load_music_dir(mut s)
 }
 
@@ -2435,10 +2441,7 @@ pub fn main() -> u8 {
                 match msg.clone() {
                     .SetLang(l) => tray.set_english(l is .En)
                     .PickMusicDir => pick_music_dir(mut st)
-                    .MusicDir(d) => {
-                        st.music_dir = d.clone()
-                        rescan_music_dir(mut st)
-                    }
+                    .ReadMusicDir => rescan_music_dir(mut st)
                     _ => {}
                 }
                 let c = cmds
