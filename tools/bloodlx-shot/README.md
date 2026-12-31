@@ -46,19 +46,18 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/charts.png` | 排行榜页，三个榜单、流行指数榜的三首歌（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/lists.png` | 首页，推荐歌单：排序标签和歌单卡片（固定数据，不联网）。这份数据没有可用音源，所以顶部有「还没有可用的音源」入口，按钮去「设置 › 音源」 |
 | `/tmp/bloodlx-shots/shot/lists-open.png` | 推荐页，打开一张歌单：歌曲列表，上方是「存成列表」按钮（固定数据，不联网） |
-| `/tmp/bloodlx-shots/shot/settings.png` | 设置页的通用组：外观和启动页面 |
-| `/tmp/bloodlx-shots/shot/settings-playback.png` | 设置页的播放组：独占输出、优先音质（排序按钮）、默认播放模式、出错后下一首 |
-| `/tmp/bloodlx-shots/shot/settings-lyric.png` | 设置页的歌词组，“显示译文”开关 |
-| `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页的远程组（原名「远程与数据」，组里只有 WebDAV），地址和账号两个输入框，密码只显示为圆点（示例地址和假账号，不是真实的） |
-| `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页的快捷键组，四组按键和说明 |
-| `/tmp/bloodlx-shots/shot/sources.png` | 设置 › 音源：三个示例音源（示例名字），每行有版本、状态、开关、上移下移；上面是默认搜索平台 |
-| `/tmp/bloodlx-shots/shot/sources-import.png` | 设置 › 音源，导入中：六步进度条停在第 3 步「确认」，示例音源 D 等待安装 |
-| `/tmp/bloodlx-shots/shot/sources-result.png` | 设置 › 音源，导入结束：六步进度条停在第 6 步「结果」 |
+| `/tmp/bloodlx-shots/shot/settings.png` | 设置页的开头：外观组，和播放与音质组的前几行 |
+| `/tmp/bloodlx-shots/shot/settings-eq.png` | 设置页滚到「均衡器」：十段滑块和「全部归零」；下面是歌词组和音源组的开头 |
+| `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页滚到「网盘」：地址、账号和密码三个输入框，密码只显示为圆点（示例地址和假账号，不是真实的）；下面是应用与更新组 |
+| `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页滚到页尾的「快捷键」：九行说明和按键 |
+| `/tmp/bloodlx-shots/shot/sources.png` | 设置页滚到「音源」：三个示例音源（示例名字），每行有版本、平台、文件、上次失败的原因、上移下移、删除和开关；下面是默认搜索平台 |
+| `/tmp/bloodlx-shots/shot/sources-import.png` | 同上，导入中：六步停在第 3 步「确认」，示例音源 D 等待安装 |
+| `/tmp/bloodlx-shots/shot/sources-result.png` | 同上，导入结束：六步停在第 6 步「结果」 |
 | `/tmp/bloodlx-shots/shot/library-en.png` | 同 `library.png`，界面语言为 English（`lang` En） |
 | `/tmp/bloodlx-shots/shot/play-lyric-en.png` | 同 `play-lyric.png`，界面语言为 English |
 | `/tmp/bloodlx-shots/shot/charts-en.png` | 同 `charts.png`，界面语言为 English |
 | `/tmp/bloodlx-shots/shot/lists-en.png` | 同 `lists.png`，界面语言为 English |
-| `/tmp/bloodlx-shots/shot/settings-en.png` | 同 `settings.png`，界面语言为 English，通用页的语言行 |
+| `/tmp/bloodlx-shots/shot/settings-en.png` | 同 `settings.png`，界面语言为 English |
 | `/tmp/bloodlx-shots/shot/sources-import-en.png` | 同 `sources-import.png`，界面语言为 English |
 
 ## 880 × 580：窄窗口（最小可用尺寸）
@@ -69,9 +68,9 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/narrow-love.png` | 我喜欢页 |
 | `/tmp/bloodlx-shots/shot/narrow-lists.png` | 首页，顶部有「还没有可用的音源」入口 |
 | `/tmp/bloodlx-shots/shot/narrow-charts.png` | 排行榜页 |
-| `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的通用组：7 个分组芯片在一行内 |
+| `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的开头：外观组 |
 | `/tmp/bloodlx-shots/shot/narrow-settings-en.png` | 同上，English |
-| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 快捷键组：9 行快捷键和说明在 880 × 580 内 |
+| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 设置页滚到「快捷键」，九行中的最后一行在窗口下面 |
 | `/tmp/bloodlx-shots/shot/narrow-play-lyric.png` | 全屏播放页，歌词：封面缩到 137 点，歌词窗格 380 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-stage.png` | 全屏播放页，舞台：放不下封面，舞台 520 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-up-next.png` | 全屏播放页，待播放 |

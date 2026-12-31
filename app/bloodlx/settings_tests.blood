@@ -1,0 +1,440 @@
+namespace bloodlx
+
+/// A window so high that the whole settings page shows in it.
+priv const WHOLE_H: f32 = 4400.0
+
+/// The node at `path` of the settings page: its group, "card", its row, and so on.
+priv fn part(path: str) -> ui.Id {
+    let id = groups_id()
+    for key in path.split("/") { id = id.child(key) }
+    id
+}
+
+/// The settings with something in every list, in English as a test reads what is spoken.
+priv fn all_settings() -> State {
+    State {
+        page: .Settings, lang: .En, start_page: 0, eq: [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        source_path: "a.js", music_dir: "D:/Music", download_dir: "D:/New"
+        sources: [Source { path: "s0", name: "S0" }, Source { path: "s1", name: "S1", enabled: false }]
+        importing: .Some(Candidate { source: Source { path: "s2", name: "S2" }, author: "A", version: "1", homepage: "" })
+        prefs: Prefs { dialogs: true }
+    }
+}
+
+/// The window with `s` in it, `w` by `h`, where nothing takes time to move. Panes and focus are learnt from it as the window loop does.
+priv fn settings_window(mut s: State, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene: ui.Scene<Msg> = ui.Scene.new(w, h)
+    scene.prefer(ui.MotionPref.Instant)
+    redraw(mut scene, mut s)
+    scene
+}
+
+/// Draws until nothing is learnt from the picture any more.
+priv fn redraw(mut w: ui.Scene<Msg>, mut s: State) {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    for _ in 0..8 {
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        if !learn(mut s, w) { return }
+    }
+}
+
+/// Sends a key to the window, and applies what it answers.
+priv fn key(mut w: ui.Scene<Msg>, mut s: State, k: ui.KeyIn) needs { playback.Native } {
+    send(mut w, mut s, ui.Input.Key { key: k, mods: ui.Mods {} })
+    redraw(mut w, mut s)
+}
+
+/// Presses and lets go `x`, `y` points into the node `id`.
+priv fn press(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, x: f32, y: f32) needs { playback.Native } {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let (at_x, at_y) = (r.x + x, r.y + y)
+    for ev in [ui.Input.Move { x: at_x, y: at_y }, ui.Input.Down { x: at_x, y: at_y }, ui.Input.Up { x: at_x, y: at_y }] { send(mut w, mut s, ev) }
+    redraw(mut w, mut s)
+}
+
+/// The last message that `evs` make the window send. Nothing answers it, so the page stays as it is.
+priv fn sends(mut w: ui.Scene<Msg>, s: State, evs: [ui.Input]) -> Msg {
+    let st = State { asked: .Some(.Stay), ..s.clone() }
+    for ev in evs {
+        w.input_with(mut st, ev, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            st.asked = .Some(msg)
+            cmds
+        })
+    }
+    st.asked ?? .Stay
+}
+
+test "a press, Enter and Space on a control of the settings send what it says" {
+    let s = all_settings()
+    let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+    let rows = quality_rows(s.play_qualitys)
+    let lines: [(str, Msg)] = [
+        ("look/card/flow/switch", .Prefs(.ToggleFlow))
+        ("play/card/qualities-room/qualities/quality-0/down-slot/down", .QualityDown(rows[0]))
+        ("play/card/qualities-room/qualities/quality-1/up-slot/up", .QualityUp(rows[1]))
+        ("play/card/qualities-room/qualities/quality-3/switch", .ToggleQuality(rows[3]))
+        ("play/card/next/switch", .ToggleNextOnError)
+        ("eq/card/head/reset", .ResetEq)
+        ("lyric/card/translation/switch", .ToggleTranslation)
+        ("sources/card/importing/path/go", .Import)
+        ("sources/card/importing/path/field/wipe-at/wipe", .SourcePath(""))
+        ("sources/card/importing/candidate/buttons/cancel", .CancelImport)
+        ("sources/card/importing/candidate/buttons/install", .InstallImport)
+        ("sources/card/sources-room/sources/source-0/down-slot/down", .SourceDown(0))
+        ("sources/card/sources-room/sources/source-1/up-slot/up", .SourceUp(1))
+        ("sources/card/sources-room/sources/source-0/delete", .DeleteSource(0))
+        ("sources/card/sources-room/sources/source-1/switch", .ToggleSource(1))
+        ("storage/card/music/ways/drop", .Prefs(.DropMusicDir))
+        ("storage/card/music/ways/choose", .PickMusicDir)
+        ("storage/card/scan/go", .ReadMusicDir)
+        ("storage/card/download/ways/drop", .DownloadDir(""))
+        ("storage/card/download/ways/choose", .Prefs(.PickDownloadDir))
+        ("about/card/version/releases", .Prefs(.OpenSite("/releases")))
+        ("about/card/reports/issues", .Prefs(.OpenSite("/issues")))
+    ]
+    for (path, msg) in lines {
+        let id = part(path)
+        let .Some(r) = w.rect_of(id) else { assert false; return }
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        assert sends(mut w, s, [ui.Input.Down { x, y }, ui.Input.Up { x, y }]) == msg
+        assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }]) == msg
+        assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: .Space, mods: ui.Mods {} }]) == msg
+    }
+}
+
+test "segments choose by a press on a slot and by the arrows, Home and End, and a press that slips off chooses nothing" {
+    let s = State { theme: .System, ..all_settings() }
+    let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+    let id = part("look/card/theme/pick")
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let y = r.y + 16.0
+    for i in 0u64..3u64 {
+        let x = r.x + 3.0 + (r.w - 6.0) * (i.to_f32() + 0.5) / 3.0
+        assert sends(mut w, s, [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }]) == .SetTheme(theme_at(i))
+    }
+    let slots: [(ui.KeyIn, u64)] = [(.Right, 1), (.Down, 1), (.Left, 2), (.Up, 2), (.End, 2), (.Home, 0)]
+    for (k, i) in slots {
+        assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: k, mods: ui.Mods {} }]) == .SetTheme(theme_at(i))
+    }
+    assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: .Space, mods: ui.Mods {} }]) == .Stay
+    let x = r.x + r.w - 20.0
+    assert sends(mut w, s, [ui.Input.Down { x, y }, ui.Input.Up { x, y: y + 60.0 }]) == .Prefs(.Over(ui.Id.none(), 0, false))
+}
+
+test "a select opens on a press and on its keys, its light goes by the keys and the letters, and Enter or a press takes a choice" {
+    provide { playback.Native } {
+        let id = part("look/card/start/pick")
+        // Up from the first choice stays on it, and L goes to the next name with an L.
+        let ways: [([ui.KeyIn], u64)] = [
+            ([.Down], 1), ([.Up], 0), ([.End], 2), ([.End, .Home], 0), ([.PageDown, .Up], 1)
+            ([.Char { ch: 'l' }], 1), ([.Char { ch: 'l' }, .Char { ch: 'l' }], 2)
+        ]
+        for opener in [ui.KeyIn.Enter, .Space, .Down, .Up] {
+            for (keys, i) in ways {
+                let s = all_settings()
+                let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+                send(mut w, mut s, ui.Input.Focus { id })
+                key(mut w, mut s, opener)
+                assert s.prefs.list.open && s.prefs.list.of == id && s.prefs.list.hot == 0
+                for k in keys { key(mut w, mut s, k) }
+                assert s.prefs.list.hot == i && s.start_page == 0
+                key(mut w, mut s, if opener is .Space { .Space } else { ui.KeyIn.Enter })
+                assert !s.prefs.list.open && s.start_page == i
+            }
+        }
+        let s = all_settings()
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        press(mut w, mut s, id, 20.0, 16.0)
+        assert s.prefs.list.open
+        press(mut w, mut s, ui.Id.root().child("window").child("select-pop").child("select-at").child("select-box"), 30.0, 5.0 + 1.5 * CHOICE_PITCH)
+        assert !s.prefs.list.open && s.start_page == 1
+    }
+}
+
+test "Escape, Tab and a press beside an open list shut it and take nothing" {
+    provide { playback.Native } {
+        for way in 0..3 {
+            let s = all_settings()
+            let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+            press(mut w, mut s, part("look/card/start/pick"), 20.0, 16.0)
+            key(mut w, mut s, .Down)
+            assert s.prefs.list.open && s.prefs.list.hot == 1
+            if way == 0 { key(mut w, mut s, .Escape) }
+            if way == 1 { key(mut w, mut s, .Tab) }
+            if way == 2 { press(mut w, mut s, ui.Id.root().child("window"), 400.0, 40.0) }
+            assert !s.prefs.list.open && s.start_page == 0
+        }
+    }
+}
+
+test "a select's list lies under it, or over it where there is more room, stays in the window, and shows its choice" {
+    let names: Vec<str> = []
+    for i in 0..20 { names.push("n$i") }
+    let few: Vec<str> = ["a", "b", "c"]
+    let picks: Vec<Msg> = []
+    let id = part("a")
+    // 3 rows are 104 high.
+    let down = choices(id, ui.Rect { x: 500.0, y: 300.0, w: 100.0, h: 32.0 }, 580.0, 120.0, few, picks.clone(), 1)
+    assert !down.up && down.at.x == 480.0 && down.at.y == 336.0 && down.at.h == 104.0 && down.most() == 0.0 && down.y == 0.0
+    let up = choices(id, ui.Rect { x: 500.0, y: 500.0, w: 100.0, h: 32.0 }, 580.0, 120.0, few, picks.clone(), 1)
+    assert up.up && up.at.y + up.at.h == 496.0 && up.at.h == 104.0
+    // 20 rows are 648 high: they take the room there is over the select, and scroll.
+    let long = choices(id, ui.Rect { x: 500.0, y: 500.0, w: 100.0, h: 32.0 }, 580.0, 120.0, names, picks, 10)
+    assert long.up && long.at.y == STRIP_H + 4.0 && long.at.y + long.at.h == 496.0 && long.most() == 648.0 - long.at.h
+    // The chosen one stands in the middle.
+    assert long.under(500.0, long.at.y + long.at.h / 2.0) == .Some(10)
+    assert long.under(479.0, long.at.y + 9.0) is .None && long.under(500.0, long.at.y - 1.0) is .None
+    // A key that goes past the edge brings the row into the list, and nothing further.
+    long.light(19, true)
+    assert long.hot == 19 && long.y == long.most() && long.under(500.0, long.at.y + long.at.h - 10.0) == .Some(19)
+    long.light(0, true)
+    assert long.y == 0.0
+    let top = long.y
+    long.light(3, true)
+    assert long.y == top
+    // The pointer lights a row that is cut off without moving the list.
+    long.light(19, false)
+    assert long.hot == 19 && long.y == top
+}
+
+test "a slider goes where it is pressed and by its step with the arrows, and stops at its ends" {
+    provide { playback.Native } {
+        let s = State { lyric_size: LYRIC_MIN, ..all_settings() }
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        let band = part("eq/card/bands/sliders/band-0/slider")
+        send(mut w, mut s, ui.Input.Focus { id: band })
+        key(mut w, mut s, .Up)
+        assert s.eq[0] == 4.5
+        key(mut w, mut s, .Left)
+        assert s.eq[0] == 4.0
+        // Its middle changes nothing, its top is the most, and a drag past its foot the least.
+        press(mut w, mut s, band, 12.0, EQ_LONG / 2.0)
+        assert s.eq[0] == 0.0
+        press(mut w, mut s, band, 12.0, 2.0)
+        assert s.eq[0] == EQ_MAX
+        key(mut w, mut s, .Right)
+        assert s.eq[0] == EQ_MAX
+        let .Some(r) = w.rect_of(band) else { assert false; return }
+        for ev in [ui.Input.Down { x: r.x + 12.0, y: r.y + 60.0 }, ui.Input.Move { x: r.x + 12.0, y: r.y + EQ_LONG + 90.0 }] { send(mut w, mut s, ev) }
+        assert s.eq[0] == EQ_MIN && s.eq[1] == 0.0
+        let size = part("lyric/card/size/slider")
+        send(mut w, mut s, ui.Input.Up { x: r.x + 12.0, y: r.y + EQ_LONG + 90.0 })
+        send(mut w, mut s, ui.Input.Focus { id: size })
+        key(mut w, mut s, .Right)
+        assert s.lyric_size == LYRIC_MIN + 1
+        press(mut w, mut s, size, 179.0, 12.0)
+        assert s.lyric_size == LYRIC_MAX
+    }
+}
+
+test "a field of the settings sets what is typed in it, its cross empties it, and Enter goes on" {
+    provide { playback.Native } {
+        let song = Track { id: "x", name: "X", path: "x.mp3" }
+        let s = State { music_dir: "", download_dir: "", source_path: "", library: [song], prefs: Prefs {}, ..all_settings() }
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        for path in ["sources/card/importing/path", "storage/card/music/ways", "storage/card/download/ways", "webdav/card/url/room", "webdav/card/user/room"] {
+            send(mut w, mut s, ui.Input.Focus { id: part("$path/field/text") })
+            send(mut w, mut s, ui.Input.Commit { text: "a b" })
+            redraw(mut w, mut s)
+        }
+        assert s.source_path == "a b" && s.music_dir == "a b" && s.download_dir == "a b" && s.webdav.url == "a b" && s.webdav.user == "a b"
+        // Only Enter reads the folder.
+        assert s.library.len() == 1
+        let enter = ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }
+        assert sends(mut w, s, [ui.Input.Focus { id: part("sources/card/importing/path/field/text") }, enter.clone()]) == .Import
+        assert sends(mut w, s, [ui.Input.Focus { id: part("storage/card/music/ways/field/text") }, enter]) == .ReadMusicDir
+        press(mut w, mut s, part("sources/card/importing/path/field/wipe-at/wipe"), 13.0, 13.0)
+        assert s.source_path == "" && w.rect_of(part("sources/card/importing/path/field/wipe-at/wipe")) is .None
+    }
+}
+
+/// The field of the password.
+priv fn secret_id() -> ui.Id { part("webdav/card/password/room/field") }
+
+test "the password is typed and corrected in its middle, while the window draws and speaks only dots" {
+    provide { playback.Native } {
+        let s = all_settings()
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        send(mut w, mut s, ui.Input.Focus { id: secret_id() })
+        send(mut w, mut s, ui.Input.Commit { text: "密Zq" })
+        redraw(mut w, mut s)
+        assert s.webdav.password == "密Zq"
+        key(mut w, mut s, .Left)
+        key(mut w, mut s, .Left)
+        send(mut w, mut s, ui.Input.Commit { text: "é" })
+        redraw(mut w, mut s)
+        assert s.webdav.password == "密éZq"
+        key(mut w, mut s, .Backspace)
+        key(mut w, mut s, .Delete)
+        assert s.webdav.password == "密q"
+        send(mut w, mut s, ui.Input.Commit { text: "Zebra" })
+        redraw(mut w, mut s)
+        assert s.webdav.password == "密Zebraq"
+        // 7 letters, each a dot of 3 bytes.
+        assert w.a11y.speak(secret_id()) == "Password, text field, ${"?".repeat(21)}"
+        for id in w.slab.v.decl.id { assert !w.a11y.speak(id).contains("Zebra") }
+        let drawn = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+        assert drawn.contains("Keyboard shortcuts") && !drawn.contains("Zebra")
+        // Without a letter typed it is not saved again, and with one it is.
+        s.config_dirty = false
+        key(mut w, mut s, .Left)
+        assert !s.config_dirty
+        key(mut w, mut s, .Backspace)
+        assert s.config_dirty && s.webdav.password == "密Zebaq"
+    }
+}
+
+test "a password that was read from the saved settings is behind the dots, whatever was typed before" {
+    provide { playback.Native } {
+        let s = State { webdav: Webdav { password: "old" }, prefs: Prefs { secret: ui.TextField { value: "older", rev: 7 } }, ..all_settings() }
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        send(mut w, mut s, ui.Input.Focus { id: secret_id() })
+        send(mut w, mut s, ui.Input.Commit { text: "1" })
+        assert s.webdav.password == "old1"
+    }
+}
+
+test "a caret among the dots stands at the same letter of the password" {
+    let f = ui.TextField { value: "a密é", selection: ui.FieldSelection { anchor: 1, caret: 4 } }
+    let d = dots_of(f)
+    assert d.value == "•••" && d.selection.anchor == 3 && d.selection.caret == 6
+    assert letter_at(f.value, 0) == 0 && letter_at(f.value, 3) == 1 && letter_at(f.value, 6) == 4 && letter_at(f.value, 9) == f.value.len
+    // A place past the end is the end.
+    assert letter_at(f.value, 30) == f.value.len
+}
+
+/// Where the settings page shows, between the strip and the player bar.
+priv fn view_of(w: ui.Scene<Msg>) -> ui.Rect { w.rect_of(Area.Page.id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+/// Whether the node `id` is wholly in the page's view.
+priv fn in_view(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let view = view_of(w)
+    w.rect_of(id) is .Some(r) && r.y >= view.y - 0.5 && r.y + r.h <= view.y + view.h + 0.5
+}
+
+test "in the smallest window the settings scroll to their end by the wheel, by Page Down and by Tab, which shows each control it comes to" {
+    provide { playback.Native } {
+        let end = part("keys/card/key-8")
+        for way in 0..3 {
+            let s = all_settings()
+            let w = settings_window(mut s, WIN_MIN_W, WIN_MIN_H)
+            assert view_of(w).h == WIN_MIN_H - STRIP_H - BAR_H && !in_view(w, end)
+            if way == 0 {
+                // Over a slider and a select too.
+                for _ in 0..80 { send(mut w, mut s, ui.Input.Wheel { x: 600.0, y: 300.0, dy: 100.0, precise: true }); redraw(mut w, mut s) }
+            } else if way == 1 {
+                for _ in 0..20 { key(mut w, mut s, .PageDown) }
+            } else {
+                // There are 50, and backwards the last one is not counted again.
+                for (shift, last) in [(false, "about/card/reports/issues"), (true, "look/card/theme/pick")] {
+                    let seen: u64 = 0
+                    for _ in 0..150 {
+                        send(mut w, mut s, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods { shift: shift } })
+                        redraw(mut w, mut s)
+                        if !lies_in(w, w.focused(), Area.Page.id().child("list").child("body")) { continue }
+                        seen = seen + 1
+                        assert s.prefs.focus == w.focused() && in_view(w, w.focused())
+                        if w.focused() == part(last) { break }
+                    }
+                    assert seen >= 49 && w.focused() == part(last)
+                }
+                continue
+            }
+            assert in_view(w, end) && s.panes[Area.Page.ix()].y == s.panes[Area.Page.ix()].most
+            if way == 1 {
+                for _ in 0..20 { key(mut w, mut s, .PageUp) }
+                assert s.panes[Area.Page.ix()].y == 0.0
+            }
+        }
+    }
+}
+
+test "a page opens the settings at their sources, from any place of any page" {
+    provide { playback.Native } {
+        for (w0, h) in [(WINDOW_W, WINDOW_H), (WIN_MIN_W, WIN_MIN_H)] {
+            for page in [Page.Local, .Settings] {
+                let s = State { page: page, ..all_settings() }
+                let w = settings_window(mut s, w0, h)
+                for _ in 0..20 { key(mut w, mut s, .PageDown) }
+                update(mut s, .OpenSources)
+                redraw(mut w, mut s)
+                let .Some(r) = w.rect_of(groups_id().child("sources")) else { assert false; return }
+                assert s.page == .Settings && std.f32.abs(r.y - view_of(w).y) < 1.0
+                // It stays free to scroll, and the next visit starts at the top.
+                key(mut w, mut s, .PageUp)
+                let .Some(up) = w.rect_of(groups_id().child("sources")) else { assert false; return }
+                assert up.y > r.y
+                update(mut s, .Go(.Settings))
+                redraw(mut w, mut s)
+                assert s.panes[Area.Page.ix()].y == 0.0
+            }
+        }
+    }
+}
+
+test "the controls of the settings say their names and how they are set" {
+    let s = State { next_on_error: true, show_translation: false, theme: .Light, wave: true, ..all_settings() }
+    let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+    let lines: [(str, str)] = [
+        ("look/card/theme", "Theme")
+        ("look/card/theme/pick", "radio button, Light, checked")
+        ("look/card/lang", "Language")
+        ("look/card/wave/pick", "Progress bar Wave")
+        ("look/card/start/pick", "Start page Discover")
+        ("play/card/qualities-room/qualities/quality-0/down-slot/down", "button, Move FLAC 24-bit down")
+        ("play/card/qualities-room/qualities/quality-0/switch", "button, Prefer FLAC 24-bit, checked")
+        ("play/card/next/switch", "button, Next song after an error, checked")
+        ("eq/card/bands/sliders/band-0/slider", "31 Hz +4.0 dB")
+        ("lyric/card/translation/switch", "button, Show translation")
+        ("lyric/card/size/slider", "Lyric size 30")
+        ("sources/card/importing/path/field/text", "File path or web address, text field, a.js")
+        ("sources/card/sources-room/sources/source-0/switch", "button, Enable S0, checked")
+        ("sources/card/sources-room/sources/source-1/switch", "button, Enable S1")
+        ("sources/card/sources-room/sources/source-1/up-slot/up", "button, Move S1 up")
+        ("sources/card/sources-room/sources/source-1/delete", "button, Delete S1")
+    ]
+    for (path, says) in lines {
+        let said = w.a11y.speak(part(path))
+        assert said.contains(says) && said.contains("checked") == says.contains("checked")
+    }
+}
+
+test "a select shows that it has the focus when a key shut its list, and after a press only from the next key on" {
+    provide { playback.Native } {
+        for by_key in [true, false] {
+            let s = all_settings()
+            let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+            let id = part("look/card/start/pick")
+            press(mut w, mut s, id, 20.0, 16.0)
+            if by_key { key(mut w, mut s, .Escape) } else { press(mut w, mut s, ui.Id.root().child("window"), 400.0, 40.0) }
+            // What `answer` tells the window to do then.
+            send(mut w, mut s, ui.Input.Focus { id: s.prefs.list.of })
+            redraw(mut w, mut s)
+            assert w.focused() == id && (s.prefs.focus == id) == by_key
+            // The next one is the arrow down of the first quality: its arrow up has nowhere to go and is not there.
+            key(mut w, mut s, .Tab)
+            assert s.prefs.focus == part("play/card/qualities-room/qualities/quality-0/down-slot/down")
+            send(mut w, mut s, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods { shift: true } })
+            redraw(mut w, mut s)
+            assert s.prefs.focus == id
+        }
+    }
+}
+
+test "the settings only this page has are set and saved" {
+    provide { playback.Native } {
+        let s = State { flow: true, wave: false, ..all_settings() }
+        for msg in [Msg.Prefs(.ToggleFlow), .Prefs(.Wave(true)), .Prefs(.DropMusicDir)] {
+            assert saves_config(msg)
+            update(mut s, msg.clone())
+        }
+        assert !s.flow && s.wave && s.music_dir == ""
+        // Moving over a control or opening a list is nothing to save.
+        assert !saves_config(.Prefs(.Shut(true))) && !saves_config(.Prefs(.Over(ui.Id.none(), 0, false)))
+    }
+}
+
+test "the version in the settings is the package's" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("app/bloodlx/package.blood")?.contains("version: \"$VERSION\"") }
+}

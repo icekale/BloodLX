@@ -1,0 +1,546 @@
+/// The controls of the settings, for every page and dialog that needs one: segments, switches, selects, text fields, sliders and buttons, and the
+/// cards with rows they stand in. They look, move and answer as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its
+/// internal/app/ui_segmented.go, ui_settings_controls.go and ui_settings.go, with its toolkit's switch, select, text field and focus ring.
+namespace bloodlx
+
+priv const WHITE_INK: u32 = 0xffffffu32
+
+/// How words in one colour look.
+priv fn inked(size: f32, face: u8, ink: ui.Color) -> ui.Style { ui.Style { font: font(size, face), color: .Some(ink) } }
+
+/// The room a box keeps free at each side.
+priv fn sides(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom, specified: true } }
+
+// ---- Cards and their rows ----
+
+/// The card of a group of settings: `body` draws its rows.
+pub fn card(mut v: ui.View<Msg>, c: Palette, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let look = if c.is_dark {
+        ui.Style { bg: .Some(c.sage(1)), border: .Some(c.sage(5)), border_w: 1.0, radius: 12.0 }
+    } else {
+        let shade = ui.Style { shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: black(0.045).a }
+        ui.Style { bg: .Some(c.card), border: .Some(c.ink(c.card, 0.085)), border_w: 1.0, radius: 14.0, ..shade }
+    }
+    // 16 for the room at the sides and 1 all round for the edge.
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(17.0, 1.0), style: v.style(look) }) { mut v => body(mut v) }
+}
+
+/// The hairline between two rows of a card. It takes no room: it lies on the edge they share.
+pub fn rule(mut v: ui.View<Msg>, c: Palette, key: str) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(if c.is_dark { c.sage(3) } else { c.line }) }) })
+    }
+}
+
+/// The quiet title over a group's card.
+pub fn group_title(mut v: ui.View<Msg>, c: Palette, key: str, title: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: sides(4.0, 14.0, 4.0, 4.0) }) { mut v =>
+        v.text_box("title", title, .Fill, .Fixed { pt: 16.0 }, v.style(inked(12.0, ui.FACE_SEMIBOLD, if c.is_dark { c.muted } else { c.faint })))
+        v.describe_heading()
+    }
+}
+
+/// Words that say more about a row, as long as they need to be; none for "".
+pub fn small_print(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) {
+    if text.is_empty() { return }
+    // 18 high, where Lilt has 16.8: a second line that is lower than its font asks for is not drawn.
+    let face = ui.Font { line_height: 18.0, trim_line_height: false, ..font(12.0, ui.FACE_REGULAR) }
+    v.text_box(key, text, .Fill, .Hug, v.style(ui.Style { font: face, color: .Some(ink) }))
+}
+
+/// A row of a card: what it sets and a word about it on the left, its control on the right.
+pub fn setting(mut v: ui.View<Msg>, c: Palette, key: str, label: str, about: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 48.0, gap: 16.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+        // Heights and gaps are even here and in the lists, or the control beside the words would lie between two pixels.
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("label", label, .Fill, .Fixed { pt: 18.0 }, v.style(inked(13.5, ui.FACE_MEDIUM, c.text)))
+            small_print(mut v, "about", about, c.muted)
+        }
+        control(mut v)
+    }
+}
+
+// ---- What they share ----
+
+/// The ring of the segments, the switches, the setting buttons and the selects.
+priv const RING: u32 = 0x30a46cu32
+
+/// Lilt's ring, 1 point off the control whose stack it is drawn in, `w` by `h` with corners `r`: only while the keyboard is on it.
+pub fn ring(s: State, mut v: ui.View<Msg>, w: f32, h: f32, r: f32, ink: ui.Color) {
+    if s.prefs.focus == v.scope_id() { ring_at(mut v, 0.0, w, h, r, ink) }
+}
+
+/// The ring round a box `x` points into the stack.
+priv fn ring_at(mut v: ui.View<Msg>, x: f32, w: f32, h: f32, r: f32, ink: ui.Color) {
+    v.canvas("ring", ui.Size { w: 1.0, h: 1.0 }) { mut cx, _t =>
+        let st = ui.canvas.StrokeStyle { width: 2.0, ink }
+        let (left, top, right, foot, q) = (x - 2.0, -2.0f32, x + w + 2.0, h + 2.0, r + 2.0)
+        let half: f32 = 3.14159265
+        cx.line(ui.canvas.Pt.new(left + q, top), ui.canvas.Pt.new(right - q, top), st)
+        cx.line(ui.canvas.Pt.new(left + q, foot), ui.canvas.Pt.new(right - q, foot), st)
+        cx.line(ui.canvas.Pt.new(left, top + q), ui.canvas.Pt.new(left, foot - q), st)
+        cx.line(ui.canvas.Pt.new(right, top + q), ui.canvas.Pt.new(right, foot - q), st)
+        cx.arc(ui.canvas.Pt.new(left + q, top + q), q, half, half * 1.5, st)
+        cx.arc(ui.canvas.Pt.new(right - q, top + q), q, half * 1.5, half * 2.0, st)
+        cx.arc(ui.canvas.Pt.new(right - q, foot - q), q, 0.0, half * 0.5, st)
+        cx.arc(ui.canvas.Pt.new(left + q, foot - q), q, half * 0.5, half, st)
+    }
+}
+
+/// The ground and the edge of a button or a select: at rest, under the pointer, held down.
+priv fn surface(c: Palette, hot: bool, held: bool, danger: bool) -> (ui.Color, ui.Color) {
+    if danger && held { return (c.red(if c.is_dark { 4 } else { 3 }), c.red(7)) }
+    if danger && hot { return (c.red(if c.is_dark { 3 } else { 2 }), c.red(6)) }
+    if c.is_dark { return (c.sage(if held { 5 } else if hot { 4 } else { 3 }), c.sage(if hot || held { 7 } else { 6 })) }
+    let bg = c.ink(c.card, if held { 0.06 } else if hot { 0.03 } else { 0.0 })
+    (bg, c.ink(bg, if hot || held { 0.16 } else { 0.1 }))
+}
+
+/// The box such a surface makes, 32 points high.
+priv fn surface_look(c: Palette, bg: ui.Color, edge: ui.Color) -> ui.Style {
+    let shade = ui.Style { shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: black(if c.is_dark { 0.24 } else { 0.05 }).a }
+    ui.Style { bg: .Some(bg), border: .Some(edge), border_w: 1.0, radius: 8.0, transition: .Snap, ..shade }
+}
+
+/// The control whose box is open sends `msg` for a press, Enter and Space. Elsewhere Space plays and pauses; on the settings it presses the
+/// control with the focus, as in Lilt.
+priv fn on_press(mut v: ui.View<Msg>, move msg: Msg) {
+    v.on_key(.Space, ui.Mods {}, msg.clone())
+    v.on_click(move msg)
+}
+
+// ---- Buttons ----
+
+/// A quiet icon alone, 30 points wide.
+pub fn small_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, move msg: Msg) {
+    icon_button(s, mut v, c, key, label, icon, 14.0, c.muted, msg.clone())
+    v.on_key(.Space, ui.Mods {}, move msg)
+}
+
+/// A button with a word. A `danger` button takes something away for good.
+pub fn button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, danger: bool, move msg: Msg) {
+    word_button(s, mut v, c, key, label, danger, false, move msg)
+}
+
+/// A button that opens a page in the browser.
+pub fn link_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, move msg: Msg) {
+    word_button(s, mut v, c, key, label, false, true, move msg)
+}
+
+priv fn word_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, danger: bool, link: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let face = font(13.0, ui.FACE_REGULAR)
+    let w = std.num.max(std.f32.ceil(v.measure_text(label, face)) + if link { 43.0 } else { 30.0 }, 80.0)
+    let (bg, edge) = surface(c, v.hover_within(id), s.pressed == id, danger)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, style: v.style(surface_look(c, bg, edge)) }) { mut v =>
+        on_press(mut v, move msg)
+        v.describe(0u8, label)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+            v.text("label", label, v.style(ui.Style { font: face, color: .Some(if danger { c.danger } else { c.text }) }))
+            if link { draw_icon(mut v, c, "icon", .ArrowUpRight, 13.0, c.muted) }
+        }
+        ring(s, mut v, w, 32.0, 8.0, rgb(RING))
+    }
+}
+
+// ---- The switch ----
+
+/// A switch. `label` is what a screen reader calls it.
+pub fn toggle(s: State, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let k = v.spring("${key}-on", if on { 1.0 } else { 0.0 }, over(0.14))
+    let off = rgb(if s.is_dark { 0x5a5a60u32 } else { 0xbcbcc1u32 })
+    let look = v.style(ui.Style { bg: .Some(off.mix_srgb(rgb(RING), k)), radius: 10.0, transition: .Snap })
+    v.stack(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, style: look }) { mut v =>
+        on_press(mut v, move msg)
+        v.describe(ui.SELECTABLE | if on { ui.CHECKED } else { 0u8 }, label)
+        v.row("knob-at", ui.Box { w: .Fill, h: .Fill, pad: sides(2.0 + 16.0 * k, 2.0, 0.0, 2.0) }) { mut v =>
+            let knob = ui.Style { bg: .Some(rgb(WHITE_INK)), radius: 8.0, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: black(0.25).a, transition: .Snap }
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(knob) })
+        }
+        ring(s, mut v, 36.0, 20.0, 10.0, rgb(RING))
+    }
+}
+
+// ---- Segments ----
+
+/// The pill of the segments: a little bounce, as it lands.
+priv const SEGMENT_GLIDE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.26, bounce: 0.14 }
+    exit: motion.Spring { duration: 0.26, bounce: 0.14 }
+}
+
+/// A choice between a few words, all in sight, with a pill that glides to the chosen one, `on`. A press chooses, and so do the arrow keys, Home
+/// and End: `pick` says what choosing one sends.
+pub fn segments(s: State, mut v: ui.View<Msg>, c: Palette, key: str, labels: Vec<str>, on: u64, pick: |u64| -> Msg) {
+    let n = labels.len()
+    let slot: f32 = 56.0
+    for l in labels { slot = std.num.max(slot, std.f32.ceil(v.measure_text(l, font(13.0, ui.FACE_REGULAR))) + 28.0) }
+    let id = v.scope_id().child(key)
+    let over_it = v.hover_within(id) && s.prefs.hot == id
+    let shell = if c.is_dark { c.sage(3) } else { c.card }
+    let pill_bg = if c.is_dark { c.sage(5) } else { c.sage(3).mix_srgb(c.sage(4), 0.35) }
+    let at = v.spring("${key}-at", on.to_f32(), SEGMENT_GLIDE)
+    // How far each slot shows that the pointer is on it.
+    let warm: Vec<f32> = []
+    for i in 0u64..n { warm.push(v.spring("${key}-warm-$i", if over_it && s.prefs.part == i { 1.0 } else { 0.0 }, over(0.14))) }
+    v.stack(key, ui.Box { w: .Fixed { pt: n.to_f32() * slot + 6.0 }, h: .Fixed { pt: 32.0 }, style: v.style(surface_look(c, shell, c.sage(6))) }) { mut v =>
+        for i in 0u64..n {
+            let x = 3.0 + i.to_f32() * slot
+            // No line beside the pill, nor beside a slot that is lit.
+            let far = clamp01(std.num.max(i.to_f32() - 1.0 - at, at - i.to_f32()))
+            if i > 0 && far > 0.0 {
+                let line = c.ink(shell, 0.1 * far * (1.0 - 0.8 * std.num.max(warm[i - 1], warm[i])))
+                box_at(mut v, "line-$i", x - 0.5, 8.0, 1.0, 16.0, ui.Style { bg: .Some(line) })
+            }
+            let held = s.prefs.held && over_it && s.prefs.part == i
+            if i != on && (held || warm[i] > 0.01) {
+                let (hover, down) = if c.is_dark { (c.sage(4), c.sage(5)) } else { (c.sage(2), c.sage(3)) }
+                box_at(mut v, "slot-$i", x, 3.0, slot, 26.0, ui.Style { bg: .Some(if held { down } else { shell.mix_srgb(hover, warm[i]) }), radius: 5.0 })
+            }
+        }
+        let pill_edge = c.ink(pill_bg, if c.is_dark { 0.08 } else { 0.06 })
+        let pill = ui.Style { bg: .Some(pill_bg), border: .Some(pill_edge), border_w: 1.0, radius: 5.0, transition: .Snap }
+        box_at(mut v, "pill", 3.0 + at * slot, 3.0, slot, 26.0, pill)
+        v.row("labels", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+            for i in 0u64..n {
+                let near = std.num.max(1.0 - std.f32.abs(at - i.to_f32()), 0.78 * warm[i])
+                v.row("label-$i", ui.Box { w: .Fixed { pt: slot }, h: .Hug, justify: .Center }) { mut v =>
+                    let face = if i == on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+                    v.text("word", labels[i], v.style(inked(13.0, face, c.muted.mix_srgb(c.text, clamp01(near)))))
+                }
+            }
+        }
+        if s.prefs.focus == id { part_at(mut v, "ring-at", 0.0, 3.0) { mut v => ring_at(mut v, 3.0 + on.to_f32() * slot, slot, 26.0, 5.0, rgb(RING)) } }
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        let i = std.num.min((std.num.max(e.x - 3.0, 0.0) / slot).to_u64(), n - 1)
+        let inside = e.x >= 0.0 && e.x < e.rect.w && e.y >= 0.0 && e.y < e.rect.h
+        match e.kind {
+            .Move => {
+                let (hot, held) = (if inside { id } else { ui.Id.none() }, s.prefs.held && inside)
+                if s.prefs.hot == hot && s.prefs.part == i && s.prefs.held == held { .Pass } else { .Send(.Prefs(.Over(hot, i, held))) }
+            }
+            .Leave => .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
+            .Down { button, .. } if button is .Left => .Send(.Prefs(.Over(id, i, true)))
+            .Up { button } if button is .Left && inside => .Send(pick(i))
+            .Up { .. } => .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
+            .Key { key: k, .. } if k is .Space => .Take
+            .Key { key: k, .. } => {
+                let to = match k {
+                    .Right | .Down => (on + 1) % n
+                    .Left | .Up => (on + n - 1) % n
+                    .Home => 0u64
+                    .End => n - 1
+                    _ => return .Pass
+                }
+                .Send(pick(to))
+            }
+            _ => .Pass
+        }
+    })
+    v.describe(0u8, labels[on])
+    v.describe_radio(true)
+}
+
+/// Draws `body` at a place of the stack it is in.
+priv fn part_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, pad: sides(std.num.max(x, 0.0), std.num.max(y, 0.0), 0.0, 0.0) }) { mut v => body(mut v) }
+}
+
+/// A box `w` by `h` at a place of the stack it is in.
+priv fn box_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, look: ui.Style) {
+    part_at(mut v, key, x, y) { mut v => v.rect("fill", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(look) }) }
+}
+
+// ---- The select ----
+
+/// A row of a select's list is 30 points high, with 2 to the next, and the list's edges take 5 each.
+priv const CHOICE_PITCH: f32 = 32.0
+
+/// How high a list with `n` rows is.
+priv fn list_h(n: u64) -> f32 { n.to_f32() * CHOICE_PITCH + 8.0 }
+
+/// The open list of a select: what it shows, where it lies, and what each choice sends. `State.prefs` holds the one there is.
+@derive(Eq)
+pub struct Choices {
+    /// The select it belongs to, and whether it is open: it fades out as it closes.
+    pub of: ui.Id = ui.Id.none()
+    pub open: bool = false
+    /// Its place in the window, and whether it lies above its select.
+    pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub up: bool = false
+    pub names: Vec<str> = []
+    pub picks: Vec<Msg> = []
+    /// The one chosen, the one the pointer or the keys are on, and how far the list is scrolled.
+    pub on: u64 = 0
+    pub hot: u64 = 0
+    pub y: f32 = 0.0
+}
+
+/// How far the list scrolls.
+pub fn Choices.most(l: Choices) -> f32 { std.num.max(list_h(l.names.len()) - l.at.h, 0.0) }
+
+/// The choice at a place in the window.
+pub fn Choices.under(l: Choices, x: f32, y: f32) -> Option<u64> {
+    let down = y - l.at.y - 5.0 + l.y
+    let i = (std.num.max(down, 0.0) / CHOICE_PITCH).to_u64()
+    if x < l.at.x || x >= l.at.x + l.at.w || y < l.at.y || y >= l.at.y + l.at.h || i >= l.names.len() { .None } else { .Some(i) }
+}
+
+/// Puts the light on choice `i`; with `show` the list turns to it.
+pub fn Choices.light(mut l: Choices, i: u64, show: bool) {
+    l.hot = i
+    if !show { return }
+    let top = i.to_f32() * CHOICE_PITCH
+    l.y = std.num.clamp(l.y, std.num.max(top + 40.0 - l.at.h, 0.0), std.num.max(std.num.min(top, l.most()), 0.0))
+}
+
+/// A choice from a list that opens on a press, Enter, Space, Up or Down. `label` is its name for a screen reader, `names` are its choices, `on` is
+/// the one chosen, and `pick` says what choosing one sends.
+pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, names: Vec<str>, on: u64, pick: |u64| -> Msg) {
+    let id = v.scope_id().child(key)
+    let open = s.prefs.list.open && s.prefs.list.of == id
+    let k = v.spring("${key}-open", if open { 1.0 } else { 0.0 }, over(0.15))
+    let warm = v.spring("${key}-warm", if v.hover_within(id) { 1.0 } else { 0.0 }, over(0.12))
+    let w = v.spring("${key}-w", std.num.clamp(std.f32.ceil(v.measure_text(names[on], font(13.0, ui.FACE_REGULAR))) + 48.0, 88.0, 180.0), over(0.15))
+    let ((rest, rest_edge), (hover, hover_edge)) = (surface(c, false, false, false), surface(c, true, false, false))
+    let bg = rest.mix_srgb(hover, warm).mix_srgb(c.sage(if c.is_dark { 4 } else { 2 }), k)
+    let edge = rest_edge.mix_srgb(hover_edge, warm).mix_srgb(c.sage(8), k)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, style: v.style(surface_look(c, bg, edge)) }) { mut v =>
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: sides(13.0, 0.0, 11.0, 0.0) }) { mut v =>
+            words(mut v, "name", names[on], 13.0, ui.FACE_REGULAR, c.text)
+            chevron(mut v, 14.0, c.muted.mix_srgb(c.text, k), k)
+        }
+        ring(s, mut v, w, 32.0, 8.0, rgb(RING))
+    }
+    // The list is as wide as its longest name.
+    let wide = std.num.max(w, 108.0)
+    for n in names { wide = std.num.max(wide, std.f32.ceil(v.measure_text(n, font(13.0, ui.FACE_MEDIUM))) + 56.0) }
+    let foot = v.vp().h
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Down { button, .. } if button is .Left => {}
+            .Key { key: k, .. } if k is .Enter || k is .Space || k is .Up || k is .Down => {}
+            // A press that goes on to the list chooses where it ends.
+            .Move if open => return match s.prefs.list.under(e.rect.x + e.x, e.rect.y + e.y) {
+                .Some(i) => if i == s.prefs.list.hot { .Pass } else { .Send(.Prefs(.At(i, false))) }
+                .None => .Pass
+            }
+            .Up { .. } if open => return match s.prefs.list.under(e.rect.x + e.x, e.rect.y + e.y) {
+                .Some(i) => .Send(.Prefs(.Pick(i, false)))
+                .None => .Pass
+            }
+            _ => return .Pass
+        }
+        let picks: Vec<Msg> = []
+        for i in 0u64..names.len() { picks.push(pick(i)) }
+        .Send(.Prefs(.Open(choices(id, e.rect, foot, std.num.min(wide, 240.0), names, move picks, on))))
+    })
+    v.describe(0u8, "$label ${names[on]}")
+}
+
+/// The list, `wide`, of the select `id`, which lies `at` in a window with its foot at `foot`: under it, or over it where there is more room.
+priv fn choices(id: ui.Id, at: ui.Rect, foot: f32, wide: f32, names: Vec<str>, move picks: Vec<Msg>, on: u64) -> Choices {
+    let (above, below) = (at.y - STRIP_H - 8.0, foot - at.y - at.h - 8.0)
+    let full = list_h(names.len())
+    let up = full > below && above > below
+    let high = std.num.min(full, if up { above } else { below })
+    let l = Choices {
+        of: id, open: true, up, names: names.clone(), picks, on, hot: on
+        at: ui.Rect { x: std.num.max(at.x + at.w - wide, 8.0), y: if up { at.y - 4.0 - high } else { at.y + at.h + 4.0 }, w: wide, h: high }
+    }
+    // The chosen one stands in the middle, where the list is longer than its room.
+    l.y = std.num.clamp(on.to_f32() * CHOICE_PITCH + 20.0 - high / 2.0, 0.0, l.most())
+    l
+}
+
+/// An arrow that points down, turned upward as `k` goes from 0 to 1.
+priv fn chevron(mut v: ui.View<Msg>, size: f32, ink: ui.Color, k: f32) {
+    v.canvas("chevron", ui.Size { w: size, h: size }) { mut cx, _t =>
+        let u = size / 24.0
+        let (sin, cos) = (std.f32.sin(3.14159265 * k), std.f32.cos(3.14159265 * k))
+        let st = ui.canvas.StrokeStyle { width: 1.95 * u, ink, caps: ui.CAP_ROUND }
+        // Its three points on the grid of the icons, seen from the middle.
+        let (left, tip, right) = (turned(-5.5, -2.8, sin, cos, u), turned(0.0, 2.8, sin, cos, u), turned(5.5, -2.8, sin, cos, u))
+        cx.line(left, tip, st)
+        cx.line(tip, right, st)
+    }
+}
+
+priv fn turned(x: f32, y: f32, sin: f32, cos: f32, u: f32) -> ui.canvas.Pt { ui.canvas.Pt.new((12.0 + x * cos - y * sin) * u, (12.0 + x * sin + y * cos) * u) }
+
+/// How the list comes and goes.
+priv const LIST_FADE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.15, bounce: 0.0 }
+    exit: motion.Spring { duration: 0.11, bounce: 0.0 }
+}
+
+/// The open list of a select, over everything. It is asked on every draw, so that it can fade out. The arrow keys, Home, End and the first
+/// letter of a name move the light, Enter and Space take the choice under it, and Escape, Tab or a press beside the list shut it.
+pub fn select_list(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let l = s.prefs.list
+    let k = v.spring("select-k", if l.open { 1.0 } else { 0.0 }, LIST_FADE)
+    if k <= 0.01 && !l.open { return }
+    let n = l.names.len()
+    v.stack("select-pop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: l.open }) }) { mut v =>
+        if l.open {
+            list_keys(mut v, l)
+            v.rect("away", ui.Box { w: .Fill, h: .Fill })
+            v.on_click(.Prefs(.Shut(false)))
+            v.decorative()
+        }
+        // It grows out of the select's right end, from a little nearer to it.
+        let small = (if l.open { 0.03 } else { 0.02 }) * (1.0 - k)
+        let slide = (if l.open { 4.0 } else { 3.0 }) * (1.0 - k)
+        let (x, y) = (l.at.x + 0.35 * l.at.w * small, l.at.y + if l.up { slide + 0.5 * l.at.h * small } else { 0.0 - slide - 0.5 * l.at.h * small })
+        let (bg, edge) = if c.is_dark { (c.sage(3), c.sage(6)) } else { (c.card, c.ink(c.card, 0.09)) }
+        let (blur, shade) = if c.is_dark { (20.0f32, 0.45f32) } else { (14.0f32, 0.1f32) }
+        let look = ui.Style {
+            bg: .Some(bg), border: .Some(edge), border_w: 1.0, shadow_blur: blur, shadow_alpha: black(shade).a
+            opacity: k, scale: 1.0 - small, clip_children: true, blocks_input: l.open, ..pop_look(c, 10.0)
+        }
+        part_at(mut v, "select-at", x, y) { mut v =>
+            v.col("select-box", ui.Box { w: .Fixed { pt: l.at.w }, h: .Fixed { pt: l.at.h }, pad: ui.Insets.all(5.0), style: v.style(look) }) { mut v =>
+                let place = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - l.y, sticky: Option<ui.Sticky>.None, count: 1 }
+                v.list("list", ui.Box { w: .Fill, h: .Fill }, place) { mut v =>
+                    v.stack("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        let light = c.sage(if c.is_dark { 5 } else { 3 })
+                        glide_pill(mut v, "light", true, l.hot.to_f32() * CHOICE_PITCH, CHOICE_PITCH - 2.0, 6.0, light, 0.08, 0.12)
+                        v.col("names", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            for i in 0u64..n { choice(mut v, c, l, i) }
+                        }
+                    }
+                }
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Move => match l.under(e.rect.x + e.x, e.rect.y + e.y) {
+                        .Some(i) => if i == l.hot { .Pass } else { .Send(.Prefs(.At(i, false))) }
+                        .None => .Pass
+                    }
+                    .Wheel { dx: _, dy, precise } => .Send(.Prefs(.Turn(if precise { dy } else { dy * NOTCH })))
+                    _ => .Pass
+                }
+            })
+        }
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, c: Palette, l: Choices, i: u64) {
+    let on = i == l.on
+    v.row("choice-$i", ui.Box { w: .Fill, h: .Fixed { pt: CHOICE_PITCH - 2.0 }, gap: 8.0, align: .Center, pad: sides(8.0, 0.0, 6.0, 0.0) }) { mut v =>
+        if l.open { v.on_click(.Prefs(.Pick(i, false))) }
+        v.describe(ui.SELECTABLE | if on { ui.SELECTED } else { 0u8 }, l.names[i])
+        words(mut v, "name", l.names[i], 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, c.text)
+        if on { draw_icon(mut v, c, "check", .Check, 14.0, c.green(11)) }
+    }
+}
+
+priv fn list_keys(mut v: ui.View<Msg>, l: Choices) {
+    let n = l.names.len()
+    let none = ui.Mods {}
+    v.key(.Escape, none, .Prefs(.Shut(true)))
+    v.key(.Tab, none, .Prefs(.Shut(true)))
+    v.key(ui.KeyIn.Enter, none, .Prefs(.Pick(l.hot, true)))
+    v.key(.Space, none, .Prefs(.Pick(l.hot, true)))
+    v.key(.Up, none, .Prefs(.At(std.num.max(l.hot, 1) - 1, true)))
+    v.key(.Down, none, .Prefs(.At(std.num.min(l.hot + 1, n - 1), true)))
+    v.key(.Home, none, .Prefs(.At(0, true)))
+    v.key(.PageUp, none, .Prefs(.At(0, true)))
+    v.key(.End, none, .Prefs(.At(n - 1, true)))
+    v.key(.PageDown, none, .Prefs(.At(n - 1, true)))
+    // The next name that starts with the letter: the first binding of a key is the one that counts.
+    // shortcut: one letter at a time, where Lilt's list goes by all the letters typed in a row, upgrade when names of a list share their first letter.
+    for k in 1u64..n + 1 {
+        let i = (l.hot + k) % n
+        let ch = l.names[i].byte(0).to_u32()
+        if ch < 128u32 { v.key(.Char { ch: if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch } }, none, .Prefs(.At(i, true))) }
+    }
+}
+
+// ---- Text fields ----
+
+/// The box of a text field, 32 points high, with `right` points free at its end.
+priv fn field_look(s: State, mut v: ui.View<Msg>, c: Palette, id: ui.Id, empty: bool, right: f32) -> ui.FieldSpec {
+    let (rest, warm) = if c.is_dark { (0x3f3f46u32, 0x6c6c72u32) } else { (0xd9d9deu32, 0xa9a9adu32) }
+    let edge = if s.prefs.focus == id { 0x30a46cu32 } else if v.hover_within(id) { warm } else { rest }
+    let ink = rgb(if c.is_dark { 0xf4f4f5u32 } else { 0x18181bu32 })
+    // The hint is drawn in the field's own ink, so an empty field has the hint's.
+    let shown = if empty { rgb(if c.is_dark { 0xa1a1aau32 } else { 0x71717au32 }) } else { ink }
+    let look = ui.Style {
+        bg: .Some(rgb(if c.is_dark { 0x27272au32 } else { 0xf4f4f5u32 })), border: .Some(rgb(edge)), border_w: 1.0, radius: 6.0
+        font: font(14.0, ui.FACE_REGULAR), color: .Some(shown), caret_ink: .Some(ink), transition: .Snap
+        pad: sides(11.0, 6.0, right, 6.0)
+    }
+    ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: v.style(look) }
+}
+
+/// A field to write one line in, as wide as the room it is given. `hint` shows while it is empty and is its name for a screen reader; `wipe`
+/// adds a cross that empties the field; Enter sends `enter`.
+pub fn text_field(s: State, mut v: ui.View<Msg>, c: Palette, key: str, hint: str, value: str, wipe: bool, enter: Option<Msg>, change: |move str| -> Msg) {
+    let crossed = wipe && !value.is_empty()
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 } }) { mut v =>
+        let look = field_look(s, mut v, c, v.scope_id().child("text"), value.is_empty(), if crossed { 31.0 } else { 11.0 })
+        v.field("text", hint, value, look, |move q: str| -> Msg { change(move q) })
+        if !value.is_empty() { v.describe(0u8, value) }
+        keep_arrows(mut v)
+        if enter is .Some(msg) { v.on_key(ui.KeyIn.Enter, ui.Mods {}, msg.clone()) }
+        if crossed {
+            v.row("wipe-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                icon_button(s, mut v, c, "wipe", t(s.lang, "清空", "Clear"), .Close, 12.0, c.muted, change(""))
+                v.on_key(.Space, ui.Mods {}, change(""))
+            }
+        }
+    }
+}
+
+/// The field of the WebDAV password. It shows a dot for each letter.
+pub fn secret_field(s: State, mut v: ui.View<Msg>, c: Palette, key: str) {
+    let f = dots_of(secret_of(s))
+    let look = field_look(s, mut v, c, v.scope_id().child(key), f.value.is_empty(), 11.0)
+    v.text_field(key, t(s.lang, "密码", "Password"), f, look, |move change: ui.FieldChange| -> Msg { .Prefs(.Secret(Typed { change })) })
+    if !f.value.is_empty() { v.describe(0u8, f.value) }
+    keep_arrows(mut v)
+}
+
+// ---- The slider ----
+
+/// A slider `long` points long, lying or `upright`, at the share `at` of its way. The green runs from the share `from` to the knob. A press, a drag and
+/// the arrow keys, which go by `step`, send `send` with the new share. `label` is its name for a screen reader, with its value.
+pub fn slider(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, long: f32, upright: bool, at: f32, from: f32, step: f32, send: |f32| -> Msg) {
+    let id = v.scope_id().child(key)
+    let (w, h) = if upright { (24.0f32, long) } else { (long, 24.0f32) }
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+            match e.kind {
+                .Start | .Move => .Some(send(slider_at(if upright { e.rect.y + e.rect.h - e.y } else { e.x - e.rect.x }, long)))
+                _ => .None
+            }
+        })
+        v.describe(0u8, label)
+        let (less, more) = (clamp01(at - step), clamp01(at + step))
+        v.on_key(.Left, ui.Mods {}, send(less))
+        v.on_key(.Down, ui.Mods {}, send(less))
+        v.on_key(.Right, ui.Mods {}, send(more))
+        v.on_key(.Up, ui.Mods {}, send(more))
+        v.on_key(.Space, ui.Mods {}, .Stay)
+        v.canvas("line", ui.Size { w, h }) { mut cx, _t =>
+            let line = ui.canvas.StrokeStyle { width: 4.0, ink: if c.is_dark { c.sage(5) } else { rgb(0xe5e5e5u32) }, caps: ui.CAP_ROUND }
+            cx.line(slider_pt(0.0, long, upright), slider_pt(1.0, long, upright), line)
+            let knob = slider_pt(at, long, upright)
+            if at != from { cx.line(slider_pt(from, long, upright), knob, ui.canvas.StrokeStyle { ink: c.accent, ..line }) }
+            if s.prefs.focus == id { cx.arc(knob, 10.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.0, ink: c.accent }) }
+            dot(mut cx, knob.x, knob.y + 1.0, 18.0, black(0.1))
+            dot(mut cx, knob.x, knob.y + 0.5, 16.8, black(0.14))
+            dot(mut cx, knob.x, knob.y, 16.0, rgb(WHITE_INK))
+        }
+    }
+}
+
+/// The share of a slider at `x` points along it: its line starts 10 points from either end.
+pub fn slider_at(x: f32, long: f32) -> f32 { clamp01((x - 10.0) / (long - 20.0)) }
+
+priv fn slider_pt(r: f32, long: f32, upright: bool) -> ui.canvas.Pt {
+    let along = 10.0 + (long - 20.0) * r
+    if upright { ui.canvas.Pt.new(12.0, long - along) } else { ui.canvas.Pt.new(along, 12.0) }
+}
