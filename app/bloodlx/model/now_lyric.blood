@@ -13,29 +13,20 @@ pub fn lrc_path(path: str) -> str {
     "${folder}${name}.lrc"
 }
 
-/// The lines of a song's lyric file; none when there is no file or it cannot be read.
-pub fn read_lrc(path: str) -> Vec<LrcLine> needs { std.sys.Fs } {
+/// The lines of a song's lyric file; .None when there is no file or it cannot be read. An empty file still counts: its lyric wins over
+/// the online one.
+/// shortcut: only UTF-8 is read, so a GBK file gives way to the online lyric, upgrade when Blood's std can decode GBK.
+pub fn read_lrc(path: str) -> Option<Vec<LrcLine>> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
     let text: Option<str> = try std.sys.Fs.read_text(lrc_path(path))
     match text {
-        .Some(t) => {
-            let parsed = parse_lrc(t)
-            pair_translations(parsed)
-        }
-        .None => Vec.new()
-    }
-}
-
-/// Whether the song has a .lrc file beside it. An empty file still counts: its lyric wins over the online one.
-pub fn has_lrc(path: str) -> bool needs { std.sys.Fs } {
-    if path.is_empty() { return false }
-    match try std.sys.Fs.exists(lrc_path(path)) {
-        .Ok(b) => b
-        .Err(_) => false
+        .Some(t) => .Some(pair_translations(parse_lrc(t)))
+        .None => .None
     }
 }
 
 /// Loads the lyric when the song changes; the window calls it after each message, where the file system is provided.
-/// A song with no .lrc takes the online lyric already found for it, if any; begin_online in search.blood finds the rest.
+/// A song with no readable .lrc takes the online lyric already found for it, if any; begin_online in search.blood finds the rest.
 pub fn refresh_lyric(mut s: State) needs { std.sys.Fs } {
     let path = match s.queue.current() {
         .Some(t) => t.path.clone()
@@ -43,13 +34,11 @@ pub fn refresh_lyric(mut s: State) needs { std.sys.Fs } {
     }
     if path != s.lrc_path {
         s.lrc_path = path.clone()
-        s.lrc_local = has_lrc(path)
-        s.lrc = if path.is_empty() {
-            Vec.new()
-        } else if s.lrc_local {
-            read_lrc(path)
-        } else {
-            match s.online.lookup(path.clone()) {
+        let own = read_lrc(path)
+        s.lrc_local = own is .Some(_)
+        s.lrc = match own {
+            .Some(lines) => lines
+            .None => match s.online.lookup(path) {
                 .Some(o) => o.lines
                 .None => Vec.new()
             }
