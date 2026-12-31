@@ -454,14 +454,79 @@ test "a changed music folder fills the library at once, with no restart" {
     }
 }
 
-test "a music folder picked from the dialog is set, and a cancelled one keeps the folder" {
-    // The dialog itself is not opened here: a test would block on it.
-    let s = State {}
-    s.music_dir = "app/bloodlx/testdata"
-    set_music_dir(mut s, "".clone())
-    assert s.music_dir == "app/bloodlx/testdata"
-    set_music_dir(mut s, "app/bloodlx/testdata/cover".clone())
-    assert s.music_dir == "app/bloodlx/testdata/cover"
+test "typing a music folder scans nothing, and Enter in its field reads the folder" {
+    provide { playback.Native } {
+        let s = State { page: .Settings, library: [Track { id: "x", name: "X", path: "x.mp3" }] }
+        update(mut s, .MusicDir("app/bloodlx/testdata"))
+        assert s.music_dir == "app/bloodlx/testdata" && s.library.len() == 1 && s.library[0].id == "x"
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        let read = false
+        for _ in 0..60 {
+            w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
+            lay_out(mut w, mut sh, s)
+            if w.field_route(w.focused()) is .None { continue }
+            w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                if msg is .ReadMusicDir { st.problem = "read" }
+                cmds
+            })
+            read = s.problem == "read"
+            if read { break }
+        }
+        assert read
+    }
+}
+
+test "reading the music folder clears an older error, and an emptied folder gives back the queue's songs" {
+    provide { std.sys.Host } {
+        let s = State { queue: Queue { tracks: [Track { id: "q", name: "Q", path: "q.mp3" }] } }
+        s.music_dir = "app/bloodlx/testdata/no-such-folder"
+        rescan_music_dir(mut s)
+        assert !s.problem.is_empty()
+        s.music_dir = "app/bloodlx/testdata"
+        rescan_music_dir(mut s)
+        assert s.problem.is_empty() && s.library.len() == 1 && s.library[0].name == "broken"
+        s.music_dir = ""
+        rescan_music_dir(mut s)
+        assert s.library.len() == 1 && s.library[0].id == "q"
+    }
+}
+
+test "a folder picked in the dialog fills the library, and a cancelled dialog or one that does not open keeps it" {
+    provide { std.sys.Host } {
+        let s = State { library: [Track { id: "x", name: "X", path: "x.mp3" }] }
+        music_dir_picked(mut s, .Some([]))
+        assert s.music_dir.is_empty() && s.library.len() == 1 && s.library[0].id == "x" && s.problem.is_empty()
+        music_dir_picked(mut s, .None)
+        assert s.music_dir.is_empty() && s.library[0].id == "x" && s.problem == "系统的选择窗口打不开。"
+        music_dir_picked(mut s, .Some(["app/bloodlx/testdata"]))
+        assert s.music_dir == "app/bloodlx/testdata" && s.library.len() == 1 && s.library[0].name == "broken" && s.problem.is_empty()
+    }
+}
+
+test "opened files join the library once and the first of them plays; with no music among them, only a note changes" {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            let s = State { page: .Search, library: [Track { id: "x", name: "X", path: "x.mp3" }] }
+            s.out = .Some(playback.Engine.offline(48000)?)
+            open_paths(mut s, [song(), "README.md", "app/no-such-file.mp3"])
+            assert s.page == .Local && s.library.len() == 2 && s.library[1].name == "tone"
+            assert s.playing && s.queue.tracks.len() == 2 && s.queue.at == .Some(1) && s.problem.is_empty()
+            open_paths(mut s, [song()])
+            assert s.library.len() == 2 && s.queue.at == .Some(1) && s.playing
+            open_paths(mut s, [])
+            assert s.library.len() == 2 && s.playing && s.problem.is_empty()
+            open_paths(mut s, ["README.md"])
+            assert s.library.len() == 2 && s.playing && s.problem == "没有找到可以播放的音乐文件。"
+            open_paths(mut s, ["app/bloodlx/testdata"])
+            assert s.library.len() == 3 && s.library[2].name == "broken" && s.queue.at == .Some(2)
+            s.library = [local_track("app\\playback/testdata\\tone.wav", "tone.wav")]
+            open_paths(mut s, [song()])
+            assert s.library.len() == 1 && s.queue.at == .Some(0)
+            finish(mut s)
+        }
+    }
 }
 
 test "a saved music folder fills the library and keeps the saved queue and its place" {
@@ -602,6 +667,7 @@ priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
     w.input_with(mut s, ui.Input.Key { key: key, mods: ui.Mods {} }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
         st.problem = match msg {
             .Toggle => "toggle"
+            .OpenGiven => "wake"
             .Prev => "prev"
             .Next => "next"
             .SeekBy(ms) => "seek $ms"
@@ -631,6 +697,7 @@ priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
 test "Space plays or pauses, [ and ] go back and on, the arrows jump 5 s and move the volume, and other keys do nothing" {
     assert key_sends(.Space) == "toggle"
     assert key_sends(.Char { ch: '[' }) == "prev"
+    assert key_sends(ui.KeyIn.Hotkey { id: WAKE }) == "wake"
     assert key_sends(.Char { ch: ']' }) == "next"
     assert key_sends(.Left) == "seek -5000"
     assert key_sends(.Right) == "seek 5000"

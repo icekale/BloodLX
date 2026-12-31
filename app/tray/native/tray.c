@@ -1,10 +1,13 @@
 /*
- * The native half of `tray`: the notification-area icon and the window's close button, on Windows.
+ * The native half of `tray`: the notification-area icon, the window's close button, files dropped on the window and one running copy at
+ * a time, on Windows.
  *
  * The icon's clicks and menu come back to the window as messages, which this file's window procedure takes before the
  * toolkit's. A menu command that plays, pauses or skips posts the media key's hotkey id to the window, so it takes the
- * same path as the key. Elsewhere nothing is shown and every call does nothing.
+ * same path as the key. Dropped paths are kept here until the app takes them, and a posted hotkey id wakes it. Elsewhere nothing is
+ * shown and every call does nothing.
  */
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -13,14 +16,20 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <stdlib.h>
+#include <string.h>
 
-/* The ids the window registers for the media keys (MEDIA_PLAY, MEDIA_NEXT, MEDIA_PREV in app/bloodlx/main.blood). */
+/* The ids the window registers for the media keys (MEDIA_PLAY, MEDIA_NEXT, MEDIA_PREV in app/bloodlx/main.blood), and its WAKE. */
 #define BL_HOTKEY_PLAY 1u
 #define BL_HOTKEY_NEXT 2u
 #define BL_HOTKEY_PREV 3u
+#define BL_HOTKEY_WAKE 4u
 
 #define BL_TRAY_MSG (WM_APP + 0x51)
 #define BL_TRAY_UID 1u
+/* The kind of WM_COPYDATA a second start sends its paths with, also the answer to it, and the most bytes it takes. */
+#define BL_COPY_PATHS 0x424C5850u
+#define BL_COPY_MAX (1u << 20)
 #define ID_SHOW 101u
 #define ID_PLAY 102u
 #define ID_NEXT 103u
@@ -34,22 +43,33 @@ static HWND main_hwnd = NULL;
 static WNDPROC prev_proc = NULL;
 static UINT taskbar_created = 0u;
 static NOTIFYICONDATAW nid;
+/* The paths the app has not taken yet: UTF-8, each with a 0 byte after it. Only the window's thread touches them. */
+static uint8_t *paths = NULL;
+static size_t paths_len = 0;
 
 struct FindCtx {
     DWORD pid;
+    BOOL other; /* the window of another copy, not of process pid */
     HWND found;
 };
 
-/* The window the app opened: this process's top-level window with the title app_name() gives it. */
+/* The window the app opened, hidden or not: a top-level window of the toolkit's class with the title app_name() gives it. */
 static BOOL CALLBACK find_main(HWND hwnd, LPARAM lp) {
     struct FindCtx *c = (struct FindCtx *)lp;
     DWORD pid = 0u;
-    wchar_t title[64];
+    wchar_t name[64];
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != c->pid || GetWindowTextW(hwnd, title, 64) == 0) return TRUE;
-    if (lstrcmpW(title, L"BloodLX") != 0) return TRUE;
+    if ((pid != c->pid) != c->other) return TRUE;
+    if (GetClassNameW(hwnd, name, 64) == 0 || lstrcmpW(name, L"BloodUiWindowClass") != 0) return TRUE;
+    if (GetWindowTextW(hwnd, name, 64) == 0 || lstrcmpW(name, L"BloodLX") != 0) return TRUE;
     c->found = hwnd;
     return FALSE;
+}
+
+static HWND find_window(BOOL other) {
+    struct FindCtx c = { GetCurrentProcessId(), other, NULL };
+    EnumWindows(find_main, (LPARAM)&c);
+    return c.found;
 }
 
 static BOOL tray_icon_add(void) {
@@ -89,6 +109,30 @@ static void show_menu(HWND hwnd) {
     PostMessageW(hwnd, WM_NULL, 0u, 0);
 }
 
+/* Room for `more` bytes at the end of the paths, or NULL when there is no memory for them. */
+static uint8_t *paths_room(size_t more) {
+    uint8_t *grown = realloc(paths, paths_len + more);
+    if (!grown) return NULL;
+    paths = grown;
+    return paths + paths_len;
+}
+
+static void take_drop(HWND hwnd, HDROP drop) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
+    for (UINT i = 0u; i < count; i++) {
+        UINT len = DragQueryFileW(drop, i, NULL, 0u) + 1u;
+        wchar_t *path = malloc(len * sizeof *path);
+        if (!path) break;
+        DragQueryFileW(drop, i, path, len);
+        int n = WideCharToMultiByte(CP_UTF8, 0u, path, -1, NULL, 0, NULL, NULL);
+        uint8_t *out = n > 0 ? paths_room((size_t)n) : NULL;
+        if (out) paths_len += (size_t)WideCharToMultiByte(CP_UTF8, 0u, path, -1, (LPSTR)out, n, NULL, NULL);
+        free(path);
+    }
+    DragFinish(drop);
+    PostMessageW(hwnd, WM_HOTKEY, BL_HOTKEY_WAKE, 0);
+}
+
 static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == BL_TRAY_MSG) {
         if (LOWORD(lp) == WM_LBUTTONUP) show_window(hwnd);
@@ -104,6 +148,23 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * shortcut: "added" means the shell took the icon, not that the user keeps it visible; a hidden icon is still one click away in the overflow, upgrade with a check on its visibility. */
         ShowWindow(hwnd, SW_HIDE);
         return 0;
+    }
+    if (msg == WM_DROPFILES) {
+        take_drop(hwnd, (HDROP)wp);
+        return 0;
+    }
+    if (msg == WM_COPYDATA) {
+        const COPYDATASTRUCT *sent = (const COPYDATASTRUCT *)lp;
+        if (sent->dwData == BL_COPY_PATHS && sent->cbData <= BL_COPY_MAX) {
+            uint8_t *out = sent->cbData > 0 ? paths_room(sent->cbData) : NULL;
+            if (out) {
+                memcpy(out, sent->lpData, sent->cbData);
+                paths_len += sent->cbData;
+            }
+            show_window(hwnd);
+            PostMessageW(hwnd, WM_HOTKEY, BL_HOTKEY_WAKE, 0);
+            return BL_COPY_PATHS;
+        }
     }
     if (msg == WM_COMMAND) {
         switch (LOWORD(wp)) {
@@ -121,18 +182,39 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
 }
 
+/* Called at start. With another copy open, shows its window, gives it these paths (UTF-8, each with a 0 byte after it) and answers 1: this
+ * copy is to end. 0 when this is the only copy. The first copy owns the mutex until it ends, so a copy that is just closing is waited for.
+ * shortcut: when the other copy does not answer for 8 seconds (it hangs), this one starts beside it and the last to write its settings wins,
+ * upgrade when the player can say so in a window. */
+uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
+    HANDLE first = CreateMutexW(NULL, TRUE, L"Local\\BloodLX.OneCopy");
+    if (!first || GetLastError() != ERROR_ALREADY_EXISTS) return 0u;
+    ULONGLONG end = GetTickCount64() + 8000u;
+    while (GetTickCount64() < end) {
+        HWND hwnd = find_window(TRUE);
+        if (hwnd) {
+            COPYDATASTRUCT data = { BL_COPY_PATHS, (DWORD)len, (void *)bytes };
+            DWORD pid = 0u;
+            DWORD_PTR answer = 0u;
+            GetWindowThreadProcessId(hwnd, &pid);
+            /* Lets the other copy come to the front: this one has that right, as the person just started it. */
+            AllowSetForegroundWindow(pid);
+            if (SendMessageTimeoutW(hwnd, WM_COPYDATA, 0u, (LPARAM)&data, SMTO_ABORTIFHUNG, 3000u, &answer) && answer == BL_COPY_PATHS) return 1u;
+        }
+        if (WaitForSingleObject(first, 100u) != WAIT_TIMEOUT) return 0u;
+    }
+    return 0u;
+}
+
 /* Shows the icon and takes over the window's messages. 1 when the icon is shown, 0 when it is not; the close button then closes the window as usual. */
 uint32_t bl_tray_add(uint32_t en) {
-    struct FindCtx c;
     english = en != 0u;
-    c.pid = GetCurrentProcessId();
-    c.found = NULL;
-    EnumWindows(find_main, (LPARAM)&c);
-    if (!c.found) return 0u;
-    main_hwnd = c.found;
+    main_hwnd = find_window(FALSE);
+    if (!main_hwnd) return 0u;
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     prev_proc = (WNDPROC)SetWindowLongPtrW(main_hwnd, GWLP_WNDPROC, (LONG_PTR)tray_proc);
     if (!prev_proc) return 0u;
+    DragAcceptFiles(main_hwnd, TRUE);
     return tray_icon_add() ? 1u : 0u;
 }
 
@@ -147,7 +229,23 @@ void bl_tray_set_english(uint32_t en) {
     english = en != 0u;
 }
 
+uint64_t bl_tray_paths_len(void) {
+    return paths_len;
+}
+
+/* Moves the paths to `out`, which holds bl_tray_paths_len() bytes. */
+void bl_tray_paths_take(uint8_t *out, size_t cap) {
+    if (cap >= paths_len && paths_len > 0) memcpy(out, paths, paths_len);
+    paths_len = 0;
+}
+
 #else
+
+uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
+    (void)bytes;
+    (void)len;
+    return 0u;
+}
 
 uint32_t bl_tray_add(uint32_t en) {
     (void)en;
@@ -158,6 +256,15 @@ void bl_tray_remove(void) {}
 
 void bl_tray_set_english(uint32_t en) {
     (void)en;
+}
+
+uint64_t bl_tray_paths_len(void) {
+    return 0u;
+}
+
+void bl_tray_paths_take(uint8_t *out, size_t cap) {
+    (void)out;
+    (void)cap;
 }
 
 #endif

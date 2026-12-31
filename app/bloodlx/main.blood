@@ -152,9 +152,14 @@ pub enum Msg {
     StopDownloads
     /// The download folder typed in Settings › General.
     DownloadDir(str)
+    /// The music folder typed in Settings; Enter in its field reads it (ReadMusicDir).
     MusicDir(str)
+    ReadMusicDir
     /// The music folder picked in the system's folder dialog.
     PickMusicDir
+    /// Music files picked in the system's dialog, opened and played; and the wake-up for paths that came from outside (State.given).
+    PickFiles
+    OpenGiven
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
     MoveRow(u64, u64, f32)
     DeleteList
@@ -358,6 +363,8 @@ pub struct State {
     pub import_step: u64 = 0
     /// Whether the settings changed since they were saved; the window loop saves them.
     pub config_dirty: bool = false
+    /// Files and folders to open, given at start, dropped on the window or sent by a second start; the window's loop opens them (open_paths).
+    pub given: Vec<str> = []
     /// The play panel beside the page on a wide window, or a drawer over it on a narrow one. Not kept across runs.
     pub panel_open: bool = true
     /// The row of the song table selected by a click or the arrows, and the row whose "…" menu is open. Not kept across runs.
@@ -498,7 +505,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .StopDownloads => s.downloads = Vec.new()
         .DownloadDir(d) => s.download_dir = d.clone()
         .MusicDir(d) => s.music_dir = d.clone()
-        .PickMusicDir => {}
+        .PickMusicDir | .ReadMusicDir | .PickFiles | .OpenGiven => {}
         .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
@@ -800,6 +807,8 @@ pub fn seek_target(pos: u64, len: u64, delta: i64) -> u64 {
 pub const MEDIA_PLAY: u32 = 1
 pub const MEDIA_NEXT: u32 = 2
 pub const MEDIA_PREV: u32 = 3
+/// No key has this id: it is posted to wake the window's loop, once at start and when paths come in from outside.
+pub const WAKE: u32 = 4
 
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, and ↑ and ↓ move the volume 5%.
 /// With a song table shown, ↑ and ↓ move its selection instead, Enter plays the selected row, L likes it, and M opens its "…" menu.
@@ -869,6 +878,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
+    v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
 }
 
 /// The rows of the song table that the arrows and Enter act on: none on another page, on the full-screen page, or while a song's menu is open.
@@ -1361,6 +1371,56 @@ pub fn load_music_dir(mut s: State) needs { std.sys.Fs } {
     }
 }
 
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(at) => at.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+/// The same key for a path written with / and with \, as a scan and a Windows dialog write it.
+priv fn path_key(path: str) -> str { std.text.replace_ascii_byte(path, '\\', '/') }
+
+/// The files and folders given at start, as full paths.
+priv fn given_paths() -> Vec<str> needs { std.sys.Env, std.sys.FsSys } {
+    let here = std.sys.cwd() ?? ""
+    let out: Vec<str> = []
+    while std.sys.Env.arg(out.len()) is .Some(a) { out.push(std.path.join_in(std.path.host_flavor(), here, a)) }
+    out
+}
+
+/// Plays `paths`, music files or folders of them: the songs the library does not have join its end, and the first one plays, as its row on the
+/// local page does. When there is no music in them, only a note says so.
+/// shortcut: songs from outside the music folder stay in the queue but leave the local page at the next start, upgrade when the library is saved.
+pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sys.Fs } {
+    if paths.is_empty() { return }
+    let found: Vec<Track> = []
+    for p in paths {
+        if is_dir(p) {
+            found.append_move(scan(p) ?? [])
+        } else if is_audio(p) && (std.sys.Fs.exists(p) ?? false) {
+            found.push(local_track(p, std.path.file_name_in(std.path.host_flavor(), p) ?? p))
+        }
+    }
+    if found.is_empty() {
+        s.problem = t(s.lang, "没有找到可以播放的音乐文件。", "No music files to play were found.")
+        return
+    }
+    let known: Set<str> = Set.new()
+    for t in s.library { known.insert(path_key(t.path)) }
+    for t in found {
+        if known.insert(path_key(t.path)) { s.library.push(t.clone()) }
+    }
+    s.problem = ""
+    update(mut s, .Go(.Local))
+    for i in 0..s.library.len() {
+        if path_key(s.library[i].path) == path_key(found[0].path) {
+            update(mut s, .PlayShelf(i))
+            return
+        }
+    }
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     shortcuts(mut v, s)
     let c = palette(s.is_dark)
@@ -1788,36 +1848,48 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.text("music-label", t(s.lang, "音乐文件夹", "Music folder"), row)
         v.field("music-dir-field", "", s.music_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .MusicDir(d) })
         keep_arrows(mut v)
-        if can_pick_folder() {
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ReadMusicDir)
+        if has_dialogs() {
             v.row("music-pick", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
                 v.on_click(.PickMusicDir)
                 v.text("music-pick-label", t(s.lang, "选择文件夹…", "Choose folder…"), row)
             }
         }
-        v.text("music-note", t(s.lang, "下次启动时，这个文件夹里的歌代替上次的队列成为音乐库；启动时命令行给的文件夹优先。留空则不扫描。文件夹打不开时，状态栏会说明。", "At the next start, the songs in this folder replace the saved queue as the library; a folder given on the command line comes first. Left empty, nothing is scanned. If the folder cannot be opened, the status bar says so."), note)
+        v.text("music-note", t(s.lang, "输入路径后按回车，这个文件夹里的歌马上成为音乐库，以后每次启动都会重新扫描；启动时命令行给的文件夹优先。留空则用上次的队列。文件夹打不开时，状态栏会说明。", "Press Enter after typing a path: the songs in this folder become the library at once, and each start scans it again; a folder given on the command line comes first. Left empty, the library is the saved queue. If the folder cannot be opened, the status bar says so."), note)
     }
 }
 
-/// Whether this system has a folder dialog for the music folder: macOS and Windows do; elsewhere the field is typed into.
-priv fn can_pick_folder() -> bool {
+/// Whether this system has dialogs for files and folders: macOS and Windows do; elsewhere paths are typed or given at start.
+priv fn has_dialogs() -> bool {
     std.os.macos() || std.os.target() is .Windows
 }
 
-/// The music folder from the system's folder dialog, opened at the one set. Cancelling keeps it, as does a system with no dialog.
-priv fn pick_music_dir(mut s: State) needs { folderpick.Native, std.sys.Fs } {
-    set_music_dir(mut s, move folderpick.choose(s.music_dir.clone()))
+/// Makes the folder picked in the system's dialog the music folder, and reads it. A cancelled dialog (no path) changes nothing.
+priv fn music_dir_picked(mut s: State, picked: Option<Vec<str>>) needs { std.sys.Fs } {
+    let paths = dialog_paths(mut s, picked)
+    if paths.is_empty() { return }
+    s.music_dir = paths[0].clone()
     rescan_music_dir(mut s)
 }
 
-/// Sets the music folder to `d`, unless `d` is "" (no folder was picked).
-priv fn set_music_dir(mut s: State, move d: str) {
-    if !d.is_empty() { s.music_dir = d }
+/// What was picked in the system's dialog. When it did not open, a note says so.
+priv fn dialog_paths(mut s: State, picked: Option<Vec<str>>) -> Vec<str> {
+    match picked {
+        .Some(paths) => paths.clone()
+        .None => {
+            s.problem = t(s.lang, "系统的选择窗口打不开。", "The system's file dialog did not open.")
+            []
+        }
+    }
 }
 
-/// Reads the music folder into the library at once, so a change shows without a restart. Empty means nothing to read.
-// shortcut: each key of a typed path rescans the folder, where a commit on Enter would scan once, upgrade when the field can say when editing ends.
+/// Reads the music folder into the library at once, so a change shows without a restart. With no folder set, the library is the queue again.
 priv fn rescan_music_dir(mut s: State) needs { std.sys.Fs } {
-    if s.music_dir.is_empty() { return }
+    s.problem = ""
+    if s.music_dir.is_empty() {
+        s.library = s.queue.tracks.clone()
+        return
+    }
     load_music_dir(mut s)
 }
 
@@ -2088,7 +2160,17 @@ priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.col("empty", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
         draw_icon(mut v, "empty-icon", .Note, 40.0, c.faint)
         v.text("empty-title", t(s.lang, "还没有本地音乐", "No local music yet"), big)
-        v.text("empty-hint", t(s.lang, "启动时传入一个文件夹：bloodlx <文件夹>", "Pass a folder at start: bloodlx <folder>"), small)
+        if has_dialogs() {
+            v.row("empty-actions", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                pill_button(mut v, c, "empty-open", t(s.lang, "打开文件…", "Open files…"), .PickFiles)
+                pill_button(mut v, c, "empty-folder", t(s.lang, "选择文件夹…", "Choose folder…"), .PickMusicDir)
+            }
+            if std.os.target() is .Windows {
+                v.text("empty-drop", t(s.lang, "也可以把文件或文件夹拖进窗口", "Or drop files or a folder on the window"), small)
+            }
+        } else {
+            v.text("empty-hint", t(s.lang, "启动时传入文件或文件夹：bloodlx <路径>", "Pass files or a folder at start: bloodlx <path>"), small)
+        }
     }
 }
 
@@ -2116,6 +2198,7 @@ priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, sh
                 draw_icon(mut v, "shuffle-all-icon", .Shuffle, 17.0, c.text)
                 v.text("shuffle-all-label", t(s.lang, "随机播放", "Shuffle"), ink)
             }
+            if has_dialogs() { pill_button(mut v, c, "open-files", t(s.lang, "打开文件…", "Open files…"), .PickFiles) }
         }
         // The liked and recent shelves hold platform songs, which can be downloaded together.
         if shelf { download_all_button(s, mut v, c, "download-all") }
@@ -2268,6 +2351,7 @@ priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
             if pick + 1 < items.len() { v.key(.Down, plain, .MenuPick(pick + 1)) }
             v.key(ui.KeyIn.Enter, plain, menu_msg(s, i, items[pick], win_h))
             v.key(.Escape, plain, .CloseMenu)
+            v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
             v.rect("menu-backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
             v.on_click(.CloseMenu)
             v.decorative()
@@ -2387,8 +2471,13 @@ pub fn app_name() -> str {
 }
 
 pub fn main() -> u8 {
-    let dir = provide { std.sys.Host } { (std.sys.Env.arg(0)) ?? "" }
+    let given = provide { std.sys.FsSys, std.sys.Host } { given_paths() }
+    // Two copies would write the same settings over each other, so a second start shows the window already open, with the files it was given.
+    if provide { tray.Native } { tray.hand_over(given) } { return 0u8 }
+    // One folder is the library for this run and does not play by itself; files, or several paths, are opened once the window runs.
+    let dir = provide { std.sys.Host } { if given.len() == 1 && is_dir(given[0]) { given[0].clone() } else { "" } }
     let s = provide { std.sys.Host } { start_state(dir) }
+    if dir.is_empty() { s.given = given }
     // A failure here shows later, when a save cannot be written.
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
     s.sources = provide { std.sys.Host } { load_saved() }
@@ -2420,6 +2509,8 @@ pub fn main() -> u8 {
             let _ = tray.add(s.lang is .En)
             defer tray.remove()
             let scene: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            // The window sends no message when it opens, so this first one starts what waits for the loop.
+            let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
             ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                 let was = st.playing
                 let ticked = match msg.clone() {
@@ -2434,10 +2525,15 @@ pub fn main() -> u8 {
                 if saves_config(msg.clone()) { st.config_dirty = true }
                 match msg.clone() {
                     .SetLang(l) => tray.set_english(l is .En)
-                    .PickMusicDir => pick_music_dir(mut st)
-                    .MusicDir(d) => {
-                        st.music_dir = d.clone()
-                        rescan_music_dir(mut st)
+                    .PickMusicDir => {
+                        let picked = folderpick.choose(st.music_dir, "")
+                        music_dir_picked(mut st, picked)
+                    }
+                    .ReadMusicDir => rescan_music_dir(mut st)
+                    .PickFiles => {
+                        let picked = folderpick.choose("", audio_pattern())
+                        let paths = dialog_paths(mut st, picked)
+                        open_paths(mut st, paths)
                     }
                     _ => {}
                 }
@@ -2565,8 +2661,13 @@ pub fn main() -> u8 {
                     }
                     _ => update(mut st, msg)
                 }
-                // The window sends no message when it opens, so the first event starts the page it shows, if that page reads the network.
-                // shortcut: a window nobody clicks stays blank until its first click, upgrade when the window has a start message.
+                st.given.append_move(tray.take_paths())
+                if !st.given.is_empty() {
+                    let paths = st.given.clone()
+                    st.given = []
+                    open_paths(mut st, paths)
+                }
+                // The first message starts the page the window shows, if that page reads the network.
                 if !st.booted {
                     st.booted = true
                     if st.page == .Discover && begin_lists(mut st) { c.after(std.time.millis(50), .Poll) }
