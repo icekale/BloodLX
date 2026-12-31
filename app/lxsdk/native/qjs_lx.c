@@ -1054,23 +1054,49 @@ done:
     return g_out;
 }
 
+/* ---- one background request at a time ----------------------------------------
+ * The window thread starts a request, polls it on a timer and takes the answer. The request runs on its own thread, and
+ * only one runs at a time because the host keeps its output in shared buffers. */
+#if defined(_WIN32)
+/* An SRWLOCK has a static initialiser; a CRITICAL_SECTION needs InitializeCriticalSection before its first use. */
+static SRWLOCK job_lock = SRWLOCK_INIT;
+#define JOB_LOCK() AcquireSRWLockExclusive(&job_lock)
+#define JOB_UNLOCK() ReleaseSRWLockExclusive(&job_lock)
+#else
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+#define JOB_LOCK() pthread_mutex_lock(&job_lock)
+#define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
+#endif
+
+/* The file of the download running now ("" when there is none) and the file of its headers, and what is known of its bytes: how many have come,
+ * and how many it has. Under the lock, as the window's thread asks for them. */
+static char fetch_file[512], fetch_head[512];
+static int64_t fetch_got, fetch_whole;
+
 /* Downloads `url` into a new temporary file; the answer's value is that file's path. Redirects are followed. Fails on an HTTP error,
  * after two minutes, or above 200 MB, and the empty file is removed. */
 static const char *lx_fetch(const char *url) {
-    char path[512];
-    if (make_temp(path, sizeof path) != 0) {
+    char path[512], head[512], cfg[512];
+    int made = make_temp(path, sizeof path) == 0;
+    int made_head = made && make_temp(head, sizeof head) == 0;
+    if (!made_head || url_config(cfg, sizeof cfg, url ? url : "", url ? strlen(url) + 1 : 1) != 0) {
+        if (made) lx_remove(path);
+        if (made_head) lx_remove(head);
         snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
         return g_out;
     }
-    char cfg[512];
-    if (url_config(cfg, sizeof cfg, url ? url : "", url ? strlen(url) + 1 : 1) != 0) {
-        remove(path);
-        snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
-        return g_out;
-    }
-    char *argv[] = {"curl", "-gfsSL", "--max-time", "120", "--max-filesize", "209715200", "-o", path, "-K", cfg, NULL};
+    JOB_LOCK();
+    snprintf(fetch_file, sizeof fetch_file, "%s", path);
+    snprintf(fetch_head, sizeof fetch_head, "%s", head);
+    JOB_UNLOCK();
+    char *argv[] = {"curl", "-gfsSL", "--max-time", "120", "--max-filesize", "209715200", "-D", head, "-o", path, "-K", cfg, NULL};
     char sink[256];
     int rc = run_curl(argv, sink, sizeof sink, NULL, &job_stop);
+    /* From here on lx_fetched opens neither file: Windows does not delete one that is open. */
+    JOB_LOCK();
+    fetch_file[0] = 0;
+    JOB_UNLOCK();
+    lx_remove(head);
     lx_remove(cfg);
     if (rc != 0) {
         remove(path);
@@ -1089,19 +1115,27 @@ static const char *lx_fetch(const char *url) {
     return g_out;
 }
 
-/* ---- one background request at a time ----------------------------------------
- * The window thread starts a request, polls it on a timer and takes the answer. The request runs on its own thread, and
- * only one runs at a time because the host keeps its output in shared buffers. */
-#if defined(_WIN32)
-/* An SRWLOCK has a static initialiser; a CRITICAL_SECTION needs InitializeCriticalSection before its first use. */
-static SRWLOCK job_lock = SRWLOCK_INIT;
-#define JOB_LOCK() AcquireSRWLockExclusive(&job_lock)
-#define JOB_UNLOCK() ReleaseSRWLockExclusive(&job_lock)
-#else
-static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
-#define JOB_LOCK() pthread_mutex_lock(&job_lock)
-#define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
-#endif
+/* How many bytes of the download running now have come, or with `whole` how many it has; 0 while that is not known. The numbers stay when it
+ * ends, until the next request starts. */
+int64_t lx_fetched(int32_t whole) {
+    JOB_LOCK();
+    FILE *f = !fetch_file[0] || (whole && fetch_whole) ? NULL : fopen(whole ? fetch_head : fetch_file, "rb");
+    if (f && whole) {
+        char line[1024];
+        int found = 0; /* an address that leads to another one answers first, and its own length is not the file's */
+        while (fgets(line, sizeof line, f)) {
+            for (char *k = line; *k; k++) *k = (char)tolower((unsigned char)*k);
+            if (strncmp(line, "http/", 5) == 0) found = strstr(line, " 200") != NULL;
+            else if (found && strncmp(line, "content-length:", 15) == 0) fetch_whole = atoll(line + 15);
+        }
+    } else if (f && fseek(f, 0, SEEK_END) == 0) {
+        fetch_got = ftell(f);
+    }
+    if (f) fclose(f);
+    int64_t n = whole ? fetch_whole : fetch_got;
+    JOB_UNLOCK();
+    return n;
+}
 
 static int job_busy;     /* a thread is running; cleared with job_done, under the same lock */
 static int job_done;     /* the answer is ready */
@@ -1212,6 +1246,7 @@ int32_t lx_job_start(int32_t op, const char *a, const char *b) {
     }
     job_busy = 1;
     job_done = 0;
+    fetch_got = fetch_whole = 0;
     free(job_answer);
     job_answer = NULL;
     JOB_UNLOCK();

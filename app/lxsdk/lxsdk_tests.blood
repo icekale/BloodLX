@@ -675,6 +675,44 @@ test "a script loaded on one thread answers on another" {
     }
 }
 
+// The address leads to another one, whose own length is not the file's. Then half of the file comes, and the rest once that was seen.
+@tag("sdk-engine")
+test "a download says while it runs how much of the file has come, and how much it is in all" {
+    provide { std.sys.Host, Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        assert begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/a")
+        let first = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move first)
+        let _ = std.sys.Net.recv(first, mut std.bytes.Bytes.new())?
+        std.sys.Net.send(first, std.bytes.of_str("HTTP/1.0 302 Found\r\nLocation: /b\r\nContent-Length: 5\r\n\r\nmoved"))?
+        let peer = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move peer)
+        let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+        let half: Vec<u8> = Vec.new()
+        for _ in 0..100_000 { half.push(65) }
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\ncontent-length: 200000\r\n\r\n"))?
+        std.sys.Net.send(peer, half)?
+        // curl keeps up to 4 KB back until more comes.
+        let rounds = 0u64
+        while fetched().0 < 95_000 && rounds < 500 {
+            std.time.sleep(std.time.millis(10))
+            rounds += 1
+        }
+        let (got, whole) = fetched()
+        assert got >= 95_000 && got <= 100_000 && whole == 200_000
+        std.sys.Net.send(peer, half)?
+        let .Text { text } = wait_text() else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.stat(text)?.len == 200_000 && delete_file(text)
+        // The next one begins with nothing.
+        assert begin_fetch("http://127.0.0.1:1/x") && fetched() == (0, 0)
+        assert wait_text() is .Failed(_) && fetched() == (0, 0)
+    }
+}
+
 // The server takes the request and never answers it, and the fixture's script never returns. Both would run for 20 seconds or more.
 @tag("sdk-engine")
 test "a request that is stopped answers Failed at once, and the next one runs" {
