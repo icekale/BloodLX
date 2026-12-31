@@ -42,22 +42,54 @@ pub fn now_ringed(at: ui.Id) -> bool {
     at == title.child("now-heart") || at == title.child("now-more") || at == now_id().child("now-volume-at").child("now-volume").child("volume").child("mute")
 }
 
-/// The page, `p` of its way up. On that way it is a card that grows from the bar's cover to the window, over a page that is laid out for the whole
-/// window and lies still.
-pub fn now_layer(s: State, mut v: ui.View<Msg>, p: f32) {
+/// What follows the pointer is about a hundredth of a second behind it, and so knows how fast it goes when it is let go.
+priv const HAND: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.02, bounce: 0.0 }
+    exit: motion.Spring { duration: 0.02, bounce: 0.0 }
+}
+
+/// How far the pointer has pulled the page down, or how far it still is on its way back.
+pub fn now_pull(s: State, mut v: ui.View<Msg>) -> f32 {
+    match s.now.held {
+        .Some(h) if h.part is .Page => v.spring("now-pull", rubber(h.by, 0.0, v.height(), v.height()), HAND)
+        _ => v.spring("now-pull", 0.0, COVER_MORPH)
+    }
+}
+
+/// What the part `part` of the page does with the pointer: it is held where that goes down on an empty place of it, and goes with it until it is
+/// let go. `size` is the page's height or the cover's width.
+pub fn holds(s: State, e: ui.InputEvent, part: NowPart, size: f32) -> ui.Reply<Msg> {
+    let at = if part is .Page { e.rect.y + e.y } else { e.rect.x + e.x }
+    let held = s.now.held is .Some(_)
+    match e.kind {
+        .Down { button, .. } if button is .Left => .Send(.Now(.Hold(part, at, e.time_ns)))
+        .Move if held => .Send(.Now(.Move(at, e.time_ns)))
+        .Up { button } if button is .Left && held => .Send(.Now(.Drop(size, e.time_ns)))
+        .Cancel if held => .Send(.Now(.Drop(size, 0)))
+        _ => .Pass
+    }
+}
+
+/// The page, `p` of its way up and pulled down by `pull` points. On its way up it is a card that grows from the bar's cover to the window, over a page
+/// that is laid out for the whole window and lies still.
+pub fn now_layer(s: State, mut v: ui.View<Msg>, p: f32, pull: f32) {
     let (w, h) = (v.width(), v.height())
     let z = NowSheet { w, h, p, at: now_places(w, h) }
     let (from, k) = (bar_cover_rect(h), 1.0 - p)
-    let (x, y, wide, high) = (from.x * k, from.y * k, lerp(w, from.w, k), lerp(h, from.h, k))
+    // Pulled up the page would leave the window at its top, which no padding can say: the card is as much shorter, and the page higher in it.
+    let (x, y, wide, high) = (from.x * k, from.y * k + std.num.max(pull, 0.0), lerp(w, from.w, k), lerp(h, from.h, k) + std.num.min(pull, 0.0))
     v.stack("now", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: s.now_open, transition: .Snap }) }) { mut v =>
         if s.now_open { shortcuts(mut v, s) }
         v.col("now-at", ui.Box { w: .Fill, h: .Fill, pad: at_point(x, y) }) { mut v =>
             let ground = ui.Color.srgb(16u8, 18u8, 17u8, 1.0 - black(1.0 - f32.smoothstep(0.0, 0.35, p)).a)
-            let card = v.style(ui.Style { bg: .Some(ground), radius: BAR_COVER_R * k, clip_children: true, transition: .Snap })
+            let card = v.style(ui.Style {
+                bg: .Some(ground), radius: BAR_COVER_R * k + 28.0 * clamp01(pull / 120.0), clip_children: true
+                scale: 1.0 - 0.12 * clamp01(pull / h), anchor_x: 0.5, anchor_y: 0.0, transition: .Snap
+            })
             v.row("now-card", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: high }, justify: .Center, style: card }) { mut v =>
                 // A padding cannot be negative, so the page hangs in a reel twice its size whose middle is the card's.
                 v.col("now-reel", ui.Box { w: .Fixed { pt: 2.0 * w }, h: .Fill, justify: .Center }) { mut v =>
-                    v.stack("now-reel-in", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 * h }, pad: at_point(w - x - wide / 2.0, h - y - high / 2.0) }) { mut v =>
+                    v.stack("now-reel-in", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 * h }, pad: at_point(w - x - wide / 2.0, h + pull - y - high / 2.0) }) { mut v =>
                         v.stack("now-page", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => now_page(s, mut v, z) }
                     }
                 }
@@ -71,7 +103,7 @@ priv fn now_page(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     backdrop(s, mut v, z)
     // The page answers the pointer everywhere, so the header knows when it is in the window.
     v.rect("now-floor", ui.Box { w: .Fill, h: .Fill })
-    v.on_input(|move _e: ui.InputEvent| -> ui.Reply<Msg> { .Pass })
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { holds(s, e, .Page, z.h) })
     match s.now.pane {
         .Lyrics | .Queue => {
             now_song(s, mut v, z)
