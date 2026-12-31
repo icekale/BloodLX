@@ -346,6 +346,8 @@ pub struct State {
     pub download_dir: str = ""
     /// The music folder set in Settings › General; "" for none. At start, its songs are the library unless a folder is given on the command line.
     pub music_dir: str = ""
+    /// The songs of the local page. Separate from the queue: a row played here makes the library the queue, and the saved queue stays until then.
+    pub library: Vec<Track> = []
     /// Where the song being downloaded was saved, for the line once its lyric and picture are asked (jobs 24 to 26).
     pub save_dest: str = ""
     /// The place in play_qualitys of the quality Kuwo's own link is asked at (job 18).
@@ -385,10 +387,12 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
         }
         .PlayAll => {
+            local_to_queue(mut s)
             s.queue.mode = if s.queue.mode == .Random { .ListLoop } else { s.queue.mode }
             if s.queue.play_at(0) is .Some(_) { start_current(mut s) } else { no_song(mut s) }
         }
         .Shuffle => {
+            local_to_queue(mut s)
             s.queue.mode = .Random
             s.queue.at = .None
             if s.queue.next(false) is .Some(_) { start_current(mut s) } else { no_song(mut s) }
@@ -653,7 +657,13 @@ pub fn tag_label(path: str, lang: Lang) -> str {
 /// Puts the loaded song's length on its place in the queue, so the list shows it from then on.
 priv fn remember_length(mut s: State) {
     match s.queue.at {
-        .Some(i) => s.queue.tracks[i].interval_ms = s.length_ms
+        .Some(i) => {
+            s.queue.tracks[i].interval_ms = s.length_ms
+            let path = s.queue.tracks[i].path.clone()
+            for k in 0..s.library.len() {
+                if s.library[k].path == path { s.library[k].interval_ms = s.length_ms }
+            }
+        }
         .None => {}
     }
 }
@@ -868,15 +878,15 @@ priv fn table_rows(s: State) -> u64 {
 /// What Enter and a row's number play: the queue's song on the local page, the search's hit, else the page's own list from that song.
 priv fn play_row(s: State, i: u64) -> Msg {
     match s.page {
-        .Local => .PlayAt(i)
+        .Local => .PlayShelf(i)
         .Search => .PlayHit(i)
         _ => .PlayShelf(i)
     }
 }
 
-/// What a row's heart sends: the queue's like on the local page, else the like in the page's own list.
+/// What a row's heart sends: the like in the page's own list.
 priv fn like_msg(s: State, i: u64) -> Msg {
-    if s.page == .Local { .Love(i) } else { .LoveShelf(i) }
+    .LoveShelf(i)
 }
 
 /// The items of a song's menu, from the top: the moves and the removal are on a playlist only.
@@ -1098,8 +1108,17 @@ pub fn toggle_loved(mut s: State, t: Track) {
 }
 
 /// The songs the rows of the page show: the queue on the local page, and the loved, recent or open list's songs on theirs.
+/// On the local page, the library becomes the queue before it plays, as a row played there does.
+priv fn local_to_queue(mut s: State) {
+    if s.page == .Local {
+        s.queue.tracks = s.library.clone()
+        s.queue.at = .None
+    }
+}
+
 priv fn table_list(s: State) -> Vec<Track> {
     match s.page {
+        .Local => s.library.clone()
         .Love => s.loved.clone()
         .Recent => s.recent.clone()
         .Search => {
@@ -1118,6 +1137,7 @@ priv fn table_list(s: State) -> Vec<Track> {
 /// How many songs the table shows, counted without copying them.
 priv fn table_len(s: State) -> u64 {
     match s.page {
+        .Local => s.library.len()
         .Love => s.loved.len()
         .Recent => s.recent.len()
         .Search => s.hits.len()
@@ -1129,6 +1149,7 @@ priv fn table_len(s: State) -> u64 {
 /// The song in row `i` of the table, copied alone, so a long table costs only the rows it draws; None past its end.
 priv fn table_track(s: State, i: u64) -> Option<Track> {
     match s.page {
+        .Local => s.library.get_cloned(i)
         .Love => s.loved.get_cloned(i)
         .Recent => s.recent.get_cloned(i)
         .Search => match s.hits.get_cloned(i) {
@@ -1321,16 +1342,18 @@ pub fn total_length(tracks: Vec<Track>) -> str {
 pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
     if dir.is_empty() { return State {} }
     let tracks = scan(dir) ?? []
-    State { queue: Queue { tracks } }
+    State { library: tracks.clone(), queue: Queue { tracks } }
 }
 
-/// The saved music folder's songs become the library, in place of the saved queue. A folder that cannot be opened keeps the queue and says so.
+/// Without a folder to scan, the library is the saved queue, so the local page shows the songs it showed before.
+pub fn library_at_start(mut s: State) {
+    if s.library.is_empty() && s.music_dir.is_empty() { s.library = s.queue.tracks.clone() }
+}
+
+/// The saved music folder's songs become the library; the saved queue stays. A folder that cannot be opened keeps the library and says so.
 pub fn load_music_dir(mut s: State) needs { std.sys.Fs } {
     match try scan(s.music_dir.clone()) {
-        .Ok(tracks) => {
-            s.queue.tracks = tracks
-            s.queue.at = .None
-        }
+        .Ok(tracks) => s.library = tracks
         .Err(_) => s.problem = t(s.lang, "音乐文件夹打不开，请在设置里检查路径。", "The music folder cannot be opened. Check its path in Settings.")
     }
 }
@@ -1473,7 +1496,7 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
         }
         match s.page {
             .Local => {
-                if s.queue.tracks.is_empty() { empty(s, mut v, c) } else { list_page(s, mut v, c) }
+                if s.library.is_empty() { empty(s, mut v, c) } else { list_page(s, mut v, c) }
             }
             .Remote => {
                 remote_page(s, mut v, c)
@@ -1547,7 +1570,7 @@ pub fn tracks_id() -> ui.Id {
 /// The line under a page's title: what the page holds.
 priv fn subtitle_of(s: State) -> str {
     match s.page {
-        .Local => "${songs_of(s.queue.tracks.len(), s.lang)} · ${total_length(s.queue.tracks.clone())}"
+        .Local => "${songs_of(s.library.len(), s.lang)} · ${total_length(s.library.clone())}"
         .Love => songs_of(s.loved.len(), s.lang)
         .Recent => songs_of(s.recent.len(), s.lang)
         .Remote => pct_decode(s.remote_path.clone())
@@ -2338,6 +2361,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
     s.sources = provide { std.sys.Host } { load_saved() }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
+    library_at_start(mut s)
     // A folder given on the command line is the library, as before; the saved music folder only fills in when there is none.
     if dir.is_empty() && !s.music_dir.is_empty() { provide { std.sys.Host } { load_music_dir(mut s) } }
     s.is_dark = provide { std.sys.Host } { resolve_dark(s.theme) }

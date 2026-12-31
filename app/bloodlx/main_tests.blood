@@ -4,7 +4,7 @@ priv fn song() -> str { "app/playback/testdata/tone.wav" }
 
 /// Two songs with real files, on an offline output (no device needed).
 priv fn with_two() -> State needs { playback.Native } fails { playback.Error } {
-    let s = State { queue: Queue { tracks: [Track { id: "a", name: "A", path: song() }, Track { id: "b", name: "B", path: song() }] } }
+    let s = State { library: [Track { id: "a", name: "A", path: song() }, Track { id: "b", name: "B", path: song() }] , queue: Queue { tracks: [Track { id: "a", name: "A", path: song() }, Track { id: "b", name: "B", path: song() }] } }
     s.out = .Some(playback.Engine.offline(48000)?)
     s
 }
@@ -92,7 +92,7 @@ test "next at the end of a sequence stops and says so" {
 
 test "a song without a file reports a problem and stops" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }] } }
+        let s = State { library: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }] , queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }] } }
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .PlayAt(0))
         assert !s.playing
@@ -407,13 +407,13 @@ test "the WebDAV fields keep the login, and a changed server forgets the old lis
 
 test "a song that will not play moves on to the next one when the setting is on, and stops where it is when it is off" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }, Track { id: "y", name: "Y", path: song() }] }, next_on_error: true }
+        let s = State { library: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }, Track { id: "y", name: "Y", path: song() }] , queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }, Track { id: "y", name: "Y", path: song() }] }, next_on_error: true }
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .PlayAt(0))
         assert s.queue.at == .Some(1) && s.playing
         assert s.problem == "这首歌无法播放，已跳到下一首。"
         finish(mut s)
-        let off = State { queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }, Track { id: "y", name: "Y", path: song() }] } }
+        let off = State { library: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }, Track { id: "y", name: "Y", path: song() }] , queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }, Track { id: "y", name: "Y", path: song() }] } }
         off.out = .Some(playback.Engine.offline(48000)?)
         update(mut off, .PlayAt(0))
         assert off.queue.at == .Some(0) && !off.playing && !off.problem.is_empty()
@@ -423,7 +423,7 @@ test "a song that will not play moves on to the next one when the setting is on,
 
 test "a file the decoder cannot open says its format is not supported, not that the device failed" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/bloodlx/testdata/broken.ogg" }], mode: .ListLoop } }
+        let s = State { library: [Track { id: "x", name: "X", path: "app/bloodlx/testdata/broken.ogg" }], queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/bloodlx/testdata/broken.ogg" }], mode: .ListLoop } }
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .PlayAt(0))
         assert !s.playing && s.queue.at == .Some(0)
@@ -432,24 +432,46 @@ test "a file the decoder cannot open says its format is not supported, not that 
     }
 }
 
-test "a saved music folder becomes the library at start; a folder that cannot be opened says so and keeps the queue" {
+test "a saved music folder fills the library and keeps the saved queue and its place" {
     provide { std.sys.Host } {
         let s = start_state("")
+        s.queue.tracks = [Track { id: "q", name: "Q", path: "q.mp3" }]
+        s.queue.at = .Some(0)
         s.music_dir = "app/bloodlx/testdata"
         load_music_dir(mut s)
-        assert s.queue.tracks.len() == 1 && s.queue.at.is_none() && s.problem.is_empty()
+        assert s.library.len() == 1 && s.queue.tracks.len() == 1 && s.queue.at == .Some(0) && s.problem.is_empty()
         let gone = start_state("")
         gone.music_dir = "app/bloodlx/testdata/no-such-folder"
-        gone.queue.tracks = [Track { id: "x", name: "X", path: "x.mp3" }]
+        gone.library = [Track { id: "x", name: "X", path: "x.mp3" }]
+        gone.queue.tracks = [Track { id: "q", name: "Q", path: "q.mp3" }]
         load_music_dir(mut gone)
-        assert gone.queue.tracks.len() == 1
+        assert gone.library.len() == 1 && gone.queue.tracks.len() == 1
         assert gone.problem == "音乐文件夹打不开，请在设置里检查路径。"
     }
 }
 
+test "a song picked on the local page plays from the library, and the library becomes the queue" {
+    provide { playback.Native } {
+        let s = State { library: [Track { id: "a", name: "A", path: song() }, Track { id: "b", name: "B", path: song() }], queue: Queue { tracks: [Track { id: "q", name: "Q", path: "app/playback/testdata/missing.wav" }] } }
+        s.out = .Some(playback.Engine.offline(48000)?)
+        update(mut s, .PlayShelf(1))
+        assert s.queue.tracks.len() == 2 && s.queue.at == .Some(1) && s.playing
+        finish(mut s)
+    }
+}
+
+test "with no music folder the library is the saved queue, so the local page shows what it showed" {
+    let s = State { queue: Queue { tracks: [Track { id: "q", name: "Q", path: "q.mp3" }] } }
+    library_at_start(mut s)
+    assert s.library.len() == 1 && s.library[0].id == "q"
+    let folder = State { queue: Queue { tracks: [Track { id: "q", name: "Q", path: "q.mp3" }] }, music_dir: "m" }
+    library_at_start(mut folder)
+    assert folder.library.is_empty()
+}
+
 test "a one-song list that will not play stops with its error" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }], mode: .ListLoop }, next_on_error: true }
+        let s = State { library: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }], queue: Queue { tracks: [Track { id: "x", name: "X", path: "app/playback/testdata/missing.wav" }], mode: .ListLoop }, next_on_error: true }
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .PlayAt(0))
         assert s.queue.at == .Some(0) && !s.playing
@@ -555,6 +577,7 @@ priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
             .Stay => ""
             .PlayHit(i) => "hit $i"
             .PlayAt(i) => "play $i"
+            .PlayShelf(i) => "list $i"
             .PlayNext(i) => "next $i"
             .RemoveRow(i) => "remove $i"
             .Love(i) => "love $i"
@@ -601,7 +624,7 @@ test "Enter in the search field with focus submits the search, and does not play
 
 test "a saved platform song with no file waits for its link, and the next song does not start in its place" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: [Track { id: "kw:1", name: "K", source: "kw" }, Track { id: "y", name: "Y", path: song() }] }, next_on_error: true }
+        let s = State { library: [Track { id: "kw:1", name: "K", source: "kw" }, Track { id: "y", name: "Y", path: song() }] , queue: Queue { tracks: [Track { id: "kw:1", name: "K", source: "kw" }, Track { id: "y", name: "Y", path: song() }] }, next_on_error: true }
         s.out = .Some(playback.Engine.offline(48000)?)
         update(mut s, .PlayAt(0))
         assert s.queue.at == .Some(0) && !s.playing && s.replay_wait == .Some(0)
@@ -673,12 +696,12 @@ priv fn send(mut w: ui.Scene<Msg>, mut s: State, ev: ui.Input) needs { playback.
 
 test "the arrows bring a row into view with the least scrolling, and leave a row that shows where it is" {
     let win = WINDOW_H
-    let s = State { queue: Queue { tracks: many_songs(100) } }
+    let s = State { library: many_songs(100) , queue: Queue { tracks: many_songs(100) } }
     let view = table_view_h(s.clone(), win)
     assert reveal_y(s.clone(), win, 0) == 0.0
     // Row 20 is below the table's bottom: it moves to the bottom edge.
     assert reveal_y(s.clone(), win, 20) == 21.0 * ROW_H - view
-    let at_bottom = State { queue: Queue { tracks: many_songs(100) }, table_y: 21.0 * ROW_H - view }
+    let at_bottom = State { library: many_songs(100) , queue: Queue { tracks: many_songs(100) }, table_y: 21.0 * ROW_H - view }
     assert reveal_y(at_bottom.clone(), win, 20) == at_bottom.table_y
     assert reveal_y(at_bottom.clone(), win, 19) == at_bottom.table_y
     // Row 5 is above it: it moves to the top edge.
@@ -691,11 +714,11 @@ test "each page's song table fills what is left of the window, under its own chr
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         let songs = many_songs(30)
         let pages = [
-            State { queue: Queue { tracks: songs.clone() } }
+            State { library: songs.clone() , queue: Queue { tracks: songs.clone() } }
             State { page: .Love, loved: songs.clone() }
             State { page: .Recent, recent: songs.clone() }
             State { page: .Mine, mine: [UserList { name: "L", tracks: songs.clone() }] }
-            State { queue: Queue { tracks: songs.clone() }, mine: [UserList { name: "L", tracks: songs.clone() }], adding: Option<Track>.Some(songs[0].clone()) }
+            State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, mine: [UserList { name: "L", tracks: songs.clone() }], adding: Option<Track>.Some(songs[0].clone()) }
             State { page: .Search, hits: hit_songs(30), note: "找到 30 首。" }
         ]
         for s in pages {
@@ -713,7 +736,7 @@ test "the wheel moves the song table by its points, stops at its first and last 
     provide { playback.Native } {
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-        let s = State { queue: Queue { tracks: many_songs(100) } }
+        let s = State { library: many_songs(100) , queue: Queue { tracks: many_songs(100) } }
         lay_out(mut w, mut sh, s.clone())
         assert w.rect_of(tracks_id().child("row-0")) is .Some(_)
         send(mut w, mut s, ui.Input.Wheel { x: 500.0, y: 400.0, dy: 100.0 })
@@ -736,7 +759,7 @@ test "the wheel moves the song table by its points, stops at its first and last 
 
 test "the song table's wheel adds its points to its offset, and the offset stops at the first and last row" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: many_songs(300) } }
+        let s = State { library: many_songs(300) , queue: Queue { tracks: many_songs(300) } }
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         lay_out(mut w, mut sh, s.clone())
@@ -761,35 +784,35 @@ test "the song table's wheel adds its points to its offset, and the offset stops
 }
 
 test "L likes the selected row and M opens its menu, and neither acts with no row selected, a field focused, or the play page shown" {
-    let with_sel = State { queue: Queue { tracks: many_songs(3) }, sel: .Some(1) }
-    assert key_sends_from(with_sel.clone(), false, .Char { ch: 'l' }) == "love 1"
+    let with_sel = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1) }
+    assert key_sends_from(with_sel.clone(), false, .Char { ch: 'l' }) == "shelf 1"
     assert key_sends_from(with_sel, false, .Char { ch: 'm' }) == "menu 1"
-    let none = State { queue: Queue { tracks: many_songs(3) } }
+    let none = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }
     assert key_sends_from(none.clone(), false, .Char { ch: 'l' }) == ""
     assert key_sends_from(none, false, .Char { ch: 'm' }) == ""
     let hits = State { page: .Search, hits: hit_songs(3), sel: .Some(1) }
     assert key_sends_from(hits.clone(), false, .Char { ch: 'l' }) == "shelf 1"
     assert key_sends_from(hits, true, .Char { ch: 'l' }) == "other"
-    let now = State { queue: Queue { tracks: many_songs(3) }, sel: .Some(1), now_open: true }
+    let now = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), now_open: true }
     assert key_sends_from(now, false, .Char { ch: 'l' }) == ""
 }
 
 test "a song's menu takes the arrows for its highlight, Enter presses the item it is on, and Escape closes it" {
-    let open = State { queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1) }
+    let open = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1) }
     assert key_sends_from(open.clone(), false, .Down) == "pick 1"
     assert key_sends_from(open.clone(), false, .Up) == ""
-    assert key_sends_from(open.clone(), false, .Enter) == "play 1"
+    assert key_sends_from(open.clone(), false, .Enter) == "list 1"
     assert key_sends_from(open.clone(), false, .Escape) == "close"
     // With the menu open, the window's keys are off, so Space does not play.
     assert key_sends_from(open.clone(), false, .Space) == ""
     assert key_sends_from(open, false, .Char { ch: 'l' }) == ""
-    let on_next = State { queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1), menu_pick: 1 }
+    let on_next = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1), menu_pick: 1 }
     assert key_sends_from(on_next.clone(), false, .Enter) == "next 1"
     assert key_sends_from(on_next.clone(), false, .Up) == "pick 0"
     assert key_sends_from(on_next, false, .Down) == "pick 2"
-    let on_like = State { queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1), menu_pick: 3 }
+    let on_like = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1), menu_pick: 3 }
     assert key_sends_from(on_like.clone(), false, .Down) == ""
-    assert key_sends_from(on_like, false, .Enter) == "love 1"
+    assert key_sends_from(on_like, false, .Enter) == "shelf 1"
     // On a playlist the menu also moves the song and takes it out; the removal is its last item.
     let on_list = State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }], sel: .Some(1), menu: .Some(1), menu_pick: 6 }
     assert key_sends_from(on_list.clone(), false, .Enter) == "remove 1"
@@ -809,7 +832,7 @@ test "the progress bar and the volume slider have the names a screen reader says
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         // `speak` keeps ASCII only, so the names are checked in English.
-        let s = State { queue: Queue { tracks: many_songs(3) }, lang: .En }
+        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, lang: .En }
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         let bar = ui.Id.root().child("window").child("root").child("bar-stack")
         assert w.a11y.speak(bar.child("progress-track")).contains("Playback position")
@@ -820,7 +843,7 @@ test "the progress bar and the volume slider have the names a screen reader says
 test "an open list picker takes the arrows and Enter for its lists, Escape cancels it, and the table's keys wait" {
     let songs = many_songs(3)
     let lists: Vec<UserList> = [UserList { name: "甲" }, UserList { name: "乙" }]
-    let open = State { queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()) }
+    let open = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()) }
     assert key_sends_from(open.clone(), false, .Down) == "picker 1"
     assert key_sends_from(open.clone(), false, .Up) == ""
     assert key_sends_from(open.clone(), false, .Enter) == "add 0"
@@ -829,19 +852,19 @@ test "an open list picker takes the arrows and Enter for its lists, Escape cance
     // The table's keys wait while the picker is open: L and M do nothing.
     assert key_sends_from(open.clone(), false, .Char { ch: 'l' }) == ""
     assert key_sends_from(open, false, .Char { ch: 'm' }) == ""
-    let last = State { queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()), picker_pick: 1 }
+    let last = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()), picker_pick: 1 }
     assert key_sends_from(last.clone(), false, .Down) == ""
     assert key_sends_from(last.clone(), false, .Up) == "picker 0"
     assert key_sends_from(last, false, .Enter) == "add 1"
     // With no list made there is nothing to pick: Enter adds nothing, and Escape still cancels.
-    let none = State { queue: Queue { tracks: songs.clone() }, sel: .Some(1), adding: Option<Track>.Some(songs[1].clone()) }
+    let none = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, sel: .Some(1), adding: Option<Track>.Some(songs[1].clone()) }
     assert key_sends_from(none.clone(), false, .Enter) == ""
     assert key_sends_from(none, false, .Escape) == "cancel"
 }
 
 test "a list picker opens on its first list, and PickerPick moves its pick" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: many_songs(3) }, mine: [UserList { name: "甲" }, UserList { name: "乙" }], picker_pick: 1 }
+        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, mine: [UserList { name: "甲" }, UserList { name: "乙" }], picker_pick: 1 }
         update(mut s, .AddRow(1))
         let picking = s.adding is .Some(_)
         assert picking && s.picker_pick == 0
@@ -855,7 +878,7 @@ test "the icon-only buttons and the song rows' buttons have the names a screen r
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         // `speak` keeps ASCII only, so the names are checked in English.
-        let s = State { queue: Queue { tracks: many_songs(3), at: .Some(0) }, lang: .En }
+        let s = State { library: many_songs(3), queue: Queue { tracks: many_songs(3), at: .Some(0) }, lang: .En }
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         let bar = ui.Id.root().child("window").child("root").child("bar-stack").child("bar")
         assert w.a11y.speak(bar.child("center").child("controls").child("prev")).contains("Previous")
@@ -911,7 +934,7 @@ test "a click on a row selects it, and the arrows move the selection and scroll 
     provide { playback.Native } {
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-        let s = State { queue: Queue { tracks: many_songs(100) } }
+        let s = State { library: many_songs(100) , queue: Queue { tracks: many_songs(100) } }
         lay_out(mut w, mut sh, s.clone())
         let .Some(r) = w.rect_of(tracks_id().child("row-2")) else { assert false; return }
         let x = r.x + r.w * 0.5
@@ -950,7 +973,7 @@ test "a song's length reads m:ss, and text with no colon counts as 0" {
 
 test "play next puts a copy of the row after the song playing, and says so on the status line" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: many_songs(3) } }
+        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }
         s.queue.play_at(0)
         update(mut s, .PlayNext(2))
         assert s.queue.tracks.len() == 4u64
@@ -968,7 +991,7 @@ test "a playlist's rows swap with the row beside them, and only a playlist has r
         assert s.mine[0].tracks[2].id == "t1"
         assert s.sel == .Some(1)
         assert !move_row(mut s, 0, 5)
-        let q = State { queue: Queue { tracks: many_songs(3) } }
+        let q = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }
         assert !move_row(mut q, 0, 1)
     }
 }
@@ -1037,16 +1060,16 @@ priv fn click_id(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) needs { playback
 
 test "Enter plays the selected row with its own message, and does nothing with no row selected" {
     assert enter_sends(State { page: .Search, hits: hit_songs(3), sel: .Some(1) }) == "hit 1"
-    assert enter_sends(State { queue: Queue { tracks: many_songs(3) }, sel: .Some(2) }) == "at 2"
+    assert enter_sends(State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(2) }) == "shelf 2"
     assert enter_sends(State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }], sel: .Some(0) }) == "shelf 0"
-    assert enter_sends(State { queue: Queue { tracks: many_songs(3) } }) == ""
+    assert enter_sends(State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }) == ""
 }
 
 test "a row's heart likes its song in the library, and takes it out on the loved page" {
     provide { playback.Native } {
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-        let s = State { queue: Queue { tracks: many_songs(3) } }
+        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }
         lay_out(mut w, mut sh, s.clone())
         click_id(mut w, mut s, tracks_id().child("row-1").child("love-1"))
         assert s.loves(s.queue.tracks[1])
@@ -1087,7 +1110,7 @@ test "every page lays out its content area once it is shown" {
 
 test "wheel notches with a frame between them each move the queue by one notch" {
     provide { playback.Native } {
-        let s = State { queue: Queue { tracks: many_songs(300) }, now_tab: 2 }
+        let s = State { library: many_songs(300) , queue: Queue { tracks: many_songs(300) }, now_tab: 2 }
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         lay_out(mut w, mut sh, s.clone())
