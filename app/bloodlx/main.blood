@@ -153,6 +153,8 @@ pub enum Msg {
     /// The download folder typed in Settings › General.
     DownloadDir(str)
     MusicDir(str)
+    /// The music folder picked in the system's folder dialog.
+    PickMusicDir
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
     MoveRow(u64, u64, f32)
     DeleteList
@@ -496,6 +498,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .StopDownloads => s.downloads = Vec.new()
         .DownloadDir(d) => s.download_dir = d.clone()
         .MusicDir(d) => s.music_dir = d.clone()
+        .PickMusicDir => {}
         .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
@@ -1785,8 +1788,25 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.text("music-label", t(s.lang, "音乐文件夹", "Music folder"), row)
         v.field("music-dir-field", "", s.music_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .MusicDir(d) })
         keep_arrows(mut v)
+        if can_pick_folder() {
+            v.row("music-pick", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+                v.on_click(.PickMusicDir)
+                v.text("music-pick-label", t(s.lang, "选择文件夹…", "Choose folder…"), row)
+            }
+        }
         v.text("music-note", t(s.lang, "下次启动时，这个文件夹里的歌代替上次的队列成为音乐库；启动时命令行给的文件夹优先。留空则不扫描。文件夹打不开时，状态栏会说明。", "At the next start, the songs in this folder replace the saved queue as the library; a folder given on the command line comes first. Left empty, nothing is scanned. If the folder cannot be opened, the status bar says so."), note)
     }
+}
+
+/// Whether this system has a folder dialog for the music folder: macOS and Windows do; elsewhere the field is typed into.
+priv fn can_pick_folder() -> bool {
+    std.os.macos() || std.os.target() is .Windows
+}
+
+/// The music folder from the system's folder dialog, opened at the one set. Cancelling keeps it, as does a system with no dialog.
+priv fn pick_music_dir(mut s: State) needs { folderpick.Native } {
+    let d = folderpick.choose(s.music_dir.clone())
+    if !d.is_empty() { s.music_dir = d }
 }
 
 /// The output, the qualities in the order a play tries them, the play mode, and the move on after a song that will not play.
@@ -2367,7 +2387,7 @@ pub fn main() -> u8 {
     s.is_dark = provide { std.sys.Host } { resolve_dark(s.theme) }
     provide { ui.WindowHost } {
         provide { playback.Native } {
-        provide { lxsdk.Native } {
+        provide { lxsdk.Native, folderpick.Native } {
         provide { tray.Native } {
             // The window is opened here, not by ui.run, so the callback has its handle: pictures are uploaded to this window.
             let sh = ui.Window.open(WINDOW_W, WINDOW_H, app_name(), if s.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }, ui.SurfaceMode.Standard {})
@@ -2401,6 +2421,7 @@ pub fn main() -> u8 {
                 if saves_config(msg.clone()) { st.config_dirty = true }
                 match msg.clone() {
                     .SetLang(l) => tray.set_english(l is .En)
+                    .PickMusicDir => pick_music_dir(mut st)
                     _ => {}
                 }
                 let c = cmds
