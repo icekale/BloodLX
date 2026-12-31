@@ -1,6 +1,6 @@
 /*
- * The native half of `tray`: the notification-area icon, the window's close button, files dropped on the window and one running copy at
- * a time, on Windows.
+ * The native half of `tray`: the notification-area icon, the window's close button, moving a window that has no title bar, dragging its
+ * edges, files dropped on it and one running copy at a time, on Windows.
  *
  * The icon's clicks and menu come back to the window as messages, which this file's window procedure takes before the
  * toolkit's. A menu command that plays, pauses or skips posts the media key's hotkey id to the window, so it takes the
@@ -139,7 +139,47 @@ static void take_drop(HWND hwnd, HDROP drop) {
     PostMessageW(hwnd, WM_HOTKEY, BL_HOTKEY_WAKE, 0);
 }
 
+/* The edge that is held, HTLEFT to HTBOTTOMRIGHT, or 0; where it was taken, and the window as it was then. The system drags an edge in a loop
+ * of its own in which the app stands still, with its old picture in a window of another size. So the edge follows the pointer here. */
+static WPARAM edge;
+static POINT edge_from;
+static RECT edge_rect;
+
+static void edge_move(HWND hwnd) {
+    MINMAXINFO least = { 0 };
+    RECT r = edge_rect;
+    POINT at;
+    if (!GetCursorPos(&at)) return;
+    (void)SendMessageW(hwnd, WM_GETMINMAXINFO, 0u, (LPARAM)&least);
+    LONG w = least.ptMinTrackSize.x, h = least.ptMinTrackSize.y;
+    if (edge == HTLEFT || edge == HTTOPLEFT || edge == HTBOTTOMLEFT) r.left = min(r.left + at.x - edge_from.x, r.right - w);
+    if (edge == HTRIGHT || edge == HTTOPRIGHT || edge == HTBOTTOMRIGHT) r.right = max(r.right + at.x - edge_from.x, r.left + w);
+    if (edge == HTTOP || edge == HTTOPLEFT || edge == HTTOPRIGHT) r.top = min(r.top + at.y - edge_from.y, r.bottom - h);
+    if (edge == HTBOTTOM || edge == HTBOTTOMLEFT || edge == HTBOTTOMRIGHT) r.bottom = max(r.bottom + at.y - edge_from.y, r.top + h);
+    SetWindowPos(hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCHITTEST) {
+        /* The window has no title bar, but the toolkit still calls its top strip one, and a press there would never reach the app. The app
+         * draws that strip and says itself where a press moves the window (bl_tray_drag). The caption buttons and the edges stay as they are. */
+        LRESULT hit = CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
+        return hit == HTCAPTION ? HTCLIENT : hit;
+    }
+    if (msg == WM_NCLBUTTONDOWN && wp >= HTLEFT && wp <= HTBOTTOMRIGHT && GetCursorPos(&edge_from) && GetWindowRect(hwnd, &edge_rect)) {
+        edge = wp;
+        SetCapture(hwnd);
+        return 0;
+    }
+    if (edge != 0u && msg == WM_MOUSEMOVE) {
+        edge_move(hwnd);
+        return 0;
+    }
+    if (edge != 0u && msg == WM_LBUTTONUP) {
+        ReleaseCapture();
+        return 0;
+    }
+    if (msg == WM_CAPTURECHANGED) edge = 0u;
     if (msg == BL_TRAY_MSG) {
         if (LOWORD(lp) == WM_LBUTTONUP) show_window(hwnd);
         else if (LOWORD(lp) == WM_RBUTTONUP) show_menu(hwnd);
@@ -227,6 +267,28 @@ uint32_t bl_tray_add(uint32_t en) {
     return tray_icon_add() ? 1u : 0u;
 }
 
+/* The left button went down on a place that moves the window: moves it with the pointer, as a press on a title bar does, and the second press
+ * of a double click fills the screen or goes back. The presses are counted here, as the toolkit starts over when the system moves the window. */
+void bl_tray_drag(void) {
+    static ULONGLONG last;
+    static POINT last_at;
+    ULONGLONG now = GetTickCount64();
+    POINT at;
+    if (!main_hwnd || !GetCursorPos(&at)) return;
+    BOOL twice = now - last <= GetDoubleClickTime() && abs(at.x - last_at.x) * 2 <= GetSystemMetrics(SM_CXDOUBLECLK)
+        && abs(at.y - last_at.y) * 2 <= GetSystemMetrics(SM_CYDOUBLECLK);
+    last = twice ? 0u : now;
+    last_at = at;
+    /* A button that went up before the app got here would leave the window stuck to the pointer. */
+    if (!twice && GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) >= 0) return;
+    POINT in = at;
+    ScreenToClient(main_hwnd, &in);
+    /* The toolkit holds the pointer since the press: it has to see the button go up first, or the system does neither of the two. */
+    PostMessageW(main_hwnd, WM_LBUTTONUP, 0u, MAKELPARAM(in.x, in.y));
+    if (twice) PostMessageW(main_hwnd, WM_SYSCOMMAND, IsZoomed(main_hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+    else PostMessageW(main_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(at.x, at.y));
+}
+
 void bl_tray_remove(void) {
     if (added) {
         (void)Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -260,6 +322,8 @@ uint32_t bl_tray_add(uint32_t en) {
     (void)en;
     return 0u;
 }
+
+void bl_tray_drag(void) {}
 
 void bl_tray_remove(void) {}
 
