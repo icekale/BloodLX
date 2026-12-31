@@ -9,7 +9,7 @@ app=out/BloodLX.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build --release bloodlx.main -o "$app/Contents/MacOS/BloodLX"
-cp LICENSE NOTICE "$app/Contents/Resources/"
+cp -R LICENSE NOTICE licenses "$app/Contents/Resources/"
 
 cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
@@ -26,7 +26,7 @@ cat > "$app/Contents/Info.plist" <<P
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>LSMultipleInstancesProhibited</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Apache License 2.0. Unofficial; not affiliated with LX Music.</string>
+  <key>NSHumanReadableCopyright</key><string>GNU AGPL v3.0. Unofficial; not affiliated with LX Music.</string>
 </dict></plist>
 P
 

@@ -1,7 +1,7 @@
 # playback
 
 BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.26 出声和解码，`vendor/miniaudio.h`
-是原样保留的上游文件，许可证为公有领域或 MIT-0，不需要署名。
+是上游文件，只加了一个函数（标着“BloodLX change”，独占输出先按歌曲自己的格式询问设备），许可证为公有领域或 MIT-0，不需要署名。
 
 ## 结构
 
