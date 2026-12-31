@@ -1,0 +1,232 @@
+namespace bloodlx
+
+/// The part of the page 本地与下载 that chooses what it shows.
+priv fn local_tabs() -> ui.Id { Area.Page.id().child("list").child("body").child("head").child("top").child("tabs") }
+
+/// The page's entry in the sidebar.
+priv fn local_nav() -> ui.Id { Area.Side.id().child("list").child("body").child("side-rows").child("side-list").child("nav-本地与下载") }
+
+/// The page with three songs on this computer, two downloaded, and `n` downloads under way.
+priv fn local_state(n: u64) -> State {
+    let s = State { lang: .En, page: .Local, library: numbered(0, 3) }
+    s.local.saved = [qq_song(7), qq_song(8)]
+    for tr in numbered(10, 10 + n) { s.downloads.push(Task { track: tr.clone() }) }
+    s
+}
+
+/// Clicks the slot `i` of the `n` the page can show.
+priv fn click_tab(mut w: ui.Scene<Msg>, mut sh: ui.Window, mut s: State, i: u64, n: u64) needs { playback.Native } {
+    let .Some(r) = w.rect_of(local_tabs()) else { assert false; return }
+    live_click(mut w, mut sh, mut s, r.x + 3.0 + (r.w - 6.0) * (i.to_f32() + 0.5) / n.to_f32(), r.y + 16.0)
+}
+
+/// The buttons over the songs by their keys; one that is off stands in brackets.
+priv fn pills_line(s: State) -> str {
+    let out: Vec<str> = Vec.new()
+    for p in local_pills(s) { out.push(if p.on { p.key.clone() } else { "(${p.key})" }) }
+    std.text.join(out, " ")
+}
+
+test "each part of the page shows, plays and marks its own songs, and another part ends the selection" {
+    provide { playback.Native } {
+        let s = local_state(0)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        assert ids_of(table_list(s)) == "tx:0 tx:1 tx:2"
+        update(mut s, .Mark(.All))
+        lay_out(mut w, mut sh, s)
+        click_tab(mut w, mut sh, mut s, 0, 2)
+        assert s.local.tab is .Saved && !s.marks.on && marked(s).is_empty()
+        update(mut s, .Mark(.All))
+        assert ids_of(marked(s)) == "tx:m7 tx:m8"
+        update(mut s, .Mark(.End))
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, row_id(1))
+        assert ids_of(s.queue.tracks) == "tx:m7 tx:m8" && s.queue.at == .Some(1)
+        // The keyboard: the arrows go round, End and Home to the ends.
+        lay_out(mut w, mut sh, s)
+        tab_to(mut w, mut sh, mut s, local_tabs())
+        for (key, tab) in [(ui.KeyIn.Right, LocalTab.Files), (.Right, .Saved), (.End, .Files), (.Home, .Saved), (.Left, .Files)] {
+            live_key(mut w, mut sh, mut s, key)
+            assert s.local.tab == tab
+        }
+        click_id(mut w, mut s, head_pill(0, "play"))
+        assert ids_of(s.queue.tracks) == "tx:0 tx:1 tx:2" && s.queue.at == .Some(0)
+    }
+}
+
+test "the downloads under way have a part of the page and a number in the sidebar only while there are some" {
+    provide { playback.Native } {
+        for n in [0u64, 3] {
+            let s = local_state(n)
+            s.page = .Home
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Light)
+            lay_out(mut w, mut sh, s)
+            assert (w.rect_of(local_nav().child("nav-badge")) is .Some(_)) == (n > 0)
+            // The number is spoken with the entry.
+            assert w.a11y.speak(local_nav()).contains("downloads: 3") == (n > 0)
+            click_id(mut w, mut s, local_nav())
+            assert s.page is .Local && s.local.tab == if n > 0 { LocalTab.Tasks } else { LocalTab.Saved }
+            lay_out(mut w, mut sh, s)
+            assert (w.rect_of(local_tabs().child("labels").child("label-2")) is .Some(_)) == (n > 0)
+            // Pressed on the page itself it comes back to them.
+            show_tab(mut s, .Files)
+            lay_out(mut w, mut sh, s)
+            click_id(mut w, mut s, local_nav())
+            assert s.local.tab == if n > 0 { LocalTab.Tasks } else { LocalTab.Saved }
+        }
+    }
+}
+
+test "each part has the buttons for what can be done there" {
+    let s = local_state(0)
+    assert pills_line(s) == "play shuffle batch (scan) clear"
+    // With the system's dialogs music can be added; a folder or a file that was opened can be read again.
+    s.prefs.dialogs = true
+    s.music_dir = "D:/Music"
+    assert pills_line(s) == "play shuffle batch files folder scan clear"
+    s.library = Vec.new()
+    assert pills_line(s) == "(play) (shuffle) (batch) files folder scan (clear)"
+    s.local.tab = .Saved
+    assert pills_line(s) == "play shuffle batch clear"
+    // While songs are being selected, the page keeps them.
+    s.marks.on = true
+    assert pills_line(s) == "play shuffle batch (clear)"
+}
+
+test "the line under the title tells how much music there is, and its size once that is known" {
+    let s = local_state(0)
+    assert local_line(s) == "3 songs"
+    s.local.sized = 2
+    s.local.bytes = 5_000_000
+    assert local_line(s) == "3 songs"
+    s.local.sized = 3
+    assert local_line(s) == "3 songs · 4.8 MB"
+    s.local.tab = .Saved
+    s.lang = .Zh
+    assert local_line(s) == "2 首 · 0 B"
+    for (n, said) in [(1u64, "0.0 KB"), (1536, "1.5 KB"), (20_480, "20 KB"), (1_048_576, "1.0 MB"), (26_528_973, "25.3 MB"), (1_342_177_280, "1.25 GB")] {
+        assert size_text(n) == said
+    }
+}
+
+test "the songs downloaded are read from their folder, the newest first, when the page shows them and again after a download" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-saved")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(std.path.join(t.path(), "Album.mp3"))?
+        for (i, name) in [(1i64, "Vk - Old - Live.mp3"), (3, "New.flac"), (5, "cover.jpg"), (7, ".part.mp3")] {
+            let path = std.path.join(t.path(), name)
+            std.sys.write_text(path, "12345")?
+            let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: i * 1_000_000_000 } }
+            std.sys.Fs.set_times(path, at, at)?
+        }
+        let s = State { page: .Local, download_dir: t.path() }
+        assert !look_local(mut s) && s.local.saved.is_empty()
+        show_tab(mut s, .Saved)
+        assert !look_local(mut s) && s.local.saved.len() == 2 && s.local.saved_bytes == 10
+        assert s.local.saved[0].name == "New" && s.local.saved[0].singer.is_empty()
+        assert s.local.saved[1].name == "Old - Live" && s.local.saved[1].singer == "Vk"
+        // Another look reads nothing, until a song is downloaded or the page was left.
+        std.sys.Fs.remove(std.path.join(t.path(), "New.flac"))?
+        let _ = look_local(mut s)
+        assert s.local.saved.len() == 2
+        task_done(mut s, "")
+        let _ = look_local(mut s)
+        assert s.local.saved.len() == 1
+        std.sys.write_text(std.path.join(t.path(), "Third.ogg"), "1")?
+        s.page = .Home
+        let _ = look_local(mut s)
+        s.page = .Local
+        let _ = look_local(mut s)
+        assert s.local.saved.len() == 2
+    }
+}
+
+test "files that were opened stay with the music folder's songs over a restart, until they are gone or the page is emptied" {
+    provide { std.sys.Host, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-opened")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let music = std.path.join(t.path(), "music")
+        std.sys.Fs.make_dir_all(music)?
+        let (a, b, x) = (std.path.join(music, "a.mp3"), std.path.join(music, "b.mp3"), std.path.join(t.path(), "x.mp3"))
+        for path in [a.clone(), b, x.clone()] { std.sys.write_text(path, "123")? }
+        let s = State { lang: .En, page: .Local, music_dir: music.clone() }
+        assert load_music_dir(mut s) && s.library.len() == 2
+        import_files(mut s, [a.clone(), x.clone()])
+        assert s.library.len() == 3 && s.local.opened.len() == 1 && s.config_dirty
+        import_files(mut s, [x.clone()])
+        assert toasts_said(s) == "Added 1 song to local music | No new local music found"
+        // All three are measured, as the page shows them.
+        assert !look_local(mut s) && s.local.bytes == 9
+        let file = std.path.join(t.path(), "config.json")
+        assert save_config(file.clone(), s)
+        let back = State { lang: .En, page: .Local }
+        load_config(file, mut back)
+        assert load_music_dir(mut back) && back.library.len() == 3
+        // One file is gone, and one is new.
+        std.sys.Fs.remove(x)?
+        std.sys.write_text(std.path.join(music, "c.mp3"), "123")?
+        rescan(mut back, false)
+        assert back.library.len() == 3 && back.local.opened.is_empty()
+        rescan(mut back, false)
+        assert toasts_said(back) == "Local music updated | No new local music found"
+        // 清空 asks first, and deletes no file.
+        update(mut back, .Layer(.Ask(.ClearLocal)))
+        assert back.layers.dialog.open && back.library.len() == 3
+        update(mut back, .Layer(.Yes))
+        assert back.library.is_empty() && back.music_dir.is_empty() && back.config_dirty && std.sys.Fs.exists(a)?
+    }
+}
+
+test "a config from before the opened files were kept takes them from its queue, but not where there is a music folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-opened-old")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        for (dir, n) in [("", 1u64), ("D:/Music", 0)] {
+            let (a, b) = ("{\"id\":\"a\",\"name\":\"A\",\"path\":\"/m/a.mp3\",\"source\":\"local\"}", "{\"id\":\"b\",\"name\":\"B\",\"source\":\"kw\"}")
+            std.sys.write_text(file, "{\"music_dir\":\"$dir\",\"queue\":[$a,$b]}")?
+            let s = State {}
+            load_config(file, mut s)
+            assert s.queue.tracks.len() == 2 && s.local.opened.len() == n
+        }
+        // The songs of a folder this start was given are the queue by then, and are not kept.
+        std.sys.write_text(file, "{\"queue\":[{\"id\":\"a\",\"name\":\"A\",\"path\":\"/m/a.mp3\",\"source\":\"local\"}]}")?
+        let given = State { queue: Queue { tracks: [Track { id: "g", name: "G", path: "/g/g.mp3" }] } }
+        load_config(file, mut given)
+        assert ids_of(given.local.opened) == "a"
+    }
+}
+
+test "without songs the page says so and how to add some, and emptying the downloads asks first" {
+    provide { playback.Native } {
+        let s = State { lang: .En, page: .Local }
+        for dialogs in [false, true] {
+            s.prefs.dialogs = dialogs
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Light)
+            lay_out(mut w, mut sh, s)
+            assert w.rect_of(Area.Page.id().child("list").child("body").child("hint")) is .Some(_)
+            assert (w.rect_of(head_pill(0, "files")) is .Some(_)) == dialogs
+            // Nothing can be played, selected or emptied.
+            for key in ["play", "shuffle", "batch", "clear"] { click_id(mut w, mut s, head_pill(if key == "clear" && dialogs { 1 } else { 0 }, key)) }
+            assert !s.marks.on && !s.layers.dialog.open && s.queue.tracks.is_empty()
+        }
+        let full = local_state(0)
+        full.local.tab = .Saved
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        lay_out(mut w, mut sh, full)
+        click_id(mut w, mut full, head_pill(0, "clear"))
+        assert full.layers.dialog.open && full.layers.songs.len() == 2 && full.layers.from is .Saved
+        // All of the folder goes, whoever put it there, and the question says so.
+        assert full.layers.dialog.words.contains("2 songs") && full.layers.dialog.words.contains("those BloodLX didn't download")
+        update(mut full, .Layer(.Yes))
+        let erases = false
+        for e in full.layers.errands { if e is .Erase { erases = true } }
+        assert erases
+    }
+}
