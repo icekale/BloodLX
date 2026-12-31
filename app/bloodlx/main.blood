@@ -245,8 +245,9 @@ pub struct State {
     /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
     pub theme: ThemeMode = .System
     pub is_dark: bool = true
-    /// Whether the system's material shows through the sidebar (tray.glass).
+    /// Whether the system has a material that can show through the sidebar (tray.glass), and whether the settings choose a plain ground over it.
     pub glass: bool = false
+    pub solid: bool = false
     /// The interface language, shown at once when changed, and kept.
     pub lang: Lang = .Zh
     /// The qualities checked in the settings, in the order a play tries them: a play takes the first one that its source offers.
@@ -850,13 +851,13 @@ pub const WAKE: u32 = 4
 
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓, Page Up, Page Down, Home and
 /// End scroll the page, and on the play page ↑ and ↓ move the volume 5%. Ctrl+A ticks all songs of the page, and Escape ends the ticking.
-/// While a menu or a question is open it takes all keys, and the window's are off (menu_layer, dialog_layer).
+/// While a menu or a question is open it takes all keys, and the window's are off (menu_layer, dialog_layer) but for the media keys.
 /// Ctrl (⌘ on macOS) with ↑ or ↓ moves the volume, with ← or → goes to the song before or after, with L opens or closes the play page, with D
 /// likes the song playing, with N makes a playlist, with F goes to the search field, with , to the settings, with [ back, and with A selects the
 /// songs of the page, which Escape ends. Words of a page's head that are open in full scroll in place of the page, and Escape shuts them first.
 /// The media keys (registered in `main`) play or pause, skip on and skip back, with the window hidden too.
 /// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut. A
-/// control Tab has come to takes Space and Enter (press).
+/// control Tab has come to takes Space and Enter (press), and in a shelf of songs ← and → as well (shelf_reply).
 priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     let plain = ui.Mods {}
     let cmd = ui.Mods { cmd: true }
@@ -900,10 +901,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     if can_go_back(s) { v.key(.Char { ch: '[' }, cmd, .Back) }
     // The keys of what lies over the page come first (pop_layer, menu_layer, dialog_layer).
     if s.now_open { v.key(.Escape, plain, if s.now.pop { .Now(.Pop(false)) } else { .Back }) }
-    v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
-    v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
-    v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
-    v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
+    outside_keys(mut v)
 }
 
 /// Whether the window leaves an event out: a key held down comes again and again, which is meant for what goes on step by step (the page, the
@@ -915,6 +913,22 @@ fn left_out(e: ui.engine.HostEvent) -> bool {
         .Left | .Right => ui.engine.mac_mods(e.mods).cmd
         _ => true
     }
+}
+
+/// Hands an event of the system to what stands in the window. As on Windows, the press that closes a menu counts for what lies
+/// under the menu too: a right press on another song opens that song's menu at once.
+priv fn route(
+    mut sh: ui.Window,
+    e: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut s: State,
+    on: |mut State, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool needs { ui.WindowHost } {
+    let menu = s.layers.menu is .Some(_)
+    let open = sh.route_event_with(e, mut w, mut s, draw, on)
+    if !(menu && s.layers.menu is .None && e.kind == ui.engine.EV_DOWN) { return open }
+    let _ = w.step_host_with(s, mut sh, draw)
+    open && sh.route_event_with(e, mut w, mut s, draw, on)
 }
 
 /// Moves the song to `ms`; one that is not loaded yet starts there (start_or_skip).
@@ -1619,9 +1633,9 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         }
         // Tab came to a control near the part's edge, or half behind it: the part jumps until the one after it shows too, as Tab finds only what
         // shows. It does not glide there, so a Tab held down does not run ahead of it.
-        if came && at is .Some(r) && r.h < view.h / 3.0 && stands_in(scene, ring, list) {
-            // How far the next control is off: on the settings it is far, elsewhere as far as this one is high.
-            let room = if a is .Page && s.page == .Settings { REVEAL } else { r.h }
+        if came && at is .Some(r) && r.h < view.h && stands_in(scene, ring, list) {
+            // How far the next control is off: on the settings it is far, elsewhere as far as this one is high. A card in a small window comes to the middle.
+            let room = std.num.min(if a is .Page && s.page == .Settings { REVEAL } else { r.h }, (view.h - r.h) / 2.0)
             let (above, below) = (r.y - room - view.y, r.y + r.h + room - view.y - view.h)
             let by = if above < 0.0 && r.y + r.h > view.y { above } else if below > 0.0 && r.y < view.y + view.h { below } else { 0.0f32 }
             if by != 0.0 {
@@ -1737,7 +1751,7 @@ pub fn main() -> u8 {
                             if left_out(e) && scene.field_route(scene.focused()) is .None { continue }
                             // A key goes to what stands in the window after the events before it, a dialog one of them opened for instance.
                             if ui.engine.ev_needs_routes(e) && scene.needs_routes_step() { let _ = scene.step_host_with(s, mut sh, draw) }
-                            open = open && sh.route_event_with(e, mut scene, mut s, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                            open = open && route(mut sh, e, mut scene, mut s, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                                 answer(mut st, move sent, move cmds, host)
                             })
                             // A tap goes down and up between two pictures, and what it presses asks which control that was.

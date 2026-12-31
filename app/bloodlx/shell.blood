@@ -20,7 +20,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if !s.now_open || up < 0.999 || pull != 0.0 {
             v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 sidebar(s, mut v, c)
-                v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(c.ink(c.bg, if s.glass { 0.07 } else { 0.08 })) }) })
+                v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(c.ink(c.bg, if see_through(s) { 0.07 } else { 0.08 })) }) })
                 // The settings lie on the sidebar's ground, on which their cards stand out.
                 let m = if s.page == .Settings { Palette { bg: c.side, ..c } } else { c }
                 v.col("main", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(m.bg) }) }) { mut v =>
@@ -29,9 +29,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     player_bar(s, mut v, m, up > 0.001)
                 }
             }
+            batch_bars(s, mut v, c)
         }
         if s.now_open || up > 0.001 { now_layer(s, mut v, up, pull) }
-        batch_bars(s, mut v, c)
         reading_panel(s, mut v, c)
         match s.pop {
             .Volume => volume_pop(s, mut v, c)
@@ -83,14 +83,15 @@ pub fn side_row_at(s: State, y: f32) -> Option<u64> {
     .None
 }
 
-/// The row that belongs to what the window shows. None for the settings, whose entry stands apart.
+/// The row that belongs to what the window shows, or to the page that was opened from. None for the settings, whose entry stands apart.
 pub fn side_row_of(s: State) -> Option<u64> {
-    let at: Option<u64> = match s.page {
+    let (page, mine) = root_page(s)
+    let at: Option<u64> = match page {
         .Love => .Some(SIDE_N)
-        .Mine => .Some(SIDE_N + 1 + s.mine_open)
+        .Mine => .Some(SIDE_N + 1 + mine)
         _ => {
             for i in 0..SIDE_N {
-                if SIDE_PAGES[i] == s.page { return .Some(i) }
+                if SIDE_PAGES[i] == page { return .Some(i) }
             }
             .None
         }
@@ -98,16 +99,22 @@ pub fn side_row_of(s: State) -> Option<u64> {
     if at is .Some(i) && i < side_rows(s) { at } else { .None }
 }
 
+/// Whether the system's material shows through the sidebar.
+pub fn see_through(s: State) -> bool { s.glass && !s.solid }
+
+/// What the sidebar stands on where that does not show.
+pub fn side_ground(s: State, c: Palette) -> ui.Color { if s.solid { c.gray(3) } else { c.side } }
+
 priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
     // Without a ground of its own the window's material shows, which takes on the colours of the desktop.
-    let ground: Option<ui.Color> = if s.glass { .None } else { .Some(c.side) }
+    let ground: Option<ui.Color> = if see_through(s) { .None } else { .Some(side_ground(s, c)) }
     let look = v.style(ui.Style { bg: ground, pad: ui.Insets { left: 8.0, top: 14.0 + title_bar_inset(), right: 8.0, bottom: 14.0, specified: true } })
     let view = v.height() - 28.0 - title_bar_inset() - NAV_H - NAV_GAP
     v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: NAV_GAP, style: look }) { mut v =>
         scroll_area(s, mut v, c, .Side, view, |y| side_row_at(s, y), |_i, _x, _y| Option<Msg>.None) { mut v, _y =>
             side_rows_view(s, mut v, c)
         }
-        let on = s.page == .Settings
+        let on = root_page(s).0 == .Settings
         let hot = v.hover_within(v.scope_id().child("settings").child("nav-设置"))
         v.stack("settings", ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
             glide_pill(mut v, "settings-hover", hot && !on, 0.0, NAV_H, 8.0, side_fill(s, c, false), 0.08, 0.2)
@@ -122,7 +129,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
 /// system lays it on in sRGB and not in linear light.
 priv fn side_fill(s: State, c: Palette, lit: bool) -> ui.Color {
     let k: f32 = if lit { if c.is_dark { 0.115 } else { 0.095 } } else { if c.is_dark { 0.065 } else { 0.05 } }
-    if s.glass { c.ink(c.side, 1.0).with_alpha(k + 0.005) } else { c.ink(c.side, k) }
+    if see_through(s) { c.ink(c.side, 1.0).with_alpha(k + 0.005) } else { c.ink(side_ground(s, c), k) }
 }
 
 priv fn side_rows_view(s: State, mut v: ui.View<Msg>, c: Palette) {
