@@ -38,6 +38,8 @@ test "a song file's extension comes from its first bytes" {
     assert audio_ext(std.bytes.of_str("\u{0}\u{0}\u{0} ftypM4A ")) == "m4a"
     assert audio_ext(std.bytes.of_str("OggS")) == "ogg" && audio_ext(std.bytes.of_str("RIFF")) == "wav"
     assert audio_ext(std.bytes.of_str("ID3")) == "mp3" && audio_ext(std.bytes.of_str("")) == "mp3"
+    // An MPEG frame's sync is the same 11 bits; the layer bits after it are 0 only in raw AAC.
+    assert audio_ext([255u8, 251]) == "mp3" && audio_ext([255u8, 241]) == "aac" && audio_ext([255u8, 249]) == "aac"
 }
 
 test "a picture's extension comes from its first bytes, and bytes that are not a JPEG or PNG give none" {
@@ -142,6 +144,32 @@ test "a downloaded song is saved into Music/BloodLX as singer - name, its tempor
                     assert !keep_extra(k, song, "lrc", std.bytes.of_str("[00:01.00]b")) && !keep_extra(k, song, "jpg", Vec.new())
                     assert std.sys.Fs.read_text(lrc)? == "[00:01.00]a"
                 }
+            }
+        }
+    }
+}
+
+@tag("sdk-engine")
+test "a downloaded web page is not saved as a song, and an MP3 is" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-page")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                let dir = std.path.join(t.path(), "songs")
+                let song = lxsdk.Song { platform: "fs", songmid: "1|yc", name: "晴天", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                let page = std.path.join(t.path(), "dl-page")
+                std.sys.write_text(page, "<!doctype html><html><body>VIP only</body></html>")?
+                let s = State { page: .Love, play_page: .Love, play_hit: .Some(song.clone()), saving: true, job: 10, download_tried: 1, download_dir: dir.clone() }
+                assert add_and_play(mut s, page.clone())
+                assert s.job == 0 && !s.saving && s.download_ok == 0 && !std.sys.Fs.exists(page)? && !std.sys.Fs.exists(dir)?
+                // The liked songs' page has no line of its own, so the player bar says it.
+                assert s.problem.starts_with("下载失败（保存）：") && s.problem.contains("不是音乐文件")
+                let mp3 = std.path.join(t.path(), "dl-mp3")
+                std.sys.Fs.write(mp3, std.sys.Fs.read("app/playback/testdata/tone.mp3")?)?
+                let ok = State { page: .Search, play_page: .Search, play_hit: .Some(song), saving: true, job: 10, download_dir: dir.clone() }
+                assert add_and_play(mut ok, mp3)
+                assert ok.download_ok == 1 && std.sys.Fs.exists(std.path.join(dir, "晴天.mp3"))?
             }
         }
     }

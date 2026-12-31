@@ -1,5 +1,5 @@
 /// The settings kept across runs, in Bloodlx/config.json: the volume, the output, the platform searched, the stage style, the play mode,
-/// the queue and its place, the loved songs and the user lists. A missing or broken file keeps the defaults.
+/// the queue and its place, the loved songs and the user lists. A missing file keeps the defaults; a broken one too, and it is kept.
 namespace bloodlx
 
 /// The folder BloodLX keeps its files in (settings, sources and the scripts downloaded from a URL): Bloodlx in the config folder (APPDATA on Windows, else
@@ -69,7 +69,8 @@ pub fn saves_config(msg: Msg) -> bool {
     }
 }
 
-/// Writes `body` to `path`, creating its folder first. False when it cannot be written.
+/// Writes `body` to `path`, creating its folder first. The old file stays whole until the new one is on the disk. False when it cannot be
+/// written.
 pub fn write_json(path: str, body: str) -> bool needs { std.sys.Fs } {
     match try std.path.parent(path) {
         .Ok(dir) => match try std.sys.Fs.make_dir_all(dir) {
@@ -78,15 +79,25 @@ pub fn write_json(path: str, body: str) -> bool needs { std.sys.Fs } {
         }
         .Err(_) => {}
     }
-    match try std.sys.write_text(path, body) {
-        .Ok(_) => true
-        .Err(_) => false
-    }
+    (try std.sys.Fs.write_durable(path, std.bytes.of_str(body), .Ordered)).is_ok()
 }
 
-/// Writes the settings to `path` as JSON. False when the file cannot be written.
+/// Renames the file at `path`, which could not be read, to "path.broken-1" or the next number not taken, so that a save does not write
+/// over it. Gives the new path; "" when it could not be renamed.
+pub fn set_aside(path: str) -> str needs { std.sys.Fs } {
+    for k in 1..100 {
+        let to = "$path.broken-$k"
+        if (try std.sys.Fs.exists(to)) is .Ok(there) {
+            if !there { return if (try std.sys.Fs.rename(path, to)).is_ok() { to } else { "" } }
+        }
+    }
+    ""
+}
+
+/// Writes the settings to `path` as JSON. False when the file cannot be written, or holds settings that could not be read (config_off).
 /// shortcut: a volume drag writes the file on each move, upgrade when the window reports the end of a drag.
 pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
+    if s.config_off { return false }
     let vol = (s.volume * 100.0 + 0.5).to_i64()
     let at = match s.queue.at {
         .Some(i) => "$i"
@@ -122,17 +133,19 @@ pub fn persist_config(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-/// The settings in `path`, as save_config wrote them, over the state's own. A missing or broken file changes nothing. The saved queue
-/// is taken only when the start had no folder of songs.
+/// The settings in `path`, as save_config wrote them, over the state's own. A missing file changes nothing; a file that cannot be read
+/// neither, it is set aside and the player bar says so. The saved queue is taken only when the start had no folder of songs.
 pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(path)) == .Ok(false) { return }
     let body: Option<str> = try std.sys.Fs.read_text(path)
-    let text = match body {
-        .Some(t) => t
-        .None => return
-    }
-    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(text), 64) {
-        .Ok(d) => d
-        .Err(_) => return
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(body ?? ""), 64)
+    let .Some(doc) = read else {
+        let kept = set_aside(path)
+        s.config_off = kept.is_empty()
+        // The player bar has room for two short lines, so only the file's name is said.
+        let name = std.path.file_name(if s.config_off { path } else { kept }) ?? ""
+        s.problem = if s.config_off { t(s.lang, "设置文件读不了，这次的更改不会保存：$name", "$name cannot be read; changes are not saved this time.") } else { t(s.lang, "设置文件损坏，已用默认设置。原文件改名为 $name", "Settings were damaged; defaults are used. Old file: $name") }
+        return
     }
     if int_of(doc.clone(), "volume") is .Some(n) {
         let pct = if n < 0 { 0 } else if n > 100 { 100 } else { n }
@@ -289,8 +302,8 @@ priv fn tracks_of(doc: std.json.Value, key: str) -> Vec<Track> {
 priv fn track_of(v: std.json.Value) -> Track {
     let ms = int_of(v.clone(), "interval_ms") ?? 0
     let source = lxsdk.text_of(v.clone(), "source")
-    // A platform song's download from an older save may be gone, so it is asked again when it plays, as tracks_json saves it.
-    let path = if is_platform(source.clone()) { "" } else { lxsdk.text_of(v.clone(), "path") }
+    // A download from an older save may be gone, so the song is asked again when it plays, as tracks_json saves it.
+    let path = if is_fetched(source.clone()) { "" } else { lxsdk.text_of(v.clone(), "path") }
     Track {
         id: lxsdk.text_of(v.clone(), "id"),
         name: lxsdk.text_of(v.clone(), "name"),
@@ -310,8 +323,8 @@ priv fn track_of(v: std.json.Value) -> Track {
 priv fn tracks_json(list: Vec<Track>) -> str {
     let parts: Vec<str> = Vec.new()
     for t in list {
-        // A platform song's file is a download that may be gone by the next run, so only its ids are kept; it is asked again when it plays.
-        let path = if is_platform(t.source.clone()) { "" } else { t.path.clone() }
+        // A platform or WebDAV song's file is a download that may be gone by the next run, so only its ids are kept; it is asked again when it plays.
+        let path = if is_fetched(t.source.clone()) { "" } else { t.path.clone() }
         parts.push("{\"id\":${lxsdk.json_string(t.id.clone())},\"name\":${lxsdk.json_string(t.name.clone())},\"singer\":${lxsdk.json_string(t.singer.clone())},\"album\":${lxsdk.json_string(t.album.clone())},\"interval_ms\":${t.interval_ms},\"source\":${lxsdk.json_string(t.source.clone())},\"path\":${lxsdk.json_string(path)},\"tiers\":${lxsdk.json_string(t.tiers.clone())},\"hash\":${lxsdk.json_string(t.hash.clone())},\"song_id\":${lxsdk.json_string(t.song_id.clone())},\"copyright_id\":${lxsdk.json_string(t.copyright_id.clone())}}")
     }
     std.text.join(parts, ",")

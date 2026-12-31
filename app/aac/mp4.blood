@@ -17,7 +17,9 @@ pub fn code_of(s: str) -> u64 {
 
 /// The `n` bytes at `at` as a big-endian number, `n` at most 8. Reading past `end`, or past the file, fails.
 pub fn be_at(data: Vec<u8>, at: u64, n: u64, end: u64) -> u64 fails { Error } {
-    if at + n > end || at + n > data.len() { fail .Malformed { at: at } }
+    // Compared without adding: `at` may come from the file, near 2^64.
+    let last = if end < data.len() { end } else { data.len() }
+    if at > last || n > last - at { fail .Malformed { at: at } }
     let v: u64 = 0
     for i in 0..n { v = (v << 8) | data[at + i].to_u64() }
     v
@@ -117,6 +119,7 @@ priv fn track_of(data: Vec<u8>, moov: Atom, trak: Atom) -> M4aTrack fails { Erro
         while run + 1 < runs && be_at(data, stsc.body + 8 + 12 * (run + 1), 4, stsc.end)? <= c + 1 { run = run + 1 }
         let per = be_at(data, stsc.body + 12 + 12 * run, 4, stsc.end)?
         let pos = chunks[c]
+        if pos > data.len() { fail .Malformed { at: stbl.body } }
         for _ in 0..per {
             if s >= count || pos + sizes[s] > data.len() { fail .Malformed { at: pos } }
             offsets.push(pos)
@@ -127,9 +130,13 @@ priv fn track_of(data: Vec<u8>, moov: Atom, trak: Atom) -> M4aTrack fails { Erro
     if s != count { fail .Malformed { at: stsz.body } }
     let e = first_edit(data, trak)?
     // The first edit's duration, in frames at the track's rate, is where the song ends (the movie's timescale counts it).
-    let keep = if e.dur == 0 { 0 } else { e.dur * asc.rate / movie_scale(data, moov)? }
+    // A duration past 2^39 (15 hours at the finest timescale in use) cuts no song, so it keeps all of it.
+    let keep = if e.dur == 0 || e.dur > EDIT_MAX { 0 } else { e.dur * asc.rate / movie_scale(data, moov)? }
     M4aTrack { asc: asc, sizes: sizes, offsets: offsets, skip: e.skip, keep: keep }
 }
+
+/// The most an edit's media time or duration is taken for. Multiplied by a rate (24 bits) or the channels it still fits 64 bits.
+priv const EDIT_MAX: u64 = 549755813888
 
 /// The first edit of a track: the samples it skips (its media time, the encoder's priming) and its duration in the movie's timescale.
 /// Both are 0 when there is no edit list.
@@ -153,6 +160,7 @@ priv fn first_edit(data: Vec<u8>, trak: Atom) -> Edit fails { Error } {
     let media = if version == 1 { be_at(data, elst.body + 16, 8, elst.end)? } else { be_at(data, elst.body + 12, 4, elst.end)? }
     let negative = if version == 1 { (media >> 63) == 1 } else { (media >> 31) == 1 }
     if negative { fail .Unsupported { what: "edit list starts with an empty edit" } }
+    if media > EDIT_MAX { fail .Malformed { at: elst.body } }
     // shortcut: only the first edit is applied, upgrade when a file needs more than one edit
     Edit { skip: media, dur: dur }
 }
@@ -274,6 +282,7 @@ priv fn add_traf(data: Vec<u8>, at: u64, traf: Atom, id: u64, trex: u64, mut t: 
     let base = at
     if (flags & 1) != 0 {
         base = be_at(data, q, 8, tfhd.end)?
+        if base > data.len() { fail .Malformed { at: q } }
         q = q + 8
     }
     if (flags & 2) != 0 { q = q + 4 }

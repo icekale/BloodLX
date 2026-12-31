@@ -312,15 +312,19 @@ test "a downloaded URL script is copied into the sources folder and imported, an
             provide { std.sys.Host } {
                 let t = std.r#test.TempDir.with_prefix("bloodlx-url")?
                 defer std.r#test.TempDir.close_quiet(move t)
-                let file = std.path.join(t.path(), "src.js")
-                std.sys.write_text(file.clone(), "/*!\n * @name 本地副本\n */\nlx.on(lx.EVENT_NAMES.request, function () { return Promise.resolve('http://127.0.0.1/1'); });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });\n")?
-                let p = file.replace("\\", "/")
-                let url = if p.starts_with("/") { "file://${p}" } else { "file:///${p}" }
+                let script = "/*!\n * @name 本地副本\n */\nlx.on(lx.EVENT_NAMES.request, function () { return Promise.resolve('http://127.0.0.1/1'); });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });\n"
+                let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move door)
                 provide { std.sys.Env.Test } {
                     std.sys.Env.TestControl.set("APPDATA", t.path())
                     let s = State {}
                     s.job = 11
-                    assert lxsdk.begin_fetch(url)
+                    assert lxsdk.begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/src.js")
+                    // The one request is answered here, while the download waits on its own thread.
+                    let peer = std.sys.Net.accept(door)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+                    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${script.len()}\r\n\r\n$script"))?
                     let rounds: u64 = 0
                     while !poll_sources(mut s) && rounds < 6000 {
                         playback.sleep_ms(10)
@@ -427,12 +431,14 @@ test "a saved source with no version, from before versions were kept, loads with
     }
 }
 
-test "a saved platform song is rebuilt from the ids it kept, and only a platform song with no file needs its link" {
+test "a saved platform song is rebuilt from the ids it kept, and only a platform or WebDAV song with no file needs its link" {
     let track = Track { id: "tx:0042", name: "T", source: "tx", tiers: "128k", hash: "h", song_id: "42", copyright_id: "6001" }
     let song = song_of_track(track.clone())
     assert song.platform == "tx" && song.songmid == "0042" && song.tiers == "128k" && song.song_id == "42" && song.copyright_id == "6001"
     assert needs_link(track.clone()) && !needs_link(Track { id: "tx:1", name: "T", source: "tx", path: "a.mp3" })
-    assert !needs_link(Track { id: "webdav:/a", name: "W", source: "webdav" }) && !needs_link(Track { id: "local:x", name: "X" })
+    assert !needs_link(Track { id: "local:x", name: "X" })
+    // A WebDAV song is fetched again from its path on the server.
+    assert needs_link(Track { id: "webdav:/a", name: "W", source: "webdav" })
 }
 
 @tag("sdk-engine")
@@ -443,6 +449,30 @@ test "a saved platform song that waits for its link asks for it, and starts noth
         assert !begin_replay(mut s) && s.replay_wait.is_none() && s.replay.is_none() && s.job == 0
         // The reason reaches the player bar, which every page shows.
         assert s.problem.starts_with("没有启用的音源提供")
+    }
+}
+
+@tag("sdk-engine")
+test "a saved WebDAV song is fetched again from the server in the settings, and says so when there is none" {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            provide { lxsdk.Native } {
+                let s = State { queue: Queue { tracks: [Track { id: "webdav:/m/a%3Ab.flac", name: "a:b.flac", source: "webdav" }], at: .Some(0) } }
+                s.replay_wait = .Some(0)
+                assert !begin_replay(mut s) && s.job == 0 && s.problem.contains("WebDAV")
+                // Nothing listens on port 9, so the download starts and fails.
+                s.webdav = Webdav { url: "http://127.0.0.1:9/m/" }
+                s.replay_wait = .Some(0)
+                assert begin_replay(mut s) && s.job == 10 && s.replay == .Some(0)
+                assert s.play_hit is .Some(h) && h.songmid == "/m/a%3Ab.flac"
+                let rounds: u64 = 0
+                while !poll_sources(mut s) && rounds < 6000 {
+                    playback.sleep_ms(10)
+                    rounds += 1
+                }
+                assert s.job == 0 && s.problem.starts_with("播放失败（下载）") && s.queue.tracks.len() == 1
+            }
+        }
     }
 }
 

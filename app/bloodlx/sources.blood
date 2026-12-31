@@ -198,17 +198,17 @@ pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
     write_json(path, "[$items]")
 }
 
-/// The sources in `path`, as save_sources wrote them; none when the file is missing or is not a list of sources.
+/// The sources in `path`, as save_sources wrote them; none when the file is missing or is not a list of sources. A file that cannot be read
+/// is set aside.
+/// shortcut: nothing says that the list was damaged, upgrade when the settings page can.
 pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
     let out: Vec<Source> = Vec.new()
+    if (try std.sys.Fs.exists(path)) == .Ok(false) { return out }
     let body: Option<str> = try std.sys.Fs.read_text(path)
-    let text = match body {
-        .Some(t) => t
-        .None => return out
-    }
-    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(text), 64) {
-        .Ok(d) => d
-        .Err(_) => return out
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(body ?? ""), 64)
+    let .Some(doc) = read else {
+        let _ = set_aside(path)
+        return out
     }
     let more = true
     let i: u64 = 0
@@ -538,6 +538,7 @@ pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lx
         return false
     }
     s.play_page = shown
+    if song.platform == "webdav" { return begin_webdav_song(mut s, song) }
     let k = match source_offering(s.sources, song.platform.clone(), s.play_qualitys.clone()) {
         .Some(k) => k
         .None => {
@@ -701,7 +702,7 @@ pub fn song_of_track(track: Track) -> lxsdk.Song {
     lxsdk.Song { platform: track.source.clone(), songmid: songmid, name: track.name.clone(), singer: track.singer.clone(), album: track.album.clone(), interval: "", tiers: track.tiers.clone(), hash: track.hash.clone(), song_id: track.song_id.clone(), copyright_id: track.copyright_id.clone(), lrc_url: "", mrc_url: "", trc_url: "" }
 }
 
-/// Starts the link of the saved platform song that waits for it (start_track set replay_wait). Its file is downloaded and kept on that track
+/// Starts the link of the saved online song that waits for it (start_track set replay_wait). Its file is downloaded and kept on that track
 /// (add_and_play), and it plays once it is the current one. False when nothing started; the player bar says why.
 // shortcut: while another request runs, play_song refuses, so the replay is dropped and the player bar says so; press play again, upgrade to retry on the next frame.
 pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native } {
@@ -777,6 +778,8 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
 priv fn set_note(mut s: State, text: str) {
     let p = s.play_page
     write_note(mut s, p, text)
+    // The other pages draw no line, so a download started there says its steps in the player bar.
+    if s.download_tried > 0 && !(p is .Charts || p is .Discover || p is .Remote || p is .Search) { s.problem = text.clone() }
 }
 
 /// Writes `text` on the line of page `p`: the leaderboards', the recommended lists', else the search line.

@@ -323,3 +323,65 @@ test "a fragmented M4A made by ffmpeg, with no edit list, decodes to ffmpeg's PC
         assert worst_step(wav, gold) <= 1
     }
 }
+
+/// Whether `bytes` is refused with a failure.
+priv fn refused(bytes: Vec<u8>) -> bool {
+    match try wav_of(bytes) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+/// `bytes` with the `n` bytes from `at` on set to `v`.
+priv fn patched(bytes: Vec<u8>, at: u64, n: u64, v: u8) -> Vec<u8> {
+    let out = bytes.clone()
+    for i in 0..n { out[at + i] = v }
+    out
+}
+
+test "an M4A whose 64-bit places are too large to add to is refused, not a crash" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("stereo48.m4a"))?
+        // The stco box at 6957 becomes a co64 that also takes in the box after it, with one chunk near 2^64.
+        let far = patched(bytes, 6973, 8, 255)
+        far[6960] = 46
+        for i in 0..4 { far[6961 + i] = "co64".byte(i) }
+        assert refused(far)
+        // The fragment's base offset, at 761 in this file.
+        assert refused(patched(std.sys.Fs.read(testdata("frag48_nobase.m4a"))?, 761, 8, 255))
+    }
+}
+
+test "an M4A whose edit list is longer than any song keeps the whole song, and one that skips past any song is refused" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("stereo48.m4a"))?
+        // The elst at 6490 is made version 1: its two fields take 8 bytes each, so it and the boxes around it grow by 8.
+        let v1 = bytes.slice(0, 6506)
+        for _ in 0..8 { v1.push(255) }
+        for b in [0u8, 0, 0, 0, 0, 0, 4, 0] { v1.push(b) }
+        for b in bytes.slice(6514, bytes.len()) { v1.push(b) }
+        v1[6498] = 1
+        for at in [6269u64, 6385, 6485, 6493] { v1[at] = v1[at] + 8 }
+        let t = m4a_audio(v1)?
+        assert t.skip == 1024 && t.keep == 0 && wav_of(v1)?.len() == 44 + 24576 * 4
+        assert refused(patched(v1, 6515, 7, 255))
+    }
+}
+
+test "an AAC file with any byte of its boxes or first frames changed is decoded or refused, and never crashes" {
+    provide { std.sys.Host } {
+        // The moov box is the end of the first file and the start of the second; the third is a bare 5.1 stream.
+        for part in [("stereo48.m4a", 6266u64, 7129u64), ("frag48_edts.m4a", 0, 1100), ("mc51.adts", 0, 200)] {
+            let (name, from, to) = part
+            let bytes = std.sys.Fs.read(testdata(name))?
+            for v in [127u8, 255] {
+                for at in from..to {
+                    let was = bytes[at]
+                    bytes[at] = v
+                    let _ = try info_of(bytes)
+                    bytes[at] = was
+                }
+            }
+        }
+    }
+}
