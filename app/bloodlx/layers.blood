@@ -120,21 +120,24 @@ needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process }
 
 /// Opens the folder of a file, with the file selected where the system can. Its program is not waited for.
 priv fn show_file(path: str) -> bool needs { std.sys.Process } {
-    let program = "xdg-open"
-    let words: Vec<str> = [folder_of(path)]
-    match std.os.target() {
-        .Windows => { program = "explorer.exe"; words = ["/select,$path"] }
-        .MacOs => { program = "open"; words = ["-R", path.clone()] }
-        _ => {}
-    }
-    let cmd = std.sys.command(program)
-    for w in words { std.sys.arg(mut cmd, w) }
-    let still = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let .Ok(child) = try std.sys.spawn_io(cmd, still) else { return false }
+    let still = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let .Ok(child) = try std.sys.spawn_io(show_command(path, std.os.target()), still) else { return false }
     match child.detach() {
         .Ok(_) => true
         .Err(std.sys.IoDetachError { child: left, error: _ }) => { left.abort(); false }
     }
+}
+
+/// The program that does it, and its words.
+pub fn show_command(path: str, os: std.os.Os) -> std.sys.Command {
+    let cmd = std.sys.command(match os { .Windows => "explorer.exe", .MacOs => "open", _ => "xdg-open" })
+    match os {
+        // Explorer finds the file only with its own slashes and with the quotes round the path alone; a path here can hold both kinds of slash.
+        .Windows => cmd.raw_win_args = .Some("/select,\"${std.text.replace_ascii_byte(path, '/', '\\')}\"")
+        .MacOs => cmd.args = ["-R", path.clone()]
+        _ => cmd.args = [folder_of(path)]
+    }
+    cmd
 }
 
 // ---- Toasts ----
