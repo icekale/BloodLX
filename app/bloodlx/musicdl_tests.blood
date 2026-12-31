@@ -74,8 +74,15 @@ test "the download queue takes a platform song once, in order, and never JOOX's 
     }
 }
 
+/// Downloads the song of row `i` as its menu does. False when nothing started.
+priv fn begin_download(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    let .Some(track) = table_track(s, i) else { return false }
+    download_songs(mut s, [track])
+    next_download(mut s)
+}
+
 @tag("sdk-engine")
-test "download all puts a list's songs in line, tries each, and says how many were saved; the line waits behind a running request" {
+test "download all puts a list's songs in line, tries each, and says why one failed; the line waits behind a running request" {
     provide { lxsdk.Native } {
         // No source offers Migu here, so each song fails to start, and the queue goes on to the next one.
         let tx = lxsdk.Song { platform: "mg", songmid: "60054702", name: "慢性病", singer: "周深", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
@@ -83,35 +90,22 @@ test "download all puts a list's songs in line, tries each, and says how many we
         let jx = lxsdk.Song { platform: "jx", songmid: "J", name: "j", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
         let s = State { page: .Shelf, shelf: Shelf { songs: Paged { list: tracks_of_songs([tx.clone(), other, jx]) } } }
         download_songs(mut s, table_list(s))
-        assert s.downloads.len() == 2 && s.problem == "已加入下载（2 首）。"
+        assert s.downloads.len() == 2 && s.layers.toasts[0].words == "已加入 2 首下载，跳过 1 首无法下载"
         assert !next_download(mut s)
-        assert s.downloads.is_empty() && s.job == 0 && !s.saving && s.download_tried == 0
-        assert s.problem == "下载结束：0 首已保存，2 首失败。"
-        // With nothing tried since, the line is left as it is.
-        s.problem = ""
-        assert !next_download(mut s) && s.problem.is_empty()
+        assert s.downloads.is_empty() && s.job == 0 && !s.saving
+        // Both failed for the same reason, which is said once.
+        assert s.layers.toasts.len() == 2 && s.layers.toasts[1].words.starts_with("下载失败：没有启用的音源提供咪咕")
         let none = State { page: .Home }
         download_songs(mut none, table_list(none))
-        assert none.downloads.is_empty() && none.problem == "这里没有可以下载的在线歌曲。"
+        assert none.downloads.is_empty() && none.layers.toasts[0].words == "未加入下载"
         // While another request runs, the song waits in the queue, and the window's poll starts it later.
         let busy = State { page: .Search, job: 3 }
         download_songs(mut busy, [track_of_song(tx)])
         assert !next_download(mut busy) && busy.downloads.len() == 1 && busy.job == 3
+        assert busy.layers.toasts[0].words == "开始下载"
         busy.job = 0
         assert !next_download(mut busy) && busy.downloads.is_empty()
-        // One song alone says why it failed.
-        assert busy.problem == "没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
-    }
-}
-
-test "a platform song's menu has Download after Like, a local song's has none, and Download closes the menu" {
-    let hits = State { page: .Search, net: found(3), menu: .Some(1) }
-    let items = menu_items(hits, 1)
-    assert items.len() == 5 && items[4] == .Download
-    assert !menu_items(State { queue: Queue { tracks: many_songs(3) } }, 1).contains(.Download)
-    provide { playback.Native } {
-        update(mut hits, .Download(1))
-        assert hits.menu == .None && hits.downloads.len() == 1 && hits.downloads[0].id == "kw:m1"
+        assert busy.layers.toasts[1].words == "下载失败：没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
     }
 }
 
@@ -124,7 +118,7 @@ test "a local row downloads nothing, and a Kuwo song without a numeric id says s
         let song = lxsdk.Song { platform: "kw", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
         let hit = State { downloads: [track_of_song(song)] }
         assert !next_download(mut hit) && !hit.saving && hit.job == 0
-        assert hit.problem == "这首歌没有酷我的歌曲 ID。"
+        assert hit.problem.is_empty() && hit.layers.toasts[0].words == "下载失败：这首歌没有酷我的歌曲 ID。"
     }
 }
 
@@ -145,7 +139,7 @@ test "a downloaded song is saved into Music/BloodLX as singer - name, its tempor
                         let s = State { play_hit: .Some(song.clone()), saving: true, job: 10 }
                         assert add_and_play(mut s, tmp.clone())
                         assert s.job == 0 && !s.saving && s.queue.tracks.is_empty() && !std.sys.Fs.exists(tmp)?
-                        assert s.download_note == if round == 0 { "已下载到 ${dest}" } else { "已经下载过：${dest}" }
+                        assert s.layers.toasts[0].words == if round == 0 { "下载完成" } else { "已经下载过" }
                     }
                     assert std.sys.Fs.read_text(dest)? == "fLaC audio"
                     // A lyric or picture already beside the song is kept, and nothing is written for no bytes.
@@ -171,17 +165,16 @@ test "a downloaded web page is not saved as a song, and an MP3 is" {
                 let song = lxsdk.Song { platform: "fs", songmid: "1|yc", name: "晴天", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
                 let page = std.path.join(t.path(), "dl-page")
                 std.sys.write_text(page, "<!doctype html><html><body>VIP only</body></html>")?
-                let s = State { play_hit: .Some(song.clone()), saving: true, job: 10, download_tried: 1, download_dir: dir.clone() }
+                let s = State { play_hit: .Some(song.clone()), saving: true, job: 10, download_dir: dir.clone() }
                 assert add_and_play(mut s, page.clone())
-                assert s.job == 0 && !s.saving && s.download_ok == 0 && !std.sys.Fs.exists(page)? && !std.sys.Fs.exists(dir)?
-                // It is said when the line of downloads ends.
-                assert !next_download(mut s)
-                assert s.problem.starts_with("下载失败（保存）：") && s.problem.contains("不是音乐文件")
+                assert s.job == 0 && !s.saving && !std.sys.Fs.exists(page)? && !std.sys.Fs.exists(dir)?
+                // The page may be left by now, so a toast says it.
+                assert s.problem.is_empty() && s.layers.toasts[0].words.starts_with("下载失败（保存）：下载到的不是音乐文件")
                 let mp3 = std.path.join(t.path(), "dl-mp3")
                 std.sys.Fs.write(mp3, std.sys.Fs.read("app/playback/testdata/tone.mp3")?)?
                 let ok = State { play_hit: .Some(song), saving: true, job: 10, download_dir: dir.clone() }
                 assert add_and_play(mut ok, mp3)
-                assert ok.download_ok == 1 && std.sys.Fs.exists(std.path.join(dir, "晴天.mp3"))?
+                assert std.sys.Fs.exists(std.path.join(dir, "晴天.mp3"))? && ok.layers.toasts[0].words == "下载完成"
             }
         }
     }
@@ -209,7 +202,7 @@ test "with no source imported, a Kuwo hit downloads through Kuwo's own link, wit
                     }
                     let dir = std.path.join(std.path.join(t.path(), "Music"), "BloodLX")
                     let dest = std.path.join(dir, "周杰伦 - 晴天.flac")
-                    assert s.download_note == "已下载到 ${dest}" && s.job == 0
+                    assert s.layers.toasts[0].words == "下载完成" && s.job == 0
                     assert std.sys.Fs.read(dest)?.len() > 20000000 && playback.file_info(dest)?.rate == 44100
                     // Kuwo has a lyric and a picture in the SDK, saved beside the song under its name.
                     assert std.sys.Fs.read_text(std.path.join(dir, "周杰伦 - 晴天.lrc"))?.contains("[00:")
@@ -248,8 +241,7 @@ test "5sing and JOOX are searched by BloodLX, each has a chip and a label, and o
     assert is_platform("fs") && is_platform("jx")
     let jx = lxsdk.Song { platform: "jx", songmid: "x", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
     let fs = lxsdk.Song { platform: "fs", songmid: "1|yc", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "1", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-    let s = State { page: .Shelf, shelf: Shelf { songs: Paged { list: tracks_of_songs([jx, fs]) } } }
-    assert !menu_items(s, 0).contains(.Download) && menu_items(s, 1).contains(.Download)
+    assert !can_download(jx.platform) && can_download(fs.platform)
 }
 
 @tag("sdk-engine")
@@ -258,7 +250,7 @@ test "a 5sing hit with no numeric song id says so, and a JOOX play says it has n
         let fs = lxsdk.Song { platform: "fs", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
         let hit = State { downloads: [track_of_song(fs)] }
         assert !next_download(mut hit) && hit.job == 0
-        assert hit.problem == "这首歌没有 5sing 的歌曲 ID。"
+        assert hit.problem.is_empty() && hit.layers.toasts[0].words == "下载失败：这首歌没有 5sing 的歌曲 ID。"
         let jx = lxsdk.Song { platform: "jx", songmid: "x", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
         let play = State {}
         assert !play_song(mut play, jx) && play.job == 0
@@ -299,7 +291,7 @@ test "5sing and JOOX search live, and a 5sing hit downloads through 5sing's own 
                         rounds += 1
                     }
                     let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "5sing probe.mp3")
-                    assert s.download_note == "已下载到 ${dest}"
+                    assert s.layers.toasts[0].words == "下载完成"
                     assert std.sys.Fs.read(dest)?.len() > 5000000
                 }
             }
@@ -393,7 +385,7 @@ test "Soda's free track is looked up by its link and downloads, and a member's t
                         playback.sleep_ms(10)
                         fetched += 1
                     }
-                    assert s.download_note == "已下载到 ${dest}"
+                    assert s.layers.toasts[0].words == "开始下载" && s.layers.toasts[1].words == "下载完成"
                     assert std.sys.Fs.read(dest)?.len() > 1000000
 
                     let member = lxsdk.Song { platform: "qs", songmid: "7304719759323564095", name: "落了白", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
@@ -482,7 +474,7 @@ test "NetEase, Kugou and QQ Music songs download through their own links with no
                             playback.sleep_ms(10)
                             rounds += 1
                         }
-                        assert s.download_note == "已下载到 ${dest}"
+                        assert s.layers.toasts[0].words == "下载完成"
                         assert std.sys.Fs.read(dest)?.len() > 500000
                     }
                 }

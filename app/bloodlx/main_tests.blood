@@ -110,20 +110,6 @@ test "pages switch" {
     }
 }
 
-test "a row's menu opens for that row, and closing it or leaving the page takes it away" {
-    provide { playback.Native } {
-        let s = with_two()?
-        s.page = .Local
-        update(mut s, .RowMenu(.Page, 1, 300.0, 200.0))
-        assert s.menu == .Some(1)
-        update(mut s, .CloseMenu)
-        assert s.menu == .None
-        update(mut s, .OpenMenu(0))
-        update(mut s, .Go(.Settings))
-        assert s.menu == .None
-    }
-}
-
 test "play all starts at the first song in list order" {
     provide { playback.Native } {
         let s = with_two()?
@@ -345,34 +331,6 @@ test "a self-test's download is deleted, whether or not it decodes" {
     }
 }
 
-test "a new list takes the first number no list has" {
-    assert new_list_name(Vec.new(), .Zh) == "列表 1"
-    let lists: Vec<UserList> = [UserList { name: "列表 2" }, UserList { name: "列表 3" }]
-    assert new_list_name(lists, .Zh) == "列表 4"
-}
-
-test "a song joins a list once, a row taken out leaves the others, and a second delete press removes the open list" {
-    provide { std.sys.Host } {
-        let s = start_state("")
-        s.mine = [UserList { name: "甲" }, UserList { name: "乙" }]
-        s.adding = .Some(Track { id: "a", name: "A" })
-        add_to_list(mut s, 1)
-        s.adding = .Some(Track { id: "a", name: "A" })
-        add_to_list(mut s, 1)
-        s.adding = .Some(Track { id: "b", name: "B" })
-        add_to_list(mut s, 1)
-        assert s.mine[1].tracks.len() == 2 && s.mine[0].tracks.is_empty() && s.adding == .None
-        s.page = .Mine
-        s.mine_open = 1
-        remove_row(mut s, 0)
-        assert s.mine[1].tracks.len() == 1 && s.mine[1].tracks[0].id == "b"
-        delete_list(mut s)
-        assert s.mine.len() == 2 && s.mine_armed
-        delete_list(mut s)
-        assert s.mine.len() == 1 && s.mine[0].name == "甲" && s.page == .Local
-    }
-}
-
 test "the WebDAV fields keep the login, and a changed server forgets the old listing" {
     provide { playback.Native } {
         let s = State {}
@@ -483,15 +441,15 @@ test "typing a music folder scans nothing, and Enter in its field reads the fold
     }
 }
 
-test "reading the music folder clears an older error, and an emptied folder gives back the queue's songs" {
+test "a music folder that cannot be opened is told, and an emptied one gives back the queue's songs" {
     provide { std.sys.Host } {
         let s = State { queue: Queue { tracks: [Track { id: "q", name: "Q", path: "q.mp3" }] } }
         s.music_dir = "app/bloodlx/testdata/no-such-folder"
         rescan_music_dir(mut s)
-        assert !s.problem.is_empty()
+        assert toasts_said(s) == "音乐文件夹打不开，请在设置里检查路径。" && s.library.is_empty()
         s.music_dir = "app/bloodlx/testdata"
         rescan_music_dir(mut s)
-        assert s.problem.is_empty() && s.library.len() == 1 && s.library[0].name == "broken"
+        assert s.library.len() == 1 && s.library[0].name == "broken"
         s.music_dir = ""
         rescan_music_dir(mut s)
         assert s.library.len() == 1 && s.library[0].id == "q"
@@ -502,15 +460,15 @@ test "a folder picked in the dialog fills the library, and a cancelled dialog or
     provide { std.sys.Host } {
         let s = State { library: [Track { id: "x", name: "X", path: "x.mp3" }] }
         music_dir_picked(mut s, .Some([]))
-        assert s.music_dir.is_empty() && s.library.len() == 1 && s.library[0].id == "x" && s.problem.is_empty()
+        assert s.music_dir.is_empty() && s.library.len() == 1 && s.library[0].id == "x" && s.layers.toasts.is_empty()
         music_dir_picked(mut s, .None)
-        assert s.music_dir.is_empty() && s.library[0].id == "x" && s.problem == "系统的选择窗口打不开。"
+        assert s.music_dir.is_empty() && s.library[0].id == "x" && toasts_said(s) == "系统的选择窗口打不开。"
         music_dir_picked(mut s, .Some(["app/bloodlx/testdata"]))
-        assert s.music_dir == "app/bloodlx/testdata" && s.library.len() == 1 && s.library[0].name == "broken" && s.problem.is_empty()
+        assert s.music_dir == "app/bloodlx/testdata" && s.library.len() == 1 && s.library[0].name == "broken"
     }
 }
 
-test "opened files join the library once and the first of them plays; with no music among them, only a note changes" {
+test "opened files join the library once and the first of them plays; with no music among them, only a toast says so" {
     provide { std.sys.Host } {
         provide { playback.Native } {
             let s = State { page: .Search, library: [Track { id: "x", name: "X", path: "x.mp3" }] }
@@ -521,9 +479,9 @@ test "opened files join the library once and the first of them plays; with no mu
             open_paths(mut s, [song()])
             assert s.library.len() == 2 && s.queue.at == .Some(1) && s.playing
             open_paths(mut s, [])
-            assert s.library.len() == 2 && s.playing && s.problem.is_empty()
+            assert s.library.len() == 2 && s.playing && s.layers.toasts.is_empty()
             open_paths(mut s, ["README.md"])
-            assert s.library.len() == 2 && s.playing && s.problem == "没有找到可以播放的音乐文件。"
+            assert s.library.len() == 2 && s.playing && toasts_said(s) == "没有找到可以播放的音乐文件。"
             open_paths(mut s, ["app/bloodlx/testdata"])
             assert s.library.len() == 3 && s.library[2].name == "broken" && s.queue.at == .Some(2)
             s.library = [local_track("app\\playback/testdata\\tone.wav", "tone.wav")]
@@ -541,14 +499,14 @@ test "a saved music folder fills the library and keeps the saved queue and its p
         s.queue.at = .Some(0)
         s.music_dir = "app/bloodlx/testdata"
         load_music_dir(mut s)
-        assert s.library.len() == 1 && s.queue.tracks.len() == 1 && s.queue.at == .Some(0) && s.problem.is_empty()
+        assert s.library.len() == 1 && s.queue.tracks.len() == 1 && s.queue.at == .Some(0) && s.layers.toasts.is_empty()
         let gone = start_state("")
         gone.music_dir = "app/bloodlx/testdata/no-such-folder"
         gone.library = [Track { id: "x", name: "X", path: "x.mp3" }]
         gone.queue.tracks = [Track { id: "q", name: "Q", path: "q.mp3" }]
         load_music_dir(mut gone)
         assert gone.library.len() == 1 && gone.queue.tracks.len() == 1
-        assert gone.problem == "音乐文件夹打不开，请在设置里检查路径。"
+        assert toasts_said(gone) == "音乐文件夹打不开，请在设置里检查路径。"
     }
 }
 
@@ -680,16 +638,16 @@ priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
             .Stay => ""
             .PlayAt(i) => "play $i"
             .PlayShelf(i) => "list $i"
-            .PlayNext(i) => "next $i"
-            .RemoveRow(i) => "remove $i"
             .Love(i) => "love $i"
             .LoveShelf(i) => "shelf $i"
-            .OpenMenu(i) => "menu $i"
-            .MenuPick(k) => "pick $k"
-            .CloseMenu => "close"
-            .AddTo(i) => "add $i"
-            .AddCancel => "cancel"
-            .PickerPick(k) => "picker $k"
+            .RowMenu(_, i, _, _) => "menu $i"
+            .Layer(.Shut) => "shut"
+            .Layer(.Yes) => "yes"
+            .Layer(.Menu(_)) => "walk"
+            .Layer(.Ask(_)) => "ask"
+            .Mark(.All) => "all"
+            .Mark(.End) => "end"
+            .Back => "back"
             .Submit => "submit"
             .Pane(_, .By(d)) => if d == 40.0 { "line down" } else if d == -40.0 { "line up" } else if d > 0.0 { "screen down" } else { "screen up" }
             .Pane(_, .To(y)) => if y > 0.0 { "end" } else { "start" }
@@ -803,6 +761,7 @@ priv fn found(n: u64) -> Net {
 
 /// Draws the window once for `s`, as it does after a message, so the rows it shows are built.
 priv fn lay_out(mut w: ui.Scene<Msg>, mut sh: ui.Window, s: State) {
+    w.invalidate()
     let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
 }
 
@@ -815,36 +774,6 @@ priv fn send(mut w: ui.Scene<Msg>, mut s: State, ev: ui.Input) needs { playback.
         update(mut st, msg)
         cmds
     })
-}
-
-test "a song's menu takes the arrows for its highlight, Enter presses the item it is on, and Escape closes it" {
-    let open = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, menu: .Some(1) }
-    assert key_sends_from(open.clone(), false, .Down) == "pick 1"
-    assert key_sends_from(open.clone(), false, .Up) == ""
-    assert key_sends_from(open.clone(), false, .Enter) == "list 1"
-    assert key_sends_from(open.clone(), false, .Escape) == "close"
-    // With the menu open, the window's keys are off, so Space does not play.
-    assert key_sends_from(open.clone(), false, .Space) == ""
-    assert key_sends_from(open, false, .Char { ch: 'l' }) == ""
-    let on_next = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, menu: .Some(1), menu_pick: 1 }
-    assert key_sends_from(on_next.clone(), false, .Enter) == "next 1"
-    assert key_sends_from(on_next.clone(), false, .Up) == "pick 0"
-    assert key_sends_from(on_next, false, .Down) == "pick 2"
-    let on_like = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, menu: .Some(1), menu_pick: 3 }
-    assert key_sends_from(on_like.clone(), false, .Down) == ""
-    assert key_sends_from(on_like, false, .Enter) == "shelf 1"
-    // On a playlist the menu also moves the song and takes it out; the removal is its last item.
-    let on_list = State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }], menu: .Some(1), menu_pick: 6 }
-    assert key_sends_from(on_list.clone(), false, .Enter) == "remove 1"
-    assert key_sends_from(on_list, false, .Down) == ""
-}
-
-test "a search hit's menu closes when its Play is pressed" {
-    provide { playback.Native } {
-        let s = State { page: .Search, net: found(3), menu: .Some(1) }
-        update(mut s, .PlayShelf(1))
-        assert s.menu == .None
-    }
 }
 
 test "the progress bar and the volume slider have the names a screen reader says" {
@@ -860,39 +789,6 @@ test "the progress bar and the volume slider have the names a screen reader says
         let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
         let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw)
         assert w2.a11y.speak(ui.Id.root().child("window").child("volume-pop").child("volume-place").child("volume-box").child("volume-slider")).contains("Volume")
-    }
-}
-
-test "an open list picker takes the arrows and Enter for its lists, Escape cancels it, and the table's keys wait" {
-    let songs = many_songs(3)
-    let lists: Vec<UserList> = [UserList { name: "甲" }, UserList { name: "乙" }]
-    let open = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()) }
-    assert key_sends_from(open.clone(), false, .Down) == "picker 1"
-    assert key_sends_from(open.clone(), false, .Up) == ""
-    assert key_sends_from(open.clone(), false, .Enter) == "add 0"
-    assert key_sends_from(open.clone(), false, .Escape) == "cancel"
-    assert key_sends_from(open.clone(), false, .Space) == "toggle"
-    // The table's keys wait while the picker is open: L and M do nothing.
-    assert key_sends_from(open.clone(), false, .Char { ch: 'l' }) == ""
-    assert key_sends_from(open, false, .Char { ch: 'm' }) == ""
-    let last = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()), picker_pick: 1 }
-    assert key_sends_from(last.clone(), false, .Down) == ""
-    assert key_sends_from(last.clone(), false, .Up) == "picker 0"
-    assert key_sends_from(last, false, .Enter) == "add 1"
-    // With no list made there is nothing to pick: Enter adds nothing, and Escape still cancels.
-    let none = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, adding: Option<Track>.Some(songs[1].clone()) }
-    assert key_sends_from(none.clone(), false, .Enter) == ""
-    assert key_sends_from(none, false, .Escape) == "cancel"
-}
-
-test "a list picker opens on its first list, and PickerPick moves its pick" {
-    provide { playback.Native } {
-        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, mine: [UserList { name: "甲" }, UserList { name: "乙" }], picker_pick: 1 }
-        update(mut s, .AddRow(1))
-        let picking = s.adding is .Some(_)
-        assert picking && s.picker_pick == 0
-        update(mut s, .PickerPick(1))
-        assert s.picker_pick == 1
     }
 }
 
@@ -965,18 +861,6 @@ test "a song's length reads m:ss, and text with no colon counts as 0" {
     assert interval_ms_of("0:05") == 5000u64
     assert interval_ms_of("") == 0u64
     assert interval_ms_of("3min") == 0u64
-}
-
-test "play next puts a copy of the row after the song playing, and says so on the status line" {
-    provide { playback.Native } {
-        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }
-        s.queue.play_at(0)
-        update(mut s, .PlayNext(2))
-        assert s.queue.tracks.len() == 4u64
-        assert s.queue.tracks[1].id == "t2"
-        assert s.queue.at == .Some(0)
-        assert !s.problem.is_empty()
-    }
 }
 
 test "a playlist's rows swap with the row beside them, and only a playlist has rows to swap" {

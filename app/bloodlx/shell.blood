@@ -31,14 +31,17 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         // Drawn last, over the page and the bar, so the cover flies across both.
         if flying { cover_flight(s, mut v, c, morph) }
+        batch_bars(s, mut v, c)
         match s.pop {
             .Volume => volume_pop(s, mut v, c)
             .Queue => queue_pop(s, mut v, c)
             .None => {}
         }
-        // A song's menu lies over all of it, as a dialog does.
-        if s.menu is .Some(i) { song_menu(s, i, mut v, c) }
-        ring_box(s, mut v)
+        dialog_layer(s, mut v, c)
+        ring_box(s, mut v, c)
+        // An open menu covers the ring of the button it opened at.
+        menu_layer(s, mut v, c)
+        toast_layer(s, mut v, c)
         hint_box(s, mut v, c)
     }
 }
@@ -48,7 +51,7 @@ pub fn grab_window(mut v: ui.View<Msg>) {
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         match e.kind {
             .Down { button, .. } if button is .Left => .Send(.MoveWindow)
-            _ => .Pass
+            _ => past(e)
         }
     })
 }
@@ -151,7 +154,7 @@ priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page, lit: bool, hot: 
     let key = p.title(.Zh)
     let ink = nav_ink(mut v, c, key, lit || hot)
     v.row("nav-$key", ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-        v.on_click(.Go(p))
+        press(s, mut v, .Go(p))
         draw_icon(mut v, c, "nav-icon-$key", p.icon(lit), 18.0, if lit { c.accent } else { ink })
         v.text("nav-label-$key", p.title(s.lang), v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(ink) }))
     }
@@ -163,14 +166,14 @@ priv fn lists_title(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.row("lists-title", ui.Box { w: .Fill, h: .Fixed { pt: LISTS_H - NAV_GAP }, align: .Center, pad: ui.Insets { left: 6.0, top: 18.0, right: 4.0, bottom: 6.0, specified: true } }) { mut v =>
         let ink = c.faint.mix_srgb(c.text, warmth(mut v, "lists-fold"))
         v.row("lists-fold", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-            v.on_click(.FoldLists)
+            press(s, mut v, .FoldLists)
             v.describe(0u8, if shut { t(s.lang, "展开歌单", "Show playlists") } else { t(s.lang, "收起歌单", "Hide playlists") })
             words(mut v, "lists-word", t(s.lang, "我的歌单", "My playlists"), 11.5, ui.FACE_SEMIBOLD, ink)
             draw_icon(mut v, c, "lists-arrow", if shut { .Forward } else { .Down }, 12.0, ink)
         }
         let look = v.style(ui.Style { hover_bg: .Some(c.sage(3)), pressed_bg: .Some(c.sage(4)), radius: 6.0, animate: true })
         v.row("mine-new", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
-            v.on_click(.NewList)
+            press(s, mut v, .Layer(.Ask(.NewList)))
             v.describe(0u8, t(s.lang, "新建歌单", "New playlist"))
             draw_icon(mut v, c, "mine-new-plus", .Plus, 13.0, c.faint)
         }
@@ -182,7 +185,7 @@ priv fn list_nav(s: State, mut v: ui.View<Msg>, c: Palette, k: u64, lit: bool, h
     let ink = nav_ink(mut v, c, "mine-$k", lit || hot)
     let key = if k == 0 { "nav-我喜欢" } else { "mine-nav-${k - 1}" }
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-        v.on_click(if k == 0 { .Go(.Love) } else { .OpenList(k - 1) })
+        press(s, mut v, if k == 0 { .Go(.Love) } else { .OpenList(k - 1) })
         if k == 0 {
             v.row("love-cover", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(c.red(3)), radius: 5.0 }) }) { mut v =>
                 draw_icon(mut v, c, "love-heart", .HeartFilled, 12.0, c.red(9))
@@ -193,6 +196,7 @@ priv fn list_nav(s: State, mut v: ui.View<Msg>, c: Palette, k: u64, lit: bool, h
         }
         words(mut v, "mine-nav-label", if k == 0 { t(s.lang, "我喜欢", "Liked songs") } else { s.mine[k - 1].name.clone() }, 13.0, ui.FACE_MEDIUM, ink)
     }
+    if k > 0 { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { row_reply(.Side, k - 1, e) }) }
 }
 
 // ---- The strip above the page ----
@@ -297,7 +301,7 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
     let hot = v.hover_within(v.scope_id().child("now-open"))
     let k = v.spring("now-hot", if hot { 1.0 } else { 0.0 }, over(0.16))
     v.row("now-open", ui.Box { w: .Hug, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
-        v.on_click(.ToggleNow)
+        press(s, mut v, .ToggleNow)
         v.describe(0u8, t(s.lang, "打开正在播放", "Open now playing"))
         v.col("now-cover-at", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: 0.0, top: 1.0 - k, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
             let look = v.style(ui.Style { bg: .Some(c.hover), radius: BAR_COVER_R, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: black(if c.is_dark { 0.5 } else { 0.15 }).a, opacity: if flying { 0.0 } else { 1.0 }, transition: .Snap })
@@ -393,7 +397,7 @@ priv fn volume_pop(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                 match e.kind {
                     .Wheel { dx: _, dy, precise } => .Send(volume_turn(dy, precise))
-                    _ => .Pass
+                    _ => past(e)
                 }
             })
             // The arrow that points at the speaker.
@@ -446,7 +450,7 @@ priv fn queue_pop(s: State, mut v: ui.View<Msg>, c: Palette) {
                     v.text("queue-title", t(s.lang, "播放列表", "Queue"), v.style(ui.Style { font: font(15.0, ui.FACE_BOLD), color: .Some(c.text) }))
                     v.text("queue-count", "$n", v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) }))
                 }
-                scroll_area(s, mut v, c, .Queue, view, |y| queue_row_at(n, y), |_i, _x, _y| Option.None) { mut v, y =>
+                scroll_area(s, mut v, c, .Queue, view, |y| queue_row_at(n, y), |_i, _x, _y| Option<Msg>.None) { mut v, y =>
                     queue_rows(s, mut v, c, y - 4.0, view)
                 }
             }
@@ -471,7 +475,7 @@ priv fn queue_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, hot: bool) 
     let .Some(tr) = s.queue.tracks.get_cloned(i) else { return }
     let on = s.queue.at == .Some(i)
     v.row_at("queue-row", i, ui.Box { w: .Fill, h: .Fixed { pt: QUEUE_PITCH - 2.0 }, gap: 14.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { bg: if on { .Some(c.green(3)) } else { .None }, radius: 12.0 }) }) { mut v =>
-        v.on_click(if on { .Toggle } else { .PlayAt(i) })
+        press(s, mut v, if on { .Toggle } else { .PlayAt(i) })
         let k = v.spring("veil", if on || hot { 1.0 } else { 0.0 }, over(0.12))
         v.stack("cover", ui.Box { w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 42.0 } }) { mut v =>
             art(mut v, c, "art", song_pic(s, tr, on), 42.0, 7.0)
@@ -488,4 +492,5 @@ priv fn queue_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, hot: bool) 
         }
         if tr.interval_ms > 0 { v.text("length", clock(tr.interval_ms), v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint) })) }
     }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { row_reply(.Queue, i, e) })
 }
