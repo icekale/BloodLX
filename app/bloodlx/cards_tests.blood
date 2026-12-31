@@ -1,0 +1,257 @@
+namespace bloodlx
+
+test "as many cards stand in a row as fit at their least width, and two at the least" {
+    // The page's width in the window of Lilt's pictures, in the smallest window, on a wide screen, and narrower than any window.
+    for (w, want) in [(862.0f32, "4 5 5 5 3 3"), (568.0f32, "3 3 3 3 2 2"), (1240.0f32, "6 7 7 8 4 3"), (380.0f32, "2 2 2 2 2 1")] {
+        let cards = "${card_columns(w, LIST_MIN)} ${card_columns(w, CHART_MIN)} ${card_columns(w, ALBUM_MIN)} ${card_columns(w, ARTIST_MIN)}"
+        assert "$cards ${board_columns(w)} ${tile_columns(w)}" == want
+    }
+    // The columns and the gaps between them fill the width.
+    let g = Grid { w: 862.0, cols: 4, n: 9 }
+    assert g.side() * 4.0 + 60.0 == 862.0 && g.rows() == 3
+}
+
+test "of a long grid only the rows a view shows are drawn, and the others keep their place" {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let drawn: Vec<u64> = []
+    let _ = w.step_outline_with(State {}, mut sh, ui.OutlineText {}, |_s: State, mut v: ui.View<Msg>| {
+        drawn.clear()
+        v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Rows 100 points high and 28 apart, the second as high as its card of 120.
+            let g = Grid { w: 861.0, cols: 4, n: 18 }
+            card_grid(mut v, "grid", g, 240.0, 130.0, |mut _v, i, _side| if i == 5 { 120.0 } else { 100.0 }) { mut _v, i, _side => drawn.push(i) }
+        }
+    })
+    assert drawn == [4, 5, 6, 7, 8, 9, 10, 11]
+    let .Some(grid) = w.rect_of(ui.key("page").child("grid")) else { assert false; return }
+    assert grid.w == 861.0 && grid.h == 5.0 * 100.0 + 20.0 + 4.0 * 28.0
+}
+
+test "the covers asked for are those of the cards a long grid draws, and a few beside them" {
+    let names = ["伤感", "华语经典 | 那些年陪你走过的歌，一首一首都是回忆", "Rainy evening jazz for reading", "Late night drive: synthwave, city pop and everything in between"]
+    let heads: Vec<Head> = []
+    // Each second row has only short names.
+    for i in 0u64..400 { heads.push(Head { kind: .List, id: "$i", name: if (i / 5) % 2 == 0 { "民谣" } else { "${names[i % 4]}" }, pic: "p$i" }) }
+    let g = Grid { w: 1000.0, cols: 5, n: heads.len() }
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    for (y, first) in [(-300.0f32, 0u64), (0.0, 0), (1777.0, 35), (9000.0, 180), (18000.0, 360)] {
+        let drawn: Vec<u64> = []
+        w.invalidate()
+        let _ = w.step_outline_with(State {}, mut sh, ui.OutlineText {}, |_s: State, mut v: ui.View<Msg>| {
+            drawn.clear()
+            card_grid(mut v, "grid", g, y, 700.0, |mut v, i, side| list_card_h(mut v, heads[i], side)) { mut _v, i, _side => drawn.push(i) }
+        })
+        let wants: Vec<Wanted> = []
+        grid_wants(mut wants, heads, g, y, 700.0)
+        for i in drawn { assert wants.contains(Wanted { img: "p$i", size: .Card }) }
+        // Those in sight come first.
+        assert wants[0].img == "p$first" && wants.len() <= 35
+    }
+}
+
+test "a card says how often its playlist was played as Lilt does, and nothing when that is not known" {
+    for (plays, zh, en) in [
+        ("", "", "")
+        ("0", "", "")
+        ("4321", "4321", "4.3K")
+        ("12345", "1万", "12K")
+        ("158.8万", "159万", "1.6M")
+        ("23456789", "2346万", "23M")
+        ("1.62亿", "1.6亿", "162M")
+        ("2345678901", "23.5亿", "2.3B")
+        ("很多", "很多", "很多")
+    ] {
+        assert plays_text(plays, .Zh) == zh
+        assert plays_text(plays, .En) == en
+    }
+}
+
+test "an album's card shows the year it came out in, and nothing for a day that is not one" {
+    assert year_of("2003-07-31") == "2003" && year_of("1999") == "1999"
+    assert year_of("") == "" && year_of("0000-00-00") == "" && year_of("未知") == "" && year_of("99") == ""
+}
+
+test "the shelf turns pages of two rows, and its last page is a full one" {
+    assert shelf_at(20, 3, 0) == ShelfAt { start: 0, size: 6, page: 0, pages: 4 }
+    assert shelf_at(20, 3, 6) == ShelfAt { start: 6, size: 6, page: 1, pages: 4 }
+    // The last page begins earlier, so that it is not half empty; nothing lies after it.
+    assert shelf_at(20, 3, 18) == ShelfAt { start: 14, size: 6, page: 3, pages: 4 }
+    assert shelf_at(20, 3, 600) == ShelfAt { start: 14, size: 6, page: 3, pages: 4 }
+    // A narrower window keeps the first song's page.
+    assert shelf_at(20, 1, 6) == ShelfAt { start: 6, size: 2, page: 3, pages: 10 }
+    // Fewer songs than a page holds, and none.
+    assert shelf_at(4, 3, 6) == ShelfAt { start: 0, size: 6, page: 0, pages: 1 }
+    assert shelf_at(0, 2, 0) == ShelfAt { start: 0, size: 4, page: 0, pages: 0 }
+}
+
+test "the greeting follows the hour" {
+    for (from, to, words) in [(0u64, 4u64, "夜深了"), (5u64, 10u64, "早上好"), (11u64, 12u64, "中午好"), (13u64, 17u64, "下午好"), (18u64, 23u64, "晚上好")] {
+        assert greeting(from, .Zh) == words && greeting(to, .Zh) == words
+    }
+}
+
+/// A picture of one page of cards, for the presses: each card stands alone at the top left.
+priv fn a_card(s: State, mut v: ui.View<Msg>) {
+    let c = palette(s.is_dark)
+    let list = Head { kind: .List, id: "7", name: "A list", plays: "12345" }
+    let album = Head { kind: .Album, id: "8", name: "An album", by: "A singer", date: "2003-07-31" }
+    let singer = Head { kind: .Artist, id: "9", name: "A singer" }
+    let board = lxsdk.Board { bangid: "26", name: "Hot", update: "daily", songs: [lxsdk.BoardSong { name: "One", singer: "A" }] }
+    // The outermost box is as large as the window, whatever its own size says.
+    v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        match s.query {
+            "list" => list_card(s, mut v, c, "card", list, 180.0, false)
+            "playing" => list_card(s, mut v, c, "card", list, 180.0, true)
+            "album" => album_card(s, mut v, c, "card", album, 180.0, true)
+            "artist" => artist_card(s, mut v, c, "card", singer, 180.0)
+            "board" => board_card(s, mut v, c, "card", board, 300.0)
+            "strip" => entity_strip(s, mut v, c, "card", singer, 500.0, false)
+            "tile" => song_tile(s, mut v, c, "card", s.library[0], 270.0, .PlayShelf(3), .LoveShelf(3))
+            "head" | "narrow head" => {
+                let w = if s.query == "head" { 700.0 } else { 300.0 }
+                cover_head(s, mut v, c, Head { by: "A singer、Another", ..album }, w) { mut v => pill(s, mut v, c, "go", .Some(.Play), "Play", false, .PlayAll) }
+            }
+            _ => song_shelf(s, mut v, c, "card", "Songs", s.library, 6, 862.0, |i| .PlayShelf(i), |i| .LoveShelf(i), |i| .Daily(.Play(i)))
+        }
+    }
+}
+
+/// What a message is, in words.
+priv fn said(m: Msg) -> str {
+    match m {
+        .Open(h) => "open ${if h.id.is_empty() { h.name } else { h.id }}"
+        .PlayAll => "all"
+        .PlayHead(h) => "play ${h.id}"
+        .Toggle => "toggle"
+        .PlayShelf(i) => "song ${i}"
+        .LoveShelf(i) => "love ${i}"
+        // No message turns the shelf yet: this one, with a number too, stands for it.
+        .Daily(.Play(i)) => "page ${i}"
+        .Hint(_, _, _, _, _) | .HintOff => ""
+        .Pane(.Page, .By(_)) => "scroll"
+        _ => "other"
+    }
+}
+
+/// What the window sends when the pointer comes to (x, y) of a card and presses there.
+priv fn pressed_card(s: State, x: f32, y: f32) -> str { sent_card(s, [ui.Input.Move { x: x, y: y }, ui.Input.Down { x: x, y: y }, ui.Input.Up { x: x, y: y }]) }
+
+/// What it sends for these events.
+priv fn sent_card(s: State, events: [ui.Input]) -> str {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let st = s.clone()
+    let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, a_card)
+    for ev in events {
+        w.input_with(mut st, ev, a_card, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            app.problem = "${app.problem}${said(msg)}"
+            cmds
+        })
+        // What the pointer brings up is there at the next frame.
+        let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, a_card)
+    }
+    st.problem.clone()
+}
+
+/// What Tab, pressed `tabs` times, and Enter then send.
+priv fn keyed_card(s: State, tabs: u64) -> str {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let st = s.clone()
+    let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, a_card)
+    for i in 0..tabs + 1 {
+        let ev = ui.Input.Key { key: if i < tabs { .Tab } else { .Enter }, mods: ui.Mods {} }
+        w.input_with(mut st, ev, a_card, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            app.problem = "${app.problem}${said(msg)}"
+            cmds
+        })
+        let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, a_card)
+    }
+    st.problem.clone()
+}
+
+test "a card opens what it stands for, and its play button plays that, by the pointer and by the keyboard" {
+    let s = State { lang: .En, library: many_songs(20) }
+    for (card, sent) in [("list", "open 7"), ("album", "open 8"), ("artist", "open 9"), ("board", "open 26"), ("strip", "open 9"), ("tile", "song 3")] {
+        s.query = card.clone()
+        assert pressed_card(s, 60.0, 40.0) == sent
+        assert keyed_card(s, 1) == sent
+    }
+    // The button comes up in the cover's corner under the pointer. Of a list that plays it is there at once, and stops or goes on.
+    s.query = "list"
+    assert pressed_card(s, 151.0, 151.0) == "play 7"
+    s.query = "playing"
+    assert pressed_card(s, 151.0, 151.0) == "toggle"
+    assert keyed_card(s, 2) == "toggle"
+    // A song's heart lies at the right end of its tile.
+    s.query = "tile"
+    assert pressed_card(s, 248.0, 38.0) == "love 3"
+}
+
+test "the shelf's songs and its page buttons send their place in the whole list" {
+    let s = State { lang: .En, library: many_songs(20), query: "shelf" }
+    // The second page: songs 6 to 11, in three columns. The back button stands 84 points from the right edge, 28 down.
+    assert pressed_card(s, 60.0, 28.0 + 32.0 + 10.0 + 40.0) == "song 6"
+    assert pressed_card(s, 60.0, 28.0 + 32.0 + 10.0 + 120.0) == "song 9"
+    assert pressed_card(s, 862.0 - 56.0, 28.0 + 16.0) == "page 0"
+    assert pressed_card(s, 862.0 - 16.0, 28.0 + 16.0) == "page 12"
+    // The button hears the pointer for its hint, and so the wheel as well: the page scrolls all the same.
+    assert sent_card(s, [ui.Input.Move { x: 846.0, y: 44.0 }, ui.Input.Wheel { x: 846.0, y: 44.0, dy: 30.0 }]) == "scroll"
+}
+
+test "a song that is the one playing stops and goes on at a press on its tile" {
+    let s = State { lang: .En, library: many_songs(3), query: "tile" }
+    s.queue = Queue { tracks: many_songs(3), at: .Some(0) }
+    assert pressed_card(s, 60.0, 40.0) == "toggle"
+}
+
+test "a name is broken into two lines at the width of its card, between characters and at spaces" {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let got: Vec<Vec<str>> = []
+    let _ = w.step_outline_with(State {}, mut sh, ui.OutlineText {}, |_s: State, mut v: ui.View<Msg>| {
+        let face = font(10.0, ui.FACE_MEDIUM)
+        got.clear()
+        for text in ["短", "一二三四五六七八九十", "one two three four", ""] {
+            // As wide as three of the text's characters: the stand-in for a font has one width for each sort of them.
+            got.push(text_lines(mut v, text, face, v.measure_text("一二三", face), 2))
+        }
+    })
+    assert got[0] == ["短"] && got[1] == ["一二三", "四五六七八九十"] && got[3] == [""]
+    // No space is left at a line's ends.
+    assert got[2].len() == 2 && got[2][0].starts_with("one") && got[2][1].ends_with("four")
+    assert got[2][0] == got[2][0].trim() && got[2][1] == got[2][1].trim()
+}
+
+test "the head of a page says who made what it shows, how much that is and how often it was played, and leaves out what is not known" {
+    let list = Head { kind: .List, id: "1", name: "L", by: "南岸", count: "12", plays: "56.6万" }
+    let album = Head { kind: .Album, id: "2", name: "A", by: "林间灯", count: "1", date: "2024-05-01", company: "夜航" }
+    let singer = Head { kind: .Artist, id: "3", name: "S", count: "118", albums: "9" }
+    for (h, zh, en) in [
+        (list.clone(), "南岸 · 12 首 · 57万 次播放", "南岸 · 12 songs · 566K plays")
+        (Head { count: "", plays: "0", ..list.clone() }, "南岸", "南岸")
+        (Head { kind: .Board, by: "", plays: "", ..list.clone() }, "12 首", "12 songs")
+        // The singers of an album stand before this: they lead to their pages.
+        (album, "2024-05-01 · 1 首", "2024-05-01 · 1 song")
+        (singer.clone(), "118 首歌曲 · 9 张专辑", "118 songs · 9 albums")
+        (Head { count: "", albums: "1", ..singer.clone() }, "1 张专辑", "1 album")
+        (Head { count: "0", albums: "", ..singer.clone() }, "", "")
+    ] {
+        assert head_meta(h, .Zh) == zh
+        assert head_meta(h, .En) == en
+    }
+}
+
+test "each singer in the head of an album's page leads to that singer, by the pointer and by the keyboard" {
+    let s = State { lang: .En, query: "head" }
+    // The words end where the cover does, 212 points down; the line with the singers stands 46 points over the buttons.
+    let y = 212.0 - 36.0 - 10.0 - 8.0 - 8.0
+    assert pressed_card(s, 250.0, y) == "open A singer"
+    assert keyed_card(s, 1) == "open A singer" && keyed_card(s, 2) == "open Another" && keyed_card(s, 3) == "all"
+    // Names that do not fit are one line, without links.
+    s.query = "narrow head"
+    assert keyed_card(s, 1) == "all"
+}
