@@ -1,0 +1,116 @@
+/// The words at the top of a page in full: what a platform writes about a playlist, a chart or an album, and an album's company, where the head has
+/// no room for all of it. They open and close as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its
+/// internal/app/ui_description.go and ui_release_info.go.
+namespace bloodlx
+
+/// The panel with such words.
+@derive(Copy)
+pub struct Reading {
+    /// The words or the button the pointer or the keyboard is on, or whose panel is open, and where that lies in the window.
+    pub of: ui.Id = ui.Id.none()
+    pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub open: bool = false
+    /// Escape closed it: it stays shut until the pointer and the keyboard have gone.
+    pub shut: bool = false
+    /// When the pointer came, or went, in milliseconds.
+    pub since: Option<u64> = Option.None
+}
+
+/// What the head says about the page, and the button that stands for an album's company.
+pub fn about_id() -> ui.Id { head_words_id().child("about") }
+pub fn company_id() -> ui.Id { head_words_id().child("meta").child("company") }
+priv fn head_words_id() -> ui.Id { Area.Page.id().child("list").child("body").child("head").child("cover-head").child("words") }
+
+/// The panel in the window; its words lie in "area" below.
+pub fn reading_id() -> ui.Id { ui.key("window").child("reading").child("reading-at").child("reading-box") }
+
+/// How long the pointer rests before the panel opens, and how long it may be gone, on its way to the panel, before that closes, in milliseconds.
+const READ_REST: u64 = 500
+const READ_GRACE: u64 = 180
+
+/// Opens the panel of the words or the button `of`, at its first line.
+pub fn open_reading(mut s: State, of: ui.Id) {
+    s.reading = Reading { of: of, open: true }
+    s.panes[Area.Read.ix()] = Pane { visit: s.panes[Area.Read.ix()].visit + 1 }
+}
+
+/// Opens the panel where the pointer has rested, or at once where Tab has come to the words, and closes it a moment after both have gone. The window
+/// asks this between two pictures, as no event tells how long something lasts; `now` is in milliseconds. True when that changes the picture.
+pub fn read_on(mut s: State, scene: ui.Scene<Msg>, now: u64) -> bool {
+    let (was, under) = (s.reading, scene.hovered())
+    // The company has a button: there the keyboard opens the panel by a press.
+    let by_key = s.ring == about_id()
+    let on = if under == company_id() { under } else if under == about_id() || by_key { about_id() } else { ui.Id.none() }
+    if !was.open && on != was.of { s.reading = Reading { of: on, since: .Some(now) } }
+    let r = s.reading
+    let place = if s.now_open { Option<ui.Rect>.None } else { scene.rect_of(r.of) }
+    let .Some(at) = place else {
+        s.reading = Reading {}
+        return was.open
+    }
+    if r.open {
+        let held = under == r.of || s.ring == r.of || under == reading_id() || stands_in(scene, under, reading_id())
+        r.since = if held { .None } else { .Some(r.since ?? now) }
+    }
+    let waited = now - (r.since ?? now)
+    if r.open && waited >= READ_GRACE {
+        s.reading = Reading {}
+        return true
+    }
+    s.reading = r
+    if !r.open && !r.shut && (waited >= READ_REST || by_key && on == about_id()) { open_reading(mut s, r.of) }
+    s.reading.at = at
+    s.reading.open && (!was.open || was.at != at)
+}
+
+/// A line of the panel is this high.
+const READ_PITCH: f32 = 20.8
+
+/// Words as they are drawn in full: with their line breaks, and without blanks round them.
+priv fn in_full(words: str) -> str { words.replace("\r\n", "\n").trim().clone() }
+
+/// The panel, under what it belongs to or over that. The company's is as narrow as its words.
+pub fn reading_panel(s: State, mut v: ui.View<Msg>, c: Palette) {
+    if !s.reading.open { return }
+    let h = head_of_page(s)
+    let snug = s.reading.of == company_id()
+    let (face, vp) = (font(13.0, ui.FACE_REGULAR), v.vp())
+    // The edge, the paddings and the room for the scrollbar take 34 points of the width, and 34 of the height.
+    let most = std.num.clamp(vp.w - 32.0, 64.0, 480.0)
+    let rows: Vec<str> = []
+    let widest: f32 = 0.0
+    for part in in_full(if snug { h.company } else { h.words }).split("\n") {
+        for line in lines(mut v, part, face, most - 34.0, 1_000_000) {
+            widest = std.num.max(widest, v.measure_text(line, face))
+            rows.push(line.clone())
+        }
+    }
+    let w = if snug { std.num.clamp(std.f32.ceil(widest) + 36.0, 64.0, most) } else { most }
+    let view = std.num.min(rows.len().to_f32() * READ_PITCH, std.num.max(std.num.min(320.0, 0.45 * vp.h) - 32.0, READ_PITCH))
+    let at = s.reading.at
+    let (x, y) = menu_place(ui.Rect { x: at.x, y: at.y - 8.0, w: at.w, h: at.h + 16.0 }, w, view + 34.0, vp.w, vp.h)
+    let clear = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("reading", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }, style: clear }) { mut v =>
+        v.stack("reading-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: view + 34.0 } }) { mut v =>
+            cast(mut v, "shade", 8.0, 28.0, 6.0, 12.0, if c.is_dark { 0.5 } else { 0.15 })
+            let look = v.style(ui.Style { bg: .Some(c.card), border: .Some(c.line), border_w: 1.0, radius: 12.0, transition: .Snap })
+            v.col("reading-box", ui.Box { w: .Fill, h: .Fill, pad: sides(17.0, 17.0, 5.0, 17.0), style: look }) { mut v =>
+                scroll_area(s, mut v, c, .Read, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+                    let (first, end) = rows_shown(rows.len(), READ_PITCH, y, view)
+                    let pad = sides(0.0, first.to_f32() * READ_PITCH, 12.0, 0.0)
+                    v.col("lines", ui.Box { w: .Fill, h: .Fixed { pt: rows.len().to_f32() * READ_PITCH }, pad: pad }) { mut v =>
+                        text_rows(mut v, rows, first, end, READ_PITCH, 13.0, v.style(ui.Style { font: face, color: .Some(c.text) }))
+                    }
+                }
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Wheel { dx: _, dy, precise } => .Send(wheel(.Read, dy, precise))
+                    .Down { .. } => .Take
+                    _ => past(e)
+                }
+            })
+            v.describe(0u8, if snug { t(s.lang, "发行信息", "Release info") } else { t(s.lang, "完整简介", "Whole description") })
+        }
+    }
+}

@@ -4,3 +4,54 @@ test "the search chips map to the platform ids in order" {
     assert platform_id_at(0) == "kw"
     assert platform_id_at(4) == "wy"
 }
+
+/// The answer of the store of covers that there is no picture at `img`.
+priv fn no_picture(mut p: Pics, img: str) {
+    let key = Wanted { img: img.clone(), size: .Row }
+    let _ = pics_want(mut p, [key.clone()], 0)
+    let _ = p.held.modify(key, |mut e| { e.step = .Failed(PIC_AGAIN_NS) })
+}
+
+test "the cover of the song that plays is looked for online when it has none that can be shown, once in a run, and never for a song of the server" {
+    let s = State { queue: Queue { tracks: [
+        Track { id: "kw:1", name: "a", source: "kw" }
+        Track { id: "local:b", name: "b", path: "music/b.mp3" }
+        Track { id: "tx:3", name: "c", source: "tx", img: "https://h/3.jpg" }
+        Track { id: "webdav:d", name: "d", source: "webdav" }
+    ], at: .Some(0) } }
+    assert cover_comes(s)
+    // The picture beside a song on this computer comes first, and so does the address a song's list gave.
+    for (at, img) in [(1u64, "file:music/b.mp3"), (2, "https://h/3.jpg")] {
+        s.queue.at = .Some(at)
+        assert !cover_comes(s)
+        no_picture(mut s.pics, img)
+        assert cover_comes(s)
+    }
+    s.queue.at = .Some(3)
+    assert !cover_comes(s)
+    // Whatever the search gives, it is the only one: what it found may have no picture either.
+    for (at, key, img) in [(0u64, "kw:1", ""), (1, "music/b.mp3", "file:music/b.mp3"), (2, "tx:3", "https://h/3.jpg")] {
+        s.queue.at = .Some(at)
+        keep_cover(mut s, key, img)
+        assert !cover_comes(s)
+    }
+}
+
+test "the cover found online stays with its song, in every list that has it" {
+    let tr = Track { id: "kw:1", name: "a", source: "kw" }
+    let other = Track { id: "kw:2", name: "b", source: "kw" }
+    let s = State {
+        queue: Queue { tracks: [tr.clone(), other.clone()], at: .Some(0) }, loved: [tr.clone()], recent: [other.clone(), tr.clone()],
+        mine: [UserList { name: "m", tracks: [other.clone(), tr.clone()] }], library: [Track { id: "local:a", name: "a", path: "music/a.mp3" }],
+    }
+    s.net.find.songs.list = [tr.clone()]
+    s.shelf.songs.list = [tr.clone()]
+    let img = "https://h/1.jpg"
+    keep_cover(mut s, "kw:1", img)
+    for t in [s.queue.tracks[0].clone(), s.loved[0].clone(), s.recent[1].clone(), s.mine[0].tracks[1].clone(), s.net.find.songs.list[0].clone(), s.shelf.songs.list[0].clone()] { assert t.img == img }
+    for t in [s.queue.tracks[1].clone(), s.recent[0].clone(), s.mine[0].tracks[0].clone(), s.library[0].clone()] { assert t.img.is_empty() }
+    // The lists are saved with it, so the next run does not look for it again.
+    assert s.config_dirty
+    keep_cover(mut s, "music/a.mp3", img)
+    assert s.library[0].img == img
+}
