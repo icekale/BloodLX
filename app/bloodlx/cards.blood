@@ -153,11 +153,11 @@ priv fn lifted(mut v: ui.View<Msg>, c: Palette, side: f32, r: f32, up: f32, cove
     }
 }
 
-/// How far the card `key` of this part is lifted, 0 to 1: up while the pointer is anywhere on it.
-priv fn lift_of(mut v: ui.View<Msg>, key: str) -> f32 {
-    let hot = v.hover_within(v.scope_id().child(key))
-    v.spring("${key}-up", if hot { 1.0 } else { 0.0 }, SNAPPY)
-}
+/// Whether the pointer is on the control `id` of the page. A card that the wheel moves under a resting pointer does not light up in passing.
+priv fn pointed(s: State, mut v: ui.View<Msg>, id: ui.Id) -> bool { v.hover_within(id) && !s.panes[Area.Page.ix()].turned }
+
+/// How far the card `key` of this part is lifted, 0 to 1: up while the pointer is anywhere on it (`hot`).
+priv fn lift_of(mut v: ui.View<Msg>, key: str, hot: bool) -> f32 { v.spring("${key}-up", if hot { 1.0 } else { 0.0 }, SNAPPY) }
 
 /// The picture at the address `pic`, or none while the store does not have it.
 priv fn card_pic(s: State, pic: str) -> Option<ui.ImageId> {
@@ -246,8 +246,8 @@ priv const NAME_PITCH: f32 = 17.55
 /// The card of a playlist, `side` points wide: its cover with how often it was played, and its name in two lines at the most. A chart of 「全部榜单」 is one
 /// too, with how often it is renewed under its name. `on`: its songs are the ones that play.
 pub fn list_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, h: Head, side: f32, on: bool) {
-    let hot = v.hover_within(v.scope_id().child(key))
-    let up = lift_of(mut v, key)
+    let hot = pointed(s, mut v, v.scope_id().child(key))
+    let up = lift_of(mut v, key, hot)
     v.col(key, ui.Box { w: .Fixed { pt: side }, h: .Hug, gap: 10.0 }) { mut v =>
         press(s, mut v, .Open(h.clone()))
         v.describe(0u8, h.name)
@@ -282,7 +282,7 @@ priv fn small_line(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) {
 
 /// The card of an album: its cover, its name, and who made it (`by`: not on that artist's own page) in which year.
 pub fn album_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, h: Head, side: f32, by: bool) {
-    let up = lift_of(mut v, key)
+    let up = lift_of(mut v, key, pointed(s, mut v, v.scope_id().child(key)))
     v.col(key, ui.Box { w: .Fixed { pt: side }, h: .Hug, gap: 10.0 }) { mut v =>
         press(s, mut v, .Open(h.clone()))
         v.describe(0u8, h.name)
@@ -301,7 +301,7 @@ priv fn dotted(a: str, b: str) -> str { if a.is_empty() { b.clone() } else if b.
 
 /// The card of an artist: a round picture with the name under its middle. It does not rise; its shadow grows at once.
 pub fn artist_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, h: Head, side: f32) {
-    let hot = v.hover_within(v.scope_id().child(key))
+    let hot = pointed(s, mut v, v.scope_id().child(key))
     v.col(key, ui.Box { w: .Fixed { pt: side }, h: .Hug, gap: 10.0 }) { mut v =>
         press(s, mut v, .Open(h.clone()))
         v.describe(0u8, h.name)
@@ -323,8 +323,8 @@ pub fn artist_card_h(side: f32) -> f32 { side + 10.0 + ARTIST_NAME_H }
 /// The artist or the album a search found first, across the page's whole width `w`: a cover, what it is, its name, and where a press leads. It reaches 12
 /// points over the page's column on both sides.
 pub fn entity_strip(s: State, mut v: ui.View<Msg>, c: Palette, key: str, h: Head, w: f32, on: bool) {
-    let hot = v.hover_within(v.scope_id().child(key))
-    let up = lift_of(mut v, key)
+    let hot = pointed(s, mut v, v.scope_id().child(key))
+    let up = lift_of(mut v, key, hot)
     let artist = h.kind is .Artist
     let r: f32 = if artist { 40.0 } else { 10.0 }
     let look = v.style(ui.Style { bg: if hot { .Some(c.hover) } else { .None }, radius: 12.0 })
@@ -546,12 +546,12 @@ pub fn shelf_at(n: u64, cols: u64, first: u64) -> ShelfAt {
 }
 
 /// A shelf of songs `w` points wide, two rows high, with buttons that turn its pages. `first` is a song of the page it shows; `turn` sends another one.
-/// `play` and `love` are told a song's place in `songs`.
+/// `play`, `love` and `menu` are told a song's place in `songs`, and `menu` one in the window to open at.
 /// shortcut: a wheel turned sideways and the keys ← and → do not turn the pages, upgrade when the page's state keeps when the wheel turned last: one
 /// swipe is many events, and turns one page.
 pub fn song_shelf(
     s: State, mut v: ui.View<Msg>, c: Palette, key: str, title: str, songs: Vec<Track>, first: u64, w: f32
-    play: |u64| -> Msg, love: |u64| -> Msg, turn: |u64| -> Msg
+    play: |u64| -> Msg, love: |u64| -> Msg, menu: |u64, f32, f32| -> Msg, turn: |u64| -> Msg
 ) {
     let cols = tile_columns(w)
     let at = shelf_at(songs.len(), cols, first)
@@ -576,7 +576,7 @@ pub fn song_shelf(
                     let (from, end) = (at.start + row * cols, std.num.min(at.start + (row + 1) * cols, songs.len()))
                     if from >= end { continue }
                     v.row_at("row", row, ui.Box { w: .Fill, h: .Fixed { pt: TILE_H }, gap: 16.0 }) { mut v =>
-                        for i in from..end { song_tile(s, mut v, c, "tile-$i", songs[i], side, play(i), love(i)) }
+                        for i in from..end { song_tile(s, mut v, c, "tile-$i", songs[i], side, play(i), love(i), |x, y| menu(i, x, y)) }
                     }
                 }
             }
@@ -607,13 +607,17 @@ pub fn page_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: s
 
 pub const TILE_H: f32 = 76.0
 
-/// A song of a shelf, `w` points wide: its cover, name and singer, and its heart. A press plays it; of the song that plays it stops or goes on.
-pub fn song_tile(s: State, mut v: ui.View<Msg>, c: Palette, key: str, song: Track, w: f32, move play: Msg, move love: Msg) {
-    let hot = v.hover_within(v.scope_id().child(key))
+/// A song of a shelf, `w` points wide: its cover, name and singer, and its heart. A press plays it; of the song that plays it stops or goes on. `menu`
+/// opens what else can be done with it at a place in the window.
+pub fn song_tile(s: State, mut v: ui.View<Msg>, c: Palette, key: str, song: Track, w: f32, move play: Msg, move love: Msg, menu: |f32, f32| -> Msg) {
+    let me = v.scope_id().child(key)
+    let hot = pointed(s, mut v, me)
+    // The heart must stay while the keyboard is on it: Tab would start anew from a control that is gone.
+    let keyed = s.ring == me || s.ring == me.child("love-at").child("shown").child("love")
     let ours = if s.queue.current() is .Some(now) { now.id == song.id && now.source == song.source } else { false }
     let k = v.spring("${key}-hot", if hot { 1.0 } else { 0.0 }, over(0.1))
     // The button on the cover and the heart wait until the pointer has rested for an eighth of a second.
-    let near = clamp01(2.0 * v.spring("${key}-near", if hot { 1.0 } else { 0.0 }, over(0.24)) - 1.0)
+    let near = clamp01(2.0 * v.spring("${key}-near", if hot || keyed { 1.0 } else { 0.0 }, over(0.24)) - 1.0)
     let warm = if c.is_dark { c.bg.over_srgb(c.sage(3), 0.52) } else { c.ink(c.bg, 0.023) }
     let (rest, over_it, pushed) = if ours { (c.green(3), c.green(4), c.green(5)) } else { (c.bg, warm, c.hover) }
     let look = v.style(ui.Style { bg: .Some(rest.mix_srgb(over_it, k)), pressed_bg: .Some(pushed), radius: 8.0, transition: .Snap })
@@ -641,13 +645,14 @@ pub fn song_tile(s: State, mut v: ui.View<Msg>, c: Palette, key: str, song: Trac
         }
         v.row("love-at", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let loved = s.loves(song.clone())
-            if loved || near > 0.01 {
+            if loved || keyed || near > 0.01 {
                 v.row("shown", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: if loved { 1.0 } else { near }, transition: .Snap }) }) { mut v =>
                     heart(s, mut v, c, "love", 14.0, loved, c.muted, move love)
                 }
             }
         }
     }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { menu_reply(.Page, e, menu) })
 }
 
 // ---- Titles, greeting, small buttons ----
