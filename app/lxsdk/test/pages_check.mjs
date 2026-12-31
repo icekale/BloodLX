@@ -48,9 +48,40 @@ assert.deepEqual(album.value.info, { mid: '000MkMni19ClKG', name: '叶惠美', i
 assert.deepEqual(await call({ GetAlbum: { req: { code: 2001 } } }, 'tx.pages', 'album', '1'), failed('QQ音乐没有给出结果（2001）。'));
 assert.deepEqual(await call({}, 'tx.pages', 'artists', '张惠妹', 1), failed('curl: (7) no answer'));
 
+// The second page of a search and of an artist: the numbers that ask for it are the key of the answer.
+const second = (type) => `t=${type}&p=2&n=30&w=${encodeURIComponent('张惠妹')}&`;
+const amei = { mid: '003JGrNQ3RjelA', name: '张惠妹', img: 'https://y.gtimg.cn/music/photo_new/T001R500x500M000003JGrNQ3RjelA.jpg', song_count: 686, album_count: 59 };
+const hit = { singerMID: '003JGrNQ3RjelA', singerName: '张惠妹', songNum: 686, albumNum: 59 };
+assert.deepEqual(await call({ [second(9)]: { code: 0, data: { singer: { list: [hit, null] } } } }, 'tx.pages', 'artists', '张惠妹', 2), page({ list: [amei] }));
+const about = { singer_info: { name: '张惠妹' }, singer_brief: '张惠妹（A Mei）', total_song: 686, total_album: 59, songlist: [song, odd] };
+const artist = await call({ '"sort":2,"sin":30,"num":30': { req: { code: 0, data: about } } }, 'tx.pages', 'artist', '003JGrNQ3RjelA', true, 2);
+assert.deepEqual([artist.value.info, artist.value.list.length], [{ ...amei, desc: '张惠妹（A Mei）' }, 1]);
+const single = { albumMid: '000XSuY003v3hH', albumName: '双影', singerName: '张惠妹/林忆莲', publishDate: '2018-08-20', totalNum: 0 };
+const shown = { mid: '000XSuY003v3hH', name: '双影', img: 'https://y.gtimg.cn/music/photo_new/T002R500x500M000000XSuY003v3hH.jpg', singer: '张惠妹/林忆莲', date: '2018-08-20' };
+assert.deepEqual(await call({ '"begin":30,"num":30': { req: { code: 0, data: { albumList: [single] } } } }, 'tx.pages', 'artistAlbums', '003JGrNQ3RjelA', 2), page({ list: [shown] }));
 // An album of a search has all its singers, of which its singerName is the first.
-const hit = { albumMID: '000SZnEN36HVRI', albumName: '叶惠美', singerName: '夜未央', singer_list: [{ name: '夜未央' }, { name: '小可' }], publicTime: '2019-12-26', song_count: 1 };
-assert.equal((await call({ client_search_cp: { code: 0, data: { album: { list: [hit] } } } }, 'tx.pages', 'albums', '叶惠美', 1)).value.list[0].singer, '夜未央、小可');
+const duet = { albumMID: '000SZnEN36HVRI', albumName: '叶惠美', singerName: '夜未央', singer_list: [{ name: '夜未央' }, { name: '小可' }], publicTime: '2019-12-26', song_count: 10 };
+const cover = 'https://y.gtimg.cn/music/photo_new/T002R500x500M000000SZnEN36HVRI.jpg';
+assert.deepEqual(await call({ [second(8)]: { code: 0, data: { album: { list: [duet] } } } }, 'tx.pages', 'albums', '张惠妹', 2), page({ list: [{ mid: '000SZnEN36HVRI', name: '叶惠美', img: cover, singer: '夜未央、小可', date: '2019-12-26', song_count: 10 }] }));
+
+// The second page of a tag's playlists, of the recommended ones and of a search: a card has its number of songs, and none needs an author or a picture.
+const basic = { tid: 9014142068, title: '动感节奏', play_cnt: 5557707, song_cnt: 325, desc: '去健身吧' };
+const cards = [
+  [{ [encodeURIComponent('"category_id":132,"size":36,"page":1')]: { code: 0, playlist: { data: { content: { v_item: [{ basic }] } } } } }, 'getList', -1, 132, 2],
+  [{ [encodeURIComponent('"From":36,"Size":36')]: { code: 0, playlist: { data: { FeedRsp: { List: [{ Playlist: { basic } }] } } } } }, 'getList', -1, null, 2],
+  [{ 'page_no=1&num_per_page=20': { code: 0, data: { list: [{ dissid: '9014142068', dissname: '动感节奏', listennum: 5557707, song_count: 325, introduction: '去健身吧' }] } } }, 'search', '动感', 2],
+];
+for (const [answers, method, ...args] of cards) {
+  const [card] = (await call(answers, 'tx.songList', method, ...args)).value.list;
+  assert.deepEqual([card.id, card.name, card.play_count, card.total, card.desc], ['9014142068', '动感节奏', '555.7万', 325, '去健身吧'], method);
+}
+
+// The tags of the playlists. The hot ones are on a web page: when it does not answer there are none, and the groups stay.
+const groups = { get_all_categories: { code: 0, tags: { data: { v_group: [{ group_name: '语种', v_item: [{ id: 3, name: '英语' }] }] } } } };
+for (const [answers, hot] of [[{ ...groups, 'category_playlist.html': '<a class="c_bg_link js_tag_item" data-id="3270">门店音乐</a>' }, ['门店音乐']], [groups, []]]) {
+  const { value } = await call(answers, 'tx.pages', 'tags');
+  assert.deepEqual([value.groups[0].name, value.groups[0].list[0].name, value.hot.map((t) => t.name)], ['语种', '英语', hot]);
+}
 
 // An open playlist: the emoji in its name, and a number no character has, which must not lose the answer.
 const opened = await call({ fcg_ucc_getcdinfo: { code: 0, subcode: 0, cdlist: [{ dissname: '燃脂&#128293;', desc: '&#99999999;', nickname: '气象播报', visitnum: 55928, songlist: [song, null, odd] }] } }, 'tx.pages', 'list', 9772431752);
@@ -84,7 +115,7 @@ const suggest = {
 };
 for (const platform of Object.keys(hot)) {
   assert.deepEqual((await call({ http: hot[platform] }, 'search.words', 'hot', platform)).value.list, ['白日梦醒'], platform);
-  assert.deepEqual(await call({ http: suggest[platform][0] }, 'search.words', 'suggest', platform, '周杰&'), page({ list: suggest[platform][1] }), platform);
+  assert.deepEqual(await call({ [encodeURIComponent('周杰&')]: suggest[platform][0] }, 'search.words', 'suggest', platform, '周杰&'), page({ list: suggest[platform][1] }), platform);
 }
 assert.deepEqual(await call({ http: {} }, 'search.words', 'hot', 'wy'), page({}));
 assert.deepEqual(await call({ http: {} }, 'search.words', 'suggest', 'kg', '周杰'), page({}));
