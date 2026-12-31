@@ -41,7 +41,7 @@ BloodLX 采用 AGPL-3.0。
 
 已做：
 
-- **内置酷我取链**：移植自 music-lib 的 `kuwo`（`mobi.kuwo.cn` 的 `convert_url_with_sign`）。只在没有启用的音源提供酷我时使用，所以已导入的音源顺序不变。按设置里的音质顺序逐档询问，返回的歌曲 ID 或音质不符就问下一档（酷我对没有的音质会换成一段约 11 秒的提示音频）。走 lxsdk 现有的下载任务（系统 curl），不加新的原生代码。
+- **内置酷我取链**：移植自 music-lib 的 `kuwo`（`mobi.kuwo.cn` 的 `convert_url_with_sign`）。只在没有启用的音源提供酷我时使用，所以已导入的音源顺序不变。按设置里的音质顺序逐档询问，返回的歌曲 ID 或音质不符就问下一档（酷我对没有的音质会换成一段约 11 秒的提示音频，也可能给更低的一档或加密的 mflac）；FLAC 和 FLAC 24 位都按 `2000kflac` 询问，得到的可能是 16 位或 24 位。走 lxsdk 现有的下载任务（系统 curl），不加新的原生代码。
 - **5sing 搜索和取链**：移植自 music-lib 的 `fivesing`（平台 id `fs`）。搜索读 `search.5sing.kugou.com` 的 JSON，歌曲 ID 记为“歌 ID|类型”（类型是 yc、fc 或 bz）；取链读 `getSongUrl`，取 320k、192k、128k 里最好的一档，不按音质设置。两个接口只有 http 能用（它们的 https 证书不匹配），所以这两个请求是明文，音频本身走 https。取到的链接和酷我一样用 lxsdk 的下载任务下载，5sing 的歌可以播放和下载。
 - **JOOX 搜索**：移植自 music-lib 的 `joox` 搜索（平台 id `jx`，`sg` 和 `zh_cn`，不伪造地址）。JOOX 的播放地址要它的账号登录，music-lib 写死的是一个共用账号的 session 和一个印尼地址，BloodLX 不带这些，所以 JOOX 的歌能搜索、能进收藏和列表，播放时提示“需要账号登录”，菜单里没有“下载”。
 - **汽水搜索与免费整曲**（平台 id `qs`）：搜索按输入分流——是纯数字 ID 或 `…/track/<ID>` 链接，就按 music-lib `soda` 的网页接口查单曲；其它文字按歌名搜索，读汽水网页端**未签名**的综合搜索 `api.qishui.com/luna/pc/search/all`（参数 `q`、`cursor=0`、`count=20`、`search_method=input`、`aid=386088`、`device_platform=web`、`channel=pc_web`，不带 Cookie、不签名、不伪造设备），只取 `result_groups[].data[].entity.track` 并按歌曲 ID 去重。`search/all` 每次只回约 5～12 首歌（它的 cursor 不能干净翻页歌曲），结果里含只能试听的会员曲；专用 `search/track` 不带 `bdms` 签名时服务器返回空内容，安卓回退搜索要伪造设备身份（`device_id`、`iid`、机型和 App UA），这两条都不移植。播放前按歌曲 ID 重新读页面（`beta-luna.douyin.com` 的 `seo_track`，不签名，播放地址会过期），取它的 `url_player_info`，只选不加密（没有 `EncryptionMethod`，也没有 `PlayAuth`）且长度与整曲相差不超过 5 秒的最高码率文件。会员曲目只给 60 秒试听，BloodLX 不取；加密的流不解密；短链接（`qishui.douyin.com/s/…`）不展开；歌词和封面不取。
