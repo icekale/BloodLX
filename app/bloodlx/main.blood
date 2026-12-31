@@ -377,6 +377,9 @@ pub struct State {
     pub panel_open: bool = true
     /// The row of the song table selected by a click or the arrows, and the row whose "…" menu is open. Not kept across runs.
     pub sel: Option<u64> = .None
+    /// The row last clicked and when (second_click). Not kept across runs.
+    pub clicked: Option<u64> = .None
+    pub clicked_ns: u64 = 0
     pub menu: Option<u64> = .None
     /// The item of the open song menu the keyboard is on, counted from the top. Not kept across runs.
     pub menu_pick: u64 = 0
@@ -916,6 +919,14 @@ priv fn play_row(s: State, i: u64) -> Msg {
         .Search => .PlayHit(i)
         _ => .PlayShelf(i)
     }
+}
+
+/// Whether the click on row `i` at `now` (nanoseconds) is the second one within half a second: a double click, which plays the song.
+pub fn second_click(mut s: State, i: u64, now: u64) -> bool {
+    let twice = s.clicked == .Some(i) && now - s.clicked_ns < 500_000_000
+    s.clicked = if twice { .None } else { .Some(i) }
+    s.clicked_ns = now
+    twice
 }
 
 /// What a row's heart sends: the like in the page's own list.
@@ -2267,7 +2278,7 @@ priv fn skeleton_rows(mut v: ui.View<Msg>, c: Palette, n: u64, h: f32, gap: f32)
     }
 }
 
-/// A table of songs. A click selects a row; its number plays the song (play_row),
+/// A table of songs. A click selects a row; its number, or a double click on the row, plays the song (play_row),
 /// its heart likes it, and its "…" opens the song's menu. Only the rows in the window are built, and the wheel moves the window (TableScroll).
 priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
     let shelf = s.page != .Local
@@ -2547,7 +2558,8 @@ pub fn main() -> u8 {
             let scene: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
-            ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            ui.Window.run_with(mut sh, mut scene, mut s, 16u64, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                let msg = if sent is .SelectRow(i) && second_click(mut st, i, provide { std.sys.Host } { std.sys.Clock.now() }) { play_row(st, i) } else { sent }
                 let was = st.playing
                 let ticked = match msg.clone() {
                     .Tick(_) => true
