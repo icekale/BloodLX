@@ -314,6 +314,8 @@ pub fn now_cover(s: State, mut v: ui.View<Msg>, z: NowSheet, x: f32, y: f32, sid
             } else { (0.0f32, 0.0f32) }
             // A padding cannot be negative, so the covers lie in a reel that reaches past both sides of the window.
             let mid = 1.5 * z.w
+            let (shine, at) = (v.spring("now-shine", if hot && z.p > 0.999 { 1.0 } else { 0.0 }, over(0.3)), s.now.light)
+            let light: [f32; 3] = [shine, v.spring("now-light-x", at[0], springy(0.5, 0.2)), v.spring("now-light-y", at[1], springy(0.5, 0.2))]
             v.stack("now-cover-reel", ui.Box { w: .Fixed { pt: 2.0 * mid + big }, h: .Fill }) { mut v =>
                 if leaves {
                     let large = picture_of(s.pics, turn.gone, .Large)
@@ -321,13 +323,15 @@ pub fn now_cover(s: State, mut v: ui.View<Msg>, z: NowSheet, x: f32, y: f32, sid
                     // shortcut: a cover only the player bar has, one found by the song's name, leaves as an empty plate, upgrade when the store keeps those too.
                     cover_face(mut v, "gone", face, if small.is_none() { .None } else { .Some(small) }, mid + gone * part, (1.0 - clamp01(k)) * clamp01(came) * cover_seen(gone, side), 1.0 - 0.08 * k)
                 }
-                cover_face(mut v, "face", face, big_picture(s), mid + (dx + turn.way * side * (1.0 - k)) * part, clamp01(k) * cover_seen(dx, side), 0.92 + 0.08 * k)
+                cover_face(mut v, "face", face, big_picture(s), mid + (dx + turn.way * side * (1.0 - k)) * part, clamp01(k) * cover_seen(dx, side), 0.92 + 0.08 * k, light)
             }
+            hand(mut v)
         }
         if slides {
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                 match e.kind {
                     .Wheel { dx, dy, precise: _ } => if swipes || std.f32.abs(dx) > std.f32.abs(dy) { .Send(.Now(.Swipe(0.0 - dx, side, e.time_ns))) } else { .Pass }
+                    .Move if s.now.held is .None => .Send(.Now(.Light(e.x / big, e.y / big)))
                     _ => holds(s, e, .Cover, side)
                 }
             })
@@ -346,16 +350,31 @@ priv struct CoverFace {
     pub soft: f32
 }
 
-/// One cover with its shadow, `x` points into the box it lies in, seen at `seen` and `size` times as large.
-priv fn cover_face(mut v: ui.View<Msg>, key: str, f: CoverFace, pic: Option<ui.ImageId>, x: f32, seen: f32, size: f32) {
+/// One cover with its shadow, `x` points into the box it lies in, seen at `seen` and `size` times as large. On it lies `light`: how much of it shows,
+/// and its middle in shares of the side.
+priv fn cover_face(mut v: ui.View<Msg>, key: str, f: CoverFace, pic: Option<ui.ImageId>, x: f32, seen: f32, size: f32, light: [f32; 3] = [0.0; 3]) {
     v.col("${key}-at", ui.Box { w: .Hug, h: .Hug, pad: at_point(x, 0.0) }) { mut v =>
         v.stack(key, ui.Box { w: .Fixed { pt: f.side }, h: .Fixed { pt: f.side }, style: v.style(ui.Style { opacity: seen, scale: size, transition: .Snap }) }) { mut v =>
             if f.soft > 0.0 { cast(mut v, "shade", f.drop, f.soft, 12.0 * f.part, f.r, 0.55) }
             let empty = if pic is .Some(_) { Option<ui.Gradient>.None } else { Option.Some(f.empty) }
             v.stack("plate", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { gradient: empty, radius: f.r, clip_children: true, transition: .Snap }) }) { mut v =>
                 if pic is .Some(id) { v.image("picture", ui.Size { w: f.side, h: f.side }, id) }
+                if light[0] > 0.01 { cover_light(mut v, f.side, light) }
             }
         }
+    }
+}
+
+/// The light under the pointer. Lilt's is a square of 0.32 of the side blurred by 0.225 of it, about a bell 0.243 wide and 0.27 high, at 0.26 of white.
+/// shortcut: the cover does not lean towards the pointer as Lilt's does, by up to 7 degrees, upgrade when pkg/ui turns a picture in space.
+priv fn cover_light(mut v: ui.View<Msg>, side: f32, light: [f32; 3]) {
+    let (ground, ys) = (ui.Color.srgb(110u8, 110u8, 110u8, 1.0), Vec.filled(11, 0.0f32))
+    for i in 0..ys.len() { ys[i] = side * i.to_f32() / 10.0 }
+    v.stack("light", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        colour_net(mut v, side, 10, ys, |x, y| {
+            let (dx, dy) = (x - light[1], y - light[2])
+            wash(ground, rgb(WHITE), 0.071 * light[0] * std.f32.exp(-8.45 * (dx * dx + dy * dy)))
+        }, 0.0)
     }
 }
 
