@@ -1,0 +1,161 @@
+/// The picture behind the play page: the song's cover, blurred, darkened and lit by three soft glows of its own colours. The blur and the colours
+/// are ported from Lilt (internal/app/artwork.go, blurImage and boxBlur; internal/app/backdrop.go, flowSource) with its clock at 0, which is how it
+/// looks while the backdrop does not move; see NOTICE.
+namespace bloodlx
+
+/// The pixels the blurred cover is across.
+priv const BLUR_PX: u64 = 96
+/// The size of the backdrop. The window stretches it: in a window wider than high its colours depend on the place relative to the window only.
+/// shortcut: a window higher than wide shows the same picture, where Lilt's glows then stay round, upgrade when the play page is made for such a window.
+priv const BACKDROP_W: u32 = 320
+priv const BACKDROP_H: u32 = 212
+
+/// One pass of a blur 15 pixels wide along the lines of a picture: a line's pixels are `step` apart, the lines `line`. The edge pixels go on outside.
+priv fn box_blur(px: [[f32; 3]], step: u64, line: u64) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.filled(px.len(), [0.0, 0.0, 0.0])
+    for l in 0..BLUR_PX {
+        for i in 0..BLUR_PX {
+            let sum: [f32; 3] = [0.0, 0.0, 0.0]
+            for k in i..i + 15 {
+                let at = std.num.min<u64>(std.num.max<u64>(k, 7) - 7, BLUR_PX - 1)
+                let p = px[l * line + at * step]
+                for c in 0u64..3 { sum[c] += p[c] }
+            }
+            out[l * line + i * step] = [sum[0] / 15.0, sum[1] / 15.0, sum[2] / 15.0]
+        }
+    }
+    out
+}
+
+/// A cover of 96 by 96 pixels, its colours a quarter stronger, blurred: red, green and blue of each pixel, 0 to 1.
+priv fn blur_cover(small: image.Image) -> Vec<[f32; 3]> {
+    let px: Vec<[f32; 3]> = Vec.new()
+    for i in 0..BLUR_PX * BLUR_PX {
+        let r = small.pixels[i * 4].to_f32()
+        let g = small.pixels[i * 4 + 1].to_f32()
+        let b = small.pixels[i * 4 + 2].to_f32()
+        let grey = 0.3 * r + 0.59 * g + 0.11 * b
+        px.push([grey + (r - grey) * 1.25, grey + (g - grey) * 1.25, grey + (b - grey) * 1.25])
+    }
+    for _ in 0u64..3 {
+        px = box_blur(px, 1, BLUR_PX)
+        px = box_blur(px, BLUR_PX, 1)
+    }
+    for i in 0..px.len() {
+        for c in 0u64..3 { px[i][c] = px[i][c].clamp(0.0, 255.0).round() / 255.0 }
+    }
+    px
+}
+
+/// The blurred cover's colour at x, y from its middle, each -0.5 to 0.5 inside it, between its pixels too.
+priv fn cover_at(px: [[f32; 3]], x: f32, y: f32) -> [f32; 3] {
+    let last = BLUR_PX - 1
+    let across = ((x + 0.5) * BLUR_PX.to_f32() - 0.5).clamp(0.0, last.to_f32())
+    let down = ((y + 0.5) * BLUR_PX.to_f32() - 0.5).clamp(0.0, last.to_f32())
+    let col = across.to_u64()
+    let row = down.to_u64()
+    let right = std.num.min<u64>(col + 1, last)
+    let below = std.num.min<u64>(row + 1, last)
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0u64..3 {
+        let top = f32.lerp(px[row * BLUR_PX + col][c], px[row * BLUR_PX + right][c], across.fract())
+        let foot = f32.lerp(px[below * BLUR_PX + col][c], px[below * BLUR_PX + right][c], across.fract())
+        out[c] = f32.lerp(top, foot, down.fract())
+    }
+    out
+}
+
+/// A soft glow: its middle from the backdrop's middle, its colour, and how far it turns the hue of what it lights when that is vivid.
+priv struct Glow {
+    x: f32
+    y: f32
+    colour: [f32; 3]
+    turn: f32
+}
+
+/// The three glows, each with a colour of the cover a third from its middle.
+priv fn glows_of(px: [[f32; 3]]) -> Vec<Glow> {
+    let list: Vec<Glow> = Vec.new()
+    for (phase, turn) in [(0.3f32, 0.18f32), (2.4, 0.0), (4.5, -0.23)] {
+        list.push(Glow { x: 0.35 * phase.sin(), y: 0.28 * (2.0 * phase).sin(), colour: cover_at(px, 0.32 * phase.cos(), 0.32 * phase.sin()), turn: turn })
+    }
+    list
+}
+
+priv fn luma_of(c: [f32; 3]) -> f32 { 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] }
+
+/// The backdrop's colour at u, v, each 0 to 1 over the window. The names and numbers are Lilt's.
+priv fn shade(px: [[f32; 3]], glows: [Glow], u: f32, v: f32) -> [f32; 3] {
+    let x = u - 0.5
+    let y = v - 0.5
+    // The cover a little enlarged and bent, with the glows laid over it as light.
+    let base = cover_at(px, 0.91 * x + 0.09 * (4.0 * y).sin(), 0.91 * y + 0.09 * (4.0 * x).cos())
+    let dark: [f32; 3] = [1.0 - base[0], 1.0 - base[1], 1.0 - base[2]]
+    let unlit: f32 = 1.0
+    let sum: f32 = 0.0
+    let turn: f32 = 0.0
+    for g in glows {
+        let dx = (x - g.x) / 0.33
+        let dy = (y - g.y) / 0.39
+        let a = (0.0 - dx * dx - dy * dy).exp()
+        for c in 0u64..3 { dark[c] *= 1.0 - 0.55 * a * g.colour[c] }
+        unlit *= 1.0 - a
+        sum += a
+        turn += a * g.turn
+    }
+    let cover: [f32; 3] = [1.0 - dark[0], 1.0 - dark[1], 1.0 - dark[2]]
+    let luma = luma_of(cover)
+    let most = cover[0].max(cover[1]).max(cover[2])
+    let chroma = most - cover[0].min(cover[1]).min(cover[2])
+    // Only a vivid cover is held back: 0 for the others.
+    let vivid = f32.smoothstep(0.34, 0.88, chroma) * f32.smoothstep(0.38, 0.85, chroma / most.max(0.001))
+    let green = (cover[1] - (0.65 * cover[0]).max(0.85 * cover[2])).max(0.0)
+    let yellow = (cover[0].min(cover[1]) - cover[2]).max(0.0)
+    let harsh = (0.65 * green + 0.5 * yellow) * vivid
+    let glare = vivid * f32.smoothstep(0.25, 0.85, luma)
+    let shadow = unlit * (1.0 - luma * luma * (1.0 - 0.65 * vivid))
+    let tone = 0.44 * luma * (1.45 - 0.45 * luma) * (1.0 - 0.24 * glare - 0.14 * harsh * luma) * (1.0 - 0.42 * vivid * shadow)
+    let mid = 25.0 / 255.0 + tone
+    // The hue turns around the greys; what is left without the brightness is the colour alone.
+    let angle = vivid * f32.lerp(-0.15, turn / sum.max(0.001), 1.0 - unlit)
+    let along = angle.cos()
+    let across = angle.sin() * 0.57735027
+    let delta: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0u64..3 { delta[c] = cover[c] * along + (cover[(c + 1) % 3] - cover[(c + 2) % 3]) * across }
+    let off = luma_of(delta)
+    let gain = 0.88 / (1.0 + 1.5 * vivid + 1.05 * harsh)
+    // It gets weaker until no channel is too dark. Lilt has two more limits here, which no cover reaches.
+    let fit: f32 = 1.0
+    for c in 0u64..3 {
+        delta[c] = gain * (delta[c] - off)
+        fit = fit.min(mid * (1.0 - 0.38 * vivid) / (0.0 - delta[c]).max(0.0001))
+    }
+    // Darker to the foot, and a little to the corners.
+    let light = (1.0 - 56.0 / 255.0 * f32.smoothstep(0.62, 1.0, v)) * (1.0 - 0.06 * f32.smoothstep(0.25, 0.75, x.hypot(y)))
+    [(mid + fit * delta[0]) * light, (mid + fit * delta[1]) * light, (mid + fit * delta[2]) * light]
+}
+
+/// Noise between -1 and 1 for a pixel, small values more often than large ones: it keeps the steps of a slow change of colour from showing as bands.
+priv fn dither(x: f32, y: f32) -> f32 {
+    (52.9829189 * (0.06711056 * x + 0.00583715 * y).fract()).fract() - (52.9829189 * (0.06711056 * (y + 31.0) - 0.00583715 * (x + 17.0)).fract()).fract()
+}
+
+/// The backdrop of the play page for `cover`, to be stretched over the window; None for a cover without pixels. It takes about 12 ms, so the thread
+/// of pics.blood makes it.
+pub fn backdrop_of(cover: image.Image) -> Option<image.Image> {
+    let px = match try image.resize(cover, BLUR_PX.to_u32(), BLUR_PX.to_u32()) {
+        .Ok(small) => blur_cover(small)
+        .Err(_) => return .None
+    }
+    let glows = glows_of(px)
+    let pixels: Vec<u8> = Vec.new()
+    for y in 0..BACKDROP_H {
+        for x in 0..BACKDROP_W {
+            let c = shade(px, glows, (x.to_f32() + 0.5) / BACKDROP_W.to_f32(), (y.to_f32() + 0.5) / BACKDROP_H.to_f32())
+            let noise = dither(x.to_f32(), y.to_f32())
+            for i in 0u64..3 { pixels.push((c[i] * 255.0 + noise).clamp(0.0, 255.0).round().to_u8()) }
+            pixels.push(255)
+        }
+    }
+    .Some(image.Image { w: BACKDROP_W, h: BACKDROP_H, pixels: pixels })
+}

@@ -3,9 +3,9 @@
 /// from the network, 32 to a batch. A thread of its own reads and shrinks the files (pics_work): a large one takes longer than a frame has.
 namespace bloodlx
 
-/// How large a cover is shown: in a row, on a card, or on the play page.
+/// How a cover is shown: in a row, on a card, on the play page, or as the backdrop of that page (backdrop.blood).
 @derive(Copy, Eq, Hash)
-pub enum PicSize { Row, Card, Large }
+pub enum PicSize { Row, Card, Large, Backdrop }
 
 /// A cover to show: its address as the platform's list gave it, and how large.
 @derive(Eq, Hash)
@@ -74,7 +74,7 @@ priv const PIC_AGAIN_NS: u64 = 300_000_000_000
 /// The pixels a cover of this size is across.
 priv fn pic_px(size: PicSize) -> u64 {
     match size {
-        .Row => 96
+        .Row | .Backdrop => 96
         .Card => 400
         .Large => 840
     }
@@ -97,7 +97,7 @@ pub fn pic_address(img: str, size: PicSize) -> str {
     // The song lists of QQ Music: the size is the last part of the path.
     if img.contains("//p.qpic.cn/music_cover/") || img.contains("//qpic.y.qq.com/music_cover/") {
         let last = img[0..query].rfind("/") ?? 0
-        let n = match size { .Row => "120", .Card => "600", .Large => "1000" }
+        let n = match size { .Row | .Backdrop => "120", .Card => "600", .Large => "1000" }
         return "${img[0..last]}/$n${img[query..]}"
     }
     for s in [
@@ -116,7 +116,7 @@ pub fn pic_address(img: str, size: PicSize) -> str {
             .Ok(at) => {
                 let from = at + s.mark.len()
                 let to = img.find_from(s.end, from) ?? from
-                let n = match size { .Row => s.row, .Card => s.card, .Large => s.large }
+                let n = match size { .Row | .Backdrop => s.row, .Card => s.card, .Large => s.large }
                 return "${img[0..from]}$n${img[to..]}"
             }
             .Err(_) => {}
@@ -360,11 +360,14 @@ priv fn square_of(move pic: image.Image, px: u32) -> Option<image.Image> {
     }
 }
 
-/// The cover in the file at `path`, as large as it is shown; None when there is none, or only a part of one.
+/// The cover in the file at `path` as it is shown; None when there is none, or only a part of one.
 priv fn read_pic(path: str, size: PicSize) -> Option<image.Image> needs { std.sys.Fs } {
     match try std.sys.Fs.read_regular_bounded(path, 8 * 1024 * 1024) {
         .Ok(bytes) => match decode_cover(bytes) {
-            .Some(pic) => square_of(pic, pic_px(size).to_u32())
+            .Some(pic) => match square_of(pic, pic_px(size).to_u32()) {
+                .Some(square) => if size == .Backdrop { backdrop_of(square) } else { .Some(square) }
+                .None => .None
+            }
             .None => .None
         }
         .Err(_) => .None
