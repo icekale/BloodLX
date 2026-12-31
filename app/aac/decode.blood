@@ -106,14 +106,14 @@ fn block_pcm(mut b: Bits, mut st: Decoder, fs: u64, channels: u64) -> Vec<f64> f
 }
 
 /// Where each raw data block of a song is in its file (`at`, `len`), the rate and channels they share, and the frames of encoder
-/// priming to drop from the start (`skip`).
-priv struct Blocks { rate: u64, channels: u64, at: Vec<u64>, len: Vec<u64>, skip: u64 }
+/// priming to drop from the start (`skip`), and the frames to keep after it (`keep`, 0 for all).
+priv struct Blocks { rate: u64, channels: u64, at: Vec<u64>, len: Vec<u64>, skip: u64, keep: u64 }
 
 /// The blocks of an ADTS AAC-LC stream. A stream whose rate or layout changes partway is refused.
 priv fn adts_blocks(data: Vec<u8>) -> Blocks fails { Error } {
     let frames = adts_frames(data)?
     if frames.len() == 0 { fail .Missing { what: "ADTS frame" } }
-    let bl = Blocks { rate: frames[0].rate, channels: frames[0].channels, at: Vec.new(), len: Vec.new(), skip: 0 }
+    let bl = Blocks { rate: frames[0].rate, channels: frames[0].channels, at: Vec.new(), len: Vec.new(), skip: 0, keep: 0 }
     for f in frames {
         if f.aot != 2 { fail .Unsupported { what: "AAC object type ${f.aot}" } }
         if f.rate != bl.rate || f.channels != bl.channels { fail .Unsupported { what: "an ADTS stream that changes its rate or channels" } }
@@ -125,11 +125,11 @@ priv fn adts_blocks(data: Vec<u8>) -> Blocks fails { Error } {
 
 /// The blocks of the first audio track of an M4A file, one per sample; the first edit list's media time is the priming.
 priv fn m4a_blocks(data: Vec<u8>) -> Blocks fails { Error } {
-    let M4aTrack { asc, sizes, offsets, skip } = m4a_audio(data)?
+    let M4aTrack { asc, sizes, offsets, skip, keep } = m4a_audio(data)?
     if asc.ext_aot != 0 { fail .Unsupported { what: "HE-AAC (SBR or PS) in an M4A track is not decoded yet" } }
     if asc.frame_len != 1024 { fail .Unsupported { what: "${asc.frame_len}-sample AAC frames" } }
     if rate_of(index_of(asc.rate)) != asc.rate { fail .Unsupported { what: "the sampling rate ${asc.rate}" } }
-    Blocks { rate: asc.rate, channels: asc.channels, at: offsets, len: sizes, skip: skip }
+    Blocks { rate: asc.rate, channels: asc.channels, at: offsets, len: sizes, skip: skip, keep: keep }
 }
 
 /// The blocks of an ADTS stream (it starts with a sync word), or else of an M4A file.
@@ -156,7 +156,7 @@ pub fn info_of(data: Vec<u8>) -> Info fails { Error } {
 
 /// The AAC-LC song in an ADTS stream or an M4A file (1 to 8 channels, as channel_configuration 1 to 7 give them) as a 16-bit PCM
 /// WAV file. Channels are interleaved in lavc's default order (see `planes_of`), which is also the WAV default. Samples past full
-/// scale are clipped, as any 16-bit decoder does. An M4A track's priming is dropped; its end is not trimmed.
+/// scale are clipped, as any 16-bit decoder does. An M4A track's priming is dropped, and its end is cut at the first edit's duration.
 pub fn wav_of(data: Vec<u8>) -> Vec<u8> fails { Error } {
     let bl = blocks_of(data)?
     let st = Decoder.new()
@@ -181,6 +181,8 @@ pub fn wav_of(data: Vec<u8>) -> Vec<u8> fails { Error } {
             }
         }
     }
+    let end = 44 + bl.keep * bl.channels * 2
+    if bl.keep > 0 && out.len() > end { out = out.slice(0, end) }
     wav_head(mut out, bl.rate, bl.channels)
     out
 }

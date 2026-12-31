@@ -4,8 +4,9 @@ namespace aac
 @derive(Copy, Show)
 pub struct Atom { kind: u64, body: u64, end: u64 }
 
-/// The audio track of an M4A file: its AAC setup, the byte offset and size of every sample, and the leading samples its edit list skips.
-pub struct M4aTrack { asc: Asc, sizes: Vec<u64>, offsets: Vec<u64>, skip: u64 }
+/// The audio track of an M4A file: its AAC setup, the byte offset and size of every sample, the leading samples its edit list
+/// skips, and how many frames the edit list keeps after them (0 for all).
+pub struct M4aTrack { asc: Asc, sizes: Vec<u64>, offsets: Vec<u64>, skip: u64, keep: u64 }
 
 /// A four-character code as a number, e.g. `code_of("moov")`.
 pub fn code_of(s: str) -> u64 {
@@ -55,7 +56,7 @@ pub fn m4a_audio(data: Vec<u8>) -> M4aTrack fails { Error } {
     while p < moov.end {
         let trak = atom_at(data, p, moov.end)?
         if trak.kind == code_of("trak") && is_audio(data, trak)? {
-            let t = track_of(data, trak)?
+            let t = track_of(data, moov, trak)?
             add_fragments(data, moov, trak, mut t)?
             return t
         }
@@ -84,8 +85,8 @@ priv fn is_audio(data: Vec<u8>, trak: Atom) -> bool fails { Error } {
     be_at(data, hdlr.body + 8, 4, hdlr.end)? == code_of("soun")
 }
 
-/// The codec setup and the sample places of the audio track `trak`.
-priv fn track_of(data: Vec<u8>, trak: Atom) -> M4aTrack fails { Error } {
+/// The codec setup and the sample places of the audio track `trak` of `moov`.
+priv fn track_of(data: Vec<u8>, moov: Atom, trak: Atom) -> M4aTrack fails { Error } {
     let stbl = child(data, child(data, child(data, trak, "mdia")?, "minf")?, "stbl")?
     let stsd = child(data, stbl, "stsd")?
     // The sample entries follow the version, the flags and the entry count.
@@ -124,28 +125,45 @@ priv fn track_of(data: Vec<u8>, trak: Atom) -> M4aTrack fails { Error } {
         }
     }
     if s != count { fail .Malformed { at: stsz.body } }
-    let skip = priming_of(data, trak)?
-    M4aTrack { asc: asc, sizes: sizes, offsets: offsets, skip: skip }
+    let e = first_edit(data, trak)?
+    // The first edit's duration, in frames at the track's rate, is where the song ends (the movie's timescale counts it).
+    let keep = if e.dur == 0 { 0 } else { e.dur * asc.rate / movie_scale(data, moov)? }
+    M4aTrack { asc: asc, sizes: sizes, offsets: offsets, skip: e.skip, keep: keep }
 }
 
-/// The samples the first edit of `trak` skips (the encoder's priming). No edit list means none; an edit that starts empty is refused.
-priv fn priming_of(data: Vec<u8>, trak: Atom) -> u64 fails { Error } {
+/// The first edit of a track: the samples it skips (its media time, the encoder's priming) and its duration in the movie's timescale.
+/// Both are 0 when there is no edit list.
+priv struct Edit { skip: u64, dur: u64 }
+
+/// The first edit list entry of `trak`. An edit that starts empty is refused.
+priv fn first_edit(data: Vec<u8>, trak: Atom) -> Edit fails { Error } {
+    let none = Edit { skip: 0, dur: 0 }
     let edts = match find_atom(data, trak.body, trak.end, code_of("edts"))? {
         .Some(a) => a
-        .None => return 0
+        .None => return none
     }
     let elst = match find_atom(data, edts.body, edts.end, code_of("elst"))? {
         .Some(a) => a
-        .None => return 0
+        .None => return none
     }
-    if be_at(data, elst.body + 4, 4, elst.end)? == 0 { return 0 }
+    if be_at(data, elst.body + 4, 4, elst.end)? == 0 { return none }
     // Each entry is a segment duration, then a media time (-1 for an empty edit). Version 1 uses 64-bit fields.
     let version = be_at(data, elst.body, 1, elst.end)?
+    let dur = if version == 1 { be_at(data, elst.body + 8, 8, elst.end)? } else { be_at(data, elst.body + 8, 4, elst.end)? }
     let media = if version == 1 { be_at(data, elst.body + 16, 8, elst.end)? } else { be_at(data, elst.body + 12, 4, elst.end)? }
     let negative = if version == 1 { (media >> 63) == 1 } else { (media >> 31) == 1 }
     if negative { fail .Unsupported { what: "edit list starts with an empty edit" } }
-    // shortcut: only the first edit's media time is applied and the end is not trimmed to the segment duration, upgrade when a file needs either
-    media
+    // shortcut: only the first edit is applied, upgrade when a file needs more than one edit
+    Edit { skip: media, dur: dur }
+}
+
+/// The movie's timescale, the units its edit lists count in (mvhd). Zero is refused.
+priv fn movie_scale(data: Vec<u8>, moov: Atom) -> u64 fails { Error } {
+    let mvhd = child(data, moov, "mvhd")?
+    let version = be_at(data, mvhd.body, 1, mvhd.end)?
+    let scale = if version == 1 { be_at(data, mvhd.body + 20, 4, mvhd.end)? } else { be_at(data, mvhd.body + 12, 4, mvhd.end)? }
+    if scale == 0 { fail .Malformed { at: mvhd.body } }
+    scale
 }
 
 /// The byte offset of each chunk, from `stco` (32-bit offsets) or else `co64` (64-bit).
