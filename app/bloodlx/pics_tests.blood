@@ -273,17 +273,22 @@ test "a full window drops covers the page does not show, for one it does, for th
     }
 }
 
-/// A pass of the window's loop in which the page shows `wanted`; whether the next must come soon.
-priv fn pass(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
-    p.timer = false
-    pics_tick(mut p, dir, wanted, asks, got, host)
+/// Whether a cover is still on its way.
+priv fn on_the_way(p: Pics) -> bool {
+    for e in p.held.values_view() {
+        match e.step {
+            .Ready(_, _) | .Failed(_) => {}
+            _ => return true
+        }
+    }
+    false
 }
 
 /// Answers the questions that are open, as the thread does.
 priv fn answer_all(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs } {
     let open: Vec<PicAsk> = Vec.new()
     let _ = asks.drain(mut open)
-    for ask in open { let _ = got.try_send(PicGot { key: ask.key.clone(), pic: read_pic(std.path.join(dir, ask.file), ask.key.size) }) }
+    for ask in open { let _ = got.try_send(PicGot { key: ask.key.clone(), pic: read_pic(pic_path(dir, ask.file), ask.key.size) }) }
 }
 
 @tag("sdk-engine")
@@ -309,20 +314,20 @@ test "covers come from their server into the window, a page that was left loads 
                 // The page is left while the server is being asked, and a question to the thread is open.
                 let p = Pics {}
                 while !lxsdk.pictures_running() {
-                    assert pass(mut p, t.path(), [there.clone()], asks, got, host)
+                    assert !pics_tick(mut p, t.path(), [there.clone()], asks, got, host) && on_the_way(p)
                     answer_all(t.path(), asks, got)
                 }
                 let silent = std.sys.Net.accept(door)?
                 defer std.sys.Net.close_quiet(move silent)
-                assert pass(mut p, t.path(), [there.clone()], asks, got, host) && asks.len() == 1
+                assert !pics_tick(mut p, t.path(), [there.clone()], asks, got, host) && asks.len() == 1
                 let left = std.sys.Clock.now()
-                let _ = pass(mut p, t.path(), [], asks, got, host)
+                let _ = pics_tick(mut p, t.path(), [], asks, got, host)
                 while lxsdk.pictures_running() {}
                 assert std.sys.Clock.now() - left < 1_000_000_000
 
                 let page = [there, gone]
                 while !lxsdk.pictures_running() {
-                    assert pass(mut p, t.path(), page, asks, got, host)
+                    assert !pics_tick(mut p, t.path(), page, asks, got, host) && on_the_way(p)
                     answer_all(t.path(), asks, got)
                 }
                 // The new batch brings both: a stop is no failure.
@@ -341,10 +346,13 @@ test "covers come from their server into the window, a page that was left loads 
                     }
                 }
                 let end = std.sys.Clock.now() + 10_000_000_000
-                while pass(mut p, t.path(), page, asks, got, host) {
+                let came: u64 = 0
+                while on_the_way(p) {
                     assert std.sys.Clock.now() < end
+                    if pics_tick(mut p, t.path(), page, asks, got, host) { came += 1 }
                     answer_all(t.path(), asks, got)
                 }
+                assert came == 1
                 assert !picture_of(p, page[0].img, .Row).is_none() && picture_of(p, page[1].img, .Row).is_none()
                 assert asks.len() == 0 && !lxsdk.pictures_running()
             }
@@ -404,6 +412,29 @@ test "the thread gives a cover cut to its middle square and as small as it is sh
                 }
             }
         }
+    }
+}
+
+test "the cover of a song on this computer is the picture beside it, and it is never asked for on the network" {
+    let tr = Track { id: "a", name: "A", path: "/music/a/song.m4a" }
+    assert cover_of(tr) == "file:/music/a/song.m4a"
+    assert cover_of(Track { img: "http://a/b.jpg", ..tr.clone() }) == "http://a/b.jpg" && cover_of(Track { path: "", ..tr.clone() }) == ""
+    let key = Wanted { img: cover_of(tr), size: .Row }
+    let p = Pics {}
+    let list = pics_want(mut p, [key.clone()], 0)
+    let asks = pics_ask(mut p, list, false)
+    assert asks.len() == 1 && asks[0].file == key.img
+    pic_missing(mut p, key, 5)
+    assert pics_batch(mut p, list).is_empty()
+    assert match p.held.get_view(key) { .Some(e) => e.step == .Failed(5 + PIC_AGAIN_NS), .None => false }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-pics-own")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let there = std.path.join(t.path(), "song.jpg")
+        std.sys.Fs.write(there, Vec.new())?
+        assert pic_path("/covers", "file:${std.path.join(t.path(), "song.m4a")}") == there
+        assert pic_path("/covers", "file:${std.path.join(t.path(), "none/other.m4a")}") == ""
+        assert pic_path("/covers", "a.pic") == std.path.join("/covers", "a.pic")
     }
 }
 
