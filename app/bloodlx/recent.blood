@@ -1,0 +1,70 @@
+/// The page 最近播放, and the pills over the songs of a page without a cover head. They look and work as Lilt's do
+/// (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_recent.go.
+namespace bloodlx
+
+/// A pill over the songs of a page (pill_of).
+pub struct Pill {
+    pub key: str
+    pub icon: Icon
+    pub label: str
+    pub tone: Tone = .Quiet
+    pub on: bool = true
+    pub msg: Msg
+}
+
+/// The pills every list of songs begins with: it plays from its first song, or in random order, and its songs are selected.
+pub fn song_pills(s: State) -> Vec<Pill> {
+    let l = s.lang
+    let (some, plays) = with_songs(s, |songs: [Track]| -> (bool, bool) {
+        for tr in songs { if can_play(s, tr) { return (true, true) } }
+        (!songs.is_empty(), false)
+    })
+    [
+        Pill { key: "play", icon: .Play, label: t(l, "播放", "Play"), tone: .Main, on: plays, msg: .PlayAll },
+        Pill { key: "shuffle", icon: .Shuffle, label: t(l, "随机播放", "Shuffle"), on: plays, msg: .Shuffle },
+        Pill { key: "batch", icon: .ListChecks, label: t(l, "批量", "Select"), on: some, msg: .Mark(.Begin) },
+    ]
+}
+
+/// Pills side by side, in as many lines as a page of this window needs for them: pkg/ui has no row that wraps.
+pub fn pill_lines(s: State, mut v: ui.View<Msg>, c: Palette, pills: [Pill]) {
+    let room = v.vp().w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD
+    let ends: Vec<u64> = Vec.new()
+    let wide: f32 = 0.0
+    for i in 0..pills.len() {
+        // As pill_of draws it: an icon, a gap, the word, and the pill's own margins.
+        let w = 58.0 + v.measure_text(pills[i].label, font(14.0, ui.FACE_SEMIBOLD))
+        if i > 0 && wide + 10.0 + w > room {
+            ends.push(i)
+            wide = 0.0
+        }
+        wide += w + if wide > 0.0 { 10.0 } else { 0.0 }
+    }
+    ends.push(pills.len())
+    v.col("pills", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        let first: u64 = 0
+        for k in 0..ends.len() {
+            v.row_at("line", k, ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                for i in first..ends[k] {
+                    let p = pills[i].clone()
+                    pill_of(s, mut v, c, p.key, .Some(p.icon), p.label, p.tone, p.on, p.msg)
+                }
+            }
+            first = ends[k]
+        }
+    }
+}
+
+pub fn recent_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let l = s.lang
+    let n = s.recent.len()
+    track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () {
+        heading(mut v, c, "", Page.Recent.title(l), t(l, "$n 首歌曲", songs_of(n, l)))
+        let pills = song_pills(s)
+        pills.push(Pill { key: "clear", icon: .Trash, label: t(l, "清空历史", "Clear history"), on: n > 0 && !s.marks.on, msg: .Layer(.Ask(.ClearRecent)) })
+        pill_lines(s, mut v, c, pills)
+        v.spacer("under", .Fill, .Fixed { pt: 18.0 })
+    }, |mut v: ui.View<Msg>| -> () {
+        if n == 0 { nothing_here(mut v, c, t(l, "暂无最近播放", "Nothing played yet")) }
+    })
+}

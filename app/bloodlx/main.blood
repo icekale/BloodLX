@@ -140,9 +140,6 @@ pub enum Msg {
     CancelImport
     /// A playlist of the user's opened from the sidebar.
     OpenList(u64)
-    /// Every song of the page that can be downloaded is put in the download queue (download_songs); StopDownloads empties the queue.
-    DownloadAll
-    StopDownloads
     /// The download folder typed in Settings.
     DownloadDir(str)
     /// The music folder typed in Settings; Enter in its field reads it (ReadMusicDir).
@@ -155,9 +152,6 @@ pub enum Msg {
     OpenGiven
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the page then shows row `to`.
     MoveRow(u64, u64)
-    /// Remote: a folder opened by its row, or the folder above the open one.
-    OpenRemote(u64)
-    RemoteUp
     /// What the pointer does to a part that scrolls (Pane.take).
     Pane(Area, PaneMsg)
     /// Back from the play page, or to the page this one was opened from.
@@ -194,6 +188,10 @@ pub enum Msg {
     Daily(DailyMsg)
     /// The shelves of the page 首页 (home.blood).
     Home(HomeMsg)
+    /// The page 本地与下载 (local.blood).
+    Local(LocalMsg)
+    /// The page 网盘 (remote.blood).
+    Remote(RemoteMsg)
     /// The head of a playlist, a chart, an album or an artist (heads.blood).
     Head(HeadMsg)
 }
@@ -224,12 +222,9 @@ pub struct State {
     /// The lists the user made, the newest first, and the one the list page shows.
     pub mine: Vec<UserList> = Vec.new()
     pub mine_open: u64 = 0
-    /// The WebDAV server from the config, its listing (the folder shown, "" until one is read, and the folder asked for last), and how far that is.
+    /// The WebDAV server from the config, and its folder that the page 网盘 shows.
     pub webdav: Webdav = Webdav {}
-    pub remote: Vec<RemoteEntry> = Vec.new()
-    pub remote_path: str = ""
-    pub remote_next: str = ""
-    pub remote_load: Load = .None
+    pub remote: Remote = Remote {}
     /// 0 to 1. Shown; dragging it is not wired yet.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
@@ -343,15 +338,17 @@ pub struct State {
     pub checking: bool = false
     /// Whether the play on its way is a download: its file is saved into the download folder, not queued.
     pub saving: bool = false
-    /// The songs waiting to be downloaded, the first next (next_download), and the step the one on its way is at.
-    pub downloads: Vec<Track> = Vec.new()
+    /// The songs that are to be downloaded, in their order (downloads.blood), and the step the one on its way is at.
+    pub downloads: Vec<Task> = Vec.new()
     pub download_note: str = ""
     /// The download folder set in Settings; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
     /// The music folder set in Settings; "" for none. At start, its songs are the library unless a folder is given on the command line.
     pub music_dir: str = ""
-    /// The songs of the local page. Separate from the queue: a row played here makes the library the queue, and the saved queue stays until then.
+    /// The music on this computer: the music folder's songs and the files opened (set_library). Separate from the queue: a row played makes it the queue.
     pub library: Vec<Track> = []
+    /// What the page 本地与下载 shows beside it.
+    pub local: Local = Local {}
     /// The place in play_qualitys of the quality Kuwo's own link is asked at (job 18).
     pub kuwo_try: u64 = 0
     /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
@@ -411,6 +408,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Layer(m) => take_layer(mut s, m)
         .Daily(m) => take_daily(mut s, m)
         .Home(m) => take_home(mut s, m)
+        .Local(m) => take_local(mut s, m)
+        .Remote(m) => take_remote(mut s, m)
         .Open(h) => open_head(mut s, h)
         .PlayHead(h) => play_head(mut s, h)
         .RowMenu(a, i, x, y) => row_menu(mut s, a, i, x, y)
@@ -528,13 +527,9 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .QualityDown(i) => move_quality(mut s, i, false)
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
-        .DownloadAll => download_songs(mut s, table_list(s))
-        .StopDownloads => s.downloads = Vec.new()
         .DownloadDir(d) => s.download_dir = d.clone()
         .MusicDir(d) => s.music_dir = d.clone()
         .PickMusicDir | .ReadMusicDir | .PickFiles | .OpenGiven => {}
-        .OpenRemote(i) => if s.remote.get_cloned(i) is .Some(e) && e.dir { open_folder(mut s, e.href) }
-        .RemoteUp => if configured(s.webdav.clone()) { open_folder(mut s, parent_of(s.remote_path.clone(), root_of(s.webdav.url.clone()))) }
         .SeekLine(ms) => {
             s.now.browse = .None
             seek_to_ms(mut s, ms)
@@ -548,6 +543,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.problem = ""
             s.source_note = ""
             s.download_note = ""
+            for i in 0..s.downloads.len() { s.downloads[i].why = "" }
         }
         .OpenSources => {
             update(mut s, .Go(.Settings))
@@ -598,7 +594,7 @@ priv fn no_song(mut s: State) {
     s.problem = t(s.lang, "队列里没有可播放的歌，请先选一首歌。", "Nothing in the queue to play. Pick a song first.")
 }
 
-/// Makes `songs` the queue and plays the first one.
+/// Makes `songs` the queue and plays the first one that can play.
 pub fn play_list(mut s: State, songs: Vec<Track>) needs { playback.Native } {
     if songs.is_empty() { return no_song(mut s) }
     let first: u64 = 0
@@ -616,10 +612,7 @@ pub fn follow(mut s: State, was: Option<u64>) {
 /// The WebDAV login or address changed: the listing shown is from the old server, so the remote page reads the root again when it opens. An
 /// answer still on its way is the old server's too, and is dropped (poll_want).
 priv fn forget_remote(mut s: State) {
-    s.remote_next = ""
-    s.remote = Vec.new()
-    s.remote_path = ""
-    s.remote_load = .None
+    s.remote = Remote {}
     s.net.wants.retain(|w| !(w is .Folder(_)))
     if s.net.asking is .Some(w) && w is .Folder(_) { s.net.halted = true }
 }
@@ -686,10 +679,11 @@ priv fn remember_length(mut s: State) {
     match s.queue.at {
         .Some(i) => {
             s.queue.tracks[i].interval_ms = s.length_ms
-            let path = s.queue.tracks[i].path.clone()
-            for k in 0..s.library.len() {
-                if s.library[k].path == path { s.library[k].interval_ms = s.length_ms }
-            }
+            let (path, id) = (s.queue.tracks[i].path.clone(), s.queue.tracks[i].id.clone())
+            for k in 0..s.library.len() { if s.library[k].path == path { s.library[k].interval_ms = s.length_ms } }
+            for k in 0..s.local.saved.len() { if s.local.saved[k].path == path { s.local.saved[k].interval_ms = s.length_ms } }
+            for k in 0..s.local.opened.len() { if s.local.opened[k].path == path { s.local.opened[k].interval_ms = s.length_ms } }
+            for k in 0..s.remote.songs.len() { if s.remote.songs[k].id == id { s.remote.songs[k].interval_ms = s.length_ms } }
         }
         .None => {}
     }
@@ -1092,8 +1086,12 @@ pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
     match s.page {
         .Search => if s.find_tab == .Mine { body(found_mine(s).view_of()) } else { body(s.net.find.songs.list.view_of()) }
         .Shelf => with_shelf(s, |p: Paged<Track>| -> R { body(p.list.view_of()) })
-        .Local => body(s.library.view_of())
-        .Remote => body(remote_songs(s).view_of())
+        .Local => match s.local.tab {
+            .Saved => body(s.local.saved.view_of())
+            .Files => body(s.library.view_of())
+            .Tasks => body([])
+        }
+        .Remote => body(s.remote.songs.view_of())
         .Love => body(s.loved.view_of())
         .Recent => body(s.recent.view_of())
         .Mine => if s.mine_open < s.mine.len() { body(s.mine[s.mine_open].tracks.view_of()) } else { body([]) }
@@ -1172,19 +1170,6 @@ priv fn recent_add(list: Vec<Track>, t: Track) -> Vec<Track> {
     out
 }
 
-/// Total length of the queue as `h:mm:ss`, or `m:ss` under an hour.
-pub fn total_length(tracks: Vec<Track>) -> str {
-    let ms: u64 = 0
-    for t in tracks { ms += t.interval_ms }
-    let s = ms / 1000
-    let h = s / 3600
-    let m = (s / 60) % 60
-    let sec = s % 60
-    let mm = if m < 10 && h > 0 { "0$m" } else { "$m" }
-    let ss = if sec < 10 { "0$sec" } else { "$sec" }
-    if h > 0 { "$h:$mm:$ss" } else { "$mm:$ss" }
-}
-
 /// The songs given on the command line as a folder, or none.
 pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
     if dir.is_empty() { return State {} }
@@ -1192,17 +1177,15 @@ pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
     State { library: tracks.clone(), queue: Queue { tracks } }
 }
 
-/// Without a folder to scan, the library is the saved queue, so the local page shows the songs it showed before.
-pub fn library_at_start(mut s: State) {
-    if s.library.is_empty() && s.music_dir.is_empty() { s.library = s.queue.given() }
-}
-
-/// The saved music folder's songs become the library; the saved queue stays. A folder that cannot be opened keeps the library and says so.
-pub fn load_music_dir(mut s: State) needs { std.sys.Fs } {
-    match try scan(s.music_dir.clone()) {
-        .Ok(tracks) => s.library = tracks
-        .Err(_) => say_failed(mut s, t(s.lang, "音乐文件夹打不开，请在设置里检查路径。", "The music folder cannot be opened. Check its path in Settings."))
+/// The saved music folder's songs become the library, with the files opened after them; the saved queue stays. False for a folder that cannot be
+/// opened: the library stays, and a toast says so.
+pub fn load_music_dir(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Ok(tracks) = try scan(s.music_dir.clone()) else {
+        say_failed(mut s, t(s.lang, "音乐文件夹打不开，请在设置里检查路径。", "The music folder cannot be opened. Check its path in Settings."))
+        return false
     }
+    set_library(mut s, tracks)
+    true
 }
 
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -1211,9 +1194,6 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
         .Err(_) => false
     }
 }
-
-/// The same key for a path written with / and with \, as a scan and a Windows dialog write it.
-priv fn path_key(path: str) -> str { std.text.replace_ascii_byte(path, '\\', '/') }
 
 /// The files and folders given at start, as full paths.
 priv fn given_paths() -> Vec<str> needs { std.sys.Env, std.sys.FsSys } {
@@ -1225,26 +1205,14 @@ priv fn given_paths() -> Vec<str> needs { std.sys.Env, std.sys.FsSys } {
 
 /// Plays `paths`, music files or folders of them: the songs the library does not have join its end, and the first one plays, as its row on the
 /// local page does. When there is no music in them, a toast says so.
-/// shortcut: songs from outside the music folder stay in the queue but leave the local page at the next start, upgrade when the library is saved.
 pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sys.Fs } {
     if paths.is_empty() { return }
-    let found: Vec<Track> = []
-    for p in paths {
-        if is_dir(p) {
-            found.append_move(scan(p) ?? [])
-        } else if is_audio(p) && (std.sys.Fs.exists(p) ?? false) {
-            found.push(local_track(p, std.path.file_name_in(std.path.host_flavor(), p) ?? p))
-        }
-    }
+    let (found, _n) = add_files(mut s, paths)
     if found.is_empty() {
         say_failed(mut s, t(s.lang, "没有找到可以播放的音乐文件。", "No music files to play were found."))
         return
     }
-    let known: Set<str> = Set.new()
-    for t in s.library { known.insert(path_key(t.path)) }
-    for t in found {
-        if known.insert(path_key(t.path)) { s.library.push(t.clone()) }
-    }
+    s.local.tab = .Files
     update(mut s, .Go(.Local))
     for i in 0..s.library.len() {
         if path_key(s.library[i].path) == path_key(found[0].path) {
@@ -1262,43 +1230,23 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Charts => charts_page(s, mut v, c)
             .Square => cards_page(s, mut v, c)
             .Shelf | .Love | .Mine => heads_page(s, mut v, c)
-            .Recent => songs_page(s, mut v, c)
-            .Local => songs_page(s, mut v, c)
-            .Remote => songs_page(s, mut v, c)
+            .Recent => recent_page(s, mut v, c)
+            .Local => local_page(s, mut v, c)
+            .Remote => remote_page(s, mut v, c)
             .Settings => settings_page(s, mut v, c)
         }
     }
 }
 
-/// A page of songs with the old title and buttons, until it has a file of its own.
+/// The search page with the old title and buttons, until it has a file of its own.
 priv fn songs_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () { page_head(s, mut v, c) }, |mut v: ui.View<Msg>| -> () { page_foot(s, mut v, c) })
-}
-
-/// What stands over the songs of a page.
-priv fn page_head(s: State, mut v: ui.View<Msg>, c: Palette) {
-    page_top(s, mut v, c)
-    match s.page {
-        .Search => search_top(s, mut v, c)
-        .Remote => remote_top(s, mut v, c)
-        .Local => if !s.library.is_empty() { table_actions(s, mut v, c, false, true) }
-        _ => if table_len(s) > 0 { table_actions(s, mut v, c, true, false) }
-    }
-}
-
-/// What follows the songs of a page, or stands in their place while there are none.
-priv fn page_foot(s: State, mut v: ui.View<Msg>, c: Palette) {
-    if table_len(s) > 0 {
-        if s.page == .Search { load_line(s, mut v, c, s.net.find.songs.load) }
-        return
-    }
-    match s.page {
-        .Local => empty(s, mut v, c)
-        .Search => if s.net.find.songs.load == .Here { placeholder(mut v, c, t(s.lang, "没有找到。", "No results.")) } else { load_line(s, mut v, c, s.net.find.songs.load) }
-        .Remote => remote_foot(s, mut v, c)
-        .Recent => placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet."))
-        _ => {}
-    }
+    let load = s.net.find.songs.load
+    track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () {
+        page_top(s, mut v, c)
+        search_top(s, mut v, c)
+    }, |mut v: ui.View<Msg>| -> () {
+        if table_len(s) == 0 && load == .Here { placeholder(mut v, c, t(s.lang, "没有找到。", "No results.")) } else { load_line(s, mut v, c, load) }
+    })
 }
 
 /// The page's title, and what it holds.
@@ -1317,9 +1265,6 @@ pub fn search_field_id() -> ui.Id { Area.Page.id().child("list").child("body").c
 /// The line under a page's title: what the page holds.
 priv fn subtitle_of(s: State) -> str {
     match s.page {
-        .Local => "${songs_of(s.library.len(), s.lang)} · ${total_length(s.library.clone())}"
-        .Recent => songs_of(s.recent.len(), s.lang)
-        .Remote => pct_decode(s.remote_path.clone())
         .Square => "${t(s.lang, "数据来自 ", "From ")}${platform_label("tx", s.lang)}"
         _ => ""
     }
@@ -1335,7 +1280,7 @@ priv fn music_dir_picked(mut s: State, picked: Option<Vec<str>>) needs { std.sys
     let paths = dialog_paths(mut s, picked)
     if paths.is_empty() { return }
     s.music_dir = paths[0].clone()
-    rescan_music_dir(mut s)
+    rescan(mut s, true)
 }
 
 /// What was picked in the system's dialog. When it did not open, a toast says so.
@@ -1349,63 +1294,9 @@ priv fn dialog_paths(mut s: State, picked: Option<Vec<str>>) -> Vec<str> {
     }
 }
 
-/// Reads the music folder into the library at once, so a change shows without a restart. With no folder set, the library is the queue again.
-priv fn rescan_music_dir(mut s: State) needs { std.sys.Fs } {
-    if s.music_dir.is_empty() {
-        s.library = s.queue.given()
-        return
-    }
-    load_music_dir(mut s)
-}
-
 priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
     let st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.faint), pad: ui.Insets { left: 0.0, top: 32.0, right: 0.0, bottom: 0.0, specified: true } })
     v.text("placeholder", words, st)
-}
-
-priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let big = v.style(ui.Style { font: font(15.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
-    let small = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    v.col("empty", ui.Box { h: .Fixed { pt: 360.0 }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-        draw_icon(mut v, c, "empty-icon", .Note, 40.0, c.faint)
-        v.text("empty-title", t(s.lang, "还没有本地音乐", "No local music yet"), big)
-        if has_dialogs() {
-            v.row("empty-actions", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-                button(s, mut v, c, "empty-open", t(s.lang, "打开文件…", "Open files…"), false, .PickFiles)
-                button(s, mut v, c, "empty-folder", t(s.lang, "选择文件夹…", "Choose folder…"), false, .PickMusicDir)
-            }
-            if std.os.target() is .Windows {
-                v.text("empty-drop", t(s.lang, "也可以把文件或文件夹拖进窗口", "Or drop files or a folder on the window"), small)
-            }
-        } else {
-            v.text("empty-hint", t(s.lang, "启动时传入文件或文件夹：bloodlx <路径>", "Pass files or a folder at start: bloodlx <path>"), small)
-        }
-    }
-}
-
-/// The actions over a song table: play all, and shuffle where the table is the queue.
-priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, shuffle: bool) {
-    let accent = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
-    let on_accent = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
-    let btn = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
-    let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
-    v.row("table-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0, specified: true } }) { mut v =>
-        v.row("play-all", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: accent }) { mut v =>
-            if shelf { v.on_click(.PlayShelf(0)) } else { v.on_click(.PlayAll) }
-            draw_icon(mut v, c, "play-all-icon", .Play, 20.0, c.on_accent)
-            v.text("play-all-label", t(s.lang, "播放全部", "Play all"), on_accent)
-        }
-        if shuffle {
-            v.row("shuffle-all", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: btn }) { mut v =>
-                v.on_click(.Shuffle)
-                draw_icon(mut v, c, "shuffle-all-icon", .Shuffle, 17.0, c.text)
-                v.text("shuffle-all-label", t(s.lang, "随机播放", "Shuffle"), ink)
-            }
-            if has_dialogs() { button(s, mut v, c, "open-files", t(s.lang, "打开文件…", "Open files…"), false, .PickFiles) }
-        }
-        // The liked and recent shelves hold platform songs, which can be downloaded together.
-        if shelf { download_all_button(s, mut v, c, "download-all") }
-    }
 }
 
 /// `n` placeholder rows of `h` points, `gap` apart, while a request runs: a cover block and two bars where a song's name and singer go.
@@ -1491,11 +1382,11 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             let picked = folderpick.choose(st.music_dir, "")
             music_dir_picked(mut st, picked)
         }
-        .ReadMusicDir => rescan_music_dir(mut st)
+        .ReadMusicDir => rescan(mut st, false)
         .PickFiles => {
             let picked = folderpick.choose("", audio_pattern())
             let paths = dialog_paths(mut st, picked)
-            open_paths(mut st, paths)
+            import_files(mut st, paths)
         }
         .Prefs(.PickDownloadDir) => {
             let picked = folderpick.choose(st.download_dir, "")
@@ -1545,6 +1436,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         .Poll => {
             st.polling = false
             let _ = poll_reply(mut st)
+            look_task(mut st)
         }
         _ => update(mut st, msg)
     }
@@ -1576,6 +1468,12 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         c.after(std.time.millis(50), .Poll)
     }
     run_errands(mut st, mut c, host)
+    // The page then shows what the message changed: a file that was downloaded or deleted.
+    let unread = look_local(mut st)
+    if unread && !st.polling {
+        st.polling = true
+        c.after(std.time.millis(50), .Poll)
+    }
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
         .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) => {}
@@ -1696,9 +1594,11 @@ pub fn main() -> u8 {
         s.queue.seed = seed | 1
     }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
-    library_at_start(mut s)
-    // A folder given on the command line is the library, as before; the saved music folder only fills in when there is none.
-    if dir.is_empty() && !s.music_dir.is_empty() { provide { std.sys.Host } { load_music_dir(mut s) } }
+    // A folder given on the command line is the library; the saved music folder and the files opened before only fill in when there is none.
+    if dir.is_empty() {
+        set_library(mut s, Vec.new())
+        if !s.music_dir.is_empty() { provide { std.sys.Host } { let _ = load_music_dir(mut s) } }
+    }
     s.is_dark = provide { std.sys.Host } { resolve_dark(s.theme) }
     provide { std.sys.Host } {
     provide { ui.WindowHost } {
