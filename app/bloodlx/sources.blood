@@ -769,6 +769,7 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
             return attempt_failed(mut s, t(s.lang, "解码", "Decode"), t(s.lang, "下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。", "The downloaded file did not decode (HE-AAC, Ogg and some other formats are not supported)."))
         }
     }
+    s.fetched.push(path.clone())
     match s.play_hit.take() {
         .Some(song) => {
             match s.replay.take() {
@@ -786,6 +787,28 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
     }
     set_source_error(mut s, "")
     play_done(mut s, "")
+}
+
+/// Deletes the online songs fetched in this run, once the window has closed: a later run asks for its own again (tracks_json keeps no path).
+/// The song playing is closed first, since Windows does not delete an open file, and a download still running is stopped.
+/// shortcut: a crash or a shutdown of the computer leaves the files in the temporary folder, upgrade to a folder of our own that each start empties.
+pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native } {
+    unload(mut s)
+    if s.job != 0 {
+        lxsdk.stop()
+        for _ in 0..100 {
+            match lxsdk.poll_text() {
+                .Pending => playback.sleep_ms(10)
+                // It ended just before the stop.
+                .Text { text } => {
+                    if s.job == 10 { s.fetched.push(text) }
+                    break
+                }
+                .Failed { message } => break
+            }
+        }
+    }
+    for path in s.fetched { let _ = lxsdk.delete_file(path) }
 }
 
 /// Writes the line of the play now under way: the line of the page it was started from.
