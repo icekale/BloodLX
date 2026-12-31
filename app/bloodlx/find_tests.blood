@@ -171,10 +171,10 @@ test "before a search a press searches again for the last words or for the hot o
     }
 }
 
-/// Suggestions for "l": a song, a singer, an album, and words alone.
+/// Suggestions for "l": a song of two singers, a singer, an album, and words alone.
 priv fn some_tips() -> Vec<lxsdk.Suggestion> {
     [
-        lxsdk.Suggestion { kind: .Song, name: "Lake", detail: "Al", mid: "m1" }, lxsdk.Suggestion { kind: .Singer, name: "Lee", detail: "", mid: "s1" }
+        lxsdk.Suggestion { kind: .Song, name: "Lake", detail: "Al/Bo", mid: "m1" }, lxsdk.Suggestion { kind: .Singer, name: "Lee", detail: "", mid: "s1" }
         lxsdk.Suggestion { kind: .Album, name: "Loud", detail: "Lee", mid: "a1" }, lxsdk.Suggestion { kind: .Text, name: "lullaby", detail: "", mid: "" }
     ]
 }
@@ -208,9 +208,15 @@ test "typing opens the suggestions, the arrows move their light, and Escape clos
         live_key(mut w, mut sh, mut s, .Down)
         assert s.finder.row == 1
         tips_here(mut s, some_tips(), "l")
-        assert tip_count(s) == 6 && s.finder.row == 5
+        assert tip_count(s) == 6 && s.finder.row == 5 && tip_words(s, 1).under == "Al, Bo"
         live_key(mut w, mut sh, mut s, .Down)
         assert s.finder.row == 5 && w.rect_of(tip_id(5)) is .Some(_)
+        // A screen reader hears the letters in the field, and the row the arrows came to.
+        assert w.a11y.speak(search_field_id()) == "Search, text field, l"
+        update(mut s, .Find(.By(false)))
+        assert s.layers.errands == [Errand.Speak("Search: lullaby")]
+        s.layers.errands = Vec.new()
+        s.finder.row = 5
         for want in [4u64, 3, 2, 1, 0, 0] {
             live_key(mut w, mut sh, mut s, .Up)
             assert s.finder.row == want
@@ -256,6 +262,7 @@ test "a suggestion taken searches or opens its page, for the pointer and for the
                     live_click(mut w, mut sh, mut s, tx, ty)
                 }
                 assert stands(s) == want && !s.finder.open && w.focused() != search_field_id() && w.rect_of(tip_id(0)) is .None
+                if row == 1 { assert s.finder.pinned is .Some(t) && singers_of(t) == ["Al", "Bo"] }
                 // What was typed is among the last searches; of a song and of words the suggestion's own name.
                 assert s.searches[0] == if row == 1 { "Lake" } else if row == 4 { "lullaby" } else { "l" }
             }
@@ -342,6 +349,29 @@ test "the covers wanted are those the search page draws, on each tab and whereve
     }
 }
 
+test "in the smallest window Tab goes down the cards found and those of the square, and each one it comes to shows whole" {
+    provide { playback.Native } {
+        let states: Vec<State> = [a_square(60)]
+        for tab in [FindTab.Artists, FindTab.Albums, FindTab.Lists] {
+            let s = after_search(0, 60, 0)
+            pick_tab(mut s, tab)
+            states.push(s)
+        }
+        for start in states {
+            let s = start.clone()
+            let w: ui.Scene<Msg> = ui.Scene.new(WIN_MIN_W, WIN_MIN_H)
+            w.prefer(ui.MotionPref.Instant)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            let (cols, key) = if s.page == .Square { (square_grid(s, WIN_MIN_W).cols, "list") } else { (found_grid(s.find_tab, WIN_MIN_W, 60).cols, "card") }
+            for i in 0u64..60 {
+                tab_to(mut w, mut sh, mut s, ui.Id.index(ui.Id.index(square_part("cards/grid/row"), i / cols).child("cell"), i).child(key))
+                assert shows_whole(w, s.ring)
+            }
+        }
+    }
+}
+
 /// The rows and cards of the tab that is open, which show only near the place in sight, and their covers.
 priv fn covers_drawn(s: State, width: f32) -> Vec<(ui.Id, Wanted)> {
     let out: Vec<(ui.Id, Wanted)> = []
@@ -410,16 +440,18 @@ test "each tab asks for its next page near its end, and again for what did not c
             assert s.net.wants == [want.clone()]
             // A later page that failed says so at the foot of what is there, and the button there asks again.
             s.net.wants = Vec.new()
-            s.net.find.songs.load = .Failed("no net")
-            s.net.find.artists.load = .Failed("no net")
-            s.net.find.albums.load = .Failed("no net")
-            s.net.find.lists.load = .Failed("no net")
+            failed(mut s, want.clone(), "no net")
             need_more(mut s)
             assert s.net.wants.is_empty()
             let again = after_press(s, square_part(if tab == .Songs { "foot/again" } else { "cards/foot/again" }))
             need(mut again)
             need_more(mut again)
             assert again.net.wants.contains(want)
+        }
+        let bad = after_search(3, 3, 0)
+        for (why, words) in [("curl exit 28", "The search took too long. Check the network and try again"), ("curl exit 6", "The search failed. Try again later")] {
+            failed(mut bad, .Songs("kw", "x", 1), why)
+            assert search_failed(bad, bad.net.find.songs.load) == words
         }
         // The tab for everything has the first of each kind, and no more.
         let all = after_search(30, 30, 0)
