@@ -21,7 +21,7 @@ The pages of a player have background requests of their own, each with its `poll
 |---|---|
 | more of a search | `begin_search_page` |
 | QQ Music's charts | `begin_boards`, `begin_board` |
-| QQ Music's playlists | `begin_lists` (by sort or tag), `begin_list_tags`, `begin_list_search`, `begin_list_songs` |
+| QQ Music's playlists | `begin_lists` (recommended, or by tag), `begin_list_tags`, `begin_list_search`, `begin_list_songs` |
 | QQ Music's artists and albums | `begin_artists`, `begin_artist`, `begin_artist_albums`, `begin_albums`, `begin_album` |
 | hot words and suggestions, all five platforms | `begin_hot_words`, `begin_suggestions` |
 
@@ -56,7 +56,8 @@ The test song is 晴天 周杰伦.
 ## Known limits
 
 - Search and lyric endpoints are unofficial, and can change at any time. Lyric and search may need the user's network.
-- When QQ Music's charts do not answer within 8 s, LX's own list stands in: 25 names, no pictures or songs. QQ takes 1 to 3 s to search for artists or albums, and an album gives its first 500 songs.
+- When QQ Music's charts do not answer within 8 s, LX's own list stands in: 25 names, no pictures or songs. QQ takes 1 to 4 s to search for artists or albums, and an album gives its first 500 songs.
+- LX's playlist sorts 最热 and 最新 are none: it asks QQ for the tags 3 and 2, English and Cantonese songs. Only 推荐 is what it says.
 - Kugou's hot words are a handful of topics, asked over http: its real list wants a device id.
 - Playing a search result needs an imported source script: its link is downloaded whole to a temporary file that is not removed when the app exits. The script stays loaded between requests (one at a time: playing a source after another one loads it again). Scripts that call `btoa`, `atob`, `Buffer` or `URL` fail with a ReferenceError; the fish and xinghai sources do not need them.
 - `lx.utils.zlib.inflate` reads zlib-wrapped streams. `deflate` writes stored blocks (valid zlib, no compression), so its bytes differ from zlib's. LX uses deflate only for some Netease request headers.
