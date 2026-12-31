@@ -53,12 +53,15 @@ pub struct Pics {
     priv pass: u64 = 0
     /// Whether a batch was running when the pass began.
     priv batch: bool = false
+    /// Whether the folder is to be emptied: the next pass has the thread do it.
+    pub wipe: bool = false
     /// A tile of the grain (backdrop.blood), which is no cover but lives as long as they do, and the pixels it is across.
     pub grain: Option<ui.ImageId> = .None
     priv grain_px: u32 = 0
 }
 
-/// A question for the thread: the picture in this file of the folder, or beside the song after `file:`.
+/// A question for the thread: the picture in this file of the folder, or beside the song after `file:`. Without a file it empties the folder, and
+/// that has no answer.
 pub struct PicAsk {
     key: Wanted
     file: str
@@ -385,6 +388,10 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
     let grained = keep_grain(mut p, host)
     let list = pics_want(mut p, wanted, now)
     let came = pics_take(mut p, got, now, host)
+    if p.wipe {
+        p.wipe = false
+        let _ = asks.try_send(PicAsk { key: Wanted { img: "", size: .Row }, file: "" })
+    }
     // A batch waits for the answers that are open, so that it is a full one.
     let start = !running && pics_open(p) == 0
     for ask in move pics_ask(mut p, list, running) { let _ = asks.try_send(ask) }
@@ -533,6 +540,10 @@ pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel
             }
         }
         if asks.is_closed() { return }
+        if ask.file.is_empty() {
+            tidy_pics(dir, 0)
+            continue
+        }
         let answer = read_ask(pic_path(dir, ask.file), ask.key)
         if answer.pic is .Some(_) { read += 1 }
         let _ = got.try_send(answer)
