@@ -2767,6 +2767,8 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
           name: t.title,
           img: t.headPicUrl,
           update: t.updateTips,
+          play_count: t.listenNum,
+          desc: t.intro?.replace(/<br>/g, "\n"),
           songs: each(t.song, (s) => ({ name: s.title, singer: s.singerName }))
         }));
         if (list.length) return { list };
