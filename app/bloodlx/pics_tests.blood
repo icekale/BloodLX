@@ -1,0 +1,301 @@
+namespace bloodlx
+
+priv fn row(n: u64) -> Wanted { Wanted { img: "https://h/$n.jpg", size: .Row } }
+
+/// The window holds the picture `id` of `key` from now on, as after its upload.
+priv fn hold(mut p: Pics, key: Wanted, id: u32, bytes: u64) {
+    let _ = p.held.modify(key, |mut e| { e.step = .Ready(ui.ImageId { raw: id }, bytes) })
+}
+
+test "a cover is asked for in the smallest size its server has that is large enough" {
+    let sizes = [PicSize.Row, .Card, .Large]
+    for (img, want) in [
+        ("https://y.gtimg.cn/music/photo_new/T002R500x500M000003abc.jpg", [
+            "https://y.gtimg.cn/music/photo_new/T002R120x120M000003abc.jpg"
+            "https://y.gtimg.cn/music/photo_new/T002R500x500M000003abc.jpg"
+            "https://y.gtimg.cn/music/photo_new/T002R800x800M000003abc.jpg"
+        ])
+        ("http://y.gtimg.cn/music/photo_new/T001R150x150M000001abc_2.jpg?max_age=1", [
+            "http://y.gtimg.cn/music/photo_new/T001R120x120M000001abc_2.jpg?max_age=1"
+            "http://y.gtimg.cn/music/photo_new/T001R500x500M000001abc_2.jpg?max_age=1"
+            "http://y.gtimg.cn/music/photo_new/T001R800x800M000001abc_2.jpg?max_age=1"
+        ])
+        ("https://y.gtimg.cn/music/photo_new/T003R300x300M000005abc.jpg", [
+            "https://y.gtimg.cn/music/photo_new/T003R150x150M000005abc.jpg"
+            "https://y.gtimg.cn/music/photo_new/T003R300x300M000005abc.jpg"
+            "https://y.gtimg.cn/music/photo_new/T003R300x300M000005abc.jpg"
+        ])
+        ("http://p.qpic.cn/music_cover/Ab_c-1/600?n=1", [
+            "http://p.qpic.cn/music_cover/Ab_c-1/120?n=1"
+            "http://p.qpic.cn/music_cover/Ab_c-1/600?n=1"
+            "http://p.qpic.cn/music_cover/Ab_c-1/1000?n=1"
+        ])
+        ("http://qpic.y.qq.com/music_cover/Ab_c-1/300?n=1&n=1", [
+            "http://qpic.y.qq.com/music_cover/Ab_c-1/120?n=1&n=1"
+            "http://qpic.y.qq.com/music_cover/Ab_c-1/600?n=1&n=1"
+            "http://qpic.y.qq.com/music_cover/Ab_c-1/1000?n=1&n=1"
+        ])
+        ("https://img4.kuwo.cn/star/albumcover/500/s3s94/93/211513640.jpg", [
+            "https://img4.kuwo.cn/star/albumcover/120/s3s94/93/211513640.jpg"
+            "https://img4.kuwo.cn/star/albumcover/400/s3s94/93/211513640.jpg"
+            "https://img4.kuwo.cn/star/albumcover/1000/s3s94/93/211513640.jpg"
+        ])
+        ("http://imge.kugou.com/stdmusic/{size}/20200909/2020.jpg", [
+            "http://imge.kugou.com/stdmusic/120/20200909/2020.jpg"
+            "http://imge.kugou.com/stdmusic/400/20200909/2020.jpg"
+            "http://imge.kugou.com/stdmusic/1000/20200909/2020.jpg"
+        ])
+        ("https://p2.music.126.net/aB3==/109951168912558470.jpg?param=130y130", [
+            "https://p2.music.126.net/aB3==/109951168912558470.jpg?param=96y96"
+            "https://p2.music.126.net/aB3==/109951168912558470.jpg?param=400y400"
+            "https://p2.music.126.net/aB3==/109951168912558470.jpg?param=840y840"
+        ])
+    ] {
+        for i in 0u64..3 { std.test.assert_eq_str(img, pic_address(img, sizes[i]), want[i]) }
+        assert pic_address(img, .Backdrop) == want[0]
+    }
+    // An address with no size in it, and what only looks like one, stay as they are or stay harmless.
+    for img in ["", "https://d.musicapp.migu.cn/data/oss/resource/00/2e/k8/7a.webp", "http://p.qpic.cn/", "?", "not an address"] {
+        assert pic_address(img, .Card) == img
+    }
+    assert pic_address("http://h/photo_new/T002R", .Row) == "http://h/photo_new/T002R120x120"
+}
+
+test "a cover's file is named by its address, and no other file counts as one of ours" {
+    let name = pic_file("https://h/a.jpg")
+    assert is_pic_file(name) && name == pic_file("https://h/a.jpg") && name != pic_file("https://h/b.jpg")
+    for other in ["", "cover.jpg", "${name}.bak", name[0..67].clone(), "${"z".repeat(64)}.pic", "../${name[3..]}"] {
+        assert !is_pic_file(other)
+    }
+}
+
+test "a cover is looked for in the folder, downloaded, and looked for once more after its batch; a failed one waits five minutes" {
+    let p = Pics {}
+    let key = row(1)
+    let list = pics_want(mut p, [key.clone()], 0)
+    let asks = pics_ask(mut p, list, false)
+    assert asks.len() == 1 && asks[0].key == key && asks[0].file == pic_file("https://h/1.jpg")
+    assert pics_batch(mut p, list).is_empty()
+    // One question is open for a cover at a time.
+    assert pics_open(p) == 1 && pics_ask(mut p, list, false).is_empty()
+    pic_missing(mut p, key, 0)
+    assert pics_open(p) == 0 && pics_ask(mut p, list, false).is_empty()
+    let batch = pics_batch(mut p, list)
+    assert batch.len() == 1 && batch[0].url == "https://h/1.jpg" && batch[0].name == pic_file("https://h/1.jpg")
+    assert pics_batch(mut p, list).is_empty()
+
+    // While the batch runs a no means not yet.
+    assert pics_ask(mut p, list, true).len() == 1
+    pic_missing(mut p, key, 0)
+    assert pics_ask(mut p, list, true).len() == 1
+    // The batch ends with that question open: its answer may be older than the file, so it is not the last one.
+    assert pics_ask(mut p, list, false).is_empty()
+    pic_missing(mut p, key, 0)
+    assert pics_ask(mut p, list, false).len() == 1
+    pic_missing(mut p, key, 7)
+
+    for now in [8u64, 7 + PIC_AGAIN_NS - 1] {
+        let again = pics_want(mut p, [key.clone()], now)
+        assert pics_ask(mut p, again, false).is_empty() && pics_batch(mut p, again).is_empty()
+    }
+    let later = pics_want(mut p, [key], 7 + PIC_AGAIN_NS)
+    assert pics_ask(mut p, later, false).len() == 1
+}
+
+test "when the server lacks the size asked for, the address as the list gave it is tried" {
+    let p = Pics {}
+    let given = "https://y.gtimg.cn/music/photo_new/T002R300x300M000003abc.jpg"
+    let key = Wanted { img: given.clone(), size: .Large }
+    let list = pics_want(mut p, [key.clone()], 0)
+    for url in ["https://y.gtimg.cn/music/photo_new/T002R800x800M000003abc.jpg", given] {
+        let asks = pics_ask(mut p, list, false)
+        assert asks.len() == 1 && asks[0].file == pic_file(url)
+        pic_missing(mut p, key, 0)
+        let batch = pics_batch(mut p, list)
+        assert batch.len() == 1 && batch[0].url == url && batch[0].name == pic_file(url)
+        assert pics_ask(mut p, list, false).len() == 1
+        pic_missing(mut p, key, 0)
+    }
+    assert pics_ask(mut p, list, false).is_empty() && pics_batch(mut p, list).is_empty()
+}
+
+test "the most important covers come first, 32 at a time, and a cover many rows share is loaded once" {
+    let p = Pics {}
+    let wanted: Vec<Wanted> = [Wanted { img: "", size: .Row }]
+    for n in 0u64..200 {
+        wanted.push(row(n))
+        wanted.push(row(0))
+    }
+    let list = pics_want(mut p, wanted, 0)
+    assert list.len() == 160
+    for n in 0u64..160 { assert list[n] == row(n) }
+
+    let asks = pics_ask(mut p, list, false)
+    assert asks.len() == 32 && asks[0].key == row(0) && asks[31].key == row(31)
+    // An answer makes room for one more question.
+    pic_missing(mut p, row(5), 0)
+    let more = pics_ask(mut p, list, false)
+    assert more.len() == 1 && more[0].key == row(32)
+    for n in 0u64..33 { pic_missing(mut p, row(n), 0) }
+
+    let batch = pics_batch(mut p, list)
+    assert batch.len() == 32
+    for n in 0u64..32 { assert batch[n].url == row(n).img }
+    // The covers the folder may have go before those that are being downloaded.
+    let next = pics_ask(mut p, list, true)
+    assert next.len() == 32 && next[0].key == row(33) && next[31].key == row(64)
+}
+
+test "two sizes that come from one address are one download" {
+    let p = Pics {}
+    let img = "https://y.gtimg.cn/music/photo_new/T003R300x300M000005abc.jpg"
+    // The batch is full when the second size has its turn: it goes along, and nothing is left for a second batch.
+    let wanted: Vec<Wanted> = [Wanted { img: img.clone(), size: .Card }]
+    for n in 0u64..31 { wanted.push(row(n)) }
+    wanted.push(Wanted { img: img, size: .Large })
+    let list = pics_want(mut p, wanted, 0)
+    for w in list { pic_missing(mut p, w, 0) }
+    assert pics_batch(mut p, list).len() == 32 && pics_batch(mut p, list).is_empty()
+}
+
+test "a cover no longer wanted is forgotten, unless the window holds it, its question is open or it has just failed" {
+    let p = Pics {}
+    let list = pics_want(mut p, [row(1), row(2), row(3), row(4)], 0)
+    let _ = pics_ask(mut p, [row(2), row(4)], false)
+    hold(mut p, row(3), 7, 100)
+    for _ in 0u64..2 {
+        pic_missing(mut p, row(4), 0)
+        let _ = pics_batch(mut p, [row(4)])
+        let _ = pics_ask(mut p, [row(4)], false)
+    }
+    assert list.len() == 4 && p.held.len() == 4
+    for _ in 0u64..2 { let _ = pics_want(mut p, [], 1) }
+    assert !p.held.contains(row(1)) && p.held.contains(row(2)) && p.held.contains(row(3)) && p.held.contains(row(4))
+    pic_missing(mut p, row(2), 1)
+    for _ in 0u64..2 { let _ = pics_want(mut p, [], PIC_AGAIN_NS) }
+    assert p.held.keys() == [row(3)]
+    assert picture_of(p, row(3).img, .Row).raw == 7
+    assert picture_of(p, row(3).img, .Card).is_none() && picture_of(p, row(1).img, .Row).is_none() && picture_of(p, "", .Row).is_none()
+}
+
+test "room for a cover is made by the one not wanted for longest, and never by one the page shows" {
+    let p = Pics {}
+    let all: Vec<Wanted> = Vec.new()
+    for n in 0u64..160 { all.push(row(n)) }
+    let _ = pics_want(mut p, all, 0)
+    for n in 0u64..159 { hold(mut p, row(n), n.to_u32() + 1, 36_864) }
+    let _ = pics_want(mut p, [row(159), row(0), row(9)], 0)
+    assert pic_to_drop(p, 36_864) == .None
+    hold(mut p, row(159), 160, 36_864)
+    // The window holds 160 now. Of those wanted last in the first pass, any will do.
+    match pic_to_drop(p, 36_864) {
+        .Some(w) => assert w != row(159) && w != row(0) && w != row(9)
+        .None => assert false
+    }
+    let _ = pics_want(mut p, all, 0)
+    assert pic_to_drop(p, 36_864) == .None
+
+    // Large covers reach the 48 MB first: 17 of them take 47,980,800 bytes.
+    let big = Pics {}
+    for n in 0u64..17 {
+        let _ = pics_want(mut big, [row(n)], 0)
+        assert pic_to_drop(big, 2_822_400) == .None
+        hold(mut big, row(n), n.to_u32() + 1, 2_822_400)
+    }
+    let _ = pics_want(mut big, [row(17), row(0)], 0)
+    assert pic_to_drop(big, 2_822_400) == .Some(row(1))
+}
+
+test "the thread gives a cover cut to its middle square and as small as it is shown, and none for a file that is missing or cut short" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-pics")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // The folder is made by the thread.
+        let dir = std.path.join(t.path(), "covers")
+        // 300 by 200 pixels: red, but for 50 columns of blue on each side, which the middle square leaves out.
+        let pixels: Vec<u8> = Vec.new()
+        for _ in 0u64..200 {
+            for x in 0u64..300 { pixels.push_bytes(if x < 50 || x >= 250 { [0, 0, 255, 255] } else { [255, 0, 0, 255] }) }
+        }
+        let png = image.png_encode(image.Image { w: 300, h: 200, pixels: pixels })?
+        let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
+        defer asks.release()
+        let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+        defer got.release()
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let thread = fork {
+                    provide { std.sys.Host } { pics_work(dir, asks, got) }
+                }
+                defer thread.join_ok()
+                defer asks.close()
+                for (file, size, w, h) in [
+                    ("none.pic", PicSize.Row, 0u32, 0u32)
+                    ("wide.pic", .Row, 96, 96)
+                    ("wide.pic", .Card, 200, 200)
+                    ("wide.pic", .Backdrop, 320, 212)
+                    ("half.pic", .Row, 0, 0)
+                ] {
+                    let key = Wanted { img: file.clone(), size: size }
+                    let _ = asks.try_send(PicAsk { key: key.clone(), file: file.clone() })
+                    let answer = got.recv()?
+                    assert answer.key == key
+                    match answer.pic {
+                        .Some(pic) => {
+                            assert w != 0 && pic.w == w && pic.h == h && pic.pixels.len() == w.to_u64() * h.to_u64() * 4
+                            for at in [0u64, pic.pixels.len() - 4] {
+                                let r = pic.pixels[at]
+                                let b = pic.pixels[at + 2]
+                                assert if size == .Backdrop { r > b && r < 200 } else { r > 250 && b < 5 }
+                            }
+                        }
+                        .None => assert w == 0
+                    }
+                    if file == "none.pic" {
+                        std.sys.Fs.write(std.path.join(dir, "wide.pic"), png.clone())?
+                        std.sys.Fs.write(std.path.join(dir, "half.pic"), png[0..png.len() / 2].to_vec())?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the thread leaves its open questions when the window has closed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-pics-end")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
+        defer asks.release()
+        let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+        defer got.release()
+        let _ = asks.try_send(PicAsk { key: row(1), file: "none.pic" })
+        asks.close()
+        pics_work(t.path(), asks, got)
+        assert got.len() == 0
+    }
+}
+
+test "the folder of covers loses its oldest covers when it is too large, and no file that is not ours" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-pics-tidy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for n in 0u64..8 {
+            let path = std.path.join(t.path(), pic_file("$n"))
+            std.sys.write_text(path, std.text.repeat("x", 100))?
+            // The first is the newest.
+            let at = std.time.Timestamp { ns: 1_700_000_000_000_000_000 - n.to_i64() * 1_000_000_000 }
+            std.sys.Fs.set_times(path, .At { value: at }, .At { value: at })?
+        }
+        let mine = std.path.join(t.path(), "mine.jpg")
+        std.sys.write_text(mine, std.text.repeat("x", 5000))?
+        std.sys.Fs.set_times(mine, .At { value: std.time.Timestamp { ns: 0 } }, .At { value: std.time.Timestamp { ns: 0 } })?
+
+        tidy_pics(t.path(), 800)
+        assert std.sys.Fs.list(t.path())?.len() == 9
+        tidy_pics(t.path(), 799)
+        // Down to three quarters: five of 100 bytes.
+        assert std.sys.Fs.list(t.path())?.len() == 6 && std.sys.Fs.exists(mine)?
+        for n in 0u64..8 { assert std.sys.Fs.exists(std.path.join(t.path(), pic_file("$n")))? == (n < 5) }
+    }
+}

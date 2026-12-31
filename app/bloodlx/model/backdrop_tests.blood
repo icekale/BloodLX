@@ -1,0 +1,70 @@
+namespace bloodlx
+
+/// A cover of 96 by 96 pixels, each with the red, green and blue `colour` gives.
+priv fn test_cover(colour: (u32, u32) -> [u8; 3]) -> image.Image {
+    let pixels: Vec<u8> = Vec.new()
+    for y in 0u32..96 {
+        for x in 0u32..96 {
+            let c = colour(x, y)
+            pixels.push_bytes([c[0], c[1], c[2], 255])
+        }
+    }
+    image.Image { w: 96, h: 96, pixels: pixels }
+}
+
+/// Redder to the right, greener to the foot.
+priv fn slope_cover() -> image.Image { test_cover(|x, y| [(x * 255 / 95).to_u8(), (y * 255 / 95).to_u8(), 128]) }
+
+test "the backdrop has the colours of Lilt's, computed with its shader for a window of 1180 by 780" {
+    let slope = blur_cover(slope_cover())
+    for (i, want) in [(0u64, [8.0f32, 8.0, 154.0]), (48 * 96 + 48, [128.0, 128.0, 128.0]), (95 * 96 + 95, [247.0, 247.0, 102.0])] {
+        for c in 0u64..3 { assert (slope[i][c] * 255.0 - want[c]).abs() < 0.01 }
+    }
+    // Red, green, blue and yellow: colours so strong that the shader holds them back.
+    let fields = blur_cover(test_cover(|x, y| if y < 48 { if x < 48 { [255, 0, 0] } else { [0, 255, 0] } } else { if x < 48 { [0, 0, 255] } else { [255, 255, 0] } }))
+    for (px, x, y, want) in [
+        (slope.view_of(), 0.0f32, 0.0f32, [33.37f32, 27.09, 105.40])
+        (slope.view_of(), 295.0, 195.0, [58.67, 81.59, 133.03])
+        (slope.view_of(), 590.0, 390.0, [111.23, 120.57, 101.81])
+        (slope.view_of(), 1179.0, 0.0, [114.99, 43.62, 74.64])
+        (slope.view_of(), 1179.0, 779.0, [102.08, 96.04, 28.35])
+        (fields.view_of(), 0.0, 0.0, [95.84, 29.61, 16.24])
+        (fields.view_of(), 1179.0, 0.0, [27.99, 90.02, 45.94])
+        (fields.view_of(), 295.0, 624.0, [78.29, 50.31, 119.39])
+        (fields.view_of(), 885.0, 624.0, [89.12, 84.55, 31.03])
+        (fields.view_of(), 1121.0, 741.0, [59.80, 63.69, 22.76])
+    ] {
+        let c = shade(px, glows_of(px), (x + 0.5) / 1180.0, (y + 0.5) / 780.0)
+        for i in 0u64..3 { assert (c[i] * 255.0 - want[i]).abs() < 0.01 }
+    }
+}
+
+test "the backdrop is a whole picture of any cover, with noise of one step around its smooth colours" {
+    let cover = slope_cover()
+    let px = blur_cover(cover)
+    let glows = glows_of(px)
+    let pic = backdrop_of(cover).get()?
+    assert pic.w == 320 && pic.h == 212 && pic.pixels.len() == 320 * 212 * 4
+    let noisy: u64 = 0
+    let sum: f32 = 0.0
+    for y in [0u64, 106, 211] {
+        for x in 0u64..320 {
+            let c = shade(px, glows, (x.to_f32() + 0.5) / 320.0, (y.to_f32() + 0.5) / 212.0)
+            let at = (y * 320 + x) * 4
+            assert pic.pixels[at + 3] == 255
+            for i in 0u64..3 {
+                let off = pic.pixels[at + i].to_f32() - c[i] * 255.0
+                assert off.abs() < 1.5
+                if off.abs() > 0.5 { noisy += 1 }
+                sum += off
+            }
+        }
+    }
+    // Of 2,880 values.
+    assert noisy > 700 && (sum / 2880.0).abs() < 0.1
+    for (x, y, want) in [(0.0f32, 0.0f32, -0.9866f32), (1.0, 0.0, -0.1216), (0.0, 1.0, -0.2501), (100.0, 200.0, 0.1203)] { assert (dither(x, y) - want).abs() < 0.001 }
+
+    // White, black, and nothing at all.
+    for level in [255u8, 0] { assert backdrop_of(image.Image { w: 1, h: 1, pixels: [level, level, level, 255] }) is .Some(_) }
+    assert backdrop_of(image.Image { w: 0, h: 0, pixels: [] }) is .None
+}

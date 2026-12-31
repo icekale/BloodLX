@@ -4,7 +4,8 @@ LX Music's platform search and lyrics, for BloodLX. Two parts:
 
 - `native/`: a C host (QuickJS-ng 0.19.0) that runs the SDK bundle. It provides the `lx` global object, timers, HTTP through
   the system curl (`lx.request`), crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and one background request
-  at a time (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`).
+  at a time (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`). Beside that request, one curl can download a batch of pictures into
+  a folder (`lx_pics_start`, `lx_pics_poll`, `lx_pics_stop`).
 - `sdk/`: the build of the SDK bundle from LX Music's `musicSdk` modules (Apache-2.0), with shims for the Node and desktop
   modules they import. It also has modules of ours: `image.fetch` (`sdk/shims/image.js`), which returns a picture's bytes as hex text,
   `tx.pages` (`sdk/shims/qq.js`), what QQ Music's charts, playlists, artists and albums show, and `search.words` (`sdk/shims/words.js`),
@@ -14,6 +15,7 @@ LX Music's platform search and lyrics, for BloodLX. Two parts:
 `lxsdk.blood` is the Blood API: `search`, `lyric` (blocking), and `begin_search`, `begin_lyric`, `poll` (background).
 A picture takes two requests: `begin_picture` gives the platform's address for the song (its `pic` method), and `begin_image`
 gives the bytes at that address as hex, which `hex_bytes` reads back; both are read with `poll_text`.
+The covers of a whole list come faster with `begin_pictures` (`pictures.blood`): up to 32 addresses at once, each into a file.
 
 The pages of a player have background requests of their own, each with its `poll_...`, and an `..._of` that reads the text of an answer:
 

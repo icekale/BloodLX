@@ -1,0 +1,435 @@
+/// The covers of rows, cards and the play page. Each pass of the window's loop names the covers the page shows, the most important first, and takes
+/// their next step (pics_tick); the page draws those that are there (picture_of). A cover comes from the folder of covers beside config.json, else
+/// from the network, 32 to a batch. A thread of its own reads and shrinks the files (pics_work): a large one takes longer than a frame has.
+namespace bloodlx
+
+/// How a cover is shown: in a row, on a card, on the play page, or as the backdrop of that page (backdrop.blood).
+@derive(Copy, Eq, Hash)
+pub enum PicSize { Row, Card, Large, Backdrop }
+
+/// A cover to show: its address as the platform's list gave it, and how large.
+@derive(Eq, Hash)
+pub struct Wanted {
+    pub img: str
+    pub size: PicSize
+}
+
+/// How far a cover has come.
+@derive(Copy, Eq)
+priv enum PicStep {
+    /// The folder may have it.
+    Look
+    /// The folder does not have it: it waits for a batch.
+    Fetch
+    /// The batch that runs brings it.
+    Coming
+    /// That batch has ended: the folder has it now, or it failed.
+    Came
+    /// The window holds it: its picture, and the bytes that takes.
+    Ready(ui.ImageId, u64)
+    /// It is not asked for again before this time of the clock.
+    Failed(u64)
+}
+
+priv struct Pic {
+    step: PicStep = .Look
+    /// The address it is downloaded from, and the name of its file in the folder.
+    url: str
+    file: str
+    /// Whether the thread was asked for it and has not answered yet.
+    asked: bool = false
+    /// The last pass it was wanted in.
+    seen: u64 = 0
+}
+
+/// The covers the window holds, and those on their way.
+pub struct Pics {
+    priv held: Map<Wanted, Pic> = Map.new()
+    /// The pass of the loop, counted.
+    priv pass: u64 = 0
+    /// Whether a Pics tick is on its way: its message sets this back.
+    pub timer: bool = false
+}
+
+/// A question for the thread: the picture in this file of the folder.
+pub struct PicAsk {
+    key: Wanted
+    file: str
+}
+
+/// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file.
+pub struct PicGot {
+    key: Wanted
+    pic: Option<image.Image>
+}
+
+/// The window holds at most 256 pictures for all of the app, and can bring back 64 MB of them when the graphics card is reset.
+priv const PICS_HELD: u64 = 160
+priv const PICS_BYTES: u64 = 50_331_648
+/// The questions the thread has at most: after a jump to another page, the covers of the page left do not hold up the new ones for long.
+priv const PICS_ASKED: u64 = 32
+/// A cover that failed is asked for again after five minutes, as in Lilt.
+priv const PIC_AGAIN_NS: u64 = 300_000_000_000
+
+/// The pixels a cover of this size is across.
+priv fn pic_px(size: PicSize) -> u64 {
+    match size {
+        .Row | .Backdrop => 96
+        .Card => 400
+        .Large => 840
+    }
+}
+
+/// A server that has each cover in several sizes, and names the size in the address, between `mark` and `end`.
+priv struct SizedServer {
+    mark: str
+    end: str
+    row: str
+    card: str
+    large: str
+}
+
+/// The address of `img` in the smallest size its server has that is large enough, or `img` itself when the server is not known.
+pub fn pic_address(img: str, size: PicSize) -> str {
+    let query = img.find("?") ?? img.len()
+    // NetEase makes any size.
+    if img.contains(".music.126.net/") { return "${img[0..query]}?param=${pic_px(size)}y${pic_px(size)}" }
+    // The song lists of QQ Music: the size is the last part of the path.
+    if img.contains("//p.qpic.cn/music_cover/") || img.contains("//qpic.y.qq.com/music_cover/") {
+        let last = img[0..query].rfind("/") ?? 0
+        let n = match size { .Row | .Backdrop => "120", .Card => "600", .Large => "1000" }
+        return "${img[0..last]}/$n${img[query..]}"
+    }
+    for s in [
+        // QQ Music: singers, albums, songs and leaderboards. A leaderboard has no larger one.
+        SizedServer { mark: "/photo_new/T001R", end: "M", row: "120x120", card: "500x500", large: "800x800" }
+        SizedServer { mark: "/photo_new/T002R", end: "M", row: "120x120", card: "500x500", large: "800x800" }
+        SizedServer { mark: "/photo_new/T062R", end: "M", row: "120x120", card: "500x500", large: "800x800" }
+        SizedServer { mark: "/photo_new/T003R", end: "M", row: "150x150", card: "300x300", large: "300x300" }
+        // Kuwo: albums and singers.
+        SizedServer { mark: ".kuwo.cn/star/albumcover/", end: "/", row: "120", card: "400", large: "1000" }
+        SizedServer { mark: ".kuwo.cn/star/starheads/", end: "/", row: "120", card: "500", large: "500" }
+        // Kugou, whose answers say {size} there.
+        SizedServer { mark: ".kugou.com/stdmusic/", end: "/", row: "120", card: "400", large: "1000" }
+    ] {
+        match try img.find(s.mark) {
+            .Ok(at) => {
+                let from = at + s.mark.len()
+                let to = img.find_from(s.end, from) ?? from
+                let n = match size { .Row | .Backdrop => s.row, .Card => s.card, .Large => s.large }
+                return "${img[0..from]}$n${img[to..]}"
+            }
+            .Err(_) => {}
+        }
+    }
+    img.clone()
+}
+
+/// The name of the file the cover at `url` is kept in.
+priv fn pic_file(url: str) -> str { "${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(url)))}.pic" }
+
+/// Whether a file of the folder is one of ours, by its name.
+priv fn is_pic_file(name: str) -> bool {
+    name.len() == 68 && name.ends_with(".pic") && std.enc.is_lower_hex(name[0..64])
+}
+
+/// The window's picture of a cover, or none (0) while it is not there.
+pub fn picture_of(p: Pics, img: str, size: PicSize) -> ui.ImageId {
+    match p.held.get_view(Wanted { img: img.clone(), size: size }) {
+        .Some(e) => match e.step {
+            .Ready(id, _) => id
+            _ => ui.ImageId.none()
+        }
+        .None => ui.ImageId.none()
+    }
+}
+
+/// Begins a pass: marks the covers it wants, the first 160, and forgets those that are neither wanted any more nor worth keeping. Gives the
+/// wanted ones without the repeats: the rows of one album share a cover.
+priv fn pics_want(mut p: Pics, wanted: [Wanted], now: u64) -> Vec<Wanted> {
+    let last = p.pass
+    p.held.retain(|_, e| match e.step {
+        .Ready(_, _) => true
+        .Failed(until) => now < until
+        _ => e.asked || e.seen == last
+    })
+    p.pass += 1
+    let list: Vec<Wanted> = Vec.new()
+    for w in wanted {
+        if w.img.is_empty() { continue }
+        if list.len() == PICS_HELD { break }
+        if !p.held.contains(w) {
+            let url = pic_address(w.img, w.size)
+            p.held.insert(w.clone(), Pic { url: url.clone(), file: pic_file(url) })
+        }
+        let pass = p.pass
+        let first = false
+        p.held.modify(w, |mut e| {
+            first = e.seen != pass
+            e.seen = pass
+        })
+        if first { list.push(w.clone()) }
+    }
+    list
+}
+
+/// How many questions the thread has not answered.
+priv fn pics_open(p: Pics) -> u64 {
+    let n: u64 = 0
+    for e in p.held.values_view() { if e.asked { n += 1 } }
+    n
+}
+
+/// The next questions for the thread: first whether the folder has a cover, then which covers of the batch have come. `running` is whether that
+/// batch still runs; once it does not, a cover is asked for a last time. The answer to a question from before the end does not count as that one.
+priv fn pics_ask(mut p: Pics, list: [Wanted], running: bool) -> Vec<PicAsk> {
+    let asks: Vec<PicAsk> = Vec.new()
+    let open = pics_open(p)
+    for coming in [false, true] {
+        for w in list {
+            if open + asks.len() >= PICS_ASKED { return asks }
+            p.held.modify(w, |mut e| {
+                if !e.asked && (if coming { e.step == .Coming } else { e.step == .Look }) {
+                    if coming && !running { e.step = .Came }
+                    e.asked = true
+                    asks.push(PicAsk { key: w.clone(), file: e.file.clone() })
+                }
+            })
+        }
+    }
+    asks
+}
+
+/// The next batch: the first covers the folder does not have, each file once, and a cover of the same file with it.
+priv fn pics_batch(mut p: Pics, list: [Wanted]) -> Vec<lxsdk.PictureFile> {
+    let batch: Vec<lxsdk.PictureFile> = Vec.new()
+    let files: Set<str> = Set.new()
+    for w in list {
+        p.held.modify(w, |mut e| {
+            if e.step == .Fetch && (files.contains(e.file) || batch.len() < lxsdk.PICTURES_MAX) {
+                if files.insert(e.file.clone()) { batch.push(lxsdk.PictureFile { url: e.url.clone(), name: e.file.clone() }) }
+                e.step = .Coming
+            }
+        })
+    }
+    batch
+}
+
+/// Takes the thread's answer that there is no picture for `key`: it must be downloaded, or its batch did not bring it. A server may lack the size
+/// that was asked for, so the address as the list gave it is tried before the cover counts as failed.
+priv fn pic_missing(mut p: Pics, key: Wanted, now: u64) {
+    let _ = p.held.modify(key, |mut e| {
+        e.asked = false
+        if e.step == .Look {
+            e.step = .Fetch
+        } else if e.step == .Came {
+            if e.url == key.img {
+                e.step = .Failed(now + PIC_AGAIN_NS)
+            } else {
+                e.url = key.img.clone()
+                e.file = pic_file(key.img)
+                e.step = .Look
+            }
+        }
+    })
+}
+
+/// The cover the window must let go of before it takes one of `bytes`: of those the page does not show, the one not wanted for longest. None while
+/// there is room.
+priv fn pic_to_drop(p: Pics, bytes: u64) -> Option<Wanted> {
+    let count: u64 = 0
+    let total = bytes
+    let oldest: Option<Wanted> = .None
+    let seen = p.pass
+    p.held.for_each(|key, e| {
+        match e.step {
+            .Ready(_, size) => {
+                count += 1
+                total += size
+                if e.seen < seen {
+                    seen = e.seen
+                    oldest = .Some(key.clone())
+                }
+            }
+            _ => {}
+        }
+    })
+    if count < PICS_HELD && total <= PICS_BYTES { .None } else { oldest }
+}
+
+/// Takes the pictures the thread has ready into the window, for some milliseconds at most: the graphics card is waited for at each.
+priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u64) needs { std.sys.Clock, ui.WindowHost } {
+    let start = std.time.Timer.start()
+    while pics_open(p) > 0 && start.elapsed_ms() < 6 {
+        // Waiting for a moment, not only looking, lets the thread run on a computer with one processor.
+        let answer = match got.recv_timeout(100_000) {
+            .Ok(a) => a
+            .Err(_) => return
+        }
+        let key = answer.key
+        match answer.pic {
+            .None => pic_missing(mut p, key, now)
+            .Some(pic) => {
+                let pass = p.pass
+                let bytes = pic.pixels.len()
+                let step = PicStep.Look
+                // A cover the page has left stays in its folder, and is not taken into the window.
+                let shown = match p.held.get_view(key) {
+                    .Some(e) => e.seen == pass
+                    .None => false
+                }
+                if shown {
+                    while pic_to_drop(p, bytes) is .Some(old) {
+                        if p.held.remove(old) is .Some(e) {
+                            if e.step is .Ready(id, _) { release_picture(host, id) }
+                        }
+                    }
+                    step = match upload_picture(host, .Some(pic)) {
+                        .Some(id) => .Ready(id, bytes)
+                        .None => .Failed(now + PIC_AGAIN_NS)
+                    }
+                }
+                let _ = p.held.modify(key, |mut e| {
+                    e.asked = false
+                    e.step = step
+                })
+            }
+        }
+    }
+}
+
+/// One pass of the window's loop: takes the pictures that are ready, asks the thread for the next ones, and starts the next batch into the folder
+/// `dir`. `wanted` is what the page shows, the most important first. True when a Pics tick must be started, so that the next pass comes soon.
+/// shortcut: one batch runs at a time, so an address that does not answer holds up the next batch, for ten seconds at most when it does not connect and thirty when it does, upgrade when a server is seen to hang.
+pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
+    let now = std.sys.Clock.now()
+    let list = pics_want(mut p, wanted, now)
+    pics_take(mut p, got, now, host)
+    let running = lxsdk.pictures_running()
+    // A batch waits for the answers that are open, so that it is a full one.
+    let start = !running && pics_open(p) == 0
+    for ask in move pics_ask(mut p, list, running) { let _ = asks.try_send(ask) }
+    if start {
+        let batch = pics_batch(mut p, list)
+        if !batch.is_empty() { let _ = lxsdk.begin_pictures(dir, batch) }
+    }
+    let pass = p.pass
+    let busy = false
+    let coming = false
+    for e in p.held.values_view() {
+        match e.step {
+            .Ready(_, _) | .Failed(_) => {}
+            _ => busy = true
+        }
+        if e.step == .Coming && e.seen == pass { coming = true }
+    }
+    // The page has left all that the batch still brings.
+    if running && !coming { lxsdk.stop_pictures() }
+    if !busy || p.timer { return false }
+    p.timer = true
+    true
+}
+
+/// Ends the batch and the questions when the window has closed; pics_work returns then.
+pub fn pics_end(asks: std.sync.Channel<PicAsk>) needs { lxsdk.Native, std.sys.Clock } {
+    asks.close()
+    lxsdk.stop_pictures()
+    // The batch deletes its temporary file at its end.
+    for _ in 0..100 {
+        if !lxsdk.pictures_running() { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// `pic` cut to the square in its middle, and shrunk to `px` pixels when it is larger.
+priv fn square_of(move pic: image.Image, px: u32) -> Option<image.Image> {
+    let side = if pic.w < pic.h { pic.w } else { pic.h }
+    if pic.w != pic.h {
+        let wide = pic.w.to_u64() * 4
+        let long = side.to_u64() * 4
+        let left = ((pic.w - side) / 2).to_u64() * 4
+        let top = ((pic.h - side) / 2).to_u64()
+        let cut: Vec<u8> = Vec.with_capacity(side.to_u64() * long)
+        for y in top..top + side.to_u64() { cut.push_bytes(pic.pixels[y * wide + left..y * wide + left + long]) }
+        pic = image.Image { w: side, h: side, pixels: cut }
+    }
+    if side <= px { return .Some(pic) }
+    match try image.resize(pic, px, px) {
+        .Ok(small) => .Some(small)
+        .Err(_) => .None
+    }
+}
+
+/// The cover in the file at `path` as it is shown; None when there is none, or only a part of one.
+priv fn read_pic(path: str, size: PicSize) -> Option<image.Image> needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded(path, 8 * 1024 * 1024) {
+        .Ok(bytes) => match decode_cover(bytes) {
+            .Some(pic) => match square_of(pic, pic_px(size).to_u32()) {
+                .Some(square) => if size == .Backdrop { backdrop_of(square) } else { .Some(square) }
+                .None => .None
+            }
+            .None => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+/// A file of the folder: its name, its bytes, and when it was written.
+priv struct PicFile {
+    name: str
+    bytes: u64
+    at: i64
+}
+
+/// Deletes the oldest covers of the folder `dir` when they take more than `most` bytes, down to three quarters of that, so that it is not done again at
+/// once. A file whose name is not one of ours is left alone.
+priv fn tidy_pics(dir: str, most: u64) needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(list) => list
+        .Err(_) => return
+    }
+    let files: Vec<PicFile> = Vec.new()
+    let total: u64 = 0
+    for e in entries {
+        if !(e.kind is .File) || !is_pic_file(e.name) { continue }
+        match try std.sys.Fs.stat(std.path.join(dir, e.name)) {
+            .Ok(st) => {
+                files.push(PicFile { name: e.name.clone(), bytes: st.len, at: st.modified.ns })
+                total += st.len
+            }
+            .Err(_) => {}
+        }
+    }
+    if total <= most { return }
+    files.sort_by_key(|f| f.at)
+    for f in files {
+        if total <= most / 4 * 3 { return }
+        let _ = try std.sys.Fs.remove(std.path.join(dir, f.name))
+        total -= f.bytes
+    }
+}
+
+/// The thread beside the window: makes the folder `dir`, and answers questions until `asks` is closed. When none came for two seconds it tidies the
+/// folder, once after the start and once after each 250 covers: those add less than 64 MB, so the folder stays under 256 MB.
+pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs } {
+    // A failure here shows as covers that do not come.
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let read: u64 = 250
+    loop {
+        let ask = match asks.recv_timeout(if read < 250 { 3_600_000_000_000 } else { 2_000_000_000 }) {
+            .Ok(ask) => ask
+            .Err(end) => {
+                if end is .Closed { return }
+                if read >= 250 {
+                    tidy_pics(dir, 192 * 1024 * 1024)
+                    read = 0
+                }
+                continue
+            }
+        }
+        if asks.is_closed() { return }
+        let pic = read_pic(std.path.join(dir, ask.file), ask.key.size)
+        if pic is .Some(_) { read += 1 }
+        let _ = got.try_send(PicGot { key: ask.key, pic: pic })
+    }
+}
