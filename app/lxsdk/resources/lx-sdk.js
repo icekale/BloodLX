@@ -7,7 +7,8 @@
     return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (whole, name) => {
       if (name[0] === '#') {
         const code = name[1] === 'x' || name[1] === 'X' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : whole;
+        // One name with a number past the last character must not lose the whole answer.
+        return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
       }
       return Object.prototype.hasOwnProperty.call(NAMED, name) ? NAMED[name] : whole;
     });
@@ -150,7 +151,7 @@
   var resolve = missing("resolve");
   var networkInterfaces = missing("networkInterfaces");
 
-  // ../../../../../../tmp/lx-music/src/common/utils/common.ts
+  // lx-music/src/common/utils/common.ts
   var sizeFormate = (size) => {
     if (!size) return "0 B";
     let units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -185,7 +186,7 @@
     return m == 0 && s == 0 ? "--/--" : numFix(m) + ":" + numFix(s);
   };
 
-  // ../../../../../../tmp/lx-music/src/common/utils/renderer.ts
+  // lx-music/src/common/utils/renderer.ts
   var dom_title = document.getElementsByTagName("title")[0];
 
   // shims/crypto.js
@@ -256,13 +257,13 @@
     done(null, out);
   }
 
-  // ../../../../../../tmp/lx-music/src/common/utils/index.ts
+  // lx-music/src/common/utils/index.ts
   var isLinux = process.platform == "linux";
   var isWin = process.platform == "win32";
   var isMac = process.platform == "darwin";
   var isProd = process.env.NODE_ENV == "production";
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/index.ts
+  // lx-music/src/renderer/utils/index.ts
   var formatPlayCount = (num) => {
     if (num > 1e8) return `${Math.trunc(num / 1e7) / 10}\u4EBF`;
     if (num > 1e4) return `${Math.trunc(num / 1e3) / 10}\u4E07`;
@@ -274,22 +275,22 @@
     return new window.DOMParser().parseFromString(str, "text/html").body.textContent;
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/utils.js
+  // lx-music/src/renderer/utils/musicSdk/utils.js
   var toMD5 = (str) => crypto_default.createHash("md5").update(str).digest("hex");
-  var formatSingerName = (singers, nameKey = "name", join2 = "\u3001") => {
-    if (Array.isArray(singers)) {
+  var formatSingerName = (singers2, nameKey = "name", join2 = "\u3001") => {
+    if (Array.isArray(singers2)) {
       const singer = [];
-      singers.forEach((item) => {
+      singers2.forEach((item) => {
         let name = item[nameKey];
         if (!name) return;
         singer.push(name);
       });
       return decodeName(singer.join(join2));
     }
-    return decodeName(String(singers ?? ""));
+    return decodeName(String(singers2 ?? ""));
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/util.js
+  // lx-music/src/renderer/utils/musicSdk/kw/util.js
   var handleInflate = async (data) => {
     return new Promise((resolve2, reject) => {
       inflate(data, (err, result) => {
@@ -443,7 +444,7 @@ ${lrcs}`;
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/musicSearch.js
+  // lx-music/src/renderer/utils/musicSdk/kw/musicSearch.js
   var musicSearch_default = {
     regExps: {
       mInfo: /level:(\w+),bitrate:(\d+),format:(\w+),size:([\w.]+)/
@@ -551,7 +552,7 @@ ${lrcs}`;
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/kw/lyric.js
   var timeExp = /^\[([\d:.]*)\]{1}/g;
   var existTimeExp = /\[\d{1,2}:.*\d{1,4}]/;
   var lyricxTag = /^<-?\d+,-?\d+>/;
@@ -711,7 +712,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kw/pic.js
+  // lx-music/src/renderer/utils/musicSdk/kw/pic.js
   var pic_default = {
     getPic({ songmid }) {
       const requestObj = httpFetch(`http://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=${songmid}`);
@@ -720,7 +721,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/utils/crypto.js
+  // lx-music/src/renderer/utils/musicSdk/tx/utils/crypto.js
   var PART_1_INDEXES = [23, 14, 6, 36, 16, 40, 7, 19];
   var PART_2_INDEXES = [16, 1, 32, 12, 19, 27, 8, 5];
   var SCRAMBLE_VALUES = [89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179];
@@ -742,7 +743,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return `zzc${part1}${b64Part}${part2}`.toLowerCase();
   }
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/utils/index.js
+  // lx-music/src/renderer/utils/musicSdk/tx/utils/index.js
   var signRequest = async (data) => {
     const sign = await zzcSign(JSON.stringify(data));
     return httpFetch(`https://u.y.qq.com/cgi-bin/musics.fcg?sign=${sign}`, {
@@ -754,7 +755,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }).promise;
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/musicSearch.js
+  // lx-music/src/renderer/utils/musicSdk/tx/musicSearch.js
   var musicSearch_default2 = {
     limit: 50,
     total: 0,
@@ -891,10 +892,10 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/musicInfo.js
-  var getSinger = (singers) => {
+  // lx-music/src/renderer/utils/musicSdk/tx/musicInfo.js
+  var getSinger = (singers2) => {
     let arr = [];
-    singers.forEach((singer) => {
+    singers2.forEach((singer) => {
       arr.push(singer.name);
     });
     return arr.join("\u3001");
@@ -981,7 +982,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     });
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/qrcDecode.js
+  // lx-music/src/renderer/utils/musicSdk/tx/qrcDecode.js
   var DES_ENCRYPT = 1;
   var DES_DECRYPT = 0;
   var sbox = [
@@ -1761,7 +1762,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/tx/lyric.js
   var songIdMap = /* @__PURE__ */ new Map();
   var promises = /* @__PURE__ */ new Map();
   var decodeLyric2 = async (lrc, tlrc, rlrc) => ({
@@ -1990,7 +1991,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/leaderboard.js
+  // lx-music/src/renderer/utils/musicSdk/tx/leaderboard.js
   var boardList = [{ id: "tx__4", name: "\u6D41\u884C\u6307\u6570\u699C", bangid: "4" }, { id: "tx__26", name: "\u70ED\u6B4C\u699C", bangid: "26" }, { id: "tx__27", name: "\u65B0\u6B4C\u699C", bangid: "27" }, { id: "tx__62", name: "\u98D9\u5347\u699C", bangid: "62" }, { id: "tx__58", name: "\u8BF4\u5531\u699C", bangid: "58" }, { id: "tx__57", name: "\u559C\u529B\u7535\u97F3\u699C", bangid: "57" }, { id: "tx__28", name: "\u7F51\u7EDC\u6B4C\u66F2\u699C", bangid: "28" }, { id: "tx__5", name: "\u5185\u5730\u699C", bangid: "5" }, { id: "tx__3", name: "\u6B27\u7F8E\u699C", bangid: "3" }, { id: "tx__59", name: "\u9999\u6E2F\u5730\u533A\u699C", bangid: "59" }, { id: "tx__16", name: "\u97E9\u56FD\u699C", bangid: "16" }, { id: "tx__60", name: "\u6296\u5FEB\u699C", bangid: "60" }, { id: "tx__29", name: "\u5F71\u89C6\u91D1\u66F2\u699C", bangid: "29" }, { id: "tx__17", name: "\u65E5\u672C\u699C", bangid: "17" }, { id: "tx__52", name: "\u817E\u8BAF\u97F3\u4E50\u4EBA\u539F\u521B\u699C", bangid: "52" }, { id: "tx__36", name: "K\u6B4C\u91D1\u66F2\u699C", bangid: "36" }, { id: "tx__61", name: "\u53F0\u6E7E\u5730\u533A\u699C", bangid: "61" }, { id: "tx__63", name: "DJ\u821E\u66F2\u699C", bangid: "63" }, { id: "tx__64", name: "\u7EFC\u827A\u65B0\u6B4C\u699C", bangid: "64" }, { id: "tx__65", name: "\u56FD\u98CE\u70ED\u6B4C\u699C", bangid: "65" }, { id: "tx__67", name: "\u542C\u6B4C\u8BC6\u66F2\u699C", bangid: "67" }, { id: "tx__72", name: "\u52A8\u6F2B\u97F3\u4E50\u699C", bangid: "72" }, { id: "tx__73", name: "\u6E38\u620F\u97F3\u4E50\u699C", bangid: "73" }, { id: "tx__75", name: "\u6709\u58F0\u699C", bangid: "75" }, { id: "tx__131", name: "\u6821\u56ED\u97F3\u4E50\u4EBA\u6392\u884C\u699C", bangid: "131" }];
   var leaderboard_default = {
     limit: 300,
@@ -2093,7 +2094,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       return requestDataObj.promise;
     },
     filterData(rawList) {
-      return rawList.map((item) => {
+      return rawList.filter((s) => s?.file && s.album).map((item) => {
         let types = [];
         let _types = {};
         if (item.file.size_128mp3 !== 0) {
@@ -2208,7 +2209,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/songList.js
+  // lx-music/src/renderer/utils/musicSdk/tx/songList.js
   var songList_default = {
     _requestObj_tags: null,
     _requestObj_hotTags: null,
@@ -2391,7 +2392,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
           author: basic.creator?.nick,
           name: basic.title,
           // time: basic.publish_time,
-          img: basic.cover?.medium_url || basic.cover?.default_url,
+          img: basic.cover?.medium_url || basic.cover?.default_url, total: basic.song_cnt,
           // grade: basic.favorcnt / 10,
           desc: decodeName(basic.desc).replace(/<br>/g, "\n"),
           source: "tx"
@@ -2500,7 +2501,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
         total: cdlist.songlist.length,
         source: "tx",
         info: {
-          name: cdlist.dissname,
+          name: decodeName(cdlist.dissname),
           img: cdlist.logo,
           desc: decodeName(cdlist.desc).replace(/<br>/g, "\n"),
           author: cdlist.nickname,
@@ -2509,7 +2510,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       };
     },
     filterListDetail(rawList) {
-      return rawList.map((item) => {
+      return rawList.filter((s) => s?.file && s.album).map((item) => {
         let types = [];
         let _types = {};
         if (item.file.size_128mp3 !== 0) {
@@ -2577,11 +2578,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       }).promise.then(({ body }) => {
         if (body.code != 0) return this.search(text, page, limit, ++retryNum);
         return {
-          list: body.data.list.map((item) => {
+          list: (body.data?.list || []).map((item) => {
             return {
               play_count: formatPlayCount(item.listennum),
               id: String(item.dissid),
-              author: decodeName(item.creator.name),
+              author: decodeName(item.creator?.name),
               name: decodeName(item.dissname),
               time: dateFormat(item.createtime, "Y-M-D"),
               img: item.imgurl,
@@ -2592,14 +2593,14 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
             };
           }),
           limit,
-          total: body.data.sum,
+          total: body.data?.sum,
           source: "tx"
         };
       });
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/api-source-info.ts
+  // lx-music/src/renderer/utils/musicSdk/api-source-info.ts
   var sources = [
     // {
     //   id: 'test',
@@ -2629,7 +2630,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   var apiSource = "official";
   var userApi = {};
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/api-source.js
+  // lx-music/src/renderer/utils/musicSdk/api-source.js
   var allApi = {
     // temp_kw: api_temp_kw,
     // // test_bd: api_test_bd,
@@ -2655,7 +2656,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     throw new Error("Api is not found");
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/hotSearch.js
+  // lx-music/src/renderer/utils/musicSdk/tx/hotSearch.js
   var hotSearch_default = {
     _requestObj: null,
     async getList(retryNum = 0) {
@@ -2703,7 +2704,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   // shims/empty.js
   var empty_default = void 0;
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/tx/index.js
+  // lx-music/src/renderer/utils/musicSdk/tx/index.js
   var tx = {
     // tipSearch,
     leaderboard: leaderboard_default,
@@ -2726,7 +2727,98 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   };
   var tx_default = tx;
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/musicSearch.js
+  // shims/qq.js
+  var PAGE = 30;
+  var checked = (answer, status) => {
+    if (answer?.code !== 0) throw new Error(`QQ\u97F3\u4E50\u6CA1\u6709\u7ED9\u51FA\u7ED3\u679C\uFF08${answer?.code ?? status}\uFF09\u3002`);
+    return answer.data || {};
+  };
+  var ask = async (module, method, param, timeout) => {
+    const { statusCode, body } = await httpFetch("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+      method: "POST",
+      timeout,
+      body: { comm: { ct: 24, cv: 0, format: "json", uin: 0 }, req: { module, method, param } }
+    }).promise;
+    return checked(body?.req, statusCode);
+  };
+  var search = async (type, keyword, page) => {
+    const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=${type}&p=${page}&n=${PAGE}&w=${encodeURIComponent(keyword)}&format=json&inCharset=utf8&outCharset=utf-8&cr=1&new_json=1`;
+    const { statusCode, body } = await httpFetch(url, { headers: { Referer: "https://y.qq.com/" } }).promise;
+    return checked(body, statusCode);
+  };
+  var each = (list, read) => Array.isArray(list) ? list.filter(Boolean).map(read) : void 0;
+  var singers = (list) => each(list, (s) => s.name)?.join("\u3001");
+  var artistPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T001R500x500M000${mid}.jpg`;
+  var albumPicture = (mid) => `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg`;
+  var songs = (raw) => Array.isArray(raw) ? songList_default.filterListDetail(raw) : void 0;
+  var qq_default = {
+    // The charts with their cards. When that fails, or takes 8 s, LX's own list, which has names only: the page is never empty.
+    async boards() {
+      try {
+        const { group } = await ask("musicToplist.ToplistInfoServer", "GetAll", {}, 8e3);
+        const list = group.flatMap((g) => g.toplist).filter((t) => t?.topId && t.title).map((t) => ({
+          bangid: t.topId,
+          name: t.title,
+          img: t.headPicUrl,
+          update: t.updateTips,
+          songs: each(t.song, (s) => ({ name: s.title, singer: s.singerName }))
+        }));
+        if (list.length) return { list };
+      } catch {
+      }
+      return leaderboard_default.getBoards();
+    },
+    // The tag groups, and the hot tags of QQ's web page: none when that page does not answer.
+    async tags() {
+      const [groups, hot2] = await Promise.all([songList_default.getTag(), songList_default.getHotTag().catch(() => [])]);
+      return { groups, hot: hot2 };
+    },
+    // A playlist's songs, and its info as a playlist card has it.
+    async list(id) {
+      const { list, info, total } = await songList_default.getListDetail(id);
+      return { list, info: { ...info, id, total } };
+    },
+    async artists(keyword, page) {
+      const { singer } = await search(9, keyword, page);
+      return { list: each(singer?.list, (a) => ({ mid: a.singerMID, name: a.singerName, img: artistPicture(a.singerMID), song_count: a.songNum, album_count: a.albumNum })) };
+    },
+    async albums(keyword, page) {
+      const { album } = await search(8, keyword, page);
+      return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: singers(a.singer_list), date: a.publicTime, song_count: a.song_count })) };
+    },
+    // An artist with one page of the songs, the hottest or the latest first.
+    async artist(mid, latest, page) {
+      const d = await ask("music.web_singer_info_svr", "get_singer_detail_info", { singermid: mid, sort: latest ? 2 : 5, sin: PAGE * (page - 1), num: PAGE });
+      return { list: songs(d.songlist), info: { mid, name: d.singer_info?.name, img: artistPicture(mid), desc: d.singer_brief, song_count: d.total_song, album_count: d.total_album } };
+    },
+    // One page of an artist's albums, the latest first. QQ does not say here how many songs they have.
+    async artistAlbums(mid, page) {
+      const { albumList } = await ask("music.musichallAlbum.AlbumListServer", "GetAlbumList", { singerMid: mid, order: 0, begin: PAGE * (page - 1), num: PAGE });
+      return { list: each(albumList, (a) => ({ mid: a.albumMid, name: a.albumName, img: albumPicture(a.albumMid), singer: a.singerName, date: a.publishDate })) };
+    },
+    // shortcut: the first 500 songs of an album, upgrade with pages when a longer one (an audio book) must be whole.
+    async album(mid) {
+      const [d, tracks] = await Promise.all([
+        ask("music.musichallAlbum.AlbumInfoServer", "GetAlbumDetail", { albumMid: mid }),
+        ask("music.musichallAlbum.AlbumSongList", "GetAlbumSongList", { albumMid: mid, albumID: 0, begin: 0, num: 500, order: 2 })
+      ]);
+      return {
+        list: songs(each(tracks.songList, (s) => s.songInfo)),
+        info: {
+          mid,
+          name: d.basicInfo?.albumName,
+          img: albumPicture(mid),
+          singer: singers(d.singer?.singerList),
+          date: d.basicInfo?.publishDate,
+          company: d.company?.name,
+          desc: d.basicInfo?.desc,
+          song_count: tracks.totalNum
+        }
+      };
+    }
+  };
+
+  // lx-music/src/renderer/utils/musicSdk/kg/musicSearch.js
   var musicSearch_default3 = {
     limit: 30,
     total: 0,
@@ -2811,7 +2903,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       if (++retryNum > 3) return Promise.reject(new Error("try max num"));
       if (limit == null) limit = this.limit;
       return this.musicSearch(str, page, limit).then((result) => {
-        if (!result || result.error_code !== 0) return this.search(str, page, limit, retryNum);
+        if (!result || result.error_code !== 0 && result.error_code !== 149) return this.search(str, page, limit, retryNum);
         let list = this.handleResult(result.data.lists);
         if (list == null) return this.search(str, page, limit, retryNum);
         this.total = result.data.total;
@@ -2828,7 +2920,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/common/utils/lyricUtils/util.ts
+  // lx-music/src/common/utils/lyricUtils/util.ts
   var encodeNames = {
     "&nbsp;": " ",
     "&amp;": "&",
@@ -2842,7 +2934,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return str?.replace(/(?:&amp;|&lt;|&gt;|&quot;|&apos;|&#039;|&nbsp;)/gm, (s) => encodeNames[s]) ?? "";
   };
 
-  // ../../../../../../tmp/lx-music/src/common/utils/lyricUtils/kg.js
+  // lx-music/src/common/utils/lyricUtils/kg.js
   var enc_key = Buffer.from([64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105], "binary");
   var decodeLyric3 = (str) => new Promise((resolve2, reject) => {
     if (!str.length) return;
@@ -2910,7 +3002,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return decodeLyric3(data).then(parseLyric);
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/kg/lyric.js
   var lyric_default3 = {
     getIntv(interval) {
       if (!interval) return 0;
@@ -3011,7 +3103,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/kg/pic.js
+  // lx-music/src/renderer/utils/musicSdk/kg/pic.js
   var pic_default2 = {
     getPic(songInfo) {
       const requestObj = httpFetch(
@@ -3056,7 +3148,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/musicSearch.js
+  // lx-music/src/renderer/utils/musicSdk/mg/musicSearch.js
   var createSignature = (time, str) => {
     const deviceId = "963B7AA0D21511ED807EE5846EC87D20";
     const signatureMd5 = "6cdc72a439cef99a3418d2a78aa28c73";
@@ -3262,7 +3354,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/utils/index.js
+  // lx-music/src/renderer/utils/musicSdk/mg/utils/index.js
   var createHttpFetch = async (url, options, retryNum = 0) => {
     if (retryNum > 2) throw new Error("try max num");
     let result;
@@ -3277,7 +3369,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return result.body;
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/musicInfo.js
+  // lx-music/src/renderer/utils/musicSdk/mg/musicInfo.js
   var createGetMusicInfosTask = (ids) => {
     let list = ids;
     let tasks = [];
@@ -3365,7 +3457,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return filterMusicInfoList(await Promise.all(createGetMusicInfosTask(copyrightIds)).then((data) => data.flat()));
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/utils/mrc.js
+  // lx-music/src/renderer/utils/musicSdk/mg/utils/mrc.js
   var DELTA = 2654435769n;
   var MIN_LENGTH = 32;
   var keyArr = [
@@ -3440,7 +3532,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return data == null || data.length < MIN_LENGTH ? data : longArrToString(teaDecrypt(toBigintArray(data), keyArr));
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/mg/lyric.js
+  // lx-music/src/renderer/utils/musicSdk/mg/lyric.js
   var mrcTools = {
     rxps: {
       lineTime: /^\s*\[(\d+),\d+\]/,
@@ -3542,7 +3634,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // ../../../../../../tmp/lx-music/src/renderer/utils/musicSdk/wy/utils/crypto.js
+  // lx-music/src/renderer/utils/musicSdk/wy/utils/crypto.js
   var iv = Buffer.from("0102030405060708");
   var presetKey = Buffer.from("0CoJUm6Qyw8W8jud");
   var linuxapiKey = Buffer.from("rFgB&h#%2?^eDg:Q");
@@ -3637,15 +3729,57 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
+  // shims/words.js
+  var hot = {
+    kw: ["https://hotword.kuwo.cn/hotword.s?corp=kuwo&newver=2&rformat=json&encoding=utf8&tabid=1", (b) => b.tagvalue.map((w) => w?.key)],
+    // Kugou's real list wants a device id: this one is a handful of topics.
+    kg: ["http://mobilecdn.kugou.com/api/v3/search/hot?format=json&plat=0&count=30", (b) => b.data.info.map((w) => w?.keyword)],
+    mg: ["https://jadeite.migu.cn/music_search/v3/search/hotword", (b) => b.data.hotwords[0].hotwordList.map((w) => w?.word)],
+    wy: ["https://music.163.com/api/hotsearchlist/get", (b) => b.data.map((w) => w?.searchWord)]
+  };
+  var entries = (kind, list, name, detail = () => "") => (list || []).filter(Boolean).map((x) => ({ kind, name: x[name], detail: detail(x), mid: x.mid }));
+  var suggest = {
+    kw: ["https://tips.kuwo.cn/t.s?corp=kuwo&newver=3&p2p=1&notrace=0&c=mbox&encoding=utf8&rformat=json&w=", (b) => entries("text", b.WORDITEMS, "RELWORD")],
+    tx: [
+      "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?is_xml=0&format=json&key=",
+      ({ data }) => ["song", "singer", "album"].sort((a, b) => data[a]?.order - data[b]?.order).flatMap((kind) => entries(kind, data[kind]?.itemlist, "name", (x) => kind === "singer" ? "" : x.singer)),
+      { Referer: "https://y.qq.com/" }
+    ],
+    kg: ["https://searchtip.kugou.com/getSearchTip?MusicTipCount=10&keyword=", (b) => entries("text", b.data[0]?.RecordDatas, "HintInfo"), { Referer: "https://www.kugou.com/" }],
+    mg: ["https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_suggest.do?text=", (b) => [
+      ...entries("song", b.songSuggests, "name", (x) => x.singerName),
+      ...entries("singer", b.singerSuggests, "name"),
+      ...entries("album", b.albumSuggests, "name", (x) => x.singerName)
+    ]],
+    wy: ["https://music.163.com/api/search/suggest/web?limit=8&s=", ({ result }) => [
+      ...entries("song", result.songs, "name", (x) => x.artists?.map((a) => a?.name).join("\u3001")),
+      ...entries("singer", result.artists, "name"),
+      ...entries("album", result.albums, "name", (x) => x.artist?.name)
+    ]]
+  };
+  var fetched = async ([url, read, headers], typed = "") => {
+    const { body } = await httpFetch(url + encodeURIComponent(typed), { headers }).promise;
+    try {
+      return { list: read(body) };
+    } catch {
+      return {};
+    }
+  };
+  var words_default = {
+    hot: (platform) => platform === "tx" ? hotSearch_default.getList() : fetched(hot[platform]),
+    suggest: (platform, typed) => fetched(suggest[platform], typed)
+  };
+
   // build/entry.js
   globalThis.lxSdk = {
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
-    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default },
+    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default, pages: qq_default },
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
     mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: mg_pic_default },
     wy: { musicSearch: wy_search_default },
     image: { fetch: image_default },
-    webdav: { folder: webdav_default }
+    webdav: { folder: webdav_default },
+    search: { words: words_default }
   };
   globalThis.__sdkResult = null;
   globalThis.__sdkCall = function(req) {

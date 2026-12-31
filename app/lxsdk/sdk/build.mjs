@@ -29,15 +29,18 @@ const replaced = {
 
 // The SDK modules that the probe runs, by name. Each one is reached as lxSdk.<platform>.<module>. `pic` is the platform's
 // getPic: tx's is in its index.js, where LX defines it. `image.fetch` is ours (shims/image.js): the bytes of a picture, and `webdav.folder` (shims/webdav.js) lists a WebDAV folder by PROPFIND.
+// `tx.pages` (shims/qq.js) is what QQ's charts, playlists, artists and albums show; `search.words` (shims/words.js) is the hot words and
+// suggestions of every platform.
 const modules = {
   kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js'), pic: path.join(sdkRoot, 'kw/pic.js') },
-  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), leaderboard: path.join(sdkRoot, 'tx/leaderboard.js'), songList: path.join(sdkRoot, 'tx/songList.js') },
+  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), leaderboard: path.join(sdkRoot, 'tx/leaderboard.js'), songList: path.join(sdkRoot, 'tx/songList.js'), pages: shim('qq.js') },
   kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js'), lyric: path.join(sdkRoot, 'kg/lyric.js'), pic: path.join(sdkRoot, 'kg/pic.js') },
   // mg's pic is ours (shims/mg-pic.js): LX's own fails, see that file.
   mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(here, 'shims', 'mg-pic.js') },
   wy: { musicSearch: path.join(here, 'wy-search.js') },
   image: { fetch: path.join(here, 'shims', 'image.js') },
   webdav: { folder: path.join(here, 'shims', 'webdav.js') },
+  search: { words: shim('words.js') },
 };
 
 const entryLines = [];
@@ -92,6 +95,8 @@ const plugin = {
       if (!args.importer.startsWith(sdkRoot)) return undefined;
       return { path: shim('request.js') };
     });
+    // LX's modules, as our shims import them.
+    build.onResolve({ filter: /^lx-sdk\// }, (args) => ({ path: path.join(sdkRoot, args.path.slice('lx-sdk/'.length)) }));
     build.onResolve({ filter: /^lx-wy-crypto$/ }, () => ({ path: path.join(sdkRoot, 'wy/utils/crypto.js') }));
     // Comments are not in BloodLX. The platform index still imports its comment module, so resolve it to nothing.
     build.onResolve({ filter: /^\.\/comment(\.js)?$/ }, () => ({ path: shim('empty.js') }));
@@ -114,21 +119,33 @@ await esbuild.build({
   tsconfigRaw: {},
   logLevel: 'warning',
 });
-// Hand fixes to LX's QQ code, each line matched once (the build fails if one is not there). The song lists (commit 3ba492f): a list with
-// no creator or cover must not throw, which LX's source does not check. The search: QQ's code 2001 comes in bursts, so a try that fails
-// waits one second more than the last before the next, where LX tries at once. shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them.
-const qqFixes = [
+// Hand fixes to LX's code, each line matched once (the build fails if one is not there). QQ's song lists (commit 3ba492f): a list with
+// no creator or cover must not throw, which LX's source does not check, nor a search that found none, whose answer has no data; a
+// category's lists keep their number of songs, which LX drops; and an emoji in the name of an open list comes as &#128293;, which LX
+// leaves so. QQ's songs in a list or a chart: one without a file or an album is left out, where LX throws for all of them. QQ's search:
+// its code 2001 comes in bursts, so a try that fails waits one second more than the last before the next, where LX tries at once.
+// shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them. Kugou's search: its code 149 is a page past
+// the 480 songs it gives of a search, which has no songs, where LX tries again and then fails.
+const lxFixes = [
   ['return this.musicSearch(str, page, limit, ++retryNum);', 'return new Promise((r) => setTimeout(r, 1000 * ++retryNum)).then(() => this.musicSearch(str, page, limit, retryNum));'],
   ['id: String(Playlist.basic.tid),', 'id: String(Playlist.basic.tid || ""),'],
   ['author: decodeName(Playlist.basic.creator.nick),', 'author: decodeName(Playlist.basic.creator?.nick),'],
   ['img: Playlist.basic.cover.medium_url || Playlist.basic.cover.default_url,', 'img: Playlist.basic.cover?.medium_url || Playlist.basic.cover?.default_url,'],
   ['id: String(basic.tid),', 'id: String(basic.tid || ""),'],
   ['author: basic.creator.nick,', 'author: basic.creator?.nick,'],
-  ['img: basic.cover.medium_url || basic.cover.default_url,', 'img: basic.cover?.medium_url || basic.cover?.default_url,'],
+  ['img: basic.cover.medium_url || basic.cover.default_url,', 'img: basic.cover?.medium_url || basic.cover?.default_url, total: basic.song_cnt,'],
+  ['author: decodeName(item.creator.name),', 'author: decodeName(item.creator?.name),'],
+  ['name: cdlist.dissname,', 'name: decodeName(cdlist.dissname),'],
+  ['list: body.data.list.map((item) => {', 'list: (body.data?.list || []).map((item) => {'],
+  ['total: body.data.sum,', 'total: body.data?.sum,'],
+  ['filterListDetail(rawList) {\n      return rawList.map(', 'filterListDetail(rawList) {\n      return rawList.filter((s) => s?.file && s.album).map('],
+  ['filterData(rawList) {\n      return rawList.map(', 'filterData(rawList) {\n      return rawList.filter((s) => s?.file && s.album).map('],
+  ['if (!result || result.error_code !== 0) return', 'if (!result || result.error_code !== 0 && result.error_code !== 149) return'],
 ];
-let bundle = fs.readFileSync(path.join(resources, 'lx-sdk.js'), 'utf8');
-for (const [from, to] of qqFixes) {
-  if (bundle.split(from).length !== 2) throw new Error(`QQ song-list fix: expected one match for ${from}`);
+// esbuild names each LX file in a comment by its path from this folder, which differs from checkout to checkout.
+let bundle = fs.readFileSync(path.join(resources, 'lx-sdk.js'), 'utf8').replaceAll(`// ${path.relative(here, lx)}/`, '// lx-music/');
+for (const [from, to] of lxFixes) {
+  if (bundle.split(from).length !== 2) throw new Error(`fix to LX's code: expected one match for ${from}`);
   bundle = bundle.replace(from, to);
 }
 fs.writeFileSync(path.join(resources, 'lx-sdk.js'), bundle);

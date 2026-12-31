@@ -6,12 +6,26 @@ LX Music's platform search and lyrics, for BloodLX. Two parts:
   the system curl (`lx.request`), crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and one background request
   at a time (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`).
 - `sdk/`: the build of the SDK bundle from LX Music's `musicSdk` modules (Apache-2.0), with shims for the Node and desktop
-  modules they import. It also has `image.fetch` (`sdk/shims/image.js`), which returns a picture's bytes as hex text. Output: `resources/lx-sdk.js` and `native/lx_sdk_bundle.c` (the same bundle as a C array, compiled
-  into the host, so nothing is read from disk at run time).
+  modules they import. It also has modules of ours: `image.fetch` (`sdk/shims/image.js`), which returns a picture's bytes as hex text,
+  `tx.pages` (`sdk/shims/qq.js`), what QQ Music's charts, playlists, artists and albums show, and `search.words` (`sdk/shims/words.js`),
+  the hot words and suggestions of all five platforms. Output: `resources/lx-sdk.js` and `native/lx_sdk_bundle.c` (the same bundle as a
+  C array, compiled into the host, so nothing is read from disk at run time).
 
 `lxsdk.blood` is the Blood API: `search`, `lyric` (blocking), and `begin_search`, `begin_lyric`, `poll` (background).
 A picture takes two requests: `begin_picture` gives the platform's address for the song (its `pic` method), and `begin_image`
 gives the bytes at that address as hex, which `hex_bytes` reads back; both are read with `poll_text`.
+
+The pages of a player have background requests of their own, each with its `poll_...`, and an `..._of` that reads the text of an answer:
+
+| Shows | Requests |
+|---|---|
+| more of a search | `begin_search_page` |
+| QQ Music's charts | `begin_boards`, `begin_board` |
+| QQ Music's playlists | `begin_lists` (recommended, or by tag), `begin_list_tags`, `begin_list_search`, `begin_list_songs` |
+| QQ Music's artists and albums | `begin_artists`, `begin_artist`, `begin_artist_albums`, `begin_albums`, `begin_album` |
+| hot words and suggestions, all five platforms | `begin_hot_words`, `begin_suggestions` |
+
+The first page is 1, and a page past the last one is an empty list.
 
 ## Build
 
@@ -19,6 +33,7 @@ gives the bytes at that address as hex, which `hex_bytes` reads back; both are r
 app/lxsdk/build-quickjs.sh                          # QuickJS into vendor/ (cmake and a C compiler)
 LX_SRC=/path/to/lx-music-desktop app/lxsdk/sdk/build.sh   # regenerates resources/ and native/lx_sdk_bundle.c
 blood test app/lxsdk
+node app/lxsdk/test/pages_check.mjs                 # our QQ pages, hot words and suggestions on cut answers, without a network
 ```
 
 Windows: `app\lxsdk\build-quickjs.cmd` does the same with Visual Studio 2022 Build Tools and git. Set `QJS_SRC` to reuse a QuickJS checkout.
@@ -41,6 +56,9 @@ The test song is 晴天 周杰伦.
 ## Known limits
 
 - Search and lyric endpoints are unofficial, and can change at any time. Lyric and search may need the user's network.
+- When QQ Music's charts do not answer within 8 s, LX's own list stands in: 25 names, no pictures or songs. QQ takes 1 to 4 s to search for artists or albums, and an album gives its first 500 songs.
+- LX's playlist sorts 最热 and 最新 are none: it asks QQ for the tags 3 and 2, English and Cantonese songs. Only 推荐 is what it says.
+- Kugou's hot words are a handful of topics, asked over http: its real list wants a device id.
 - Playing a search result needs an imported source script: its link is downloaded whole to a temporary file that is not removed when the app exits. The script stays loaded between requests (one at a time: playing a source after another one loads it again). Scripts that call `btoa`, `atob`, `Buffer` or `URL` fail with a ReferenceError; the fish and xinghai sources do not need them.
 - `lx.utils.zlib.inflate` reads zlib-wrapped streams. `deflate` writes stored blocks (valid zlib, no compression), so its bytes differ from zlib's. LX uses deflate only for some Netease request headers.
 - RSA is no-padding only (`publicEncrypt` with `RSA_NO_PADDING`, and `utils.crypto.rsaEncrypt`); PKCS1 throws. The Netease weapi path is not checked against the live service.

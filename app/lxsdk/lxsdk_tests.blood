@@ -379,6 +379,216 @@ test "a board's songs leave out items without a song id or name" {
     }
 }
 
+// The last song is one of QQ's without an album, whose singer has no mid either: LX's address for it has no id.
+test "a page of a search is asked by its number, and a song keeps the picture address its platform gives" {
+    assert search_request("kw", "晴天 \"周杰伦\"", 2) == r#"{"module":"kw.musicSearch","method":"search","args":["晴天 \"周杰伦\"",2,30]}"#
+    match board_songs_of(r#"{"ok":true,"value":{"list":[{"songmid":"0039MnYb0qxYhV","name":"晴天","img":"https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg"},{"songmid":"228908","name":"晴天","img":null},{"songmid":"004NFxZV0ZWtZr","name":"龙拳 (DJ版)","img":"https://y.gtimg.cn/music/photo_new/T001R500x500M000.jpg"}]}}"#) {
+        .Songs { list } => {
+            assert list[0].img == "https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg"
+            assert list[1].img.is_empty() && list[2].img.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+// QQ's answer cut to two boards, and one of LX's own list, which has ids and names only.
+test "a board has its picture, its update and its first three songs, and QQ's prefix and the board of videos are left out" {
+    match boards_of(r#"{"ok":true,"value":{"list":[{"bangid":62,"name":"巅峰榜·飙升榜","img":"http://y.gtimg.cn/music/photo_new/T003R500x500M000000gdZZU3eZyEw.jpg","update":"每日更新","songs":[{"name":"摇滚圣徒","singer":"周杰伦/Hosea"},null,{"name":"谈日夜","singer":"张惠妹"},{"name":"雪落 And the Snow Falls","singer":"HOYO-MiX"},{"name":"愿与愁","singer":"林俊杰"}]},{"bangid":201,"name":"MV榜"},{"id":"tx__4","name":"流行指数榜","bangid":"4"}]}}"#) {
+        .Boards { list } => {
+            assert list.len() == 2
+            assert list[0].bangid == "62" && list[0].name == "飙升榜" && list[0].update == "每日更新"
+            assert list[0].img == "http://y.gtimg.cn/music/photo_new/T003R500x500M000000gdZZU3eZyEw.jpg"
+            assert list[0].songs.len() == 3 && list[0].songs[1].name == "谈日夜" && list[0].songs[2].singer == "HOYO-MiX"
+            assert list[1].bangid == "4" && list[1].img.is_empty() && list[1].update.is_empty() && list[1].songs.is_empty()
+        }
+        _ => assert false
+    }
+    match boards_of(r#"{"ok":true,"value":{"list":[{"bangid":201,"name":"MV榜"}]}}"#) {
+        .Failed { message } => assert message == "榜单没有列表。"
+        _ => assert false
+    }
+}
+
+test "song lists are asked by sort, tag and page, and a song list by a number only, never by an address" {
+    assert lists_request("-1", "", 1) == r#"{"module":"tx.songList","method":"getList","args":[-1,null,1]}"#
+    assert lists_request("3", "132", 2) == r#"{"module":"tx.songList","method":"getList","args":[3,132,2]}"#
+    assert list_songs_request("7217720898") == r#"{"module":"tx.pages","method":"list","args":[7217720898]}"#
+    assert list_songs_request("https://127.0.0.1/?id=1") == r#"{"module":"tx.pages","method":"list","args":[null]}"#
+}
+
+// Two lists of a tag, of which QQ gives the second no count, and one of a search, whose description QQ cuts within a character.
+test "a song list has its number of songs and its description, and a page past the last one has no lists" {
+    match lists_of(r#"{"ok":true,"value":{"list":[{"id":"9772431752","name":"燃脂续航🔥心率拉满，内耗清零","author":"情歌气象播报","play_count":"5.5万","img":"https://music-file.y.qq.com/a.jpg","total":22,"desc":"用汗水置换松弛感"},{"id":"9770512156","name":"House极简律动场","total":0,"desc":null},{"id":"3805603854","name":"周杰伦歌曲大全","total":223,"desc":"所有关于杰伦的都值��..."}]}}"#) {
+        .Lists { list } => {
+            assert list.len() == 3
+            assert list[0].author == "情歌气象播报" && list[0].play_count == "5.5万" && list[0].song_count == "22" && list[0].desc == "用汗水置换松弛感"
+            assert list[1].song_count.is_empty() && list[1].desc.is_empty() && list[1].author.is_empty()
+            assert list[2].desc == "所有关于杰伦的都值..."
+        }
+        _ => assert false
+    }
+    match lists_of(r#"{"ok":true,"value":{"list":[],"total":0}}"#) {
+        .Lists { list } => assert list.is_empty()
+        _ => assert false
+    }
+}
+
+/// The value of an answer; one that failed ends the test with its message.
+priv fn ready<T>(move answer: Answer<T>) -> T fails { Error } {
+    match move answer {
+        .Ready { value } => value
+        .Failed { message } => fail Error.Failed { message }
+        .Pending => fail Error.Failed { message: "still running" }
+    }
+}
+
+test "a song list's answer has its info beside its songs, and is still read as its songs alone" {
+    let answer = r#"{"ok":true,"value":{"list":[{"songmid":"003esFsv2t80PA","name":"Clap Clap!! (Live)","singer":"西野加奈"},{"name":"没有编号"}],"info":{"id":7217720898,"name":"晨跑活力站","author":"QQ音乐官方歌单","play_count":"158.8万","img":"https://qpic.y.qq.com/a/300","total":35,"desc":"用无负担的晨跑\n开始新的一天"}}}"#
+    let detail = ready(list_detail_of(answer))?
+    assert detail.info.id == "7217720898" && detail.info.name == "晨跑活力站" && detail.info.author == "QQ音乐官方歌单"
+    assert detail.info.play_count == "158.8万" && detail.info.song_count == "35" && detail.info.desc == "用无负担的晨跑\n开始新的一天"
+    assert detail.songs.len() == 1 && detail.songs[0].songmid == "003esFsv2t80PA"
+    match board_songs_of(answer) {
+        .Songs { list } => assert list.len() == 1
+        _ => assert false
+    }
+    let empty = ready(list_detail_of(r#"{"ok":true,"value":{"list":[]}}"#))?
+    assert empty.songs.is_empty() && empty.info.name.is_empty()
+}
+
+test "the tags of song lists come in their groups beside the hot ones, and the groups alone are enough" {
+    let tags = ready(list_tags_of(r#"{"ok":true,"value":{"groups":[{"name":"热门","list":[{"id":3317,"name":"官方歌单"},{"id":3418,"name":"免费热歌"},null,{"id":1}]},{"name":"语种","list":null}],"hot":[{"id":"3270","name":"门店音乐"}]}}"#))?
+    assert tags.groups.len() == 2 && tags.groups[0].name == "热门" && tags.groups[1].tags.is_empty()
+    assert tags.groups[0].tags.len() == 2 && tags.groups[0].tags[1].id == "3418" && tags.groups[0].tags[1].name == "免费热歌"
+    assert tags.hot.len() == 1 && tags.hot[0].id == "3270"
+    assert ready(list_tags_of(r#"{"ok":true,"value":{"groups":[{"name":"热门","list":[{"id":3317,"name":"官方歌单"}]}]}}"#))?.hot.is_empty()
+}
+
+test "hot words are plain words, and a suggestion says what it names" {
+    let words = ready(hot_words_of(r#"{"ok":true,"value":{"source":"tx","list":["2026年度听歌报告",null,"","周杰伦 摇滚圣徒"]}}"#))?
+    assert words.len() == 2 && words[1] == "周杰伦 摇滚圣徒"
+    let list = ready(suggestions_of(r#"{"ok":true,"value":{"list":[{"kind":"song","name":"七里香","detail":"周杰伦","mid":"004Z8Ihr0JIu5s"},{"kind":"singer","name":"周杰伦战队","detail":"","mid":"00203xA13apUJN"},{"kind":"album","name":"十一月的萧邦","detail":"周杰伦","mid":"0024bjiL2aocxT"},{"kind":"text","name":"周杰伦 晴天"}]}}"#))?
+    assert list.len() == 4
+    assert list[0].kind is .Song && list[0].name == "七里香" && list[0].detail == "周杰伦" && list[0].mid == "004Z8Ihr0JIu5s"
+    assert list[1].kind is .Singer && list[2].kind is .Album
+    assert list[3].kind is .Text && list[3].detail.is_empty() && list[3].mid.is_empty()
+    assert ready(suggestions_of(r#"{"ok":true,"value":{"list":[]}}"#))?.is_empty()
+}
+
+test "artists and albums of a search have what their cards show, and a day or a count QQ does not know is empty" {
+    let artists = ready(artists_of(r#"{"ok":true,"value":{"list":[{"mid":"003JGrNQ3RjelA","name":"张惠妹","img":"https://y.gtimg.cn/a.jpg","song_count":686,"album_count":59},{"name":"没有编号"}]}}"#))?
+    assert artists.len() == 1 && artists[0].mid == "003JGrNQ3RjelA" && artists[0].name == "张惠妹" && artists[0].img == "https://y.gtimg.cn/a.jpg"
+    assert artists[0].song_count == "686" && artists[0].album_count == "59" && artists[0].desc.is_empty()
+    let albums = ready(albums_of(r#"{"ok":true,"value":{"list":[{"mid":"0024bjiL2aocxT","name":"十一月的萧邦","img":"https://y.gtimg.cn/a.jpg","singer":"周杰伦","date":"2005-11-01","song_count":12},{"mid":"1","name":"a","date":"1970-01-01","song_count":0},{"mid":"2","name":"b","date":"0002-11-30"},{"mid":"3","name":"c","date":"1969-09-26"},{"mid":"0039UjDD1wB1qd","name":"叶惠美","date":" "}]}}"#))?
+    assert albums.len() == 5
+    assert albums[0].name == "十一月的萧邦" && albums[0].singer == "周杰伦" && albums[0].date == "2005-11-01" && albums[0].song_count == "12" && albums[0].img == "https://y.gtimg.cn/a.jpg"
+    assert albums[1].date.is_empty() && albums[1].song_count.is_empty() && albums[2].date.is_empty() && albums[3].date == "1969-09-26" && albums[4].date.is_empty()
+}
+
+test "the page of an artist or an album has its info beside its songs" {
+    let artist = ready(artist_of(r#"{"ok":true,"value":{"list":[{"songmid":"003gFqZ80mpSik","name":"到底","singer":"张惠妹","albumName":"偷故事的人"}],"info":{"mid":"003JGrNQ3RjelA","name":"张惠妹","img":"https://y.gtimg.cn/a.jpg","desc":"张惠妹（A Mei），中国台湾著名女歌手","song_count":686,"album_count":59}}}"#))?
+    assert artist.info.name == "张惠妹" && artist.info.desc.starts_with("张惠妹（A Mei）") && artist.info.song_count == "686"
+    assert artist.songs.len() == 1 && artist.songs[0].name == "到底" && artist.songs[0].platform == "tx"
+    let album = ready(album_of(r#"{"ok":true,"value":{"list":[{"songmid":"001n4C3p1yv0FU","name":"以父之名","singer":"周杰伦"}],"info":{"mid":"000MkMni19ClKG","name":"叶惠美","img":"https://y.gtimg.cn/a.jpg","singer":"周杰伦","date":"2003-07-31","company":"杰威尔音乐有限公司","desc":"⊙历经一年企划","song_count":11}}}"#))?
+    assert album.info.name == "叶惠美" && album.info.singer == "周杰伦" && album.info.date == "2003-07-31"
+    assert album.info.company == "杰威尔音乐有限公司" && album.info.song_count == "11" && album.info.desc == "⊙历经一年企划"
+    assert album.songs.len() == 1 && album.songs[0].songmid == "001n4C3p1yv0FU"
+    for company in ["未确定", "未確定"] {
+        assert ready(album_of("{\"ok\":true,\"value\":{\"list\":[],\"info\":{\"mid\":\"1\",\"name\":\"a\",\"company\":\"$company\"}}}"))?.info.company.is_empty()
+    }
+}
+
+/// The message of an answer that failed; "" for any other.
+priv fn failure<T>(answer: Answer<T>) -> str {
+    match answer {
+        .Failed { message } => message.clone()
+        _ => ""
+    }
+}
+
+test "an answer without its list, or with nothing usable in it, fails with the reason" {
+    for value in ["null", "7", "[]", "{}", r#"{"list":null}"#, r#"{"list":{"0":{}}}"#, r#"{"list":"x"}"#, r#"{"list":[null,7,[],{},{"name":7}]}"#] {
+        let answer = "{\"ok\":true,\"value\":$value}"
+        assert boards_of(answer) is .Failed(m) && m == "榜单没有列表。"
+        assert lists_of(answer) is .Failed(m) && m == "歌单没有列表。"
+        assert failure(list_tags_of(answer)) == "没有歌单标签。"
+        assert failure(hot_words_of(answer)) == "没有热搜词。"
+        assert failure(suggestions_of(answer)) == "没有搜索建议。"
+        assert failure(artists_of(answer)) == "没有歌手列表。"
+        assert failure(albums_of(answer)) == "没有专辑列表。"
+        if !value.contains("[null") {
+            assert failure(list_detail_of(answer)) == "没有歌曲列表。"
+            assert failure(artist_of(answer)) == "没有歌曲列表。"
+            assert failure(album_of(answer)) == "没有歌曲列表。"
+        }
+    }
+    let refused = r#"{"ok":false,"error":"QQ音乐没有给出结果（2001）。"}"#
+    assert failure(artists_of(refused)) == "QQ音乐没有给出结果（2001）。" && failure(album_of(refused)) == "QQ音乐没有给出结果（2001）。"
+    assert failure(hot_words_of("")) == "the SDK's answer is not JSON"
+}
+
+/// The answer of the background request once it has come. The next one waits a second: QQ refuses a caller that asks too often.
+priv fn wait_answer() -> str needs { Native, std.sys.Clock } {
+    std.time.sleep(std.time.millis(1000))
+    while Native.sdk_poll() != 1 { std.time.sleep(std.time.millis(20)) }
+    Native.sdk_take().to_str() ?? ""
+}
+
+// Live: QQ Music's public answers, each request once, with the ids of the answer before it.
+@tag("sdk-engine")
+@timeout(ms: 120000)
+test "QQ Music's charts, song lists, artists and albums answer" {
+    provide { std.sys.Host, Native } {
+        assert begin_boards()
+        let boards = match boards_of(wait_answer()) { .Boards { list } => list, _ => Vec.new() }
+        // LX's own list, which stands in when QQ does not answer, has no songs.
+        assert !boards.is_empty() && boards[0].songs.len() == 3 && !boards[0].img.is_empty()
+        assert begin_board(boards[0].bangid)
+        assert board_songs_of(wait_answer()) is .Songs(songs) && songs.len() > 3
+
+        assert begin_list_tags()
+        let tags = ready(list_tags_of(wait_answer()))?
+        assert tags.groups.len() > 3 && !tags.hot.is_empty()
+        assert begin_lists("-1", tags.hot[0].id, 2)
+        assert lists_of(wait_answer()) is .Lists(lists) && !lists.is_empty()
+        assert begin_list_search("张惠妹", 1)
+        let found = match lists_of(wait_answer()) { .Lists { list } => list, _ => Vec.new() }
+        assert !found.is_empty()
+        assert begin_list_songs(found[0].id)
+        let list = ready(list_detail_of(wait_answer()))?
+        assert list.info.name == found[0].name && !list.songs.is_empty()
+
+        assert begin_artists("张惠妹", 1)
+        let artists = ready(artists_of(wait_answer()))?
+        assert !artists.is_empty()
+        assert begin_artist(artists[0].mid, true, 1)
+        let artist = ready(artist_of(wait_answer()))?
+        assert artist.info.name == artists[0].name && !artist.info.desc.is_empty() && !artist.songs.is_empty()
+        assert begin_artist_albums(artists[0].mid, 1)
+        assert !ready(albums_of(wait_answer()))?.is_empty()
+        assert begin_albums("叶惠美", 1)
+        let albums = ready(albums_of(wait_answer()))?
+        assert !albums.is_empty()
+        assert begin_album(albums[0].mid)
+        let album = ready(album_of(wait_answer()))?
+        assert album.info.name == albums[0].name && !album.info.date.is_empty() && !album.songs.is_empty()
+    }
+}
+
+// Live: every platform once.
+@tag("sdk-engine")
+@timeout(ms: 60000)
+test "every platform has hot words, and suggestions for what is typed" {
+    provide { std.sys.Host, Native } {
+        for platform in ["kw", "tx", "kg", "mg", "wy"] {
+            assert begin_hot_words(platform)
+            assert !ready(hot_words_of(wait_answer()))?.is_empty()
+            assert begin_suggestions(platform, "周杰")
+            assert !ready(suggestions_of(wait_answer()))?.is_empty()
+        }
+    }
+}
+
 // The script asks a server for its qualities when it loads, and declares its platforms once the answer has come, as several real sources do.
 // Without the parsed answer, the form body, the script's own name and text, console.group or the address with brackets as it is, the declaration never comes.
 @tag("sdk-engine")
