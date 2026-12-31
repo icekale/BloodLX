@@ -49,6 +49,8 @@ pub struct Pics {
     priv held: Map<Wanted, Pic> = Map.new()
     /// The pass of the loop, counted.
     priv pass: u64 = 0
+    /// Whether a batch was running when the pass began.
+    priv batch: bool = false
     /// Whether a Pics tick is on its way: its message sets this back.
     pub timer: bool = false
 }
@@ -96,10 +98,11 @@ pub fn pic_address(img: str, size: PicSize) -> str {
     let query = img.find("?") ?? img.len()
     // NetEase makes any size.
     if img.contains(".music.126.net/") { return "${img[0..query]}?param=${pic_px(size)}y${pic_px(size)}" }
-    // The song lists of QQ Music: the size is the last part of the path.
+    // The song lists of QQ Music: the size is the last part of the path, on the newer server the question.
+    let n = match size { .Row | .Backdrop => "120", .Card => "600", .Large => "1000" }
+    if img.contains("//music-file.y.qq.com/") { return "${img[0..query]}?imageView2/4/w/$n/h/$n" }
     if img.contains("//p.qpic.cn/music_cover/") || img.contains("//qpic.y.qq.com/music_cover/") {
         let last = img[0..query].rfind("/") ?? 0
-        let n = match size { .Row | .Backdrop => "120", .Card => "600", .Large => "1000" }
         return "${img[0..last]}/$n${img[query..]}"
     }
     for s in [
@@ -169,10 +172,12 @@ pub fn soft_comes(p: Pics, img: str) -> bool {
 /// wanted ones without the repeats: the rows of one album share a cover.
 priv fn pics_want(mut p: Pics, wanted: [Wanted], now: u64) -> Vec<Wanted> {
     let last = p.pass
+    // A cover the batch still brings is kept: the page may come back to it, and would have it downloaded again.
+    let batch = p.batch
     p.held.retain(|_, e| match e.step {
         .Ready(_, _) => true
         .Failed(until) => now < until
-        _ => e.asked || e.seen == last
+        _ => e.asked || e.seen == last || (batch && e.step == .Coming)
     })
     p.pass += 1
     let list: Vec<Wanted> = Vec.new()
@@ -278,6 +283,24 @@ priv fn pic_to_drop(p: Pics, bytes: u64) -> Option<Wanted> {
     if count < PICS_HELD && total <= PICS_BYTES { .None } else { oldest }
 }
 
+/// Lets the window go of the cover pic_to_drop names. False when it names none.
+priv fn drop_pic(mut p: Pics, bytes: u64, host: u64) -> bool needs { ui.WindowHost } {
+    let .Some(old) = pic_to_drop(p, bytes) else { return false }
+    if p.held.remove(old) is .Some(e) {
+        if e.step is .Ready(id, _) && !id.is_none() { release_picture(host, id) }
+    }
+    true
+}
+
+/// Uploads a picture as upload_picture does. The wall alone may hold 200 of the window's 256: in a full window the covers the page does not show go,
+/// one after the other, until it takes this picture.
+pub fn pics_upload(mut p: Pics, host: u64, pic: Option<image.Image>) -> Option<ui.ImageId> needs { ui.WindowHost } {
+    let id = upload_picture(host, pic)
+    // There is never room for that many bytes, so a cover goes though the store itself is not full.
+    while id is .None && pic is .Some(_) && drop_pic(mut p, PICS_BYTES + 1, host) { id = upload_picture(host, pic) }
+    id
+}
+
 /// Takes the pictures the thread has ready into the window, for some milliseconds at most: the graphics card is waited for at each.
 priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u64) needs { std.sys.Clock, ui.WindowHost } {
     let start = std.time.Timer.start()
@@ -301,13 +324,9 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
                     .None => false
                 }
                 if shown {
-                    while pic_to_drop(p, bytes) is .Some(old) {
-                        if p.held.remove(old) is .Some(e) {
-                            if e.step is .Ready(id, _) && !id.is_none() { release_picture(host, id) }
-                        }
-                    }
-                    step = if key.size == .Backdrop { .Ready(ui.ImageId { raw: 0u32 }, bytes) } else {
-                        match upload_picture(host, .Some(pic)) {
+                    while drop_pic(mut p, bytes, host) {}
+                    step = if key.size == .Backdrop { .Ready(ui.ImageId.none(), bytes) } else {
+                        match pics_upload(mut p, host, .Some(pic)) {
                             .Some(id) => .Ready(id, bytes)
                             .None => .Failed(now + PIC_AGAIN_NS)
                         }
@@ -325,12 +344,13 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
 
 /// One pass of the window's loop: takes the pictures that are ready, asks the thread for the next ones, and starts the next batch into the folder
 /// `dir`. `wanted` is what the page shows, the most important first. True when a Pics tick must be started, so that the next pass comes soon.
-/// shortcut: one batch runs at a time, so an address that does not answer holds up the next batch, for ten seconds at most when it does not connect and thirty when it does, upgrade when a server is seen to hang.
+/// shortcut: one batch runs at a time, so the covers of a server that does not answer hold up the next batch, for five seconds per eight of them, upgrade when a server is seen to hang.
 pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
     let now = std.sys.Clock.now()
+    let running = lxsdk.pictures_running()
+    p.batch = running
     let list = pics_want(mut p, wanted, now)
     pics_take(mut p, got, now, host)
-    let running = lxsdk.pictures_running()
     // A batch waits for the answers that are open, so that it is a full one.
     let start = !running && pics_open(p) == 0
     for ask in move pics_ask(mut p, list, running) { let _ = asks.try_send(ask) }
@@ -348,8 +368,11 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
         }
         if e.step == .Coming && e.seen == pass { coming = true }
     }
-    // The page has left all that the batch still brings.
-    if running && !coming { lxsdk.stop_pictures() }
+    // The page has left all that the batch still brings. If it comes back, the folder is looked in again: a stop is no failure.
+    if running && !coming {
+        lxsdk.stop_pictures()
+        p.held.for_each_mut(|_, mut e| { if e.step == .Coming { e.step = .Look } })
+    }
     if !busy || p.timer { return false }
     p.timer = true
     true

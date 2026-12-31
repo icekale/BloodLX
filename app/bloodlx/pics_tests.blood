@@ -35,6 +35,11 @@ test "a cover is asked for in the smallest size its server has that is large eno
             "http://qpic.y.qq.com/music_cover/Ab_c-1/600?n=1&n=1"
             "http://qpic.y.qq.com/music_cover/Ab_c-1/1000?n=1&n=1"
         ])
+        ("https://music-file.y.qq.com/songlist/u/oK4A/1f50.jpg?imageView2/4/w/600/h/600", [
+            "https://music-file.y.qq.com/songlist/u/oK4A/1f50.jpg?imageView2/4/w/120/h/120"
+            "https://music-file.y.qq.com/songlist/u/oK4A/1f50.jpg?imageView2/4/w/600/h/600"
+            "https://music-file.y.qq.com/songlist/u/oK4A/1f50.jpg?imageView2/4/w/1000/h/1000"
+        ])
         ("https://img4.kuwo.cn/star/albumcover/500/s3s94/93/211513640.jpg", [
             "https://img4.kuwo.cn/star/albumcover/120/s3s94/93/211513640.jpg"
             "https://img4.kuwo.cn/star/albumcover/400/s3s94/93/211513640.jpg"
@@ -158,6 +163,23 @@ test "two sizes that come from one address are one download" {
     assert pics_batch(mut p, list).len() == 32 && pics_batch(mut p, list).is_empty()
 }
 
+test "a cover the page leaves for a moment while its batch runs is not downloaded twice" {
+    let p = Pics {}
+    let list = pics_want(mut p, [row(1), row(2)], 0)
+    for w in list { pic_missing(mut p, w, 0) }
+    assert pics_batch(mut p, list).len() == 2
+    p.batch = true
+    for _ in 0u64..2 { let _ = pics_want(mut p, [row(2)], 0) }
+    let back = pics_want(mut p, [row(1), row(2)], 0)
+    assert pics_ask(mut p, back, true).len() == 2
+    for w in back { pic_missing(mut p, w, 0) }
+    assert pics_batch(mut p, back).is_empty()
+    // The batch has ended: it is not kept for that any more.
+    p.batch = false
+    for _ in 0u64..2 { let _ = pics_want(mut p, [row(2)], 0) }
+    assert p.held.keys() == [row(2)]
+}
+
 test "a cover no longer wanted is forgotten, unless the window holds it, its question is open or it has just failed" {
     let p = Pics {}
     let list = pics_want(mut p, [row(1), row(2), row(3), row(4)], 0)
@@ -204,6 +226,130 @@ test "room for a cover is made by the one not wanted for longest, and never by o
     }
     let _ = pics_want(mut big, [row(17), row(0)], 0)
     assert pic_to_drop(big, 2_822_400) == .Some(row(1))
+}
+
+test "a full window drops covers the page does not show, for one it does, for the playing song's and for the wall's" {
+    provide { ui.WindowHost } {
+        provide { std.sys.Host } {
+            let t = std.r#test.TempDir.with_prefix("bloodlx-pics-full")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let sh = ui.Window.open(200.0, 200.0, "pics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+            defer sh.close()
+            let host = sh.host_handle()
+            let dot = image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] }
+            let pic: Option<image.Image> = .Some(dot.clone())
+            // The song that plays has its cover beside it, and the wall is open.
+            std.sys.Fs.write(std.path.join(t.path(), "cover.png"), image.png_encode(dot)?)?
+            let s = start_state("")
+            s.queue = Queue { tracks: [Track { id: "local:a", name: "a", path: std.path.join(t.path(), "a.mp3") }], at: .Some(0) }
+            s.now_open = true
+            s.now_tab = WALL_TAB
+
+            let _ = pics_want(mut s.pics, [row(1), row(2), row(3), row(4)], 0)
+            for n in 1u64..5 { hold(mut s.pics, row(n), (upload_picture(host, pic) ?? ui.ImageId.none()).raw, 4) }
+            let others: u64 = 0
+            while upload_picture(host, pic) is .Some(_) { others += 1 }
+            assert others == 252
+
+            let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+            defer got.release()
+            let list = pics_want(mut s.pics, [row(4), row(5)], 0)
+            assert pics_ask(mut s.pics, list, false).len() == 1
+            let _ = got.try_send(PicGot { key: row(5), pic: pic.clone() })
+            pics_take(mut s.pics, got, 0, host)
+            assert !picture_of(s.pics, row(5).img, .Row).is_none()
+            refresh_cover(mut s, host)
+            assert s.cover is .Some(_)
+            assert refresh_wall(mut s, host) && s.wall_pics.len() == 1
+
+            // Rows 1 to 3 are gone. What the page shows stays, so the next one finds no room.
+            let next = pics_want(mut s.pics, [row(4), row(5), row(6)], 0)
+            assert pics_ask(mut s.pics, next, false).len() == 1
+            let _ = got.try_send(PicGot { key: row(6), pic: pic })
+            pics_take(mut s.pics, got, 0, host)
+            assert picture_of(s.pics, row(6).img, .Row).is_none()
+            assert !picture_of(s.pics, row(4).img, .Row).is_none() && !picture_of(s.pics, row(5).img, .Row).is_none()
+        }
+    }
+}
+
+/// A pass of the window's loop in which the page shows `wanted`; whether the next must come soon.
+priv fn pass(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
+    p.timer = false
+    pics_tick(mut p, dir, wanted, asks, got, host)
+}
+
+/// Answers the questions that are open, as the thread does.
+priv fn answer_all(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs } {
+    let open: Vec<PicAsk> = Vec.new()
+    let _ = asks.drain(mut open)
+    for ask in open { let _ = got.try_send(PicGot { key: ask.key.clone(), pic: read_pic(std.path.join(dir, ask.file), ask.key.size) }) }
+}
+
+@tag("sdk-engine")
+test "covers come from their server into the window, a page that was left loads them when it comes back, and one the server lacks is not asked for again" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost } {
+            provide { lxsdk.Native } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-pics-net")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                let sh = ui.Window.open(200.0, 200.0, "pics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+                defer sh.close()
+                let host = sh.host_handle()
+                let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move door)
+                let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+                let there = Wanted { img: "$at/there", size: .Row }
+                let gone = Wanted { img: "$at/gone", size: .Row }
+                let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
+                defer asks.release()
+                let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+                defer got.release()
+
+                // The page is left while the server is being asked, and a question to the thread is open.
+                let p = Pics {}
+                while !lxsdk.pictures_running() {
+                    assert pass(mut p, t.path(), [there.clone()], asks, got, host)
+                    answer_all(t.path(), asks, got)
+                }
+                let silent = std.sys.Net.accept(door)?
+                defer std.sys.Net.close_quiet(move silent)
+                assert pass(mut p, t.path(), [there.clone()], asks, got, host) && asks.len() == 1
+                let left = std.sys.Clock.now()
+                let _ = pass(mut p, t.path(), [], asks, got, host)
+                while lxsdk.pictures_running() {}
+                assert std.sys.Clock.now() - left < 1_000_000_000
+
+                let page = [there, gone]
+                while !lxsdk.pictures_running() {
+                    assert pass(mut p, t.path(), page, asks, got, host)
+                    answer_all(t.path(), asks, got)
+                }
+                // The new batch brings both: a stop is no failure.
+                for w in page { assert match p.held.get_view(w) { .Some(e) => e.step == .Coming, .None => false } }
+                let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] })?
+                for _ in 0u64..2 {
+                    let peer = std.sys.Net.accept(door)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    let asked = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv(peer, mut asked)?
+                    if asked.to_str()?.starts_with("GET /there ") {
+                        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${png.len()}\r\n\r\n"))?
+                        std.sys.Net.send(peer, png)?
+                    } else {
+                        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"))?
+                    }
+                }
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while pass(mut p, t.path(), page, asks, got, host) {
+                    assert std.sys.Clock.now() < end
+                    answer_all(t.path(), asks, got)
+                }
+                assert !picture_of(p, page[0].img, .Row).is_none() && picture_of(p, page[1].img, .Row).is_none()
+                assert asks.len() == 0 && !lxsdk.pictures_running()
+            }
+        }
+    }
 }
 
 test "the thread gives a cover cut to its middle square and as small as it is shown, and none for a file that is missing or cut short" {
