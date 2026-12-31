@@ -193,6 +193,10 @@ priv fn wait_offers() -> OffersReply needs { Native } {
 
 priv fn link_reply(path: str) -> TextReply needs { Native } {
     assert begin_resolve(path, counter_song(), "128k")
+    wait_text()
+}
+
+priv fn wait_text() -> TextReply needs { Native } {
     let reply = poll_text()
     while reply is .Pending {
         reply = poll_text()
@@ -372,5 +376,69 @@ test "a board's songs leave out items without a song id or name" {
     match board_songs_of("{\"ok\":true,\"value\":{\"list\":[null,{},{\"name\":\"没有编号\"},{\"songmid\":\"2\",\"name\":\"有编号\"}]}}") {
         .Songs { list } => assert list.len() == 1 && list[0].songmid == "2"
         _ => assert false
+    }
+}
+
+// The script asks a server for its qualities when it loads, and declares its platforms once the answer has come, as several real sources do.
+// Without the parsed answer, the form body, the script's own name and text, console.group or the address with brackets as it is, the declaration never comes.
+@tag("sdk-engine")
+test "a source that declares its platforms after a request is waited for, and its request is sent and answered as LX does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk-late")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let file = std.path.join(t.path(), "late.js")
+        std.sys.write_text(file.clone(), "/*!\n * @name late\n */\nconsole.group('late'); console.groupEnd();\nlx.on(lx.EVENT_NAMES.request, function () { return 'http://127.0.0.1/1'; });\nlx.request('http://127.0.0.1:${std.sys.Net.local_port(door)?}/?ids=[1]', { method: 'post', form: { a: 1, b: lx.currentScriptInfo.name + ' ' + lx.currentScriptInfo.rawScript.slice(0, 3) } }, function (err, res, body) {\n  lx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: body.qualitys } } });\n});\n")?
+        provide { Native } {
+            assert begin_probe(file)
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            let asked = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(peer, mut asked)?
+            let answer = "{\"qualitys\":[\"flac\"]}"
+            std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${answer.len()}\r\n\r\n$answer"))?
+            match wait_offers() {
+                .Offers { list } => assert list.len() == 1 && list[0].qualitys.len() == 1 && list[0].qualitys[0] == "flac"
+                .Failed { message } => std.test.assert_eq_str("handshake", message, "")
+                .Pending => assert false
+            }
+            let text = asked.to_str()?
+            assert text.starts_with("POST /?ids=[1] HTTP/1.1")
+            assert text.contains("application/x-www-form-urlencoded")
+            assert text.ends_with("a=1&b=late%20%2F*!")
+        }
+    }
+}
+
+// The first call loads the script on this thread, the second one runs on the job's thread, whose stack lies elsewhere.
+@tag("sdk-engine")
+test "a script loaded on one thread answers on another" {
+    provide { Native, std.mem.Arena } {
+        let _ = Native.probe(std.ffi.CStr.from_str(counter_path())?)
+        assert_link(counter_path(), "http://127.0.0.1/1")
+    }
+}
+
+// The server takes the request and never answers it, and the fixture's script never returns. Both would run for 20 seconds or more.
+@tag("sdk-engine")
+test "a request that is stopped answers Failed at once, and the next one runs" {
+    provide { std.sys.Host } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        provide { Native } {
+            stop()
+            assert begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/x.flac")
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            let started = std.time.Timer.start()
+            stop()
+            assert wait_text() is .Failed(_)
+            assert begin_resolve(spin_path(), counter_song(), "128k")
+            stop()
+            assert wait_text() is .Failed(_)
+            assert started.elapsed_ms() < 5000
+            assert_link(counter_path(), "http://127.0.0.1/1")
+        }
     }
 }

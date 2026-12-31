@@ -18,7 +18,9 @@
 #define strdup _strdup
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -44,7 +46,7 @@ extern char **environ;
 /* The host: `lx` as a source script expects it, timers the loop runs, and `lx.request` through `__http`. */
 static const char *SHIM =
 "globalThis.__inited = null;"
-"globalThis.console = { log: function () {}, info: function () {}, warn: function () {}, error: function () {}, debug: function () {} };"
+"globalThis.console = { log: function () {}, info: function () {}, warn: function () {}, error: function () {}, debug: function () {}, group: function () {}, groupEnd: function () {} };"
 "globalThis.__handler = null;"
 "globalThis.__result = null;"
 "globalThis.__timers = []; globalThis.__tid = 0;"
@@ -99,6 +101,13 @@ static const char *SHIM =
 "  for (var j = 0; j < k; j++) out[j] = parseInt(hex.substr(2 * j, 2), 16);"
 "  return out;"
 "};"
+/* An object as a form, with nested names as a[b]=1 and a[]=1, as LX's request layer (needle) writes it. */
+"globalThis.__form = function (v, name) {"
+"  if (name && (v === null || v === undefined)) return name + '=';"
+"  if (Array.isArray(v)) return v.map(function (x) { return __form(x, name ? name + '[]' : ''); }).join('&');"
+"  if (v && typeof v === 'object') return Object.keys(v).map(function (k) { var e = encodeURIComponent(k); return __form(v[k], name ? name + '[' + e + ']' : e); }).join('&');"
+"  return name ? name + '=' + encodeURIComponent(String(v)) : String(v);"
+"};"
 "globalThis.lx = {"
 "  version: '1.0.0', env: 'desktop',"
 "  currentScriptInfo: { name: '', description: '', version: '', author: '', homepage: '', rawScript: '' },"
@@ -106,10 +115,14 @@ static const char *SHIM =
 "  on: function (name, h) { if (name === 'request') globalThis.__handler = h; },"
 "  send: function (name, data) { if (name === 'inited') globalThis.__inited = data; },"
 "  request: function (url, options, cb) {"
-"    var o = options || {};"
-"    var headers = Object.keys(o.headers || {}).map(function (k) { return k + ': ' + o.headers[k]; }).join('\\n');"
-"    var body = (o.body === undefined || o.body === null) ? '' : (typeof o.body === 'string' ? o.body : JSON.stringify(o.body));"
-"    var r = globalThis.__http(String(url), String(o.method || 'GET'), headers, body, Number(o.timeout) || 20000);"
+"    var o = options || {}, names = Object.keys(o.headers || {}), method = String(o.method || 'GET').toUpperCase();"
+"    var headers = names.map(function (k) { return k + ': ' + o.headers[k]; }).join('\\n');"
+"    var json = !!o.body && names.some(function (k) { return k.toLowerCase() === 'content-type' && /json/i.test(o.headers[k]); });"
+"    var body = o.body || o.form || o.formData || '';"
+"    if (typeof body !== 'string') body = json ? JSON.stringify(body) : __form(body);"
+"    if (method === 'GET' && body && !json) { url = String(url).replace(/\\?.*|$/, '') + '?' + body; body = ''; }"
+"    var r = globalThis.__http(String(url), method, headers, body, Number(o.timeout) || 20000);"
+"    if (!r.error) { try { r.body = JSON.parse(r.body); } catch (e) {} }"
 "    setTimeout(function () {"
 "      if (r.error) cb(new Error(r.error), null, null);"
 "      else cb(null, { statusCode: r.status, headers: r.headers, bytes: r.bytes, body: r.body, raw: r.raw }, r.body);"
@@ -130,6 +143,15 @@ static const char *SHIM =
 "    },"
 "    zlib: { inflate: function (b) { return new Promise(function (ok) { ok(__inflate(b, true)); }); }, deflate: function (b) { return new Promise(function (ok) { ok(__deflateStored(b)); }); } }"
 "  }"
+"};"
+/* What LX tells a script about itself: its text, which some scripts check against a fingerprint, and the @name lines of its first comment. */
+"globalThis.__about = function (raw) {"
+"  var info = lx.currentScriptInfo, head = /^\\/\\*[\\S\\s]+?\\*\\//.exec(raw);"
+"  (head ? head[0].split(/\\r?\\n/) : []).forEach(function (line) {"
+"    var m = /^\\s?\\*\\s?@(name|description|version|author|homepage)\\s(.+)$/.exec(line);"
+"    if (m) info[m[1]] = m[2].trim();"
+"  });"
+"  info.rawScript = raw;"
 "};"
 "globalThis.__start = function (req) {"
 "  var p, id = globalThis.__cur = (globalThis.__cur || 0) + 1;"
@@ -215,10 +237,13 @@ static int url_config(char *path, size_t cap, const char *url) {
 #endif
 static JS_TLS long long js_deadline;
 
+/* Set by lx_job_stop: the job running now is no longer wanted, so its script and its curl end. Cleared when that job has ended. */
+static volatile int job_stop;
+
 static int js_interrupted(JSContext *ctx, void *opaque) {
     (void)ctx;
     (void)opaque;
-    return mono_ms() > js_deadline;
+    return job_stop || mono_ms() > js_deadline;
 }
 
 static JSValue eval_js(JSContext *ctx, const char *code, size_t len, const char *name) {
@@ -309,7 +334,7 @@ static int64_t js_int(JSContext *ctx, const char *code) {
 static void pump(JSRuntime *rt, JSContext *ctx, long long until) {
     for (;;) {
         JSContext *c1 = NULL;
-        if (mono_ms() > until) return;
+        if (job_stop || mono_ms() > until) return;
         js_deadline = mono_ms() + DEADLINE_MS;
         int e = JS_ExecutePendingJob(rt, &c1);
         if (e == 0) return;
@@ -328,7 +353,7 @@ static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
         pump(rt, ctx, until);
         if (js_bool(ctx, done)) return 1;
         int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
-        if (wait < 0 || mono_ms() - t0 > ANSWER_MS) return 0;
+        if (wait < 0 || job_stop || mono_ms() - t0 > ANSWER_MS) return 0;
         sleep_ms(wait < 20 ? wait : 20);
     }
 }
@@ -383,7 +408,8 @@ static size_t quote_arg(char *w, const char *arg) {
     return n;
 }
 
-/* Runs curl.exe with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. */
+/* Runs curl.exe with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. A stopped job ends it.
+ * Its stdout is read after it has ended, so it must fit the pipe: only -w writes there, a few bytes. */
 static int run_curl(char **argv, char *out, size_t cap) {
     size_t len = 0;
     for (char **p = argv; *p; p++) len += quote_arg(NULL, *p) + 1;
@@ -419,12 +445,13 @@ static int run_curl(char **argv, char *out, size_t cap) {
         CloseHandle(rd);
         return -1;
     }
+    while (WaitForSingleObject(pi.hProcess, 50) == WAIT_TIMEOUT)
+        if (job_stop) TerminateProcess(pi.hProcess, 1);
     size_t n = 0;
     DWORD got = 0;
     while (n + 1 < cap && ReadFile(rd, out + n, (DWORD)(cap - 1 - n), &got, NULL) && got > 0) n += got;
     out[n] = 0;
     CloseHandle(rd);
-    WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
@@ -432,7 +459,7 @@ static int run_curl(char **argv, char *out, size_t cap) {
     return (int)code;
 }
 #else
-/* Runs `curl` with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. */
+/* Runs `curl` with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. A stopped job ends it. */
 static int run_curl(char **argv, char *out, size_t cap) {
     int fds[2];
     if (pipe(fds) != 0) return -1;
@@ -448,6 +475,9 @@ static int run_curl(char **argv, char *out, size_t cap) {
         close(fds[0]);
         return -1;
     }
+    struct pollfd end = {fds[0], POLLIN, 0};
+    while (poll(&end, 1, 50) == 0)
+        if (job_stop) kill(pid, SIGKILL);
     size_t n = 0;
     ssize_t k;
     while (n + 1 < cap && (k = read(fds[0], out + n, cap - 1 - n)) > 0) n += (size_t)k;
@@ -737,6 +767,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     int n = 0;
     argvc[n++] = "curl";
     argvc[n++] = "-sS";
+    argvc[n++] = "-g"; /* brackets and braces in an address are sent as they are, not read as a list of addresses */
     argvc[n++] = "-L";
     argvc[n++] = "--max-time";
     argvc[n++] = secs;
@@ -850,7 +881,8 @@ static JSContext *new_host(JSRuntime **rt_out) {
     return ctx;
 }
 
-/* Loads the shim and the script. Returns 0 when both ran, else -1 with g_err set. */
+/* Loads the shim and the script, and waits until it has declared its platforms: some scripts ask their server first. A script that
+ * declares nothing and waits for nothing returns at once. Returns 0 when both ran, else -1 with g_err set. */
 static int load_script(JSRuntime *rt, JSContext *ctx, const char *path) {
     if (run_js(ctx, SHIM, strlen(SHIM), "<shim>") != 0) return -1;
     size_t n = 0;
@@ -859,9 +891,14 @@ static int load_script(JSRuntime *rt, JSContext *ctx, const char *path) {
         snprintf(g_err, sizeof g_err, "cannot read %s", path);
         return -1;
     }
+    JSValue g = JS_GetGlobalObject(ctx), about = JS_GetPropertyStr(ctx, g, "__about"), raw = JS_NewStringLen(ctx, src, n);
+    JS_FreeValue(ctx, JS_Call(ctx, about, g, 1, &raw));
+    JS_FreeValue(ctx, raw);
+    JS_FreeValue(ctx, about);
+    JS_FreeValue(ctx, g);
     int rc = run_js(ctx, src, n, path);
     free(src);
-    pump(rt, ctx, mono_ms() + DEADLINE_MS);
+    if (rc == 0) wait_for(rt, ctx, "globalThis.__inited !== null");
     return rc;
 }
 
@@ -885,6 +922,7 @@ static void drop_script(void) {
 static int script_at(const char *path, int reuse, JSContext **ctx) {
     if (reuse && kept_ctx && kept_path && strcmp(kept_path, path) == 0) {
         *ctx = kept_ctx;
+        JS_UpdateStackTop(kept_rt); /* each job has its own thread, and QuickJS measures its stack use from this address */
         return 0;
     }
     drop_script();
@@ -999,7 +1037,7 @@ static const char *lx_fetch(const char *url) {
         snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
         return g_out;
     }
-    char *argv[] = {"curl", "-fsSL", "--max-time", "120", "--max-filesize", "209715200", "-o", path, "-K", cfg, NULL};
+    char *argv[] = {"curl", "-gfsSL", "--max-time", "120", "--max-filesize", "209715200", "-o", path, "-K", cfg, NULL};
     char sink[256];
     int rc = run_curl(argv, sink, sizeof sink);
     lx_remove(cfg);
@@ -1044,6 +1082,7 @@ static void job_finish(char *answer) {
     job_answer = answer;
     job_done = 1;
     job_busy = 0;
+    job_stop = 0;
     JOB_UNLOCK();
 }
 
@@ -1057,12 +1096,9 @@ struct job {
 };
 
 static const char *run_job(int op, const char *a, const char *b) {
-    switch (op) {
-    case JOB_PROBE: return lx_probe(a);
-    case JOB_RESOLVE: return lx_resolve(a, b);
-    case JOB_FETCH: return lx_fetch(a);
-    default: return lx_sdk(a);
-    }
+    const char *answer = op == JOB_PROBE ? lx_probe(a) : op == JOB_RESOLVE ? lx_resolve(a, b) : op == JOB_FETCH ? lx_fetch(a) : lx_sdk(a);
+    if (job_stop) drop_script(); /* it may have been stopped halfway, so the next link loads it again */
+    return answer;
 }
 
 static void job_free(struct job *j) {
@@ -1129,8 +1165,14 @@ int32_t lx_job_start(int32_t op, const char *a, const char *b) {
     }
     CloseHandle(t);
 #else
+    /* QuickJS stops a script at 1 MB of stack, and a macOS thread has 512 KB unless asked for more. */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20);
     pthread_t t;
-    if (pthread_create(&t, NULL, job_main, j) != 0) {
+    int failed = pthread_create(&t, &attr, job_main, j);
+    pthread_attr_destroy(&attr);
+    if (failed) {
         job_refused(j);
         return -1;
     }
@@ -1142,6 +1184,13 @@ int32_t lx_job_start(int32_t op, const char *a, const char *b) {
 /* Starts the SDK call `call` on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
 int32_t lx_sdk_start(const char *call) {
     return lx_job_start(JOB_SDK, call, NULL);
+}
+
+/* Ends the job running now, if any: its answer is a failure, and comes at once. */
+void lx_job_stop(void) {
+    JOB_LOCK();
+    if (job_busy) job_stop = 1;
+    JOB_UNLOCK();
 }
 
 /* 1 when the answer is ready, else 0. */

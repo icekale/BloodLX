@@ -530,11 +530,16 @@ pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
 }
 
 /// Starts the link of `song` (a search hit, a leaderboard song or a list's song), as begin_play does. `shown` is the page it was clicked on, whose
-/// line shows its steps. False when nothing started.
+/// line shows its steps. False when nothing started: while another request runs the song waits (begin_replay), in place of any song chosen before.
 pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lxsdk.Native } {
-    // A rejected play writes its line to the page it was clicked on; only a play that starts takes over the line of its page.
     if s.job != 0 {
-        write_note(mut s, shown, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
+        // The song on its way goes on when it is clicked again.
+        if coming(s) == .Some("${song.platform}:${song.songmid}") { return false }
+        leave_play(mut s)
+        s.replay_wait = .None
+        s.problem = ""
+        s.song_wait = .Some(Download { song: song.clone(), page: shown })
+        write_note(mut s, shown, t(s.lang, "上一个请求结束后就播这首…", "Plays once the request before it ends…"))
         return false
     }
     s.play_page = shown
@@ -571,6 +576,7 @@ pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lx
 
 /// The reply to the background request of an import (job 8), or of a play (jobs 9, 10 and 18). True when there is nothing left to wait for.
 pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    if play_left(s) { return drop_answer(mut s, lxsdk.poll_text()) }
     if s.job == 8 { return poll_import(mut s) }
     if s.job == 11 { return poll_download(mut s) }
     if s.job == 18 { return poll_kuwo(mut s) }
@@ -702,24 +708,35 @@ pub fn song_of_track(track: Track) -> lxsdk.Song {
     lxsdk.Song { platform: track.source.clone(), songmid: songmid, name: track.name.clone(), singer: track.singer.clone(), album: track.album.clone(), interval: "", tiers: track.tiers.clone(), hash: track.hash.clone(), song_id: track.song_id.clone(), copyright_id: track.copyright_id.clone(), lrc_url: "", mrc_url: "", trc_url: "" }
 }
 
-/// Starts the link of the saved online song that waits for it (start_track set replay_wait). Its file is downloaded and kept on that track
-/// (add_and_play), and it plays once it is the current one. False when nothing started; the player bar says why.
-// shortcut: while another request runs, play_song refuses, so the replay is dropped and the player bar says so; press play again, upgrade to retry on the next frame.
-pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native } {
-    match s.replay_wait.take() {
-        .Some(at) => {
-            if at >= s.queue.tracks.len() { return false }
-            let track = s.queue.tracks[at].clone()
-            if !play_song(mut s, song_of_track(track), s.page) {
-                // play_song wrote why on the line of this page, which only some pages draw; the player bar shows it on every page.
-                s.problem = note_of(s, s.page)
-                return false
-            }
-            s.replay = .Some(at)
-            true
-        }
-        .None => false
+/// Starts the song that waits, once no request runs: the one clicked on a page (song_wait), else the saved online song at the queue's place
+/// (start_track set replay_wait), whose file is kept on its track (add_and_play). A play the user has left is stopped, so the wait is short.
+/// False when nothing started; the player bar says why.
+/// shortcut: a search, a lyric or cover look-up and a song being saved are not stopped, so the play waits for them; upgrade when one takes long.
+pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
+    if s.job != 0 {
+        if play_left(s) { lxsdk.stop() }
+        return false
     }
+    if s.song_wait.take() is .Some(w) && play_song(mut s, w.song, w.page) { return true }
+    while s.replay_wait.take() is .Some(at) {
+        let .Some(track) = s.queue.tracks.get_cloned(at) else { return false }
+        if !needs_link(track) {
+            start_or_skip(mut s)
+        } else if play_song(mut s, song_of_track(track), s.page) {
+            s.replay = .Some(at)
+            return true
+        } else {
+            replay_failed(mut s, note_of(s, s.page))
+        }
+    }
+    false
+}
+
+/// A saved online song could not be fetched: the player bar says why, since the page's line may not be drawn, and the song after it waits for
+/// begin_replay when the user set the move on.
+priv fn replay_failed(mut s: State, why: str) {
+    s.problem = why.clone()
+    if skip_failed(mut s) { s.replay_wait = s.queue.at }
 }
 
 /// Keeps the downloaded file on the saved song at queue place `at`, if that song is still there; it plays when it is the current one.
@@ -731,7 +748,7 @@ pub fn keep_replay(mut s: State, at: u64, song: lxsdk.Song, path: str) needs { p
         return
     }
     s.queue.tracks[at].path = path.clone()
-    if s.queue.at == .Some(at) { start_current(mut s) }
+    if s.queue.at == .Some(at) { start_or_skip(mut s) }
 }
 
 /// Adds the downloaded file to the queue as the song's track, and plays it. A saved song asked again for its link keeps the file on its track.
@@ -752,6 +769,7 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
             return attempt_failed(mut s, t(s.lang, "解码", "Decode"), t(s.lang, "下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。", "The downloaded file did not decode (HE-AAC, Ogg and some other formats are not supported)."))
         }
     }
+    s.fetched.push(path.clone())
     match s.play_hit.take() {
         .Some(song) => {
             match s.replay.take() {
@@ -765,13 +783,32 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
                 }
             }
         }
-        // The play was abandoned (abandon_source_play): its file is not queued, so nothing keeps it.
-        .None => {
-            let _ = lxsdk.delete_file(path)
-        }
+        .None => {}
     }
     set_source_error(mut s, "")
     play_done(mut s, "")
+}
+
+/// Deletes the online songs fetched in this run, once the window has closed: a later run asks for its own again (tracks_json keeps no path).
+/// The song playing is closed first, since Windows does not delete an open file, and a download still running is stopped.
+/// shortcut: a crash or a shutdown of the computer leaves the files in the temporary folder, upgrade to a folder of our own that each start empties.
+pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native } {
+    unload(mut s)
+    if s.job != 0 {
+        lxsdk.stop()
+        for _ in 0..100 {
+            match lxsdk.poll_text() {
+                .Pending => playback.sleep_ms(10)
+                // It ended just before the stop.
+                .Text { text } => {
+                    if s.job == 10 { s.fetched.push(text) }
+                    break
+                }
+                .Failed { message } => break
+            }
+        }
+    }
+    for path in s.fetched { let _ = lxsdk.delete_file(path) }
 }
 
 /// Writes the line of the play now under way: the line of the page it was started from.
@@ -809,8 +846,8 @@ priv fn progress(mut s: State, note: str) {
 
 /// Ends a play or a self-test, leaving `note` on the page it was started from: the sources page for a self-test, else the page the play started on.
 priv fn play_done(mut s: State, note: str) -> bool {
-    // A failed replay of the current song says why in the player bar too, since its page line may not be drawn (a finished one took s.replay).
-    if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { s.problem = note.clone() }
+    // A finished replay took s.replay, so one that is still there with a note has failed.
+    if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { replay_failed(mut s, note) }
     s.job = 0
     s.play_hit = .None
     s.play_from = ""
@@ -839,18 +876,41 @@ priv fn attempt_failed(mut s: State, step: str, why: str) -> bool needs { lxsdk.
     let name = source_name(s.sources.clone(), s.play_from.clone())
     let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
     set_source_error(mut s, note.clone())
-    // An abandoned play reports nothing more: the user has moved on to another track.
-    if s.play_hit.is_none() { return play_done(mut s, "") }
     s.play_fails.push(t(s.lang, "${name}（${step}：${why}）", "${name} (${step}: ${why})"))
     if ask_next(mut s) { return false }
     let text = if s.play_fails.len() > 1 { t(s.lang, "${kind}失败：${std.text.join(s.play_fails.clone(), "；")}", "${kind} failed: ${std.text.join(s.play_fails.clone(), "; ")}") } else { note }
     play_done(mut s, text)
 }
 
-/// A source play still on its way when the user starts another track is abandoned: its reply is dropped, so it cannot start its own song over
-/// the one chosen. A self-test and a download to the folder are not abandoned, and neither is a play that asked no source.
-pub fn abandon_source_play(mut s: State) {
-    if (s.job == 9 || s.job == 10) && !s.play_from.is_empty() && !s.checking && !s.saving { s.play_hit = .None }
+/// Whether the request running now is for a song to play, not for a self-test or a download to the folder.
+priv fn play_runs(s: State) -> bool {
+    !s.checking && !s.saving && (s.job == 9 || s.job == 10 || s.job == 18 || s.job == 20 || s.job == 22 || s.job == 23 || s.job == 27)
+}
+
+/// The id of the song on its way to play, if any.
+pub fn coming(s: State) -> Option<str> {
+    if !play_runs(s) { return .None }
+    let .Some(song) = s.play_hit else { return .None }
+    .Some("${song.platform}:${song.songmid}")
+}
+
+/// Leaves the play on its way, if any, since the user chose another song: begin_replay stops its request, and its answer is dropped.
+pub fn leave_play(mut s: State) {
+    if play_runs(s) { s.play_hit = .None }
+}
+
+/// Whether the request running now is for a play the user has left.
+priv fn play_left(s: State) -> bool { play_runs(s) && s.play_hit.is_none() }
+
+/// Drops the answer to a play the user has left: its file is deleted, and nothing is queued or said. False while it is on its way.
+priv fn drop_answer(mut s: State, reply: lxsdk.TextReply) -> bool needs { lxsdk.Native } {
+    match reply {
+        .Pending => return false
+        // The answer to job 9 is a link from a source script, not a file of ours.
+        .Text { text } => if s.job != 9 { let _ = lxsdk.delete_file(text) }
+        .Failed { message } => {}
+    }
+    play_done(mut s, "")
 }
 
 /// Asks the next enabled source, in the list's order, that offers the song's platform at a checked quality and that this play has not asked.

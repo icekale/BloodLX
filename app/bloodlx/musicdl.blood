@@ -10,9 +10,10 @@
 /// shortcut: Soda's unsigned search/all page gives about 6 to 12 songs and some are member tracks that only have previews; its signed track search and decryption are not used.
 namespace bloodlx
 
-/// The bitrate code Kuwo's link API takes for a quality, as LX names it (music-lib's kuwoQualityCandidates).
+/// The bitrate code Kuwo's link API takes for a quality, as LX names it. For music-lib's "flac" it answers an AAC, an MP3 or an encrypted
+/// file, so both FLACs are asked as "2000kflac".
 pub fn kuwo_br(quality: str) -> str {
-    if quality == "flac24bit" { "2000kflac" } else if quality == "flac" { "flac" } else if quality == "320k" { "320kmp3" } else { "128kmp3" }
+    if quality == "flac24bit" || quality == "flac" { "2000kflac" } else if quality == "320k" { "320kmp3" } else { "128kmp3" }
 }
 
 /// Whether `s` is digits only, so it cannot change the address it is put in: a Kuwo rid, or a 5sing song id.
@@ -30,12 +31,14 @@ pub fn kuwo_link_request(rid: str, quality: str) -> str {
     "https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&from=PC&type=convert_url_with_sign&br=${kuwo_br(quality)}&rid=${rid}&user=C_APK_guanwang_0"
 }
 
-/// The quality of Kuwo's bitrate (kbps, or bps above 100000) and format, as LX names it; "" below 96 kbps.
-pub fn kuwo_quality(bitrate: u64, format: str) -> str {
+/// Whether an answer of `bitrate` (kbps, or bps above 100000) and `format` is the quality asked, as LX names it. A format the decoder
+/// cannot read, such as Kuwo's encrypted mflac, is none.
+/// shortcut: Kuwo says 2000 kbps for a FLAC of 16 bits and of 24, so a 24-bit one asked for can be of 16; upgrade when its answer says which.
+pub fn kuwo_gives(quality: str, bitrate: u64, format: str) -> bool {
+    if quality == "flac24bit" || quality == "flac" { return format == "flac" }
+    if format != "mp3" && format != "aac" { return false }
     let kbps = if bitrate > 100000 { bitrate / 1000 } else { bitrate }
-    if format.contains("flac") {
-        if kbps >= 1000 { "flac24bit" } else { "flac" }
-    } else if kbps >= 280 { "320k" } else if kbps >= 96 { "128k" } else { "" }
+    if quality == "320k" { kbps >= 280 } else { kbps >= 96 && kbps < 280 }
 }
 
 /// The link in Kuwo's answer `body` for song `rid` at `quality`. "" when the answer is not JSON or has no link, or when it is for
@@ -50,7 +53,7 @@ pub fn kuwo_link_of(body: str, rid: str, quality: str) -> str {
         .Err(_) => return ""
     }
     let bitrate: Option<u64> = try std.num.parse_u64(lxsdk.text_of(data, "bitrate"))
-    if lxsdk.text_of(data, "rid") != rid || kuwo_quality(bitrate ?? 0u64, lxsdk.text_of(data, "format")) != quality { return "" }
+    if lxsdk.text_of(data, "rid") != rid || !kuwo_gives(quality, bitrate ?? 0u64, lxsdk.text_of(data, "format")) { return "" }
     lxsdk.text_of(data, "url")
 }
 
@@ -740,10 +743,9 @@ pub fn begin_song_download(mut s: State, list: bool, i: u64) -> bool needs { lxs
     start_downloads(mut s, page)
 }
 
-/// Puts every song of the page that can be downloaded into the queue: the board's on the leaderboards, the open list's on the
-/// recommended page, else the table's. Songs already waiting are not put in twice. False when nothing started; the line says why.
-pub fn download_all(mut s: State) -> bool needs { lxsdk.Native } {
-    let page = s.page
+/// Puts every song that can be downloaded into the queue: the board's for `.Charts`, the open list's for `.Discover` (the recommended page
+/// shows both), else the table's. Songs already waiting are not put in twice. False when nothing started; the line of `page` says why.
+pub fn download_all(mut s: State, page: Page) -> bool needs { lxsdk.Native } {
     let songs: Vec<lxsdk.Song> = Vec.new()
     if page == .Charts {
         songs = s.board_songs.clone()
@@ -766,10 +768,10 @@ pub fn download_all(mut s: State) -> bool needs { lxsdk.Native } {
 }
 
 /// The button over a whole list: “全部下载” puts its songs in the queue (download_all), and while the queue holds songs it stops the queue
-/// instead; the song being downloaded still finishes.
-pub fn download_all_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str) {
+/// instead; the song being downloaded still finishes. `page` says which list, as in download_all.
+pub fn download_all_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, page: Page) {
     if s.downloads.is_empty() {
-        pill_button(mut v, c, key, t(s.lang, "全部下载", "Download all"), .DownloadAll)
+        pill_button(mut v, c, key, t(s.lang, "全部下载", "Download all"), .DownloadAll(page))
     } else {
         pill_button(mut v, c, key, t(s.lang, "停止下载（还剩 ${s.downloads.len()} 首）", "Stop downloads (${s.downloads.len()} left)"), .StopDownloads)
     }
