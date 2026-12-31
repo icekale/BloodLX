@@ -90,6 +90,12 @@
       // Node clamps both ends to the buffer; a view past its end would throw "invalid length".
       const from = Math.min(Math.max(start || 0, 0), this.length);
       const to = Math.min(end === undefined ? this.length : end, this.length);
+      // Migu's words, which the host's functions do not read.
+      if (enc === 'utf16le') {
+        let text = '';
+        for (let i = from; i + 1 < to; i += 2) text += String.fromCharCode(this[i] | (this[i + 1] << 8));
+        return text;
+      }
       return __encode(new Uint8Array(this.buffer, this.byteOffset + from, to - from), enc || 'utf8');
     }
   }
@@ -3454,7 +3460,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     return getMusicInfos([copyrightId]).then((data) => data[0]);
   };
   var getMusicInfos = async (copyrightIds) => {
-    return filterMusicInfoList(await Promise.all(createGetMusicInfosTask(copyrightIds)).then((data) => data.flat()));
+    return filterMusicInfoList(await createGetMusicInfosTask(copyrightIds).then((data) => data.flat()));
   };
 
   // lx-music/src/renderer/utils/musicSdk/mg/utils/mrc.js
@@ -3626,11 +3632,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     }
   };
 
-  // shims/mg-pic.js
-  var mg_pic_default = {
+  // lx-music/src/renderer/utils/musicSdk/mg/pic.js
+  var pic_default3 = {
     async getPic(songInfo) {
-      const resp = await httpFetch("https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceType=2", { method: "POST", form: { resourceId: songInfo.songmid } }).promise;
-      return resp.body?.resource?.[0]?.albumImgs?.[0]?.img || null;
+      const info = await getMusicInfo(songInfo.songmid);
+      return info.img;
     }
   };
 
@@ -3775,7 +3781,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
     tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default, pages: qq_default },
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
-    mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: mg_pic_default },
+    mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: pic_default3 },
     wy: { musicSearch: wy_search_default },
     image: { fetch: image_default },
     webdav: { folder: webdav_default },
