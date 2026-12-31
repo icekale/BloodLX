@@ -64,16 +64,19 @@ const duet = { albumMID: '000SZnEN36HVRI', albumName: '叶惠美', singerName: '
 const cover = 'https://y.gtimg.cn/music/photo_new/T002R500x500M000000SZnEN36HVRI.jpg';
 assert.deepEqual(await call({ [second(8)]: { code: 0, data: { album: { list: [duet] } } } }, 'tx.pages', 'albums', '张惠妹', 2), page({ list: [{ mid: '000SZnEN36HVRI', name: '叶惠美', img: cover, singer: '夜未央、小可', date: '2019-12-26', song_count: 10 }] }));
 
-// The second page of a tag's playlists, of the recommended ones and of a search: a card has its number of songs, and none needs an author or a picture.
+// The second page of a tag's playlists, of the recommended ones and of a search: a card has its number of songs, and none needs an author or a
+// picture. What QQ leaves out is empty, not the word undefined.
 const basic = { tid: 9014142068, title: '动感节奏', play_cnt: 5557707, song_cnt: 325, desc: '去健身吧' };
+const bare = { title: '只有名字' };
 const cards = [
-  [{ [encodeURIComponent('"category_id":132,"size":36,"page":1')]: { code: 0, playlist: { data: { content: { v_item: [{ basic }] } } } } }, 'getList', -1, 132, 2],
-  [{ [encodeURIComponent('"From":36,"Size":36')]: { code: 0, playlist: { data: { FeedRsp: { List: [{ Playlist: { basic } }] } } } } }, 'getList', -1, null, 2],
-  [{ 'page_no=1&num_per_page=20': { code: 0, data: { list: [{ dissid: '9014142068', dissname: '动感节奏', listennum: 5557707, song_count: 325, introduction: '去健身吧' }] } } }, 'search', '动感', 2],
+  [{ [encodeURIComponent('"category_id":132,"size":36,"page":1')]: { code: 0, playlist: { data: { content: { v_item: [{ basic }, { basic: bare }] } } } } }, 'getList', -1, 132, 2],
+  [{ [encodeURIComponent('"From":36,"Size":36')]: { code: 0, playlist: { data: { FeedRsp: { List: [{ Playlist: { basic } }, { Playlist: { basic: bare } }] } } } } }, 'getList', -1, null, 2],
+  [{ 'page_no=1&num_per_page=20': { code: 0, data: { list: [{ dissid: '9014142068', dissname: '动感节奏', listennum: 5557707, song_count: 325, introduction: '去健身吧' }, { dissname: '只有名字' }] } } }, 'search', '动感', 2],
 ];
 for (const [answers, method, ...args] of cards) {
-  const [card] = (await call(answers, 'tx.songList', method, ...args)).value.list;
+  const [card, named] = (await call(answers, 'tx.songList', method, ...args)).value.list;
   assert.deepEqual([card.id, card.name, card.play_count, card.total, card.desc], ['9014142068', '动感节奏', '555.7万', 325, '去健身吧'], method);
+  assert.deepEqual([named.id, named.name, named.play_count], ['', '只有名字', ''], method);
 }
 
 // The tags of the playlists. The hot ones are on a web page: when it does not answer there are none, and the groups stay.

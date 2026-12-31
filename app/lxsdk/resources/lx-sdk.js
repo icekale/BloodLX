@@ -267,7 +267,7 @@
   var formatPlayCount = (num) => {
     if (num > 1e8) return `${Math.trunc(num / 1e7) / 10}\u4EBF`;
     if (num > 1e4) return `${Math.trunc(num / 1e3) / 10}\u4E07`;
-    return String(num);
+    return String(num ?? "");
   };
   var dom_title2 = document.getElementsByTagName("title")[0];
   var decodeName = (str = "") => {
@@ -2581,7 +2581,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
           list: (body.data?.list || []).map((item) => {
             return {
               play_count: formatPlayCount(item.listennum),
-              id: String(item.dissid),
+              id: String(item.dissid || ""),
               author: decodeName(item.creator?.name),
               name: decodeName(item.dissname),
               time: dateFormat(item.createtime, "Y-M-D"),
