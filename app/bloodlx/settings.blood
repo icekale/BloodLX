@@ -35,6 +35,8 @@ pub enum PrefsMsg {
     PickDownloadDir
     /// No music folder any more: the local page shows the saved queue again.
     DropMusicDir
+    /// Deletes the covers that were downloaded.
+    ClearCovers
     /// A page of the project opens in the browser: SITE and this after it.
     OpenSite(str)
 }
@@ -89,8 +91,8 @@ pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
             s.music_dir = ""
             s.library = s.queue.tracks.clone()
         }
-        // The dialog and the browser are the window loop's (answer).
-        .PickDownloadDir | .OpenSite(_) => {}
+        // The dialog, the files and the browser are the window loop's (answer).
+        .PickDownloadDir | .ClearCovers | .OpenSite(_) => {}
     }
 }
 
@@ -384,7 +386,7 @@ priv fn lyric_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         let label = t(s.lang, "歌词字号", "Lyric size")
         setting(mut v, c, "size", label, "") { mut v =>
             let (at, step) = (lyric_size_ratio(s.lyric_size), 1.0 / (LYRIC_MAX - LYRIC_MIN).to_f32())
-            value_slider(s, mut v, c, "slider", "$label ${s.lyric_size}", 180.0, false, at, 0.0, step, |r: f32| -> Msg { .LyricSize(r) })
+            value_slider(s, mut v, c, "slider", "$label ${s.lyric_size}", 180.0, false, at, 0.0, step, |r: f32| -> Msg { .LyricSize(lyric_size_at(r)) })
             v.row("value", ui.Box { w: .Fixed { pt: 18.0 }, h: .Hug, justify: .End }) { mut v =>
                 v.text("points", "${s.lyric_size}", v.style(inked(13.0, ui.FACE_REGULAR, c.muted)))
             }
@@ -484,7 +486,7 @@ priv fn source_line(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
             small_print(mut v, "path", src.path, c.faint)
             if !src.last_error.is_empty() {
                 small_print(mut v, "error", t(s.lang, "上次失败：${src.last_error}", "Last failure: ${src.last_error}"), c.danger)
-                let slow = t(s.lang, "脚本的一次请求 20 秒没有返回就算失败", "A request of the script that has not returned in 20 seconds fails")
+                let slow = t(s.lang, "脚本的一次请求 20 秒没有返回就算失败", "A request fails after 20 seconds without an answer")
                 small_print(mut v, "error-hint", slow, c.muted)
             }
         }
@@ -541,6 +543,13 @@ priv fn storage_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             s, mut v, c, "download", t(s.lang, "下载文件夹", "Download folder"), s.download_dir, usual
             .DownloadDir(""), .Prefs(.PickDownloadDir), .None, |move d: str| -> Msg { .DownloadDir(d) }
         )
+        rule(mut v, c, "rule-cache")
+        let clear = t(s.lang, "清除缓存", "Clear the cache")
+        let covers = t(s.lang, "从网上下载的封面，最多占 256 MB，需要时会重新下载", "Covers from the net, up to 256 MB, downloaded again when needed")
+        setting(mut v, c, "cache", clear, covers) { mut v =>
+            button(s, mut v, c, "clear", t(s.lang, "清除", "Clear"), true, .Prefs(.ClearCovers))
+        }
+        v.describe(0u8, clear)
     }
 }
 
@@ -549,7 +558,7 @@ priv fn storage_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
 priv fn webdav_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     group(mut v, c, "webdav", Page.title(.Remote, s.lang)) { mut v =>
         let address = t(s.lang, "地址", "Address")
-        setting(mut v, c, "url", address, t(s.lang, "WebDAV 服务器，可以带文件夹", "Of a WebDAV server; it may end in a folder")) { mut v =>
+        setting(mut v, c, "url", address, t(s.lang, "WebDAV 服务器，可以带文件夹", "WebDAV, may end in a folder")) { mut v =>
             v.row("room", ui.Box { w: .Fixed { pt: FIELD_W }, h: .Hug }) { mut v =>
                 text_field(s, mut v, c, "field", "https://", s.webdav.url, false, .None, |move u: str| -> Msg { .WebdavUrl(u) })
             }
@@ -566,7 +575,7 @@ priv fn webdav_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         }
         v.describe(0u8, user)
         rule(mut v, c, "rule-password")
-        let plain = t(s.lang, "和账号一起明文保存在 config.json 里", "Saved with the user as plain text in config.json")
+        let plain = t(s.lang, "和账号一起明文保存在 config.json 里", "Saved as plain text in config.json")
         setting(mut v, c, "password", t(s.lang, "密码", "Password"), plain) { mut v =>
             v.row("room", ui.Box { w: .Fixed { pt: FIELD_W }, h: .Hug }) { mut v => secret_field(s, mut v, c, "field") }
         }
@@ -607,7 +616,7 @@ priv fn key_row(mut v: ui.View<Msg>, c: Palette, i: u64, label: str, about: str,
     setting(mut v, c, "key-$i", label, about) { mut v =>
         v.row("caps", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
             for k in 0u64..keys.len() {
-                let cap = ui.Style { bg: .Some(c.sage(if c.is_dark { 3 } else { 2 })), border: .Some(c.ink(c.card, 0.1)), border_w: 1.0, radius: 6.0 }
+                let cap = ui.Style { bg: .Some(c.sage(if c.is_dark { 3 } else { 2 })), border: .Some(c.sage(6)), border_w: 1.0, radius: 6.0 }
                 let w = std.f32.ceil(v.measure_text(keys[k], font(12.0, ui.FACE_REGULAR)))
                 let (look, wide) = if keys[k] == "+" { (ui.Style {}, w) } else { (cap, std.num.max(w + 14.0, 24.0)) }
                 v.row("cap-$k", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>

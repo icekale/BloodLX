@@ -96,8 +96,9 @@ pub struct Net {
     pub daily: Paged<Track> = Paged {}
     pub daily_left: u64 = 0
     pub daily_pool: Vec<Track> = Vec.new()
-    /// The songs heard most: the first of those charts.
+    /// Those two charts themselves: the songs heard most, and the new ones.
     pub heard: Paged<Track> = Paged {}
+    pub newest: Paged<Track> = Paged {}
     pub picks: Paged<Head> = Paged {}
     /// The tags of the playlists, by group, and those used most.
     pub tags: Paged<lxsdk.TagGroup> = Paged {}
@@ -139,6 +140,7 @@ pub fn need(mut s: State) {
             if s.net.daily.load == .None {
                 s.net.daily.load = .Coming
                 s.net.heard.load = .Coming
+                s.net.newest.load = .Coming
                 s.net.daily_left = DAILY_BOARDS.len()
                 s.net.daily_pool = Vec.new()
                 for i in 0..DAILY_BOARDS.len() { ask(mut s, .Daily(DAILY_BOARDS[i].clone())) }
@@ -233,7 +235,7 @@ priv fn need_shelf(mut s: State) {
 pub fn page_waits(s: State) -> bool {
     let f = s.net.find
     match s.page {
-        .Home => s.net.daily.awaited() || s.net.heard.awaited() || s.net.picks.awaited()
+        .Home => s.net.daily.awaited() || s.net.heard.awaited() || s.net.newest.awaited() || s.net.picks.awaited()
         .Charts => s.net.boards.awaited()
         .Search => f.songs.awaited() || f.artists.awaited() || f.albums.awaited() || f.lists.awaited() || s.net.hot.awaited()
         .Square => s.net.square.awaited()
@@ -247,9 +249,10 @@ pub fn page_waits(s: State) -> bool {
 pub fn again(mut s: State) {
     match s.page {
         .Home => {
-            if s.net.daily.load is .Failed(_) || s.net.heard.load is .Failed(_) {
+            if s.net.daily.load is .Failed(_) || s.net.heard.load is .Failed(_) || s.net.newest.load is .Failed(_) {
                 s.net.daily = Paged {}
                 s.net.heard = Paged {}
+                s.net.newest = Paged {}
             }
             s.net.picks.retry()
         }
@@ -312,10 +315,6 @@ pub fn pick_tag(mut s: State, id: str) {
 /// Asks for the next page of the list the page ends with; the window loop calls it when that end is near (near_end).
 pub fn need_more(mut s: State) {
     match s.page {
-        .Home => if s.net.picks.has_more() {
-            s.net.picks.load = .Coming
-            ask(mut s, .Picks(s.net.picks.page + 1))
-        }
         .Square => if s.net.square.has_more() {
             s.net.square.load = .Coming
             ask(mut s, .Square(s.net.tag.clone(), s.net.square.page + 1))
@@ -535,6 +534,9 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
                 if id == DAILY_BOARDS[0] {
                     s.net.heard.take(songs.clone(), 1)
                     s.net.heard.ended = true
+                } else {
+                    s.net.newest.take(songs.clone(), 1)
+                    s.net.newest.ended = true
                 }
                 daily_arrived(mut s, songs, "")
             }
@@ -681,7 +683,7 @@ priv fn failed(mut s: State, w: Want, why: str) {
     match w {
         .Boards => s.net.boards.load = bad
         .Daily(id) => {
-            if id == DAILY_BOARDS[0] { s.net.heard.load = bad }
+            if id == DAILY_BOARDS[0] { s.net.heard.load = bad } else { s.net.newest.load = bad }
             daily_arrived(mut s, Vec.new(), why)
         }
         .Picks(_) => s.net.picks.load = bad

@@ -1,176 +1,319 @@
 namespace bloodlx
 
-/// The lyric of the fixture song in tools/bloodlx-shot/fixtures/song.lrc, with its translations paired as read_lrc pairs them.
-priv fn glide_lrc() -> Vec<LrcLine> {
-    pair_translations(parse_lrc("[00:10.00]Morning light over the harbor wall\n[00:10.00]港口墙上的晨光\n[00:15.20]Small boats wake and slip their ropes\n[00:15.20]小船醒来，解开缆绳\n[00:21.00]Gulls are counting out the tide\n[00:21.00]海鸥在数着潮水\n[00:26.80]Every window hums a little song\n[00:26.80]每扇窗都轻轻哼着歌\n[00:33.50]\n[00:38.00]We will row until the lamps go out\n[00:38.00]我们一直划到灯火熄灭\n[00:44.00]And the water keeps the light for us\n[00:44.00]而水替我们留着光\n"))
-}
-
-/// The play page's lyric tab at song position `pos`.
-priv fn lyric_tab(pos: u64) -> State {
-    State { now_open: true, now_tab: 0, lrc: glide_lrc(), position_ms: pos }
-}
-
-/// Draws one frame of the play page at motion time `now` ns, and returns the y of the run that reads `word`, or -1 when none does.
-priv fn frame_y(mut w: ui.Scene<Msg>, mut sh: ui.Window, mut s: State, now: u64, word: str) -> f32 {
-    w.invalidate()
-    w.input_with(mut s, ui.Input.Tick { now_ns: now }, draw, |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
-    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
-    let fb = ui.engine.FrameBuffers.new()
-    fb.ensure_for(w.slab.v.decl, w.slab.shown)
-    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
-    let bytes = w.slab.v.decl.bytes.view_of()
-    let y: f32 = -1.0
-    for i in 0..fb.runs.len() {
-        let r = fb.runs[i]
-        let text = std.text.from_utf8_lossy(bytes[r.byte_off.to_u64()..r.byte_off.to_u64() + r.byte_len.to_u64()])
-        if text == word { y = std.simd.f32x4.lane(r.rect, 1) + std.simd.f32x2.lane(r.shift, 1) }
-    }
-    y
-}
-
 priv fn near(a: f32, b: f32, tol: f32) -> bool {
     if a > b { a - b <= tol } else { b - a <= tol }
 }
 
-test "the lyric window glides to the next line sung, and that line rests 30% down the pane" {
-    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
-    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-    let rest = pane_top() + LYRIC_SUNG_AT * pane_height(WINDOW_H)
-    // Gulls is sung at 23.275 s: it rests at 30% of the pane.
-    assert near(frame_y(mut w, mut sh, mut lyric_tab(23275), 1000000000, "Gulls"), rest, 0.5)
-    // At the change to Every (26.8 s) the window has not moved yet, and Gulls moves up a line.
-    assert near(frame_y(mut w, mut sh, mut lyric_tab(27000), 1000000000, "Gulls"), rest, 0.5)
-    let mid = frame_y(mut w, mut sh, mut lyric_tab(27000), 1125000000, "Gulls")
-    let landed = frame_y(mut w, mut sh, mut lyric_tab(27000), 1500000000, "Gulls")
-    assert mid < rest - 1.0 && mid > landed + 1.0
-    assert near(frame_y(mut w, mut sh, mut lyric_tab(27000), 1250000000, "Gulls"), landed, 2.0)
-    assert near(frame_y(mut w, mut sh, mut lyric_tab(27000), 1500000000, "Every"), rest, 0.5)
-}
-
-test "a click on the line sung seeks to its start" {
-    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
-    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-    let rest = pane_top() + LYRIC_SUNG_AT * pane_height(WINDOW_H)
-    let _ = frame_y(mut w, mut sh, mut lyric_tab(23275), 1000000000, "Gulls")
-    let hit = w.pick(ui.authority.Lane.Control, 900.0, rest + 10.0)
-    assert hit is .Some(_)
-    let st = lyric_tab(23275)
-    match hit {
-        .Some(p) => w.dispatch_pick_with(mut st, p, draw, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
-            match msg {
-                .SeekLine(ms) => app.position_ms = ms
-                _ => {}
-            }
-            cmds
-        })
-        .None => {}
+test "the parts of the play page keep Lilt's places in windows from the smallest to a large one" {
+    // The window, and in it the cover's side, the column's, its left end, the cover's top, and where the pane starts and how wide it is.
+    for (w, h, want) in [
+        (880.0f32, 580.0f32, [144.0f32, 280.0, 72.0, 97.87, 424.0, 384.0])
+        (960.0, 640.0, [204.0, 280.0, 72.0, 97.87, 424.0, 464.0])
+        (1174.0, 856.0, [420.0, 420.0, 72.0, 97.87, 564.0, 538.0])
+        (1180.0, 780.0, [344.0, 344.0, 72.0, 97.87, 488.0, 620.0])
+        (1440.0, 900.0, [440.0, 440.0, 80.0, 109.87, 592.0, 768.0])
+        (1920.0, 1080.0, [440.0, 440.0, 320.0, 199.87, 832.0, 768.0])
+    ] {
+        let p = now_places(w, h)
+        let got: [f32; 6] = [p.cover, p.side, p.x, p.y, p.pane_x, p.pane_w]
+        for i in 0u64..6 { assert near(got[i], want[i], 0.02) }
     }
-    assert st.position_ms == 21000
 }
 
-test "the stage style choice is kept in the state, and Flow is the default" {
+test "the parts of the page come in one after the other, the header first, and all are there at the end" {
+    for n in 0u64..5 {
+        assert rise(0.3, n) == 0.0 && rise(1.0, n) == 1.0
+        assert n == 0 || rise(0.6, n) < rise(0.6, n - 1)
+    }
+}
+
+/// The lines of a song with their translations, one line without words among them.
+priv fn page_lines() -> Vec<LrcLine> {
+    pair_translations(parse_lrc("[00:00.10]Morning light over the harbor wall\n[00:00.10]港口墙上的晨光\n[00:00.30]Small boats wake and slip their ropes\n[00:00.30]小船醒来，解开缆绳\n[00:00.50]\n[00:00.60]Gulls are counting out the tide\n[00:00.60]海鸥在数着潮水\n[00:00.80]Every window hums a little song\n[00:00.80]每扇窗都轻轻哼着歌\n"))
+}
+
+/// The play page over the page of the library, `n` songs in the queue and the first one chosen.
+priv fn page_state(pane: NowPane, n: u64) -> State {
+    State { now_open: true, now: Now { pane }, page: .Local, library: many_songs(20), queue: Queue { tracks: many_songs(n), at: .Some(0) }, lrc: page_lines(), position_ms: 400 }
+}
+
+/// Draws the window as `s` says at `now` milliseconds of its clock.
+priv fn draw_at(mut w: ui.Scene<Msg>, mut sh: ui.Window, s: State, now: u64) {
+    w.invalidate()
+    let st = s.clone()
+    w.input_with(mut st, ui.Input.Tick { now_ns: 1_000_000_000 + now * 1_000_000 }, draw, |mut _st: State, move _msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { cmds })
+    lay_out(mut w, mut sh, s)
+}
+
+/// Draws the window with the pointer in the middle of the page, which brings the page's header up.
+priv fn wake_header(mut w: ui.Scene<Msg>, mut sh: ui.Window, mut s: State) needs { playback.Native } {
+    draw_at(mut w, mut sh, s, 0)
+    send(mut w, mut s, ui.Input.Move { x: WINDOW_W / 2.0, y: 90.0 })
+    for at in [20u64, 500] { draw_at(mut w, mut sh, s, at) }
+}
+
+test "the tabs and Ctrl+1 to 4 show the panes, and the queue opens with the song that plays at its top" {
     provide { playback.Native } {
-        let s = State {}
-        assert s.stage_style == STYLE_FLOW
-        update(mut s, .StageStyle(STYLE_TILT))
-        assert s.stage_style == STYLE_TILT
-        update(mut s, .StageStyle(STYLE_STEPS))
-        assert s.stage_style == STYLE_STEPS
+        let s = page_state(.Lyrics, 40)
+        s.queue.at = .Some(20)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let digits: [u32; 4] = ['1', '2', '3', '4']
+        wake_header(mut w, mut sh, mut s)
+        for i in [3u64, 1, 0, 2] {
+            draw_at(mut w, mut sh, s, 600)
+            click_id(mut w, mut s, now_id().child("now-head").child("now-tabs").child(["tab-lyrics", "tab-stage", "tab-queue", "tab-wall"][i]))
+            assert s.now.pane == NOW_PANES[i]
+            s.now.pane = NOW_PANES[(i + 1) % 4]
+            draw_at(mut w, mut sh, s, 700)
+            send(mut w, mut s, ui.Input.Key { key: .Char { ch: digits[i] }, mods: ui.Mods { cmd: true } })
+            assert s.now.pane == NOW_PANES[i]
+        }
+        assert s.panes[Area.Now.ix()].y == 20.0 * QUEUE_PITCH
     }
 }
 
-/// Five songs on the wall, the first playing, with the wall tab open.
-priv fn wall_tab(at: u64) -> State {
-    State { queue: Queue { tracks: [Track { id: "a", name: "a", path: "music/a.flac" }, Track { id: "b", name: "b", path: "music/b.flac" }, Track { id: "c", name: "c", path: "music/c.flac" }, Track { id: "d", name: "d", path: "music/d.flac" }, Track { id: "e", name: "e", path: "music/e.flac" }], at: .Some(at) }, now_open: true, now_tab: WALL_TAB }
-}
-
-test "the play page's tabs end with the wall, on the row of the songs to play next" {
-    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
-    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-    let next = frame_y(mut w, mut sh, mut wall_tab(0), 1000000000, "待播放")
-    let wall = frame_y(mut w, mut sh, mut wall_tab(0), 1000000000, "壁纸")
-    assert next >= 0.0 && wall >= 0.0
-    assert near(next, wall, 0.5)
-}
-
-test "a click on a wall tile sends PlayAt for its song" {
-    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
-    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-    let _ = frame_y(mut w, mut sh, mut wall_tab(0), 1000000000, "壁纸")
-    // The pane is WALL_W wide at the window's right, with its columns centred across it; the top row starts at the pane's top.
-    let left = WINDOW_W - PAGE_PAD - WALL_W + (WALL_W - wall_span(4)) / 2.0
-    let hit = w.pick(ui.authority.Lane.Control, left + 3.0 * WALL_PITCH + WALL_TILE / 2.0, pane_top() + WALL_TOP + WALL_TILE / 2.0)
-    assert hit is .Some(_)
-    let st = wall_tab(0)
-    match hit {
-        .Some(p) => w.dispatch_pick_with(mut st, p, draw, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
-            match msg {
-                .PlayAt(i) => app.queue.at = .Some(i)
-                _ => {}
-            }
-            cmds
-        })
-        .None => {}
-    }
-    assert st.queue.at == .Some(3)
-}
-
-test "with translations off, a lyric line shows no translation under it" {
-    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
-    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-    assert frame_y(mut w, mut sh, mut lyric_tab(10500), 1000000000, "港") > 0.0
-    let off = lyric_tab(10500)
-    off.show_translation = false
-    assert frame_y(mut w, mut sh, mut off, 2000000000, "港") == -1.0
-    assert frame_y(mut w, mut sh, mut off, 2000000000, "Morning") > 0.0
-}
-
-test "the lyric size slider runs from 20 to 40 points in whole points, and shows a size where it would set it" {
-    assert lyric_size_at(0.0) == 20 && lyric_size_at(1.0) == 40 && lyric_size_at(0.5) == 30
-    assert lyric_size_at(-1.0) == 20 && lyric_size_at(2.0) == 40
-    assert lyric_size_at(lyric_size_ratio(33)) == 33 && lyric_size_ratio(LYRIC_SIZE.to_u64()) == 0.5
-    assert lyric_size_ratio(0) == 0.0 && lyric_size_ratio(99) == 1.0
-}
-
-test "the full-screen cover keeps its size while the room allows it, shrinks beside a narrow pane, and leaves under 120 points" {
-    assert now_cover_side(WINDOW_W, WINDOW_H, pane_width(State {}, WINDOW_W)) == NOW_COVER
-    let narrow = pane_width(State {}, WIN_MIN_W)
-    assert narrow == PANE_MIN_W
-    assert now_cover_side(WIN_MIN_W, WIN_MIN_H, narrow) == 137.0
-    assert now_cover_side(WIN_MIN_W, WIN_MIN_H, STAGE_W) == 0.0
-}
-
-test "a grown word stays inside the stage" {
-    // 100 wide, grown to 1.5 about its middle: 25 out on each side
-    assert inside_stage(10.0, 100.0, 1.5, 520.0) == 25.0
-    assert inside_stage(500.0, 100.0, 1.5, 520.0) == 395.0
-    assert inside_stage(200.0, 100.0, 1.5, 520.0) == 200.0
-    assert inside_stage(10.0, 100.0, 0.5, 520.0) == 10.0
-}
-
-test "the queue pane builds only the rows through its window, and its offset stops at the first and last rows" {
-    // 300 rows of 56 pt in a 400-pt pane scroll 16400 pt; 7 rows show and 3 more are built past the edge.
-    let (a, b, top, most) = queue_window(300, 400.0, 0.0)
-    assert a == 0 && b == 10 && top == 0.0 && most == 300.0 * ROW_H - 400.0
-    // Past the last row, the window is the last rows and the offset is the most.
-    let (c, d, top2, _) = queue_window(300, 400.0, 99999.0)
-    assert c == 292 && d == 300 && top2 == most
-    assert queue_window(300, 400.0, -50.0).2 == 0.0
-    // A queue shorter than the pane does not scroll.
-    let (e, f, top3, most3) = queue_window(3, 400.0, 500.0)
-    assert e == 0 && f == 3 && top3 == 0.0 && most3 == 0.0
-}
-
-test "the queue's wheel adds its points to the offset it keeps, and the offset stops at the first row and the largest" {
+test "the page closes by its button, Escape, Ctrl+L and Ctrl+[, Escape closes a popover first, and without a song it does not open" {
     provide { playback.Native } {
+        for how in 0u64..4 {
+            let s = page_state(.Lyrics, 3)
+            s.now.pop = how == 1
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            wake_header(mut w, mut sh, mut s)
+            match how {
+                0 => click_id(mut w, mut s, now_id().child("now-head").child("now-shut-at").child("now-shut"))
+                1 => {
+                    send(mut w, mut s, ui.Input.Key { key: .Escape })
+                    assert s.now_open && !s.now.pop
+                    let w2: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+                    let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+                    draw_at(mut w2, mut sh2, s, 0)
+                    send(mut w2, mut s, ui.Input.Key { key: .Escape })
+                }
+                2 => send(mut w, mut s, ui.Input.Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true } })
+                _ => send(mut w, mut s, ui.Input.Key { key: .Char { ch: '[' }, mods: ui.Mods { cmd: true } })
+            }
+            assert !s.now_open
+        }
         let s = State {}
-        // Two notches in a row, with no draw between them, both count.
-        update(mut s, .QueueScroll(56.0, 400.0))
-        update(mut s, .QueueScroll(56.0, 400.0))
-        assert s.queue_y == 112.0
-        update(mut s, .QueueScroll(-500.0, 400.0))
-        assert s.queue_y == 0.0
-        update(mut s, .QueueScroll(9999.0, 400.0))
-        assert s.queue_y == 400.0
+        update(mut s, .ToggleNow)
+        assert !s.now_open
+    }
+}
+
+test "nothing behind the page can be pressed, and an empty place of its header moves the window" {
+    let s = page_state(.Lyrics, 3)
+    // A page of the sidebar, a song of the library, and the queue's button in the player bar; the strip's back button lies under the header.
+    for (x, y) in [(100.0f32, 14.0f32 + title_bar_inset() + 38.0 * 6.0 + 17.0), (470.0, 300.0), (WINDOW_W - 63.0, WINDOW_H - 42.0)] {
+        assert press_sends(s, x, y) == "pull"
+    }
+    assert press_sends(s, SIDEBAR_W + 38.0, 23.0) == "move" && press_sends(s, 100.0, 23.0) == "move"
+}
+
+test "while the page comes up its card grows out of the bar's cover, and what is on it lies still in the window" {
+    let s = page_state(.Queue, 3)
+    s.now_open = false
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    draw_at(mut w, mut sh, s, 0)
+    assert w.rect_of(now_id()) is .None
+    s.now_open = true
+    let last: f32 = 48.0
+    draw_at(mut w, mut sh, s, 10)
+    for at in [20u64, 60, 120, 200, 2000] {
+        draw_at(mut w, mut sh, s, at)
+        let (Option.Some(page), Option.Some(card)) = (w.rect_of(now_id()), w.rect_of(ui.key("window").child("now").child("now-at").child("now-card"))) else { assert false; return }
+        assert near(page.x, 0.0, 0.01) && near(page.y, 0.0, 0.01) && page.w == WINDOW_W && page.h == WINDOW_H
+        assert card.w > last || at == 2000 && card.w == WINDOW_W
+        last = card.w
+    }
+}
+
+test "a click on a line plays from its start, and the lyrics follow the song again" {
+    provide { playback.Native } {
+        let s = with_two()?
+        s.queue.at = .Some(0)
+        start_current(mut s)
+        s.now_open = true
+        s.lrc = page_lines()
+        s.now.browse = .Some(0.0)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        draw_at(mut w, mut sh, s, 0)
+        click_id(mut w, mut s, now_id().child("now-pane-at").child("now-pane").child("lyrics").child("reel").child("line-at").index(3).child("line"))
+        assert s.position_ms >= 590 && s.position_ms <= 610 && s.now.browse is .None
+        finish(mut s)
+    }
+}
+
+test "the wheel looks around in the lyrics up to their end, and the button at their foot leads back" {
+    provide { playback.Native } {
+        let s = page_state(.Lyrics, 3)
+        s.lyric_size = 60
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        draw_at(mut w, mut sh, s, 0)
+        send(mut w, mut s, ui.Input.Wheel { x: 800.0, y: 400.0, dy: 24.0 })
+        let .Some(first) = s.now.browse else { assert false; return }
+        assert first > 0.0
+        send(mut w, mut s, ui.Input.Wheel { x: 800.0, y: 400.0, dy: 24000.0 })
+        let .Some(end) = s.now.browse else { assert false; return }
+        assert end > first && end < 2000.0
+        for at in [100u64, 400] { draw_at(mut w, mut sh, s, at) }
+        click_id(mut w, mut s, now_id().child("now-pane-at").child("now-pane").child("lyric-back-at").child("lyric-back"))
+        assert s.now.browse is .None
+    }
+}
+
+test "a line too long for the pane breaks between its words, and Chinese at any letter; nothing of it is lost" {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_outline_with(State {}, mut sh, ui.OutlineText {}, |_s: State, mut v: ui.View<Msg>| -> () {
+        let face = font(30.0, ui.FACE_BOLD)
+        for (text, words) in [("We will row until the lamps go out", true), ("我们一直划到灯火熄灭为止", false), ("数到 ten 再睡", false)] {
+            let room = 0.4 * v.measure_text(text, face)
+            let rows = lines(mut v, text, face, room, MOST_ROWS)
+            assert rows.len() >= 3
+            let all = ""
+            for r in rows {
+                assert v.measure_text(r, face) <= room
+                all = if words { "$all $r" } else { "$all$r" }
+            }
+            assert all.replace(" ", "") == text.replace(" ", "")
+            assert !words || all.trim() == text
+        }
+        assert lines(mut v, "Short", face, 900.0, MOST_ROWS).len() == 1
+        v.spacer("nothing", .Fill, .Fill)
+    })
+}
+
+test "the lyric size's slider runs over whole points, and each size stands where it is set" {
+    assert lyric_size_at(-1.0) == LYRIC_MIN && lyric_size_at(0.0) == LYRIC_MIN && lyric_size_at(1.0) == LYRIC_MAX && lyric_size_at(2.0) == LYRIC_MAX
+    for n in LYRIC_MIN..LYRIC_MAX + 1 { assert lyric_size_at(lyric_size_ratio(n)) == n }
+}
+
+test "the queue scrolls no further than its ends and only as far as a song needs, and its rows go dim where more follow" {
+    let s = page_state(.Queue, 40)
+    s.queue.at = .Some(39)
+    // 40 rows and 40 points of foot, under 50 points of head, in a pane of 700.
+    assert songs_span(s, 700.0, 50.0) == (1788.0f32, 1788.0f32)
+    s.queue.at = .Some(0)
+    assert songs_span(s, 700.0, 50.0).0 == 0.0
+    // A pane whose head is lower than 48 leaves that much over the song.
+    s.queue.at = .Some(10)
+    assert songs_span(s, 700.0, 16.0).0 == 568.0
+    assert songs_span(page_state(.Queue, 2), 700.0, 50.0) == (0.0f32, 0.0f32)
+    // Row 10 lies from 650 to 708.
+    assert songs_reveal(0.0, 10, 700.0, 50.0) == 8.0 && songs_reveal(700.0, 10, 700.0, 50.0) == 650.0 && songs_reveal(300.0, 10, 700.0, 50.0) == 300.0
+    assert songs_row_at(3, 49.0, 50.0) == .None && songs_row_at(3, 50.0, 50.0) == .Some(0) && songs_row_at(3, 108.5, 50.0) == .None
+    assert songs_row_at(3, 170.0, 50.0) == .Some(2) && songs_row_at(3, 230.0, 50.0) == .None
+    assert songs_seen(10.0, 700.0, 0.0, 500.0) == 1.0 && songs_seen(12.0, 700.0, 100.0, 500.0) == 0.25
+    assert songs_seen(690.0, 700.0, 500.0, 500.0) == 1.0 && songs_seen(670.0, 700.0, 100.0, 500.0) == 0.5
+}
+
+test "in the queue the arrows and the page keys scroll, and Enter plays the song the keyboard is on" {
+    let s = page_state(.Queue, 100)
+    s.panes[Area.Now.ix()] = Pane { most: 5000.0, view: 700.0, head: 50.0 }
+    assert key_sends_from(s, false, .Up) == "line up" && key_sends_from(s, false, .Down) == "line down"
+    assert key_sends_from(s, false, .PageUp) == "screen up" && key_sends_from(s, false, .PageDown) == "screen down"
+    assert key_sends_from(s, false, .Home) == "start" && key_sends_from(s, false, .End) == "end"
+    s.now.pane = .Stage
+    assert key_sends_from(s, false, .Up) == "louder" && key_sends_from(s, false, .Down) == "quieter"
+}
+
+test "the speaker silences the song and gives its volume back, half of the whole at least" {
+    provide { playback.Native } {
+        let s = State { volume: 0.8 }
+        update(mut s, .Now(.Mute))
+        assert s.volume == 0.0
+        update(mut s, .Now(.Mute))
+        assert s.volume == 0.8
+        s.volume = 0.2
+        update(mut s, .Now(.Mute))
+        update(mut s, .Now(.Mute))
+        assert s.volume == 0.5
+    }
+}
+
+test "the backdrop stays the last song's until the next one's cover has come or failed, and the page draws on meanwhile" {
+    provide { ui.WindowHost } {
+        let s = page_state(.Lyrics, 2)
+        s.queue.tracks = [Track { id: "a", name: "A" }, Track { id: "b", name: "B", img: "http://a/b.jpg" }]
+        s.playing = false
+        for n in 0u64..2 { now_tick(mut s, 0, 1_000_000_000 + n) }
+        assert s.now.flow_for == "a" && !now_busy(s)
+        s.queue.at = .Some(1)
+        for n in 0u64..2 { now_tick(mut s, 0, 1_010_000_000 + n) }
+        assert s.now.flow_for == "a" && now_busy(s)
+        let key = Wanted { img: "http://a/b.jpg", size: .Tones }
+        let _ = pics_want(mut s.pics, [key.clone()], 0)
+        now_tick(mut s, 0, 1_020_000_000)
+        assert s.now.flow_for == "a"
+        let _ = s.pics.held.modify(key, |mut e| { e.step = .Failed(9) })
+        now_tick(mut s, 0, 1_030_000_000)
+        assert s.now.flow_for == "b" && s.now.flow.px.is_empty()
+    }
+}
+
+test "a new song starts its lyrics anew with the first picture that shows it, and with the last song the page goes" {
+    provide { playback.Native, ui.WindowHost } {
+        let s = page_state(.Lyrics, 2)
+        now_tick(mut s, 0, 5_000_000_000)
+        assert s.now.fresh && s.now.song == "t0"
+        // Another message before the picture does not make the song an old one.
+        now_tick(mut s, 0, 5_010_000_000)
+        assert s.now.fresh && now_shown(mut s) && !s.now.fresh && !now_shown(mut s)
+        s.now.browse = .Some(30.0)
+        now_tick(mut s, 0, 5_020_000_000)
+        assert !s.now.fresh && s.now.browse == .Some(30.0)
+        s.queue.at = .Some(1)
+        now_tick(mut s, 0, 5_900_000_000)
+        assert s.now.fresh && s.now.browse is .None
+        s.queue = Queue {}
+        now_tick(mut s, 0, 6_000_000_000)
+        assert !s.now_open
+    }
+}
+
+test "the cover goes aside with the pointer and shows the next song, whose cover comes in from the other side" {
+    provide { playback.Native, ui.WindowHost } {
+        let s = page_state(.Lyrics, 4)
+        s.queue.at = .Some(1)
+        s.playing = true
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        now_tick(mut s, 0, 0)
+        assert s.now.turn.way == 0.0 && now_shown(mut s)
+        draw_at(mut w, mut sh, s, 0)
+        let box = now_id().child("now-cover-at").child("now-cover")
+        let reel = box.child("now-cover-reel")
+        let (face, gone) = (reel.child("face-at").child("face"), reel.child("gone-at").child("gone"))
+        let .Some(at) = w.rect_of(box) else { assert false; return }
+        assert near(at.w, now_places(WINDOW_W, WINDOW_H).cover, 0.1) && w.rect_of(gone) is .None
+        let (x, y) = (at.x + 200.0, at.y + 200.0)
+        send(mut w, mut s, ui.Input.Down { x, y })
+        send(mut w, mut s, ui.Input.Move { x: x - 200.0, y: y + 30.0 })
+        for t in [20u64, 300] { draw_at(mut w, mut sh, s, t) }
+        let .Some(aside) = w.rect_of(face) else { assert false; return }
+        // The cover goes along, and neither its place nor the page does.
+        assert near(aside.x, at.x - 200.0, 0.5) && near(aside.y, at.y, 0.1) && w.rect_of(box) == .Some(at)
+        send(mut w, mut s, ui.Input.Up { x: x - 200.0, y: y + 30.0 })
+        assert s.queue.at == .Some(2) && s.now_open
+        now_tick(mut s, 0, 1_000_000)
+        draw_at(mut w, mut sh, s, 310)
+        let (.Some(old), .Some(new)) = (w.rect_of(gone), w.rect_of(face)) else { assert false; return }
+        // It comes in from beside the page, a little smaller.
+        assert near(old.x, at.x - 200.0, 3.0) && near(new.x, at.x + 1.54 * at.w, 0.5) && near(new.w, 0.92 * at.w, 0.1) && now_shown(mut s)
+        for t in [320u64, 400] { draw_at(mut w, mut sh, s, t) }
+        let (.Some(old), .Some(new)) = (w.rect_of(gone), w.rect_of(face)) else { assert false; return }
+        assert old.x < at.x - 210.0 && new.x < at.x + 1.4 * at.w
+        for t in [2000u64, 2010] { draw_at(mut w, mut sh, s, t) }
+        assert w.rect_of(gone) is .None && w.rect_of(face) is .Some(r) && near(r.x, at.x, 0.5)
+        // A new song by itself brings its cover from half its width away.
+        update(mut s, .Prev)
+        now_tick(mut s, 0, 2_000_000)
+        draw_at(mut w, mut sh, s, 2020)
+        assert w.rect_of(face) is .Some(r) && near(r.x, at.x - 0.46 * at.w, 0.5)
     }
 }

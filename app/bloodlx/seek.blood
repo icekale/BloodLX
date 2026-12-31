@@ -1,0 +1,249 @@
+/// The bar of the song, in the player bar and on the play page, in the look the settings choose (s.wave): a line that runs in waves up to a round knob
+/// while the music plays (「波浪」), or a plain line with a drop of glass under the finger that holds it (「标准」). And the line of the play page's volume.
+/// They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_player.go, ui_squiggly.go (both as of
+/// December 20th, 2026) and ui_seek_glass.go.
+namespace bloodlx
+
+/// What the line of the song's bar shows.
+priv struct Slide {
+    /// How much of it is played, 0 to 1.
+    r: f32
+    /// How far the pointer, the finger or the keyboard has warmed it, 0 to 1.
+    hot: f32
+    ink: ui.Color
+    rest: ui.Color
+}
+
+/// The wave swells in 800 ms when the music starts and lies down in 550 when it stops.
+priv const SWELL: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.8, bounce: 0.0 }
+    exit: motion.Spring { duration: 0.55, bounce: 0.0 }
+}
+
+/// How the drop of glass answers the finger that holds it: it swings over a little.
+priv const HOLD: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.29, bounce: 0.28 }
+    exit: motion.Spring { duration: 0.29, bounce: 0.28 }
+}
+
+/// What follows the finger along the line, to tell how fast it goes.
+priv const LENS_TRAIL: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.185, bounce: 0.14 }
+    exit: motion.Spring { duration: 0.185, bounce: 0.14 }
+}
+
+/// The bar of the song, `w` by `h` points, in `ink` over `rest`. A drag points at a place, and letting go plays from there. `c.bg` is about what lies behind it.
+pub fn seek_bar(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32, h: f32, ink: ui.Color, rest: ui.Color) {
+    let held = s.scrub is .Some(_)
+    let r = if s.length_ms == 0 { 0.0f32 } else { clamp01(shown_ms(s).to_f32() / s.length_ms.to_f32()) }
+    let hot = clamp01(v.spring("${key}-warm", if held || touched(s, mut v, key) { 1.0 } else { 0.0 }, SNAPPY))
+    let amp = v.spring("${key}-swell", if s.playing { 1.0 } else { 0.0 }, SWELL)
+    let press = v.spring("${key}-press", if held { 1.0 } else { 0.0 }, HOLD)
+    let behind = if held && !s.wave { v.spring("${key}-trail", w * r, LENS_TRAIL) } else { w * r }
+    let look = Slide { r, hot, ink, rest }
+    let now = v.now_ns
+    slider(mut v, key, t(s.lang, "播放进度", "Playback position"), w, h, r, |r| .SeekTo(r), |e| match e.kind {
+        .Start | .Move => .Some(.Scrub(drag_ratio(e)))
+        .End => .Some(.SeekTo(drag_ratio(e)))
+        .Cancel => .Some(.ScrubCancel)
+    }) { mut cx =>
+        if s.wave { wave_line(mut cx, w, h, look, amp, now) } else { glass_line(mut cx, c.bg, w, h, look, press, speed_of(w * r - behind)) }
+    }
+    let known = s.length_ms > 0
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Move => if known { .Send(.Now(.Peek(.Some(clamp01(e.x / e.rect.w))))) } else { .Pass }
+            .Leave => .Send(.Now(.Peek(.None)))
+            _ => .Pass
+        }
+    })
+}
+
+/// The time before a song's bar, and whether it is only looked at: where a drag or the pointer on the bar points, else where the song is.
+pub fn bar_time(s: State) -> (u64, bool) {
+    let ms = match (s.scrub, s.now.peek) {
+        (.Some(ms), _) => ms
+        (.None, .Some(r)) => ratio_ms(s, r)
+        (.None, .None) => return (s.position_ms, false)
+    }
+    (before_end(s.length_ms, ms), true)
+}
+
+/// A place the bar may go to: the last second of a song is not one, or the next song would start at once.
+pub fn before_end(len: u64, ms: u64) -> u64 { std.num.min(ms, len - std.num.min(len, 1000)) }
+
+/// The volume of the play page: a thin line `w` by `h` points, whose knob comes with the pointer.
+pub fn volume_bar(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32, h: f32) {
+    let held = s.pressed == v.scope_id().child("${key}-track")
+    let hot = clamp01(v.spring("${key}-warm", if held || touched(s, mut v, key) { 1.0 } else { 0.0 }, over(0.14)))
+    let (thick, mid, ink) = (4.0 + hot, h / 2.0, wash(c.bg, c.text, 0.7 + 0.3 * hot))
+    slider(mut v, key, t(s.lang, "音量", "Volume"), w, h, s.volume, |r| .SetVolume(r), |e| match e.kind {
+        .Start | .Move => .Some(.SetVolume(drag_ratio(e)))
+        _ => .None
+    }) { mut cx =>
+        bar_line(mut cx, 0.0, w, mid, thick, wash(c.bg, c.text, 0.18))
+        bar_line(mut cx, 0.0, std.num.max(thick, w * s.volume), mid, thick, ink)
+        if hot > 0.01 { dot(mut cx, w * s.volume, mid, 10.0 * hot, ink) }
+    }
+}
+
+/// Whether the pointer is on the slider `key`, or the keyboard has it.
+priv fn touched(s: State, mut v: ui.View<Msg>, key: str) -> bool {
+    let me = v.scope_id().child("${key}-track")
+    v.hover_within(me) || s.ring == me
+}
+
+/// A slider lying down that stands at `r`: the keys step it by a hundredth or a tenth, to its start or its end (`step`), `drag` says what a drag sends, and
+/// `line` draws it.
+priv fn slider(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, r: f32, step: |f32| -> Msg, drag: |ui.DragEvent| -> Option<Msg>, line: |mut ui.canvas.Ctx|) {
+    v.row("${key}-track", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.on_drag(|e: ui.DragEvent| -> Option<Msg> { drag(e) })
+        v.describe(0u8, label)
+        v.describe_range(r, 0.0, 1.0, true, true)
+        for (key, by) in [(ui.KeyIn.Left, -0.01f32), (.Down, -0.01), (.Right, 0.01), (.Up, 0.01), (.PageDown, -0.1), (.PageUp, 0.1), (.Home, -1.0), (.End, 1.0)] {
+            v.on_key(key, ui.Mods {}, step(clamp01(r + by)))
+        }
+        v.canvas("line", ui.Size { w, h }) { mut cx, _t => line(mut cx) }
+    }
+}
+
+/// A straight line from `x`, `long` points and `thick`, with round ends; thinner where it is shorter than that.
+priv fn bar_line(mut c: ui.canvas.Ctx, x: f32, long: f32, mid: f32, thick: f32, ink: ui.Color) {
+    let wide = std.num.min(long, thick)
+    if wide <= 0.0 { return }
+    let st = ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x + wide / 2.0, mid), ui.canvas.Pt.new(x + std.num.max(long - wide / 2.0, wide / 2.0 + 0.01), mid), st)
+}
+
+// ---- The wave ----
+
+/// The played line waves while the music plays, up to the knob; the rest is straight.
+priv fn wave_line(mut cx: ui.canvas.Ctx, w: f32, h: f32, l: Slide, amp: f32, now_ns: u64) {
+    let (mid, thick, head) = (h / 2.0, 4.0 + 2.0 * l.hot, w * l.r)
+    bar_line(mut cx, head, w - head, mid, thick, l.rest)
+    // It runs 8 points a second.
+    let shift = (now_ns % 3_750_000_000).to_f32() / 3_750_000_000.0 * WAVE
+    wave(mut cx, head, mid, thick, std.num.min(3.0, (h - thick) / 2.0) * amp, shift, l.ink)
+    // The knob, and its shadow: a point lower, softer to the outside.
+    let wide = 8.0 + 4.0 * l.hot
+    for (more, dark) in [(4.4f32, 0.03f32), (2.6, 0.07), (1.0, 0.1)] { dot(mut cx, head, mid + 1.0, wide + more, black(dark)) }
+    dot(mut cx, head, mid, wide, l.ink)
+}
+
+/// How long one wave is.
+priv const WAVE: f32 = 30.0
+priv const TAU: f32 = 6.2831853
+
+/// The wave's height at `x` of a line that ends `long` points on: it lies down to the knob over the last half of a wave.
+priv fn wave_y(x: f32, long: f32, high: f32, shift: f32) -> f32 {
+    let k = clamp01((long - x) / (WAVE / 2.0))
+    high * k * k * (3.0 - 2.0 * k) * std.f32.sin(TAU * (x + shift) / WAVE)
+}
+
+/// What is played, `long` points of it, as a wave `high` points up and down about `mid`: a curve for every 5 points, or longer ones where that would be more
+/// than a canvas holds.
+priv fn wave(mut c: ui.canvas.Ctx, long: f32, mid: f32, thick: f32, high: f32, shift: f32, ink: ui.Color) {
+    if long <= 2.0 || high <= 0.01 { return bar_line(mut c, 0.0, long, mid, thick, ink) }
+    let st = ui.canvas.StrokeStyle { width: thick, ink, caps: ui.CAP_ROUND }
+    let n = (std.num.min(long / 5.0, 240.0)).to_u64() + 1
+    let step = long / n.to_f32()
+    let y0 = wave_y(0.0, long, high, shift)
+    for i in 0..n {
+        let x = i.to_f32() * step
+        let half = wave_y(x + step / 2.0, long, high, shift)
+        let y1 = wave_y(x + step, long, high, shift)
+        // The curve goes through the wave's own middle: a quadratic's middle is (p0 + 2 ctrl + p1) / 4.
+        c.quad_bezier(ui.canvas.Pt.new(x, mid + y0), ui.canvas.Pt.new(x + step / 2.0, mid + 2.0 * half - (y0 + y1) / 2.0), ui.canvas.Pt.new(x + step, mid + y1), st)
+        y0 = y1
+    }
+}
+
+// ---- The drop of glass ----
+
+/// How fast the finger goes, -1 to 1, from how far LENS_TRAIL is behind it: a spring that follows an even speed stays behind by 2 · damping / frequency of it.
+priv fn speed_of(behind: f32) -> f32 {
+    let v = behind * TAU / 0.185 / (2.0 * 0.86) / 850.0
+    1.0 - 2.0 / (std.f32.exp(2.0 * v) + 1.0)
+}
+
+/// The drop over the head at the share `r` of a line in a box `w` by `h`: its left edge, its width and its height. `press` is how far it is up, and it
+/// stretches with the finger's `speed`. At the line's ends it stands out by half the box's height.
+pub fn drop_at(w: f32, h: f32, r: f32, thick: f32, press: f32, speed: f32) -> (f32, f32, f32) {
+    let size = std.num.min(h + 5.0, 29.0)
+    let stretch = 1.0 + 0.16 * speed * speed
+    let wide = (thick + (1.55 * size - thick) * press) * stretch
+    let out = std.num.min(h / 2.0, wide / 2.0)
+    (std.num.clamp(w * r - wide / 2.0 - 3.0 * speed, 0.0 - out, w + out - wide), wide, (thick + (size - thick) * press) / stretch)
+}
+
+/// The line, and while it is held the drop over its head. `ground` is about the colour behind.
+/// shortcut: the drop is drawn with strokes as Lilt's shader makes it look over a line on one colour, upgrade when pkg/ui bends what lies behind a node.
+priv fn glass_line(mut cx: ui.canvas.Ctx, ground: ui.Color, w: f32, h: f32, l: Slide, press: f32, speed: f32) {
+    let lift = clamp01(press)
+    let mid = h / 2.0
+    let thick = 4.0 + 2.0 * lift
+    bar_line(mut cx, 0.0, w, mid, thick, l.rest)
+    bar_line(mut cx, 0.0, w * l.r, mid, thick, l.ink)
+    if press <= 0.0 { return }
+    let travel = speed * lift
+    let (x, wide, high) = drop_at(w, h, l.r, thick, press, travel)
+    let round = high / 2.0
+    // The glass bends the line outwards along its two ends.
+    for (cx0, side, ink) in [(x + round, -1.0f32, l.ink), (x + wide - round, 1.0, l.rest)] {
+        if x + 6.0 < 0.0 && side < 0.0 || x + wide - 6.0 > w && side > 0.0 { continue }
+        for up in [-1.0f32, 1.0] {
+            arc(mut cx, cx0, mid, round - 0.6 * lift, side, up, 0.3, 0.72, 1.2 * lift, ink)
+            arc(mut cx, cx0, mid, round - 1.6 * lift, side, up, 0.3, 0.5, 1.0 * lift, ink)
+        }
+    }
+    // Its shadow, softer to the outside, darkens the line under it too.
+    for (more, part) in [(4.0f32, 0.08f32), (2.2, 0.15), (0.8, 0.2), (0.0, 0.57)] {
+        let out = more * lift
+        let fall = if more > 0.0 { 1.5 * lift } else { 0.0 }
+        bar_line(mut cx, x - out, wide + 2.0 * out, mid + fall, high + 2.0 * out, black(0.18 * lift * part))
+    }
+    // The light on its edge: bright above and below, dark at the ends.
+    let turn = 0.32 - 0.48 * travel
+    let (lx, ly) = (std.f32.sin(turn), std.f32.cos(turn))
+    let edge = round - 0.5
+    for up in [-1.0f32, 1.0] {
+        let flat = ui.canvas.StrokeStyle { width: 1.0, ink: gleam(ground, std.f32.abs(ly), lift) }
+        cx.line(ui.canvas.Pt.new(x + round, mid + up * edge), ui.canvas.Pt.new(x + wide - round, mid + up * edge), flat)
+        for (cx0, side) in [(x + round, -1.0f32), (x + wide - round, 1.0)] {
+            for i in 0u64..3u64 {
+                let a = i.to_f32() * TAU / 12.0
+                let to = a + TAU / 12.0
+                let half = (a + to) / 2.0
+                arc(mut cx, cx0, mid, edge, side, up, a, to, 1.0, gleam(ground, std.f32.abs(side * std.f32.cos(half) * lx + up * std.f32.sin(half) * ly), lift))
+            }
+        }
+    }
+}
+
+/// A piece of the drop's round end, from the angle `a` to `b` off the line: on the left (`side` -1) or the right, above (`up` -1) or below.
+priv fn arc(mut cx: ui.canvas.Ctx, x: f32, y: f32, r: f32, side: f32, up: f32, a: f32, b: f32, width: f32, ink: ui.Color) {
+    // The two lines that touch the circle at the ends meet this far out.
+    let out = r / std.f32.cos((b - a) / 2.0)
+    let half = (a + b) / 2.0
+    let from = ui.canvas.Pt.new(x + side * r * std.f32.cos(a), y + up * r * std.f32.sin(a))
+    let bend = ui.canvas.Pt.new(x + side * out * std.f32.cos(half), y + up * out * std.f32.sin(half))
+    cx.quad_bezier(from, bend, ui.canvas.Pt.new(x + side * r * std.f32.cos(b), y + up * r * std.f32.sin(b)), ui.canvas.StrokeStyle { width, ink })
+}
+
+/// The colour of the light on the glass's edge where it falls in at the share `bright`.
+priv fn gleam(ground: ui.Color, bright: f32, lift: f32) -> ui.Color {
+    let g = (255.0 * bright + 0.5).to_u8()
+    wash(ground, ui.Color.srgb(g, g, g, 1.0), 0.42 * lift)
+}
+
+/// The see-through colour that looks over about `ground` as Lilt shows `ink` there at the alpha `a`: the window blends in linear light, Lilt in sRGB.
+pub fn wash(ground: ui.Color, ink: ui.Color, a: f32) -> ui.Color {
+    let to = ground.over_srgb(ink, a)
+    // The channel that needs the most ink sets the alpha, and the others get just as much less ink as they need.
+    let k = fmax(share_of(ground.r, ink.r, to.r), fmax(share_of(ground.g, ink.g, to.g), share_of(ground.b, ink.b, to.b)))
+    if k < 0.001 { return ink.with_alpha(a) }
+    ui.Color { r: lerp(ground.r, to.r, 1.0 / k), g: lerp(ground.g, to.g, 1.0 / k), b: lerp(ground.b, to.b, 1.0 / k), a: k }
+}
+
+/// Which part of the way from `from` to `ink` the value `to` is.
+priv fn share_of(from: f32, ink: f32, to: f32) -> f32 { if std.f32.abs(ink - from) < 0.001 { 0.0 } else { clamp01((to - from) / (ink - from)) } }

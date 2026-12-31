@@ -15,12 +15,8 @@ priv fn sides(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.In
 
 /// The card of a group of settings: `body` draws its rows.
 pub fn card(mut v: ui.View<Msg>, c: Palette, key: str, body: |mut ui.View<Msg>| -> ()) {
-    let look = if c.is_dark {
-        ui.Style { bg: .Some(c.sage(1)), border: .Some(c.sage(5)), border_w: 1.0, radius: 12.0 }
-    } else {
-        let shade = ui.Style { shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: black(0.045).a }
-        ui.Style { bg: .Some(c.card), border: .Some(c.ink(c.card, 0.085)), border_w: 1.0, radius: 14.0, ..shade }
-    }
+    let shade = ui.Style { shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: black(if c.is_dark { 0.0 } else { 0.03 }).a }
+    let look = ui.Style { bg: .Some(c.sage(1)), border: .Some(c.sage(5)), border_w: 1.0, radius: 12.0, ..shade }
     // 16 for the room at the sides and 1 all round for the edge.
     v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(17.0, 1.0), style: v.style(look) }) { mut v => body(mut v) }
 }
@@ -28,14 +24,14 @@ pub fn card(mut v: ui.View<Msg>, c: Palette, key: str, body: |mut ui.View<Msg>| 
 /// The hairline between two rows of a card. It takes no room: it lies on the edge they share.
 pub fn rule(mut v: ui.View<Msg>, c: Palette, key: str) {
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 0.0 } }) { mut v =>
-        v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(if c.is_dark { c.sage(3) } else { c.line }) }) })
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c.sage(if c.is_dark { 3 } else { 4 })) }) })
     }
 }
 
 /// The quiet title over a group's card.
 pub fn group_title(mut v: ui.View<Msg>, c: Palette, key: str, title: str) {
     v.col(key, ui.Box { w: .Fill, h: .Hug, pad: sides(4.0, 14.0, 4.0, 4.0) }) { mut v =>
-        v.text_box("title", title, .Fill, .Fixed { pt: 16.0 }, v.style(inked(12.0, ui.FACE_SEMIBOLD, if c.is_dark { c.muted } else { c.faint })))
+        v.text_box("title", title, .Fill, .Fixed { pt: 16.0 }, v.style(inked(12.0, ui.FACE_SEMIBOLD, c.muted)))
         v.describe_heading()
     }
 }
@@ -85,13 +81,15 @@ priv fn own_ring(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, 
     }
 }
 
+/// The ground of a control at rest, and of a select's list.
+priv fn raised(c: Palette) -> ui.Color { if c.is_dark { c.sage(3) } else { rgb(WHITE_INK) } }
+
 /// The ground and the edge of a button or a select: at rest, under the pointer, held down.
 priv fn surface(c: Palette, hot: bool, held: bool, danger: bool) -> (ui.Color, ui.Color) {
     if danger && held { return (c.red(if c.is_dark { 4 } else { 3 }), c.red(7)) }
     if danger && hot { return (c.red(if c.is_dark { 3 } else { 2 }), c.red(6)) }
-    if c.is_dark { return (c.sage(if held { 5 } else if hot { 4 } else { 3 }), c.sage(if hot || held { 7 } else { 6 })) }
-    let bg = c.ink(c.card, if held { 0.06 } else if hot { 0.03 } else { 0.0 })
-    (bg, c.ink(bg, if hot || held { 0.16 } else { 0.1 }))
+    if !hot && !held { return (raised(c), c.sage(6)) }
+    (c.sage(if held { 3 } else { 2 } + if c.is_dark { 2 } else { 0 }), c.sage(7))
 }
 
 /// The box such a surface makes, 32 points high.
@@ -166,7 +164,7 @@ pub fn segments(s: State, mut v: ui.View<Msg>, c: Palette, key: str, labels: Vec
     for l in labels { slot = std.num.max(slot, std.f32.ceil(v.measure_text(l, font(13.0, ui.FACE_REGULAR))) + 28.0) }
     let id = v.scope_id().child(key)
     let over_it = v.hover_within(id) && s.prefs.hot == id
-    let shell = if c.is_dark { c.sage(3) } else { c.card }
+    let shell = raised(c)
     let pill_bg = if c.is_dark { c.sage(5) } else { c.sage(3).mix_srgb(c.sage(4), 0.35) }
     let at = v.spring("${key}-at", on.to_f32(), SEGMENT_GLIDE)
     // How far each slot shows that the pointer is on it.
@@ -333,19 +331,37 @@ pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, n
     v.describe(0u8, "$label ${names[on]}")
 }
 
-/// The list, `wide`, of the select `id`, which lies `at` in a window with its foot at `foot`: under it, or over it where there is more room.
+/// The list, `wide`, of the select `id`, which lies `at` in a window with its foot at `foot`.
 priv fn choices(id: ui.Id, at: ui.Rect, foot: f32, wide: f32, names: Vec<str>, move picks: Vec<Msg>, on: u64) -> Choices {
-    let (above, below) = (at.y - STRIP_H - 8.0, foot - at.y - at.h - 8.0)
-    let full = list_h(names.len())
-    let up = full > below && above > below
-    let high = std.num.min(full, if up { above } else { below })
-    let l = Choices {
-        of: id, open: true, up, names: names.clone(), picks, on, hot: on
-        at: ui.Rect { x: std.num.max(at.x + at.w - wide, 8.0), y: if up { at.y - 4.0 - high } else { at.y + at.h + 4.0 }, w: wide, h: high }
-    }
+    let l = Choices { of: id, open: true, at: ui.Rect { w: wide, ..at }, names: names.clone(), picks, on, hot: on }
+    l.hang(at, foot)
     // The chosen one stands in the middle, where the list is longer than its room.
-    l.y = std.num.clamp(on.to_f32() * CHOICE_PITCH + 20.0 - high / 2.0, 0.0, l.most())
+    l.y = std.num.clamp(on.to_f32() * CHOICE_PITCH + 20.0 - l.at.h / 2.0, 0.0, l.most())
     l
+}
+
+/// Hangs the list on its select, which lies `at`: under it, or over it where there is more room.
+priv fn Choices.hang(mut l: Choices, at: ui.Rect, foot: f32) {
+    let (above, below) = (at.y - STRIP_H - 8.0, foot - at.y - at.h - 8.0)
+    let full = list_h(l.names.len())
+    l.up = full > below && above > below
+    let high = std.num.min(full, if l.up { above } else { below })
+    l.at = ui.Rect { x: std.num.max(at.x + at.w - l.at.w, 8.0), y: if l.up { at.y - 4.0 - high } else { at.y + at.h + 4.0 }, w: l.at.w, h: high }
+    l.y = std.num.min(l.y, l.most())
+}
+
+/// An open list stays by its select as the page glides on or the window changes its size, and goes when its select is out of sight. True when it moved.
+pub fn hold_list(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    if !s.prefs.list.open { return false }
+    let l = s.prefs.list.clone()
+    let foot = scene.vp().h
+    match scene.rect_of(l.of) {
+        .Some(r) if r.y < foot && r.y + r.h > STRIP_H => l.hang(r, foot)
+        _ => l.open = false
+    }
+    let moved = l.at != s.prefs.list.at || !l.open
+    s.prefs.list = l
+    moved
 }
 
 /// An arrow that points down, turned upward as `k` goes from 0 to 1.
@@ -387,21 +403,24 @@ pub fn select_list(s: State, mut v: ui.View<Msg>, c: Palette) {
         let small = (if l.open { 0.03 } else { 0.02 }) * (1.0 - k)
         let slide = (if l.open { 4.0 } else { 3.0 }) * (1.0 - k)
         let (x, y) = (l.at.x + 0.35 * l.at.w * small, l.at.y + if l.up { slide + 0.5 * l.at.h * small } else { 0.0 - slide - 0.5 * l.at.h * small })
-        let (bg, edge) = if c.is_dark { (c.sage(3), c.sage(6)) } else { (c.card, c.ink(c.card, 0.09)) }
-        let (blur, shade) = if c.is_dark { (20.0f32, 0.45f32) } else { (14.0f32, 0.1f32) }
         let look = ui.Style {
-            bg: .Some(bg), border: .Some(edge), border_w: 1.0, shadow_blur: blur, shadow_alpha: black(shade).a
-            opacity: k, scale: 1.0 - small, clip_children: true, blocks_input: l.open, ..pop_look(c, 10.0)
+            bg: .Some(raised(c)), border: .Some(c.sage(if c.is_dark { 6 } else { 5 })), border_w: 1.0, radius: 10.0
+            clip_children: true, overlay: true, blocks_input: l.open, transition: .Snap
         }
+        let fade = v.style(ui.Style { opacity: k, scale: 1.0 - small, transition: .Snap })
         part_at(mut v, "select-at", x, y) { mut v =>
-            v.col("select-box", ui.Box { w: .Fixed { pt: l.at.w }, h: .Fixed { pt: l.at.h }, pad: ui.Insets.all(5.0), style: v.style(look) }) { mut v =>
-                let place = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - l.y, sticky: Option<ui.Sticky>.None, count: 1 }
-                v.list("list", ui.Box { w: .Fill, h: .Fill }, place) { mut v =>
-                    v.stack("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        let light = c.sage(if c.is_dark { 5 } else { 3 })
-                        glide_pill(mut v, "light", true, l.hot.to_f32() * CHOICE_PITCH, CHOICE_PITCH - 2.0, 6.0, light, 0.08, 0.12)
-                        v.col("names", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            for i in 0u64..n { choice(mut v, c, l, i) }
+            v.stack("select-shade", ui.Box { w: .Fixed { pt: l.at.w }, h: .Fixed { pt: l.at.h }, style: fade }) { mut v =>
+                if c.is_dark { cast(mut v, "far", 10.0, 28.0, 0.0, 10.0, 0.45) } else { cast(mut v, "far", 8.0, 24.0, 0.0, 10.0, 0.1) }
+                if c.is_dark { cast(mut v, "near", 2.0, 6.0, 0.0, 10.0, 0.32) } else { cast(mut v, "near", 1.0, 3.0, 0.0, 10.0, 0.06) }
+                v.col("select-box", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0), style: v.style(look) }) { mut v =>
+                    let place = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - l.y, sticky: Option<ui.Sticky>.None, count: 1 }
+                    v.list("list", ui.Box { w: .Fill, h: .Fill }, place) { mut v =>
+                        v.stack("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            let light = c.sage(if c.is_dark { 5 } else { 3 })
+                            glide_pill(mut v, "light", true, l.hot.to_f32() * CHOICE_PITCH, CHOICE_PITCH - 2.0, 6.0, light, 0.08, 0.12)
+                            v.col("names", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                for i in 0u64..n { choice(mut v, c, l, i) }
+                            }
                         }
                     }
                 }
@@ -441,7 +460,7 @@ priv fn list_keys(mut v: ui.View<Msg>, l: Choices) {
     let none = ui.Mods {}
     outside_keys(mut v)
     v.key(.Escape, none, .Prefs(.Shut(true)))
-    v.key(.Tab, none, .Prefs(.Shut(true)))
+    for shift in [false, true] { v.key(.Tab, ui.Mods { shift }, .Prefs(.Shut(true))) }
     v.key(ui.KeyIn.Enter, none, .Prefs(.Pick(l.hot, true)))
     v.key(.Space, none, .Prefs(.Pick(l.hot, true)))
     v.key(.Up, none, .Prefs(.At(std.num.max(l.hot, 1) - 1, true)))
@@ -528,7 +547,7 @@ pub fn value_slider(
         v.on_key(.Up, ui.Mods {}, send(more))
         if s.ring == v.scope_id() { v.on_key(.Space, ui.Mods {}, .Stay) }
         v.canvas("line", ui.Size { w, h }) { mut cx, _t =>
-            let line = ui.canvas.StrokeStyle { width: 4.0, ink: if c.is_dark { c.sage(5) } else { rgb(0xe5e5e5u32) }, caps: ui.CAP_ROUND }
+            let line = ui.canvas.StrokeStyle { width: 4.0, ink: c.press, caps: ui.CAP_ROUND }
             cx.line(slider_pt(0.0, long, upright), slider_pt(1.0, long, upright), line)
             if at != from { cx.line(slider_pt(from, long, upright), knob, ui.canvas.StrokeStyle { ink: c.accent, ..line }) }
             dot(mut cx, knob.x, knob.y + 1.0, 18.0, black(0.1))

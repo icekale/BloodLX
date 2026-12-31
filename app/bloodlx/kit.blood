@@ -1,6 +1,6 @@
 /// The parts the pages are made of: what scrolls and its bar, the pill that glides under the pointer, round buttons and their hints, popovers,
-/// covers, and the wavy progress bar. They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its
-/// internal/app/ui_kit.go, ui_quiet_hover.go, ui_player.go and ui_seek_wave.go, with its toolkit's scrollbar and tooltip.
+/// and covers. They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_kit.go,
+/// ui_quiet_hover.go and ui_player.go, with its toolkit's scrollbar and tooltip.
 namespace bloodlx
 
 /// How long a change of colour, a glide or a fade takes. None of them swings past its end.
@@ -11,15 +11,18 @@ priv fn over(seconds: f32) -> motion.Token {
 
 // ---- What scrolls ----
 
-/// A part of the window that scrolls by itself: the page, the sidebar's lists, and the queue over the player bar.
+/// A part of the window that scrolls by itself: the page, the sidebar's lists, the queue over the player bar, and the queue on the play page.
 @derive(Copy, Eq)
-pub enum Area { Page, Side, Queue }
+pub enum Area { Page, Side, Queue, Now }
+
+pub const AREAS: [Area; 4] = [Area.Page, Area.Side, Area.Queue, Area.Now]
 
 pub fn Area.ix(a: Area) -> u64 {
     match a {
         .Page => 0
         .Side => 1
         .Queue => 2
+        .Now => 3
     }
 }
 
@@ -30,6 +33,7 @@ pub fn Area.id(a: Area) -> ui.Id {
         .Page => window.child("root").child("main").child("content").child("page").child("area")
         .Side => window.child("root").child("sidebar").child("area")
         .Queue => window.child("queue-pop").child("queue-place").child("queue-box").child("area")
+        .Now => now_id().child("now-pane-at").child("now-pane").child("songs").child("area")
     }
 }
 
@@ -172,6 +176,9 @@ pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32
         v.list("list", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - y, sticky: Option<ui.Sticky>.None, count: 1 }) { mut v =>
             v.col("body", ui.Box { w: .Fill, h: .Hug, min_h: view }) { mut v => body(mut v, y) }
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                // An empty place of the play page's queue pulls the page down.
+                let pulls = a is .Now && (s.now.held is .Some(_) || row_at(e.y) is .None && !(e.kind is .Wheel { .. } | .Move | .Leave))
+                if pulls { return holds(s, e, .Page, view + NOW_HEAD) }
                 match e.kind {
                     .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
                     .Move => match row_at(e.y) {
@@ -202,13 +209,17 @@ priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32,
     let held = p.grip is .Some(_)
     let k = v.spring("bar-k", if p.most > 0.5 && (here || held) { 1.0 } else { 0.0 }, over(0.25))
     if k <= 0.01 || p.most <= 0.5 { return }
-    let (track, thumb, least) = if a is .Page { (12.0f32, 5.0f32, 32.0f32) } else { (10.0f32, 4.0f32, 24.0f32) }
+    let (track, thumb, least) = if a is .Page | .Now { (12.0f32, 5.0f32, 32.0f32) } else { (10.0f32, 4.0f32, 24.0f32) }
     let run = view - 4.0
     let long = std.num.max(run * view / (view + p.most), least)
     let at = (run - long) * std.num.clamp(y / p.most, 0.0, 1.0)
     let hot = v.hover_within(v.scope_id().child("bar").child("bar-track"))
     let deep: f32 = if held { 0.6 } else if hot { 0.46 } else { 0.24 }
-    let fill = if a is .Side && s.glass { c.sage(11).with_alpha(deep) } else { (if a is .Side { c.side } else { c.bg }).over_srgb(c.sage(11), deep) }
+    let fill = match a {
+        .Now => pale(c, if held { 0.54 } else if hot { 0.38 } else { 0.2 })
+        .Side => if s.glass { c.sage(11).with_alpha(deep) } else { c.side.over_srgb(c.sage(11), deep) }
+        _ => c.bg.over_srgb(c.sage(11), deep)
+    }
     let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, opacity: k, transition: .Snap })
     v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
         v.col("bar-track", ui.Box { w: .Fixed { pt: track }, h: .Fill, align: .Center }) { mut v =>
@@ -353,10 +364,11 @@ priv const SNAPPY: motion.Token = motion.Token {
     exit: motion.Spring { duration: 0.5, bounce: 0.15 }
 }
 
-/// The size of the control `key` of this part, as a share of its own: `to` while it is held down.
+/// The size of the control `key` of this part, as a share of its own: `to` while it is held down. A heart swells once it is let go.
 priv fn squeeze(s: State, mut v: ui.View<Msg>, key: str, to: f32, how: motion.Token) -> f32 {
-    let held = s.pressed == v.scope_id().child(key)
-    1.0 - (1.0 - to) * v.spring("${key}-held", if held { 1.0 } else { 0.0 }, how)
+    let me = v.scope_id().child(key)
+    let size = 1.0 - (1.0 - to) * v.spring("${key}-held", if s.pressed == me { 1.0 } else { 0.0 }, how)
+    if s.popped.at > 1 && s.popped.of == me { size * heart_size(s.popped.age(v.now_ns), s.popped.loved, heart_lag(how)) } else { size }
 }
 
 /// A round button of the player bar, `side` points wide. An `on` button keeps the look it has under the pointer. `label` is its name for a screen
@@ -418,7 +430,71 @@ pub fn icon_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: s
     v.row(key, ui.Box { w: .Fixed { pt: size + 16.0 }, h: .Fixed { pt: size + 16.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
         press(s, mut v, move msg)
         v.describe(0u8, label)
+        sparks(s, mut v, size, SNAPPY, c.red(9))
         draw_icon(mut v, c, "icon", icon, size, ink)
+    }
+}
+
+// ---- Hearts ----
+
+/// The heart that was pressed last: which control, since when by the window's clock, and whether the song is liked now. The time is 1 until that clock has
+/// told it, and 0 once the heart is at rest.
+@derive(Copy)
+pub struct Popped {
+    pub of: ui.Id = ui.Id.none()
+    pub at: u64 = 0
+    pub loved: bool = false
+}
+
+pub fn Popped.tick(mut p: Popped, now: u64) { if p.at == 1 { p.at = now } else if now > p.at + 1_050_000_000 { p.at = 0 } }
+
+/// How many seconds ago it was pressed.
+pub fn Popped.age(p: Popped, now: u64) -> f32 { (now - std.num.min(p.at, now)).to_f32() / 1000000000.0 }
+
+/// Likes a song, or not any more, by the heart that is held down or that the keyboard is on.
+pub fn press_heart(mut s: State, t: Track) {
+    toggle_loved(mut s, t.clone())
+    s.popped = Popped { of: if s.pressed.is_none() { s.ring } else { s.pressed }, at: 1, loved: s.loves(t) }
+}
+
+/// The size of a heart `t` seconds after its press, as a share of its own. It drops, to a fifth or when it is not liked any more to four fifths, and comes
+/// back past its size with a swing (a spring of 550 ms, bounce .55). A button follows that `lag` seconds behind, which takes the edge off.
+pub fn heart_size(t: f32, loved: bool, lag: f32) -> f32 {
+    if t <= 0.0 { return 1.0 }
+    let by = if loved { -0.8f32 } else { -0.2f32 }
+    let (u, w) = (1.0 - 5.141 * lag, 10.202 * lag)
+    let (a, b) = ((u - 0.5039 * w) / (u * u + w * w), (w + 0.5039 * u) / (u * u + w * w))
+    let turn = 10.202 * t
+    1.0 + by * (std.f32.exp(-5.141 * t) * (a * std.f32.cos(turn) + b * std.f32.sin(turn)) - a * std.f32.exp(0.0 - t / lag))
+}
+
+/// How far a button that moves by `how` is behind.
+priv fn heart_lag(how: motion.Token) -> f32 { if how.enter.duration > 0.3 { 0.1 } else { 0.044 } }
+
+/// What flies out of a heart as a song is liked, if that is the open control: a ring in `ink` and two rounds of seven dots, for 750 ms. They do not swell
+/// with the button, which moves by `how`. `size` is that of the icon.
+pub fn sparks(s: State, mut v: ui.View<Msg>, size: f32, how: motion.Token, ink: ui.Color) {
+    if s.popped.at <= 1 || !s.popped.loved || s.popped.of != v.scope_id() { return }
+    let age = s.popped.age(v.now_ns)
+    let t = age / 0.75
+    if t >= 1.0 { return }
+    let unit = size / heart_size(age, true, heart_lag(how))
+    if t < 0.5 {
+        let left = 1.0 - 2.0 * t
+        let (r, wide) = (unit * (0.35 + 0.65 * ease_out_cubic(2.0 * t)), unit * 0.22 * left)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0 * r + wide, 2.0 * r + wide), fill: ink.with_alpha(0.0), radius: r + wide / 2.0, pin_x: .Center, pin_y: .Center, border_w: wide, border_color: ink.with_alpha(0.9 * left) })
+    }
+    let inks: [u32; 6] = [0xe5484d, 0xf76b15, 0xffc53d, 0x8e4ec6, 0x00a2c7, 0xd6409f]
+    for j in 0u64..2 {
+        let f = j.to_f32()
+        let q = (t - 0.12 - 0.08 * f) / (0.88 - 0.08 * f)
+        if q <= 0.0 { continue }
+        let (far, dot, left) = (unit * (0.55 + (1.15 - 0.25 * f) * ease_out_cubic(q)), unit * (0.32 - 0.08 * f) * (1.0 - q * q), 1.0 - q * q)
+        for i in 0u64..7 {
+            let turn = TAU * (i.to_f32() / 7.0 + f / 14.0 - 0.25)
+            let at = ui.Rect.new(far * std.f32.cos(turn), far * std.f32.sin(turn), dot, dot)
+            let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(inks[(i + 3 * j) % 6]).with_alpha(left), radius: dot / 2.0, pin_x: .Center, pin_y: .Center })
+        }
     }
 }
 
@@ -515,6 +591,14 @@ pub fn art(mut v: ui.View<Msg>, c: Palette, key: str, pic: Option<ui.ImageId>, s
     }
 }
 
+/// The picture of the liked songs: a white heart on pink, in light and in dark.
+pub fn love_art(mut v: ui.View<Msg>, c: Palette, key: str, side: f32, r: f32) {
+    let look = v.style(ui.Style { bg: .Some(rgb(0xff9d9cu32)), radius: r })
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: look }) { mut v =>
+        draw_icon(mut v, c, "heart", .HeartFilled, side * 0.91, rgb(0xffffffu32))
+    }
+}
+
 /// Four bars that dance on what plays, `w` by `h` points, and lie down when it stops.
 /// shortcut: they move by the clock and not by the sound, where Lilt's follow its bands, upgrade when `playback` gives the levels of what it plays.
 pub fn playing_bars(s: State, mut v: ui.View<Msg>, w: f32, h: f32, ink: ui.Color) {
@@ -532,97 +616,5 @@ pub fn playing_bars(s: State, mut v: ui.View<Msg>, w: f32, h: f32, ink: ui.Color
             let half = std.num.max((high - wide) / 2.0, 0.01)
             cx.line(ui.canvas.Pt.new(x, h / 2.0 - half), ui.canvas.Pt.new(x, h / 2.0 + half), ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND })
         }
-    }
-}
-
-// ---- The progress bar ----
-
-priv const TAU: f32 = 6.2831853
-
-/// The wave swells in 600 ms when the music starts and lies down in 500 when it stops.
-priv const SWELL: motion.Token = motion.Token {
-    enter: motion.Spring { duration: 0.6, bounce: 0.0 }
-    exit: motion.Spring { duration: 0.5, bounce: 0.0 }
-}
-
-/// Where the handle's left edge stands on a bar `w` points long at the share `r` of the song, and its width: thinner while it is held.
-pub fn handle_at(w: f32, r: f32, held: bool) -> (f32, f32) {
-    let wide: f32 = if held { 2.0 } else { 4.0 }
-    ((w - wide) * clamp01(r), wide)
-}
-
-/// The bar of the song, `w` points long on a row 14 high: what is played waves while the music plays, then a handle, then the rest as a straight
-/// line that ends in a dot. A drag points at a place, and letting go plays from there.
-pub fn seek_bar(s: State, mut v: ui.View<Msg>, key: str, w: f32, ink: ui.Color, rest: ui.Color) {
-    let held = s.scrub is .Some(_)
-    let r = if s.length_ms == 0 { 0.0f32 } else { shown_ms(s).to_f32() / s.length_ms.to_f32() }
-    let hot = v.hover_within(v.scope_id().child("${key}-track"))
-    let tall = v.spring("${key}-tall", if hot || held { 1.0 } else { 0.0 }, over(0.14))
-    let swell = v.spring("${key}-swell", if s.playing { 1.0 } else { 0.0 }, SWELL)
-    // 30 points a second, and a wave is 40 points long.
-    let shift = (v.now_ns % 1333333333u64).to_f32() / 1333333333.0 * WAVE
-    v.row("${key}-track", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 14.0 }, align: .Center }) { mut v =>
-        v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
-            match e.kind {
-                .Start => .Some(.Scrub(drag_ratio(e)))
-                .Move => .Some(.Scrub(drag_ratio(e)))
-                .End => .Some(.SeekTo(drag_ratio(e)))
-                .Cancel => .Some(.ScrubCancel)
-            }
-        })
-        v.describe(0u8, t(s.lang, "播放进度", "Playback position"))
-        v.canvas("${key}-wave", ui.Size { w, h: 14.0 }) { mut cx, _t =>
-            let (x, wide) = handle_at(w, r, held)
-            // At the first and the last few points the gaps of 3 beside the handle give way to a round end.
-            let (before, after) = (x - gap(x), w - wide - x)
-            wave(mut cx, before, 3.0 * swell * (if held { 0.58 } else { 1.0 }), shift, ink)
-            bar_line(mut cx, w - after + gap(after), after - gap(after), rest)
-            let dot = std.num.min(4.0, after - gap(after) - 3.0)
-            if dot > 0.0 { bar_line(mut cx, w - dot, dot, ink) }
-            let high = 13.0 + tall
-            let st = ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND }
-            cx.line(ui.canvas.Pt.new(x + wide / 2.0, 7.0 - (high - wide) / 2.0), ui.canvas.Pt.new(x + wide / 2.0, 7.0 + (high - wide) / 2.0), st)
-        }
-    }
-}
-
-/// The gap between the handle and a line that has `space` points to lie in.
-priv fn gap(space: f32) -> f32 { std.num.min(3.0, space * 3.0 / 7.0) }
-
-/// A straight line 4 points thick with round ends, thinner where it is shorter than that.
-priv fn bar_line(mut c: ui.canvas.Ctx, x: f32, long: f32, ink: ui.Color) {
-    let thick = std.num.min(long, 4.0)
-    if thick <= 0.0 { return }
-    let st = ui.canvas.StrokeStyle { width: thick, ink, caps: ui.CAP_ROUND }
-    c.line(ui.canvas.Pt.new(x + thick / 2.0, 7.0), ui.canvas.Pt.new(x + std.num.max(long - thick / 2.0, thick / 2.0 + 0.01), 7.0), st)
-}
-
-priv const WAVE: f32 = 40.0
-
-priv fn smooth(d: f32, all: f32) -> f32 {
-    let k = clamp01(d / all)
-    k * k * (3.0 - 2.0 * k)
-}
-
-/// The wave's height at `x` of `span`: it swells from nothing at both ends.
-priv fn wave_y(x: f32, span: f32, high: f32, shift: f32) -> f32 {
-    high * smooth(x, 0.62 * WAVE) * smooth(span - x, 0.62 * WAVE) * std.f32.sin(TAU * (x + shift) / WAVE)
-}
-
-/// What is played, `long` points of it, as a wave `high` points up and down: one curve for every 5 points.
-priv fn wave(mut c: ui.canvas.Ctx, long: f32, high: f32, shift: f32, ink: ui.Color) {
-    let span = long - 4.0
-    if span <= 2.0 || high <= 0.01 { return bar_line(mut c, 0.0, long, ink) }
-    let st = ui.canvas.StrokeStyle { width: 4.0, ink, caps: ui.CAP_ROUND }
-    let n = (span / 5.0).to_u64() + 1
-    let step = span / n.to_f32()
-    let y0 = wave_y(0.0, span, high, shift)
-    for i in 0..n {
-        let x = i.to_f32() * step
-        let mid = wave_y(x + step / 2.0, span, high, shift)
-        let y1 = wave_y(x + step, span, high, shift)
-        // The curve goes through the wave's own middle: a quadratic's middle is (p0 + 2 ctrl + p1) / 4.
-        c.quad_bezier(ui.canvas.Pt.new(2.0 + x, 7.0 + y0), ui.canvas.Pt.new(2.0 + x + step / 2.0, 7.0 + 2.0 * mid - (y0 + y1) / 2.0), ui.canvas.Pt.new(2.0 + x + step, 7.0 + y1), st)
-        y0 = y1
     }
 }
