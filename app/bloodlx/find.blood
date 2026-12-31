@@ -271,22 +271,26 @@ pub fn all_songs(s: State) -> Vec<Track> {
     out
 }
 
-/// The artist whose name was searched for, or else the album.
+/// The artist whose name was searched for, or else the album, among the first ones found.
 pub fn found_entity(s: State) -> Option<Head> {
     let words = lower_ascii(s.net.find.words)
-    for h in s.net.find.artists.list { if lower_ascii(h.name) == words { return .Some(h.clone()) } }
-    for h in s.net.find.albums.list { if lower_ascii(h.name) == words { return .Some(h.clone()) } }
+    if named(s.net.find.artists.list, words) is .Some(h) { .Some(h) } else { named(s.net.find.albums.list, words) }
+}
+priv fn named(list: [Head], words: str) -> Option<Head> {
+    for i in 0..std.num.min(list.len(), 20) { if lower_ascii(list[i].name) == words { return .Some(list[i].clone()) } }
     .None
 }
 
 /// The parts it shows for the answers that are here, and how high each is in a window `win_w` wide. The songs are among them even while they come, or when
-/// a platform has none, as the platforms stand at their title.
+/// a platform has none, as the platforms stand at their title: those of the platform before leave their room then, so that nothing below them moves.
 pub fn find_parts(s: State, win_w: f32) -> Vec<(Part, f32)> {
     let out: Vec<(Part, f32)> = []
     let f = s.net.find
+    let n = songs_in_all(s)
+    let left = f.stood.saturating_sub(n).to_f32() * TRACK_H
     if found_entity(s) is .Some(_) { out.push((.Strip, 104.0)) }
-    out.push((.Songs, 50.0 + songs_in_all(s).to_f32() * TRACK_H))
-    if f.songs.load != .Here { out.push((.Foot, FOOT_H)) } else if f.songs.list.is_empty() { out.push((.Nothing, NOTHING_H)) }
+    out.push((.Songs, 50.0 + n.to_f32() * TRACK_H))
+    if f.songs.load != .Here { out.push((.Foot, std.num.max(FOOT_H, left))) } else if n == 0 { out.push((.Nothing, std.num.max(NOTHING_H, left))) }
     let g = found_grid(.Albums, win_w, f.albums.list.len())
     if g.n > 0 { out.push((.Albums, 50.0 + album_card_h(g.side()))) }
     if mine_in_all(s) > 0 { out.push((.Mine, 50.0 + mine_in_all(s).to_f32() * TRACK_H)) }
@@ -305,9 +309,13 @@ pub fn row_top(s: State, win_w: f32, i: u64) -> f32 {
     top
 }
 pub fn row_at_y(s: State, win_w: f32, y: f32) -> Option<u64> {
-    for i in 0..songs_in_all(s) + mine_in_all(s) {
-        let top = row_top(s, win_w, i)
-        if y >= top && y < top + TRACK_H { return .Some(i) }
+    let top = PAGE_TOP
+    for (part, h) in find_parts(s, win_w) {
+        let below = y - top - 50.0
+        if (part == .Songs || part == .Mine) && below >= 0.0 && y < top + h {
+            return .Some((below / TRACK_H).to_u64() + if part == .Mine { songs_in_all(s) } else { 0u64 })
+        }
+        top += h
     }
     .None
 }
@@ -339,8 +347,10 @@ priv fn all_tab(s: State, mut v: ui.View<Msg>, c: Palette, view: f32) {
                             let cols = columns(s, win_w)
                             for i in 0..songs_in_all(s) { track_row(s, mut v, c, cols, songs[i], i, songs[i].id == live) }
                         }
-                        .Foot => foot_of(s, mut v, c, f.songs.load, true, search_failed(s, f.songs.load))
-                        .Nothing => nothing_found(s, mut v, c)
+                        .Foot => v.col("foot-room", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .Center }) { mut v =>
+                            foot_of(s, mut v, c, f.songs.load, true, search_failed(s, f.songs.load))
+                        }
+                        .Nothing => v.col("none-room", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .Center }) { mut v => nothing_found(s, mut v, c) }
                         .Albums => {
                             in_line(mut v, "albums-title", 50.0) { mut v =>
                                 result_title(s, mut v, c, "albums", find_name(.Albums, s.lang), .Some(.FindIn(.Albums)))
@@ -366,16 +376,16 @@ priv fn in_line(mut v: ui.View<Msg>, key: str, h: f32, body: |mut ui.View<Msg>| 
     v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, pad: ui.Insets.xy(ROW_IN, 0.0) }) { mut v => body(mut v) }
 }
 
-/// The title of the songs, with the platforms to its right.
+/// The title of the songs, with the platforms to its right. They leave room for the words at its end even while those are not there: they would change
+/// their size each time another platform's songs come.
 priv fn songs_title(s: State, mut v: ui.View<Msg>, c: Palette, w: f32) {
     let f = s.net.find.songs
     let title = find_name(.Songs, s.lang)
     let more = f.list.len() > 5 || f.has_more() && !f.list.is_empty()
     let from = std.f32.ceil(v.measure_text(title, font(18.0, ui.FACE_SEMIBOLD))) + 16.0
-    let all = if more { 78.0f32 } else { 0.0f32 }
     v.stack("songs-title", ui.Box { w: .Fill, h: .Fixed { pt: 50.0 }, pad: ui.Insets.xy(ROW_IN, 0.0) }) { mut v =>
         result_title(s, mut v, c, "songs", title, if more { Option<Msg>.Some(.FindIn(.Songs)) } else { Option<Msg>.None })
-        part_at(mut v, "platforms-at", from, 15.0) { mut v => platform_chips(s, mut v, c, w - from - all) }
+        part_at(mut v, "platforms-at", from, 15.0) { mut v => platform_chips(s, mut v, c, w - from - 78.0) }
     }
 }
 
@@ -477,11 +487,11 @@ priv fn past_list(s: State, mut v: ui.View<Msg>, c: Palette, is_hot: bool, w: f3
     let rows = (n + cols - 1) / cols
     let pitch = if two { PAST_H + 2.0 } else { PAST_H }
     let side = (w - 10.0 - 28.0 * (cols - 1).to_f32()) / cols.to_f32()
-    // One light glides over the rows of one column; in two columns each row has its own (hot_row).
-    let end = if two { 0.0f32 } else { n.to_f32() * PAST_H }
-    scroll_area(s, mut v, c, a, view, |y| if y < end { .Some((y / PAST_H).to_u64()) } else { .None }, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+    // The rows say themselves that the pointer has come and gone, as two of them may stand side by side.
+    scroll_area(s, mut v, c, a, view, |_y| if p.hot { .Some(p.row) } else { .None }, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
         v.stack("rows", ui.Box { w: .Fixed { pt: w - 10.0 }, h: .Fixed { pt: rows.to_f32() * pitch + 12.0 } }) { mut v =>
-            glide_pill(mut v, "hover-${p.leap}", p.hot && !two, p.row.to_f32() * PAST_H, PAST_H, 10.0, pill_ground(c), 0.06, 0.175)
+            let (line, place) = ((p.row / cols).to_f32(), (p.row % cols).to_f32())
+            glide_pill(mut v, "hover-${p.leap}", p.hot, line * pitch, PAST_H, 10.0, pill_ground(c), 0.06, 0.1656, false, place * (side + 28.0), .Fixed { pt: side })
             v.col("list", ui.Box { w: .Fill, h: .Hug, gap: pitch - PAST_H }) { mut v =>
                 let (first, end) = rows_shown(rows, pitch, y, view)
                 if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * pitch - (pitch - PAST_H) }) }
@@ -490,7 +500,16 @@ priv fn past_list(s: State, mut v: ui.View<Msg>, c: Palette, is_hot: bool, w: f3
                         for k in 0..cols {
                             let i = r * cols + k
                             if i >= n { break }
-                            if is_hot { hot_row(s, mut v, c, i, side, two) } else { last_row(s, mut v, c, i, side) }
+                            if is_hot { hot_row(s, mut v, c, i, side) } else { last_row(s, mut v, c, i, side) }
+                            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                                let on = p.hot && p.row == i
+                                match e.kind {
+                                    .Move => if on { .Pass } else { .Send(.Pane(a, .Over(i))) }
+                                    .Leave => if on { .Send(.Pane(a, .Out)) } else { .Pass }
+                                    .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+                                    _ => .Pass
+                                }
+                            })
                         }
                     }
                 }
@@ -511,12 +530,10 @@ priv fn last_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32) {
     }
 }
 
-/// One of the hot searches, with its place; a press searches for it. In two columns each has a ground of its own under the pointer.
-priv fn hot_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32, alone: bool) {
+/// One of the hot searches, with its place; a press searches for it.
+priv fn hot_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32) {
     let asked = s.net.hot.list[i]
-    let k = v.spring("hot-$i", if alone && v.hover_within(v.scope_id().child("hot-row-$i")) { 1.0 } else { 0.0 }, over(0.06))
-    let look = v.style(ui.Style { bg: .Some(pill_ground(c).with_alpha(k)), radius: 10.0, transition: .Snap })
-    v.row("hot-row-$i", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
+    v.row("hot-row-$i", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         press(s, mut v, .SearchFor(asked.clone()))
         v.describe(0u8, asked)
         v.row("place", ui.Box { w: .Fixed { pt: 20.0 }, h: .Hug, justify: .Center }) { mut v =>

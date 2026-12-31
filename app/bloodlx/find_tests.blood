@@ -55,7 +55,7 @@ priv fn head_of_find(path: str) -> ui.Id {
 /// Line `i` of the last searches or of the hot ones.
 priv fn past_id(a: Area, i: u64) -> ui.Id { ui.Id.index(a.id().child("list").child("body").child("rows").child("list").child("line"), i) }
 
-priv fn tip_id(i: u64) -> ui.Id { ui.Id.index(ui.key("window").child("tips-at").child("tips").child("list").child("tip"), i) }
+priv fn tip_id(i: u64) -> ui.Id { ui.Id.index(ui.key("window").child("tips-at").child("tips").child("panel").child("list").child("tip"), i) }
 
 /// Where the user is, what was searched for, and the songs of the queue.
 priv fn stands(s: State) -> str {
@@ -117,6 +117,34 @@ test "the tab for everything shows what the answers have: the artist or album of
     assert parts_line(none) == "strip songs nothing"
 }
 
+test "another platform moves nothing below the songs found, while its own come and when it has none" {
+    let s = after_search(7, 9, 5)
+    let below = row_top(s, WINDOW_W, 5)
+    for id in ["wy", "kg"] {
+        pick_platform(mut s, id)
+        assert parts_line(s) == "strip songs foot albums mine" && row_top(s, WINDOW_W, 0) == below
+    }
+    s.net.find.songs.take(Vec.new(), 1)
+    assert parts_line(s) == "strip songs nothing albums mine" && row_top(s, WINDOW_W, 0) == below
+    // Where there is little room the platforms stand closer to each other, with songs or without: they stay where they are.
+    let at: Vec<f32> = []
+    for songs in [7u64, 0] {
+        let t = after_search(songs, 9, 5)
+        let w: ui.Scene<Msg> = ui.Scene.new(880.0, 580.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut t)
+        let (x, _y) = middle(w, square_part("rows/list/songs-title/platforms-at/platforms/platform-7"))
+        at.push(x)
+    }
+    assert at[0] == at[1] && at[0] > 500.0
+    pick_platform(mut s, "mg")
+    s.net.find.songs.take(numbered(0, 9), 1)
+    assert row_top(s, WINDOW_W, 5) == below
+    // A search for other words keeps no room.
+    search(mut s, "x ")
+    assert parts_line(s) == "songs foot mine" && row_top(s, WINDOW_W, 0) < below
+}
+
 test "a row of the tab for everything is where the page takes it to be" {
     let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, 1700.0)
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)
@@ -170,6 +198,36 @@ test "before a search a press searches again for the last words or for the hot o
         let titles = ui.key("window").child("root").child("main").child("content").child("past-titles")
         assert after_press(s, titles.child("last-title").child("forget-all")).searches.is_empty()
         assert stands(after_press(s, past_id(.Hot, 2).child("hot-row-2"))) == "All: h3 []"
+    }
+}
+
+test "one light goes with the pointer over the last and the hot searches, also where the hot ones stand in two columns" {
+    provide { playback.Native } {
+        for (last, a, i, j) in [(0u64, Area.Hot, 3u64, 4u64), (12, .Hot, 0, 2), (12, .Page, 2, 1)] {
+            let s = State { page: .Search, lang: .En }
+            for k in 0..last { s.searches.push("w$k") }
+            let hot: Vec<str> = []
+            for k in 0..20 { hot.push("h$k") }
+            s.net.hot.take(hot, 1)
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, 580.0)
+            w.prefer(ui.MotionPref.Instant)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            for row in [i, j, i] {
+                let line = if last == 0 { past_id(a, row / 2) } else { past_id(a, row) }
+                let at = line.child(if a == .Hot { "hot-row-$row" } else { "last" })
+                let (x, y) = middle(w, at)
+                live(mut w, mut sh, mut s, .Move { x, y })
+                assert s.panes[a.ix()].hot && s.panes[a.ix()].row == row
+                assert w.rect_of(a.id().child("list").child("body").child("rows").child("hover-0-at").child("hover-0")) == w.rect_of(at)
+            }
+            // The wheel turns the list also over a row, and between the columns there is no light.
+            let (x, y) = middle(w, past_id(a, 0))
+            live(mut w, mut sh, mut s, .Move { x, y })
+            assert s.panes[a.ix()].hot == (last != 0)
+            live(mut w, mut sh, mut s, .Wheel { x, y, dx: 0.0, dy: 8.0, precise: true })
+            assert s.panes[a.ix()].y == 8.0 && !s.panes[a.ix()].hot
+        }
     }
 }
 
@@ -234,6 +292,25 @@ test "typing opens the suggestions, the arrows move their light, and Escape clos
         live_key(mut w, mut sh, mut s, .Escape)
         live_key(mut w, mut sh, mut s, .Escape)
         assert w.focused().is_none() && s.query == "x"
+    }
+}
+
+test "a press into the field asks what goes with the letters in it, as typing does" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = after_search(3, 0, 0)
+        settle_page(mut w, mut sh, mut s)
+        assert !wants_clock(s) && tips_wait(mut s) is .None
+        let (x, y) = middle(w, search_field_id())
+        live_click(mut w, mut sh, mut s, x, y)
+        // The press is no message, so the window loop sends itself one, which starts the wait.
+        assert s.finder.open && wants_clock(s)
+        let .Some(run) = tips_wait(mut s) else { assert false; return }
+        assert !wants_clock(s) && tips_wait(mut s) is .None
+        update(mut s, .Find(.Rest(run)))
+        need(mut s)
+        assert s.net.wants.contains(.Tips("x"))
     }
 }
 
@@ -303,12 +380,14 @@ test "the suggestions never cover what was searched already, and a late answer b
 test "what comes for older words, or for a platform that is no longer picked, is for nobody" {
     let s = after_search(3, 3, 0)
     s.platform_id = "kw"
-    let old: Vec<Want> = [.Songs("kw", "x", 1), .Songs("kw", "x", 2), .Artists("x", 2), .Albums("x", 1), .Lists("x", 1)]
+    let old: Vec<Want> = [.Songs("kw", "x", 2), .Artists("x", 2), .Albums("x", 2), .Lists("x", 2)]
     for w in old { assert useful(s, w) }
     search(mut s, "new")
     for w in old { assert !useful(s, w) }
     assert s.net.find.songs.list.is_empty() && s.net.find.albums.list.is_empty() && s.net.find.songs.load == .None
+    // The same words again begin each list anew, so the later pages of the old ones are for nobody either.
     search(mut s, "x")
+    for w in old { assert !useful(s, w) }
     pick_platform(mut s, "tx")
     assert !useful(s, .Songs("kw", "x", 1)) && useful(s, .Songs("tx", "x", 1)) && useful(s, .Albums("x", 1))
 }
@@ -406,13 +485,13 @@ test "a song of the user's own leads to its list, which has it in its middle and
             search(mut s, "far")
             let id = s.finder.mine[0].id.clone()
             let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
-            w.prefer(ui.MotionPref.Instant)
             let sh = ui.Window.headless(ui.tokens.Theme.Dark)
             settle_page(mut w, mut sh, mut s)
             let (x, y) = middle(w, row_id(0).child("source").child("pill"))
             live_click(mut w, mut sh, mut s, x, y)
             settle_page(mut w, mut sh, mut s)
-            assert stands(s) == "$want: far []" && table_track(s, at) is .Some(tr) && tr.id == id && s.panes[0].slow
+            // It stands there at once, as no time has passed here. The light needs a clock, which nothing else has started while no song plays.
+            assert stands(s) == "$want: far []" && table_track(s, at) is .Some(tr) && tr.id == id && wants_clock(s)
             let .Some(r) = w.rect_of(row_id(at)) else { assert false; return }
             let .Some(view) = w.rect_of(Area.Page.id()) else { assert false; return }
             let off = r.y + r.h / 2.0 - view.y - view.h / 2.0
@@ -420,9 +499,13 @@ test "a song of the user's own leads to its list, which has it in its middle and
             assert if at == 0 { off < 0.0 && s.panes[0].y == 0.0 } else if at == 99 { off > 0.0 && pane_ends(s.panes[0]) } else { std.f32.abs(off) < 1.0 }
             assert lit_share(s, id, 5) == 1.0 && lit_share(s, "own1", 5) == 0.0
             find_tick(mut s, 1_000_000_000)
-            assert lit_share(s, id, 1_750_000_000) == 0.5
+            assert lit_share(s, id, 1_750_000_000) == 0.5 && !wants_clock(s)
             find_tick(mut s, 2_600_000_000)
             assert s.finder.lit_at == 0 && lit_share(s, id, 2_600_000_000) == 0.0 && s.finder.jump.is_empty()
+            // Another page has no light, and the list has none when it is opened again.
+            s.finder.lit_at = 1
+            update(mut s, .Go(.Home))
+            assert !wants_clock(s)
         }
     }
 }
@@ -484,6 +567,29 @@ test "each tab is as far down as it was left, and a search begins at the top" {
     assert s.panes[0].y == 120.0 && !s.marks.on
     pick_tab(mut s, .Albums)
     assert s.panes[0].y == 340.0
+    provide { playback.Native } {
+        // The page of an album and back changes nothing, and neither does the sidebar's entry of the page shown; a visit to another page there does.
+        update(mut s, .Open(s.net.find.albums.list[0].clone()))
+        update(mut s, .Back)
+        update(mut s, .Go(.Search))
+        assert s.find_tab == .Albums && s.panes[0].y == 340.0
+        pick_tab(mut s, .All)
+        assert s.panes[0].y == 120.0
+        update(mut s, .Go(.Home))
+        update(mut s, .Go(.Search))
+        assert s.panes[0].y == 0.0
+        pick_tab(mut s, .Albums)
+        assert s.panes[0].y == 0.0
+        // The same goes for the user's own playlists there.
+        s.mine = [UserList { name: "A" }, UserList { name: "B" }]
+        update(mut s, .OpenList(1))
+        s.panes[0].y = 90.0
+        update(mut s, .OpenList(1))
+        assert s.panes[0].y == 90.0
+        update(mut s, .OpenList(0))
+        assert s.panes[0].y == 0.0
+    }
+    s.panes[0].y = 340.0
     search_for(mut s, "y")
     assert s.find_tab == .All && s.panes[0].y == 0.0 && s.finder.ys == [0.0f32; 6]
 }

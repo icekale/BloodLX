@@ -10,10 +10,12 @@ pub struct InLists { pub first: u64, pub n: u64 }
 pub struct Finder {
     /// The search field with its caret. Its words are State.query.
     pub field: ui.TextField = ui.TextField {}
-    /// Whether the suggestions are open, and the row that is lit. `run` is new each time they open or the letters change (FindMsg.Rest).
+    /// Whether the suggestions are open, and the row that is lit. `run` is new each time they open or the letters change, and `timed` is the last one a
+    /// wait began for (tips_wait).
     pub open: bool = false
     pub row: u64 = 0
     pub run: u64 = 0
+    pub timed: u64 = 0
     /// The letters QQ Music is asked about: those typed, once no key has followed for a moment.
     pub asks: str = ""
     /// The songs of the user's own lists among the suggestions, and those the page shows for the words searched.
@@ -122,8 +124,7 @@ priv fn leave_field(mut s: State) {
 pub fn search_for(mut s: State, words: str) {
     if words.trim().is_empty() { return wipe(mut s) }
     s.find_tab = .All
-    s.trail = Vec.new()
-    turn_to(mut s, .Search)
+    root_to(mut s, .Search)
     search(mut s, words)
     leave_field(mut s)
 }
@@ -255,12 +256,7 @@ pub fn place_name(s: State, at: InLists) -> str {
 
 /// Opens a list of the user's at the song `id`.
 priv fn open_at(mut s: State, list: u64, id: str) {
-    if list == 0 {
-        s.trail = Vec.new()
-        turn_to(mut s, .Love)
-    } else {
-        open_list(mut s, list - 1)
-    }
+    if list == 0 { root_to(mut s, .Love) } else { open_list(mut s, list - 1) }
     s.lists_shut = false
     s.finder.jump = id.clone()
     s.config_dirty = true
@@ -373,7 +369,8 @@ pub fn learn_find(mut s: State) -> bool {
         .None
     })
     let .Some(i) = row else { return news }
-    p.take(.Glide(p.head + (i.to_f32() + 0.5) * TRACK_H - p.view / 2.0))
+    p.take(.To(p.head + (i.to_f32() + 0.5) * TRACK_H - p.view / 2.0))
+    p.visit += 1
     s.panes[Area.Page.ix()] = p
     s.finder.lit = id
     s.finder.lit_at = 1
@@ -385,6 +382,16 @@ pub fn lit_share(s: State, id: str, now: u64) -> f32 {
     if s.finder.lit_at == 0 || s.finder.lit != id { return 0.0 }
     if s.finder.lit_at == 1 { return 1.0 }
     1.0 - std.num.min(now.saturating_sub(s.finder.lit_at), LIT).to_f32() / LIT.to_f32()
+}
+
+/// Whether a clock has to start for what the window alone told (learn_press, learn_find), which takes a message: the loop then sends itself one.
+pub fn wants_clock(s: State) -> bool { s.finder.open && s.finder.run != s.finder.timed || s.finder.lit_at == 1 }
+
+/// The number to wait with before QQ Music is asked what goes with the letters (FindMsg.Rest), if they changed since the last wait.
+pub fn tips_wait(mut s: State) -> Option<u64> {
+    if !s.finder.open || s.finder.run == s.finder.timed { return .None }
+    s.finder.timed = s.finder.run
+    .Some(s.finder.run)
 }
 
 /// Goes on with the time: the light of a song goes out, and the hot searches are asked for anew after a while; the old ones show until then.
