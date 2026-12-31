@@ -1,0 +1,162 @@
+/// The stage of the play page: each word comes up as it is sung. Ported from mygo-music (AGPL-3.0), internal/app/ui_stage.go; the maths is in
+/// model/lyric_stage.blood. See NOTICE.
+namespace bloodlx
+
+pub const STAGE_W: f32 = 520.0
+pub const STAGE_SIZE: f32 = 36.0
+/// A line of text is this many times its font size tall.
+pub const LINE_H: f32 = 1.25
+
+/// The stage: each word rises as it is sung and settles; the line before fades out; a break shows three dots breathing; the translation and the next line wait at the foot.
+/// The style choice sits at the top. The sparks of Tilt are drawn on a canvas over the words, which the stack puts above the column.
+priv fn stage_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let h = (v.vp().h - NOW_HEAD - 96.0)
+    let sparks: Vec<SparkSource> = Vec.new()
+    v.stack("now-stage", ui.Box { w: .Fixed { pt: STAGE_W }, h: .Fixed { pt: h } }) { mut v =>
+        v.col("now-stage-body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            stage_body(s, mut v, c, h, mut sparks)
+        }
+        if sparks.len() > 0 {
+            let white = c.text
+            v.canvas("now-stage-sparks", ui.Size { w: STAGE_W, h: h }, |mut ctx, _| { paint_sparks(mut ctx, sparks, white) })
+            v.decorative()
+        }
+    }
+}
+
+/// The stage's column. Words are painted, and a painted group takes no paint once a child is in it, so the lines come first and the style
+/// choice, the break or the gap, and the foot after them.
+priv fn stage_body(s: State, mut v: ui.View<Msg>, c: Palette, h: f32, mut sparks: Vec<SparkSource>) {
+    let n = s.lrc.len()
+    if n == 0 {
+        stage_styles_row(s, mut v, c)
+        let st = v.style(ui.Style { font: font(28.0, ui.FACE_BOLD), color: .Some(c.text.with_alpha(0.4)) })
+        v.spacer("now-stage-top", .Fill, .Fill)
+        v.text("now-stage-none", t(s.lang, "这首歌没有歌词，享受音乐。", "No lyrics for this song. Enjoy the music."), st)
+        let why = no_lyric_reason(s)
+        if !why.is_empty() {
+            let why_st = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.faint) })
+            v.text("now-stage-why", why, why_st)
+        }
+        v.spacer("now-stage-bottom", .Fill, .Fill)
+        return
+    }
+    let pos = shown_ms(s)
+    match lyric_index(s.lrc, pos) {
+        .None => {
+            stage_styles_row(s, mut v, c)
+            stage_break(mut v, c, pos, 0, s.lrc[0].start)
+            stage_footer(mut v, c, s, 0, "")
+        }
+        .Some(i) => {
+            let start = s.lrc[i].start
+            if i > 0 && pos < start + 400 {
+                let gone = (pos - start).to_f32() / 400.0
+                stage_line(mut v, c, s, i - 1, pos, 1.0 - ease_out_cubic(gone), h, mut sparks)
+            }
+            let end = line_end(s.lrc, i)
+            if i + 1 < n && pos > end + 1000 && s.lrc[i + 1].start > end + 4000 {
+                stage_styles_row(s, mut v, c)
+                stage_break(mut v, c, pos, end, s.lrc[i + 1].start)
+            } else {
+                stage_line(mut v, c, s, i, pos, 1.0, h, mut sparks)
+                stage_styles_row(s, mut v, c)
+                v.spacer("now-stage-gap", .Fill, .Fill)
+            }
+            stage_footer(mut v, c, s, i + 1, if s.show_translation { s.lrc[i].translation } else { "" })
+        }
+    }
+}
+
+/// The stage's style choice: Flow, Steps and Tilt as the segments of a pill, the one shown lit. The labels are mygo-music's.
+/// shortcut: the choice lasts the session, where mygo-music saves it in its settings, and there is no Sparks switch, so Tilt always throws sparks and Steps throws none; upgrade when BloodLX keeps settings and the stage has the switch.
+priv fn stage_styles_row(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let names = [t(s.lang, "流光", "Flow"), t(s.lang, "云阶", "Steps"), t(s.lang, "倾诉", "Tilt")]
+    v.row("now-stage-styles", ui.Box { h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center }) { mut v =>
+        for k in 0u64..3u64 {
+            let on = s.stage_style == k
+            let bg: Option<ui.Color> = if on { .Some(c.text.with_alpha(0.14)) } else { .None }
+            let ink: ui.Color = if on { c.text } else { c.text.with_alpha(0.55) }
+            let seg = v.style(ui.Style { bg: bg, hover_bg: .Some(c.text.with_alpha(0.06)), radius: 13.0, pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 4.0, specified: true } })
+            let label = v.style(ui.Style { font: font(12.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+            v.row("now-stage-style-$k", ui.Box { w: .Hug, style: seg }) { mut v =>
+                v.on_click(.StageStyle(k))
+                v.text("now-stage-style-label-$k", names[k], label)
+            }
+        }
+    }
+}
+
+/// The words of line `i` as they are at `pos`, in a stage `h` points tall, in the stage's style: Flow places each by the flow, then moves it by its shape and look.
+priv fn stage_line(mut v: ui.View<Msg>, c: Palette, s: State, i: u64, pos: u64, fade: f32, h: f32, mut sparks: Vec<SparkSource>) {
+    if s.stage_style == STYLE_STEPS {
+        stage_steps(mut v, c, s, i, pos, fade, h)
+        return
+    }
+    if s.stage_style == STYLE_TILT {
+        stage_tilt(mut v, c, s, i, pos, fade, h, mut sparks)
+        return
+    }
+    let start = s.lrc[i].start
+    let words = spread_words(s.lrc[i].text, start, line_end(s.lrc, i))
+    let f = font(STAGE_SIZE, ui.FACE_BOLD)
+    let cw = cell_widths(mut v, words, f)
+    let shapes = word_shapes(start, cw, STAGE_SIZE)
+    let cells: Vec<f32> = Vec.new()
+    for k in 0..words.len() { cells.push(cw[k] + shapes[k].margin) }
+    let row_h = STAGE_SIZE * LINE_H
+    let places = place_words(cells, STAGE_W * 0.1, STAGE_W * 0.8, h, row_h, stage_share(start), stage_lift(start))
+    // shortcut: the words are painted by paint_text, which cannot turn or blur them, and no node in this ui does either. Style.rotation is documented as "rotation: f32  // Clockwise degrees about anchor_x/y. Android caches the active card during rotation."
+    // but the engine turns a node only when Shown.rotation_supported is set (slab/slab.blood: "rotation_supported: bool = false"), which production never does, so a 20 degree node drew level. No text blur exists: "shadow_blur: f32" shadows a box surface, PaintText turns and blurs nothing ("scale: f32  // Scale this mark about its center without changing the font or measuring again."), and "frost: f32  // On an `overlay` box on the Mac, the opacity (0..1) of a blur of what lies under it, laid" blurs under an overlay only. Upgrade when ui turns live nodes outside tests and gives text a blur.
+    for k in 0..words.len() {
+        let look = word_look(words[k], shapes[k], pos)
+        let op = look.opacity * fade
+        let x = inside_stage(places[k].x + look.x, cw[k], look.scale * 1.08, STAGE_W)
+        let y = places[k].y + look.y
+        let place_rect = ui.Rect.new(x, y, cw[k], row_h)
+        if look.glow > 0.01 {
+            let _ = v.paint_text(words[k].text, ui.PaintText { at: place_rect, color: c.accent.with_alpha(0.35 * look.glow * op), font: f, scale: look.scale * 1.08 })
+        }
+        let _ = v.paint_text(words[k].text, ui.PaintText { at: place_rect, color: c.text.with_alpha(look.ink * op), font: f, scale: look.scale })
+    }
+}
+
+/// The width of each word in a line: its glyphs, and a space when one follows, as mygo-music's widths are.
+priv fn cell_widths(mut v: ui.View<Msg>, words: [StageWord], f: ui.Font) -> Vec<f32> {
+    let space = v.measure_text(" ", f)
+    let out: Vec<f32> = Vec.new()
+    for k in 0..words.len() {
+        let extra: f32 = if words[k].space { space } else { 0.0 }
+        out.push(v.measure_text(words[k].text, f) + extra)
+    }
+    out
+}
+
+/// `x` moved in so a word `w` wide, grown to `scale` about its middle, still lies within `[0, width]`: the sung word grows past its cell.
+pub fn inside_stage(x: f32, w: f32, scale: f32, width: f32) -> f32 {
+    let grow = fmax(0.0, (scale - 1.0) * w / 2.0)
+    let high = width - w - grow
+    if x < grow { grow } else if x > high { high } else { x }
+}
+
+/// Three dots that light one after another over a break, and breathe.
+priv fn stage_break(mut v: ui.View<Msg>, c: Palette, pos: u64, from: u64, to: u64) {
+    v.row("now-dots", ui.Box { w: .Fill, h: .Fill, gap: 18.0, align: .Center, justify: .Center }) { mut v =>
+        for k in 0u64..3u64 {
+            let st = v.style(ui.Style { bg: .Some(c.text.with_alpha(dot_alpha(pos, from, to, k))), radius: 8.0, scale: dot_scale(pos), anchor_x: 0.5, anchor_y: 0.5 })
+            v.rect("now-dot-$k", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: st })
+        }
+    }
+}
+
+/// The foot of the stage: the translation of the line sung (`tr`, empty when none), then the line that comes next, dim.
+priv fn stage_footer(mut v: ui.View<Msg>, c: Palette, s: State, next: u64, tr: str) {
+    if !tr.is_empty() {
+        let st = v.style(ui.Style { font: font(18.0, ui.FACE_SEMIBOLD), color: .Some(c.text.with_alpha(0.72)) })
+        v.text_box("now-stage-tr", tr, .Fill, .Hug, st)
+    }
+    if next < s.lrc.len() {
+        let st = v.style(ui.Style { font: font(14.0, ui.FACE_REGULAR), color: .Some(c.text.with_alpha(0.32)) })
+        v.text("now-stage-next", s.lrc[next].text.clone(), st)
+    }
+}
