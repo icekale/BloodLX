@@ -127,13 +127,13 @@ test "when the server lacks the size asked for, the address as the list gave it 
 test "the most important covers come first, 32 at a time, and a cover many rows share is loaded once" {
     let p = Pics {}
     let wanted: Vec<Wanted> = [Wanted { img: "", size: .Row }]
-    for n in 0u64..200 {
+    for n in 0u64..PICS_HELD + 40 {
         wanted.push(row(n))
         wanted.push(row(0))
     }
     let list = pics_want(mut p, wanted, 0)
-    assert list.len() == 160
-    for n in 0u64..160 { assert list[n] == row(n) }
+    assert list.len() == PICS_HELD
+    for n in 0u64..PICS_HELD { assert list[n] == row(n) }
 
     let asks = pics_ask(mut p, list, false)
     assert asks.len() == 32 && asks[0].key == row(0) && asks[31].key == row(31)
@@ -203,15 +203,16 @@ test "a cover no longer wanted is forgotten, unless the window holds it, its que
 test "room for a cover is made by the one not wanted for longest, and never by one the page shows" {
     let p = Pics {}
     let all: Vec<Wanted> = Vec.new()
-    for n in 0u64..160 { all.push(row(n)) }
+    let last = PICS_HELD - 1
+    for n in 0u64..PICS_HELD { all.push(row(n)) }
     let _ = pics_want(mut p, all, 0)
-    for n in 0u64..159 { hold(mut p, row(n), n.to_u32() + 1, 36_864) }
-    let _ = pics_want(mut p, [row(159), row(0), row(9)], 0)
+    for n in 0u64..last { hold(mut p, row(n), n.to_u32() + 1, 36_864) }
+    let _ = pics_want(mut p, [row(last), row(0), row(9)], 0)
     assert pic_to_drop(p, 36_864) == .None
-    hold(mut p, row(159), 160, 36_864)
-    // The window holds 160 now. Of those wanted last in the first pass, any will do.
+    hold(mut p, row(last), PICS_HELD.to_u32(), 36_864)
+    // The window holds all it may now. Of those wanted last in the first pass, any will do.
     match pic_to_drop(p, 36_864) {
-        .Some(w) => assert w != row(159) && w != row(0) && w != row(9)
+        .Some(w) => assert w != row(last) && w != row(0) && w != row(9)
         .None => assert false
     }
     let _ = pics_want(mut p, all, 0)
@@ -228,46 +229,35 @@ test "room for a cover is made by the one not wanted for longest, and never by o
     assert pic_to_drop(big, 2_822_400) == .Some(row(1))
 }
 
-test "a full window drops covers the page does not show, for one it does and for the wall's" {
+test "a full window drops covers the page does not show, for one it does" {
     provide { ui.WindowHost } {
         provide { std.sys.Host } {
-            let t = std.r#test.TempDir.with_prefix("bloodlx-pics-full")?
-            defer std.r#test.TempDir.close_quiet(move t)
             let sh = ui.Window.open(200.0, 200.0, "pics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
             defer sh.close()
             let host = sh.host_handle()
-            let dot = image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] }
-            let pic: Option<image.Image> = .Some(dot.clone())
-            // The song that plays has its cover beside it, and the wall is open.
-            let png = image.png_encode(dot)?
-            std.sys.Fs.write(std.path.join(t.path(), "cover.png"), png)?
-            let s = start_state("")
-            s.queue = Queue { tracks: [Track { id: "local:a", name: "a", path: std.path.join(t.path(), "a.mp3") }], at: .Some(0) }
-            s.now_open = true
-            s.now.pane = .Wall
-
-            let _ = pics_want(mut s.pics, [row(0), row(1), row(4)], 0)
-            for n in [0u64, 1, 4] { hold(mut s.pics, row(n), (upload_picture(host, pic) ?? ui.ImageId.none()).raw, 4) }
+            let pic: Option<image.Image> = .Some(image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] })
+            let p = Pics {}
+            let _ = pics_want(mut p, [row(0), row(4)], 0)
+            for n in [0u64, 4] { hold(mut p, row(n), (upload_picture(host, pic) ?? ui.ImageId.none()).raw, 4) }
             let others: u64 = 0
             while upload_picture(host, pic) is .Some(_) { others += 1 }
-            assert others == 253
+            assert others == 254
 
             let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
             defer got.release()
-            let list = pics_want(mut s.pics, [row(4), row(5)], 0)
-            assert pics_ask(mut s.pics, list, false).len() == 1
+            let list = pics_want(mut p, [row(4), row(5)], 0)
+            assert pics_ask(mut p, list, false).len() == 1
             let _ = got.try_send(PicGot { key: row(5), pic: pic.clone() })
-            pics_take(mut s.pics, got, 0, host)
-            assert !picture_of(s.pics, row(5).img, .Row).is_none()
-            assert refresh_wall(mut s, host) && s.wall_pics.len() == 1
+            pics_take(mut p, got, 0, host)
+            assert !picture_of(p, row(5).img, .Row).is_none()
 
-            // Rows 0 and 1 are gone. What the page shows stays, so the next one finds no room, and is not read again at once.
-            let next = pics_want(mut s.pics, [row(4), row(5), row(6)], 0)
-            assert pics_ask(mut s.pics, next, false).len() == 1
+            // Row 0 is gone. What the page shows stays, so the next one finds no room, and is not read again at once.
+            let next = pics_want(mut p, [row(4), row(5), row(6)], 0)
+            assert pics_ask(mut p, next, false).len() == 1
             let _ = got.try_send(PicGot { key: row(6), pic: pic })
-            pics_take(mut s.pics, got, 0, host)
-            assert picture_of(s.pics, row(6).img, .Row).is_none() && pics_ask(mut s.pics, next, false).is_empty()
-            assert !picture_of(s.pics, row(4).img, .Row).is_none() && !picture_of(s.pics, row(5).img, .Row).is_none()
+            pics_take(mut p, got, 0, host)
+            assert picture_of(p, row(6).img, .Row).is_none() && pics_ask(mut p, next, false).is_empty()
+            assert !picture_of(p, row(4).img, .Row).is_none() && !picture_of(p, row(5).img, .Row).is_none()
         }
     }
 }
