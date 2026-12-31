@@ -24,6 +24,7 @@ check "$("$tool" "@$dir/x")$("$tool" '')" "" "a file of addresses and an empty a
 check "$("$tool" 'http://u:p@h/a.wav' | tail -1)" 'url = "http://u:p@h/a.wav"' "plain url"
 check "$("$tool" 'http://h/a"b\c' | tail -1)" 'url = "http://h/a\"b\\c"' "quote and backslash"
 check "$("$tool" "$(printf 'http://h/a\nb\rc')" | tail -1)" 'url = "http://h/a\nb\rc"' "line breaks"
+check "$("$tool" 'http://h/a' "$(printf 'a"b\nc')" | tail -1)" 'output = "a\"b\nc"' "the file it goes to"
 
 # curl reads back the file whose name has a quote and a backslash (file addresses are allowed for these two checks only).
 got=$(curl -sS -K <("$tool" "file://$dir/a\"b\\c") --proto =file)

@@ -209,17 +209,25 @@ int lx_remove(const char *path) {
 #endif
 }
 
-/* A new temporary file holding the curl config for url, so curl can read the URL with -K and a login in it stays out of argv.
+/* A new temporary file holding the curl config for a list of addresses, each followed by the file it goes to (address NUL file NUL ...), or
+ * for one address alone. So curl can read a URL with -K and a login in it stays out of argv.
  * Its path goes into path, and the caller removes it. Returns 0 on success.
  * shortcut: a kill during a request leaves the file (mode 0600, with the login) in the temp folder, upgrade to `-K -` (curl reads the config from a pipe) once run_curl can pass a pipe on Windows too. */
-static int url_config(char *path, size_t cap, const char *url) {
+static int url_config(char *path, size_t cap, const char *list, size_t len) {
     if (make_temp(path, cap) != 0) return -1;
     FILE *f = fopen(path, "wb");
     if (!f) {
         lx_remove(path);
         return -1;
     }
-    int wrote = lx_curl_config(f, url);
+    int wrote = 0;
+    for (const char *p = list, *end = list + len; p < end;) {
+        const char *url = p;
+        p += strlen(p) + 1;
+        const char *file = p < end ? p : NULL;
+        if (file) p += strlen(p) + 1;
+        wrote |= lx_curl_config(f, url, file);
+    }
     if (fclose(f) != 0 || wrote != 0) {
         lx_remove(path);
         return -1;
@@ -238,7 +246,7 @@ static int url_config(char *path, size_t cap, const char *url) {
 static JS_TLS long long js_deadline;
 
 /* Set by lx_job_stop: the job running now is no longer wanted, so its script and its curl end. Cleared when that job has ended. */
-static volatile int job_stop;
+static _Atomic int job_stop;
 
 static int js_interrupted(JSContext *ctx, void *opaque) {
     (void)ctx;
@@ -408,9 +416,13 @@ static size_t quote_arg(char *w, const char *arg) {
     return n;
 }
 
-/* Runs curl.exe with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. A stopped job ends it.
- * Its stdout is read after it has ended, so it must fit the pipe: only -w writes there, a few bytes. */
-static int run_curl(char **argv, char *out, size_t cap) {
+/* Runs curl.exe with argv (no shell), in the folder dir if one is given. Its stdout is copied into out; the result is curl's exit code,
+ * or -1. It is ended once stop is set. Its stdout is read after it has ended, so it must fit the pipe: only -w writes there, a few bytes. */
+static int run_curl(char **argv, char *out, size_t cap, const char *dir, _Atomic int *stop) {
+    /* The folder comes as UTF-8, and Windows takes it in the code page of this computer, as it does the temporary files. */
+    wchar_t wide[MAX_PATH];
+    char cwd[2 * MAX_PATH];
+    if (dir && !(MultiByteToWideChar(CP_UTF8, 0, dir, -1, wide, MAX_PATH) && WideCharToMultiByte(CP_ACP, 0, wide, -1, cwd, sizeof cwd, NULL, NULL))) return -1;
     size_t len = 0;
     for (char **p = argv; *p; p++) len += quote_arg(NULL, *p) + 1;
     char *cmd = malloc(len + 1);
@@ -428,17 +440,25 @@ static int run_curl(char **argv, char *out, size_t cap) {
         free(cmd);
         return -1;
     }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOA si;
+    /* curl gets its stdout and nothing else. Without this list it would inherit every file and pipe this program has open at that moment:
+     * the other job would wait for this curl as well, and could not delete its config file, with a login in it, while this curl runs. */
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    STARTUPINFOEXA si;
     memset(&si, 0, sizeof si);
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = wr;
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput = wr;
+    si.lpAttributeList = malloc(size);
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    BOOL ok = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
+    if (ok) {
+        ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &wr, sizeof wr, NULL, NULL) &&
+             CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, dir ? cwd : NULL, &si.StartupInfo, &pi);
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+    }
+    free(si.lpAttributeList);
     CloseHandle(wr);
     free(cmd);
     if (!ok) {
@@ -446,7 +466,7 @@ static int run_curl(char **argv, char *out, size_t cap) {
         return -1;
     }
     while (WaitForSingleObject(pi.hProcess, 50) == WAIT_TIMEOUT)
-        if (job_stop) TerminateProcess(pi.hProcess, 1);
+        if (*stop) TerminateProcess(pi.hProcess, 1);
     size_t n = 0;
     DWORD got = 0;
     while (n + 1 < cap && ReadFile(rd, out + n, (DWORD)(cap - 1 - n), &got, NULL) && got > 0) n += got;
@@ -459,25 +479,36 @@ static int run_curl(char **argv, char *out, size_t cap) {
     return (int)code;
 }
 #else
-/* Runs `curl` with argv (no shell). Its stdout is copied into out; the result is curl's exit code, or -1. A stopped job ends it. */
-static int run_curl(char **argv, char *out, size_t cap) {
+/* Held while a curl is started: one started by the other job in between would inherit the end this one writes its stdout to, and
+ * keep it open, so this job would wait for that curl as well. */
+static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Runs `curl` with argv (no shell), in the folder dir if one is given. Its stdout is copied into out; the result is curl's exit code,
+ * or -1. It is ended once stop is set. */
+static int run_curl(char **argv, char *out, size_t cap, const char *dir, _Atomic int *stop) {
     int fds[2];
-    if (pipe(fds) != 0) return -1;
+    pthread_mutex_lock(&spawn_lock);
+    if (pipe(fds) != 0) {
+        pthread_mutex_unlock(&spawn_lock);
+        return -1;
+    }
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
     posix_spawn_file_actions_addclose(&fa, fds[0]);
+    if (dir) posix_spawn_file_actions_addchdir_np(&fa, dir);
     pid_t pid;
     int rc = posix_spawnp(&pid, "curl", &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     close(fds[1]);
+    pthread_mutex_unlock(&spawn_lock);
     if (rc != 0) {
         close(fds[0]);
         return -1;
     }
     struct pollfd end = {fds[0], POLLIN, 0};
     while (poll(&end, 1, 50) == 0)
-        if (job_stop) kill(pid, SIGKILL);
+        if (*stop) kill(pid, SIGKILL);
     size_t n = 0;
     ssize_t k;
     while (n + 1 < cap && (k = read(fds[0], out + n, cap - 1 - n)) > 0) n += (size_t)k;
@@ -761,7 +792,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     int made_hdr = made_body && make_temp(hdr, sizeof hdr) == 0;
     int made = made_body && made_hdr;
     char cfg[512] = "";
-    int made_cfg = made && url_config(cfg, sizeof cfg, url ? url : "") == 0;
+    int made_cfg = made && url_config(cfg, sizeof cfg, url ? url : "", url ? strlen(url) + 1 : 1) == 0;
     char *hcopy = strdup(headers ? headers : "");
     char *argvc[64];
     int n = 0;
@@ -805,7 +836,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     char code[64] = "";
     char *data_for_trace = NULL;
     size_t body_len_trace = 0;
-    int rc = !made_cfg ? -1 : run_curl(argvc, code, sizeof code);
+    int rc = !made_cfg ? -1 : run_curl(argvc, code, sizeof code, NULL, &job_stop);
     if (rc == 0) {
         size_t len = 0;
         /* With -I, curl writes the headers into the output file too; a HEAD has no body, so it is not read. */
@@ -1032,14 +1063,14 @@ static const char *lx_fetch(const char *url) {
         return g_out;
     }
     char cfg[512];
-    if (url_config(cfg, sizeof cfg, url ? url : "") != 0) {
+    if (url_config(cfg, sizeof cfg, url ? url : "", url ? strlen(url) + 1 : 1) != 0) {
         remove(path);
         snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
         return g_out;
     }
     char *argv[] = {"curl", "-gfsSL", "--max-time", "120", "--max-filesize", "209715200", "-o", path, "-K", cfg, NULL};
     char sink[256];
-    int rc = run_curl(argv, sink, sizeof sink);
+    int rc = run_curl(argv, sink, sizeof sink, NULL, &job_stop);
     lx_remove(cfg);
     if (rc != 0) {
         remove(path);
@@ -1090,9 +1121,11 @@ static void job_finish(char *answer) {
 enum { JOB_SDK, JOB_PROBE, JOB_RESOLVE, JOB_FETCH };
 
 struct job {
+    void (*run)(struct job *);
     int op;
     char *a;
     char *b;
+    size_t len; /* of b, when it is a list of pictures */
 };
 
 static const char *run_job(int op, const char *a, const char *b) {
@@ -1115,26 +1148,51 @@ static void job_refused(struct job *j) {
     job_free(j);
 }
 
+static void job_run(struct job *j) {
+    job_finish(strdup(run_job(j->op, j->a, j->b)));
+}
+
 #if defined(_WIN32)
 static DWORD WINAPI job_main(LPVOID arg) {
     struct job *j = (struct job *)arg;
-    job_finish(strdup(run_job(j->op, j->a, j->b)));
+    j->run(j);
     job_free(j);
     return 0;
 }
 #else
 static void *job_main(void *arg) {
     struct job *j = (struct job *)arg;
-    job_finish(strdup(run_job(j->op, j->a, j->b)));
+    j->run(j);
     job_free(j);
     return NULL;
 }
 #endif
 
+/* Runs j on a thread of its own, which frees it. Returns 0 when it started. */
+static int job_thread(struct job *j) {
+#if defined(_WIN32)
+    HANDLE t = CreateThread(NULL, 0, job_main, j, 0, NULL);
+    if (!t) return -1;
+    CloseHandle(t);
+#else
+    /* QuickJS stops a script at 1 MB of stack, and a macOS thread has 512 KB unless asked for more. */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20);
+    pthread_t t;
+    int failed = pthread_create(&t, &attr, job_main, j);
+    pthread_attr_destroy(&attr);
+    if (failed) return -1;
+    pthread_detach(t);
+#endif
+    return 0;
+}
+
 /* Starts a job on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
 int32_t lx_job_start(int32_t op, const char *a, const char *b) {
     struct job *j = malloc(sizeof *j);
     if (!j) return -1;
+    j->run = job_run;
     j->op = op;
     j->a = strdup(a);
     j->b = strdup(b ? b : "");
@@ -1157,27 +1215,10 @@ int32_t lx_job_start(int32_t op, const char *a, const char *b) {
     free(job_answer);
     job_answer = NULL;
     JOB_UNLOCK();
-#if defined(_WIN32)
-    HANDLE t = CreateThread(NULL, 0, job_main, j, 0, NULL);
-    if (!t) {
+    if (job_thread(j) != 0) {
         job_refused(j);
         return -1;
     }
-    CloseHandle(t);
-#else
-    /* QuickJS stops a script at 1 MB of stack, and a macOS thread has 512 KB unless asked for more. */
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8 << 20);
-    pthread_t t;
-    int failed = pthread_create(&t, &attr, job_main, j);
-    pthread_attr_destroy(&attr);
-    if (failed) {
-        job_refused(j);
-        return -1;
-    }
-    pthread_detach(t);
-#endif
     return 0;
 }
 
@@ -1207,4 +1248,66 @@ const char *lx_sdk_take(void) {
     const char *answer = job_answer ? job_answer : "";
     JOB_UNLOCK();
     return answer;
+}
+
+/* ---- a batch of pictures, beside the request above ---------------------------
+ * One curl downloads the whole batch on a thread of its own, so covers come while the SDK answers. It shares nothing with that request, and
+ * these two flags are all the window's thread and the batch's thread share. */
+static _Atomic int pics_busy; /* a batch is running */
+static _Atomic int pics_stop; /* nobody wants the batch running now any more */
+
+/* A picture that fails (an HTTP error, over 8 MB, too slow) leaves no file, and the others go on.
+ * shortcut: a stop, and a curl before 7.83, can leave a part of a picture, so the reader must refuse one that is cut short; upgrade when a
+ * reader takes one for whole. */
+static void pics_run(struct job *j) {
+    char cfg[512], none[1];
+    if (url_config(cfg, sizeof cfg, j->b, j->len) == 0) {
+        char *argv[] = {"curl", "-gfsL", "--connect-timeout", "10", "--max-time", "30", "--max-filesize", "8388608", "-K", cfg,
+                        "--parallel", "--parallel-max", "8", "--remove-on-error", NULL};
+        /* Windows still has curls that know no --parallel (before 7.66) or --remove-on-error (before 7.83). They end with 2, and get the
+         * batch again without both: one picture after the other. */
+        if (run_curl(argv, none, sizeof none, j->a, &pics_stop) == 2) {
+            argv[10] = NULL;
+            run_curl(argv, none, sizeof none, j->a, &pics_stop);
+        }
+        lx_remove(cfg);
+    }
+    pics_busy = 0;
+}
+
+/* Starts downloading a batch of pictures into the folder dir; list is `address NUL file name NUL` for each. The names are ASCII, and the
+ * folder is the one curl runs in and no part of them: which encoding curl reads a path in its config as differs between Windows builds.
+ * Returns 0 when it started, -1 when a batch is still running or it could not start. */
+int32_t lx_pics_start(const char *dir, const uint8_t *list, size_t len) {
+    if (pics_busy) return -1;
+    struct job *j = calloc(1, sizeof *j);
+    if (!j) return -1;
+    j->run = pics_run;
+    j->a = strdup(dir);
+    j->b = malloc(len + 1);
+    j->len = len;
+    if (!j->a || !j->b) {
+        job_free(j);
+        return -1;
+    }
+    memcpy(j->b, list, len);
+    j->b[len] = 0;
+    pics_stop = 0;
+    pics_busy = 1;
+    if (job_thread(j) != 0) {
+        pics_busy = 0;
+        job_free(j);
+        return -1;
+    }
+    return 0;
+}
+
+/* 1 while the batch is running, else 0. */
+int32_t lx_pics_poll(void) {
+    return pics_busy;
+}
+
+/* Ends the batch running now, if any, and returns at once: poll says when it has ended. */
+void lx_pics_stop(void) {
+    pics_stop = 1;
 }
