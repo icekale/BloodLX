@@ -198,6 +198,8 @@ pub enum Msg {
     Layer(LayerMsg)
     /// The card of the day (daily.blood).
     Daily(DailyMsg)
+    /// The shelves of the page 首页 (home.blood).
+    Home(HomeMsg)
 }
 
 /// A list the user made: its name, and its songs in the order added.
@@ -380,6 +382,7 @@ pub struct State {
     pub side_row: u64 = 0
     /// What moves on the card of the day (daily.blood).
     pub daily: Daily = Daily {}
+    pub home: Home = Home {}
     /// Whether the next Beat is on its way.
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
@@ -412,6 +415,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         }
         .Layer(m) => take_layer(mut s, m)
         .Daily(m) => take_daily(mut s, m)
+        .Home(m) => take_home(mut s, m)
         .Open(h) => open_head(mut s, h)
         .PlayHead(h) => play_head(mut s, h)
         .RowMenu(a, i, x, y) => row_menu(mut s, a, i, x, y)
@@ -1049,7 +1053,6 @@ pub fn toggle_loved(mut s: State, t: Track) {
 /// Runs `body` over the songs the rows of the page show, which are not copied for it.
 pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
     match s.page {
-        .Home => body(s.net.heard.list.view_of())
         .Search => if s.find_tab == .Mine { body(found_mine(s).view_of()) } else { body(s.net.find.songs.list.view_of()) }
         .Shelf => body(s.shelf.songs.list.view_of())
         .Local => body(s.library.view_of())
@@ -1057,7 +1060,7 @@ pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
         .Love => body(s.loved.view_of())
         .Recent => body(s.recent.view_of())
         .Mine => if s.mine_open < s.mine.len() { body(s.mine[s.mine_open].tracks.view_of()) } else { body([]) }
-        .Charts | .Square | .Settings => body([])
+        .Home | .Charts | .Square | .Settings => body([])
     }
 }
 
@@ -1230,7 +1233,7 @@ pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sy
 priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         match s.page {
-            .Home => cards_page(s, mut v, c)
+            .Home => home_page(s, mut v, c)
             .Search => songs_page(s, mut v, c)
             .Charts => charts_page(s, mut v, c)
             .Square => cards_page(s, mut v, c)
@@ -1305,19 +1308,6 @@ priv fn subtitle_of(s: State) -> str {
         .Home | .Charts | .Square | .Shelf => "${t(s.lang, "数据来自 ", "From ")}${platform_label("tx", s.lang)}"
         .Search => ""
         .Settings => ""
-    }
-}
-
-/// On the discover page while no source is ready: the lists still load, but a song plays only through a ready source. The button opens Settings › Sources.
-priv fn no_source_entry(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let word = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let button = v.style(ui.Style { bg: .Some(c.press), hover_bg: .Some(c.card), radius: 999.0, pad: ui.Insets.xy(14.0, 0.0) })
-    v.row("discover-no-source", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center }) { mut v =>
-        v.text("discover-no-source-text", t(s.lang, "还没有可用的音源", "No source is ready yet"), word)
-        v.row("discover-to-sources", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: button }) { mut v =>
-            v.on_click(.OpenSources)
-            v.text("discover-to-sources-text", t(s.lang, "去设置 › 音源", "Settings › Sources"), word)
-        }
     }
 }
 
@@ -1475,6 +1465,7 @@ priv fn tell_time(mut s: State) needs { std.sys.Clock } {
         if s.day != 0 && day != s.day {
             s.net.daily = Paged {}
             s.net.heard = Paged {}
+            s.net.newest = Paged {}
         }
         s.day = day
     }
@@ -1526,6 +1517,10 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             let picked = folderpick.choose(st.download_dir, "")
             let paths = dialog_paths(mut st, picked)
             if !paths.is_empty() { st.download_dir = paths[0].clone() }
+        }
+        .Prefs(.ClearCovers) => {
+            tidy_pics(covers_dir(), 0)
+            say(mut st, t(st.lang, "缓存已清除", "The cache is cleared"))
         }
         .Prefs(.OpenSite(path)) => {
             if !open_site(path) { say_failed(mut st, t(st.lang, "浏览器没有打开。地址是 $SITE$path", "The browser did not open. The address is $SITE$path")) }
@@ -1672,7 +1667,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         s.ring_at = ring_at
         news = true
     }
-    find_group(mut s, scene) || news
+    let moved = hold_list(mut s, scene)
+    find_group(mut s, scene) || moved || news
 }
 
 pub fn main() -> u8 {
@@ -1730,7 +1726,7 @@ pub fn main() -> u8 {
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
             let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
-            let covers = std.path.join(config_dir(), "covers")
+            let covers = covers_dir()
             let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
             defer asks.release()
             let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()

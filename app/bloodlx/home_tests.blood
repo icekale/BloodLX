@@ -1,0 +1,115 @@
+namespace bloodlx
+
+/// The page 首页 with two charts of `n` songs, the songs of the day and `m` playlists.
+priv fn home_of(n: u64, m: u64) -> State {
+    let s = State { page: .Home, lang: .En, day: 20819 }
+    s.net.heard.take(pictured(0, n), 1)
+    s.net.newest.take(pictured(1000, 1000 + n), 1)
+    s.net.daily.take(pictured(2000, 2030), 1)
+    let lists: Vec<Head> = Vec.new()
+    for i in 0..m { lists.push(Head { kind: .List, id: "$i", name: if i % 3 == 0 { "A name that is too long for one line of its card" } else { "Short" }, pic: "l$i" }) }
+    s.net.picks.take(lists, 1)
+    s
+}
+
+priv fn home_id(key: str) -> ui.Id { Area.Page.id().child("list").child("body").child("home").child(key) }
+
+test "each press on 换一批 goes on to the next songs of the chart, and after its last one it begins anew" {
+    let chart = numbered(0, 60)
+    assert ids_of(batch_of(chart, 0)) == ids_of(numbered(0, 24)) && ids_of(batch_of(chart, 1)) == ids_of(numbered(24, 48))
+    let last = batch_of(chart, 2)
+    assert last.len() == 24 && last[11].id == "tx:59" && last[12].id == "tx:0"
+    assert batch_of(numbered(0, 5), 3).len() == 5 && batch_of([], 1).is_empty()
+}
+
+test "a song of a shelf is played with those beside it, and liked where it stands" {
+    provide { playback.Native } {
+        let s = home_of(60, 12)
+        update(mut s, .Home(.Turn(1, 6)))
+        assert s.home.first == [0, 6]
+        update(mut s, .Home(.Others))
+        assert s.home.first == [0, 0]
+        update(mut s, .Home(.Play(1, 2)))
+        assert s.queue.tracks.len() == 24 && s.queue.at == .Some(2) && s.queue.tracks[2].id == "s1026"
+        update(mut s, .Home(.Love(0, 3)))
+        assert s.loved.len() == 1 && s.loved[0].id == "s27" && saves_config(.Home(.Love(0, 3)))
+        // A song that is not there does nothing.
+        update(mut s, .Home(.Play(0, 24)))
+        assert s.queue.at == .Some(2)
+    }
+}
+
+test "the shelves and the grids stand where the page's covers and rows are counted from" {
+    let good = Source { path: "/x/good.js", name: "good", offers: [] }
+    let all = home_of(60, 36)
+    let one_row = home_of(2, 3)
+    one_row.sources = [good.clone()]
+    let no_day = home_of(60, 36)
+    no_day.net.daily = Paged { load: .Failed("no net") }
+    no_day.net.newest = Paged { load: .Failed("no net") }
+    let half = home_of(60, 36)
+    half.net.newest = Paged { load: .Coming }
+    half.net.daily = Paged { load: .Coming }
+    for (s, width) in [(all.clone(), 1174.0f32), (all, 880.0), (one_row, 1174.0), (no_day, 1174.0), (half, 1920.0)] {
+        let w: ui.Scene<Msg> = ui.Scene.new(width, 856.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        let page = width - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD
+        let .Some(front) = w.rect_of(home_id("picks")) else { assert false; return }
+        let tops = home_tops(s, page, front.h)
+        assert std.f32.abs(front.y - STRIP_H - tops.grids[0]) < 0.6 && std.f32.abs(front.w - page) < 0.6
+        for (key, at) in [("shelf-0", tops.shelves[0]), ("shelf-1", tops.shelves[1]), ("more", tops.grids[1])] {
+            if w.rect_of(home_id(key)) is .Some(r) { assert std.f32.abs(r.y - STRIP_H - at) < 0.6 } else { assert key == "shelf-1" }
+        }
+    }
+}
+
+test "the page wants the covers in sight first, and those of the page a shelf is turned to next" {
+    let s = home_of(60, 36)
+    let win = ui.Size { w: 1174.0, h: 856.0 }
+    let list: Vec<Wanted> = Vec.new()
+    home_wants(mut list, s, win)
+    assert list[0] == Wanted { img: "p2000", size: .Tones }
+    // Three columns: this page and the next one of the first shelf.
+    assert wanted_rows(list) == "0 1 2 3 4 5 6 7 8 9 10 11 1000 1001 1002 1003 1004 1005 1006 1007 1008 1009 1010 1011"
+    assert list.contains(Wanted { img: "l0", size: .Card }) && !list.contains(Wanted { img: "l30", size: .Card })
+    // Further down the cards in sight come first; then the day's pictures and the shelves', which are out of sight.
+    s.home.first[1] = 6
+    s.panes[0].y = 2300.0
+    let deep: Vec<Wanted> = Vec.new()
+    home_wants(mut deep, s, win)
+    assert deep[0].size == .Card && deep.contains(Wanted { img: "l30", size: .Card }) && !deep.contains(Wanted { img: "l0", size: .Card })
+    assert deep[deep.len() - 25].size is .Turned(_) && deep[deep.len() - 24].img == "p0" && deep[deep.len() - 1].img == "p1017"
+}
+
+test "the page leads to the playlist square and to the sources, and asks again for what did not come" {
+    provide { playback.Native } {
+        let s = home_of(60, 3)
+        let w: ui.Scene<Msg> = ui.Scene.new(1174.0, 1600.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, home_id("greeting").child("again"))
+        assert s.home.batch == 1
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, home_id("shelf-0").child("head").child("next"))
+        assert s.home.first == [6, 0]
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, home_id("more-title").child("square"))
+        assert s.page == .Square
+        s.page = .Home
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, home_id("sourceless").child("to-sources"))
+        assert s.page == .Settings
+        // Nothing came: one line in the middle of the page, with a button that asks for all of it again.
+        let none = State { page: .Home }
+        let bad = Load.Failed("no net")
+        none.net.daily.load = bad.clone()
+        none.net.heard.load = bad.clone()
+        none.net.newest.load = bad.clone()
+        none.net.picks.load = bad
+        lay_out(mut w, mut sh, none)
+        assert w.rect_of(home_id("greeting")) is .None
+        click_id(mut w, mut none, Area.Page.id().child("list").child("body").child("nothing").child("failed").child("again"))
+        assert none.net.daily.load == .None && none.net.newest.load == .None && none.net.picks.load == .None
+    }
+}

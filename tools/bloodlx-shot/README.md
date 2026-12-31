@@ -48,7 +48,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-wall.png` | 壁纸标签（`now_tab` 3，`WALL_TAB`），五首的队列：正在播放的第 2 首 Small Boats 带白圈、放大并有阴影；第 4 首 Paper Kites 有封面（`fixtures/kites/cover.jpg`），其余四首是占位图，第 5 首在第二行第一列 |
 | `/tmp/bloodlx-shots/shot/play-wall-online.png` | 同上，第 3 首 Night Ferry 没有封面，在线封面是 `fixtures/online/cover.jpg`（`SHOT_ONLINE_AT`），它显示在该格上 |
 | `/tmp/bloodlx-shots/shot/charts.png` | 排行榜页，三个榜单、流行指数榜的三首歌（固定数据，不联网） |
-| `/tmp/bloodlx-shots/shot/lists.png` | 首页，推荐歌单：排序标签和歌单卡片（固定数据，不联网）。这份数据没有可用音源，所以顶部有「还没有可用的音源」入口，按钮去「设置 › 音源」 |
+| `/tmp/bloodlx-shots/shot/lists.png` | 首页，只有歌单（固定数据，不联网）。这份数据没有可用音源，所以问候下面有「还没有可用的音源」的提示和「去设置音源」链接 |
 | `/tmp/bloodlx-shots/shot/lists-open.png` | 推荐页，打开一张歌单：歌曲列表，上方是「存成列表」按钮（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/settings.png` | 设置页的开头：外观组，和播放与音质组的前几行 |
 | `/tmp/bloodlx-shots/shot/settings-eq.png` | 设置页滚到「均衡器」：十段滑块和「全部归零」；下面是歌词组和音源组的开头 |
@@ -74,7 +74,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/narrow-new-playlist.png` | 「新建歌单」对话框 |
 | `/tmp/bloodlx-shots/shot/narrow-batch.png` | 多选的两条操作条 |
 | `/tmp/bloodlx-shots/shot/narrow-toasts.png` | 两条短消息 |
-| `/tmp/bloodlx-shots/shot/narrow-lists.png` | 首页，顶部有「还没有可用的音源」入口 |
+| `/tmp/bloodlx-shots/shot/narrow-lists.png` | 首页，问候下面有「还没有可用的音源」的提示 |
 | `/tmp/bloodlx-shots/shot/narrow-charts.png` | 排行榜页 |
 | `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的开头：外观组 |
 | `/tmp/bloodlx-shots/shot/narrow-settings-en.png` | 同上，English |
