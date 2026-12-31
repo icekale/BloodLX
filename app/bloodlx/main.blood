@@ -876,6 +876,17 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
 }
 
+/// Whether the window leaves an event out: a key held down comes again and again, which is meant for what goes on step by step (the page, the
+/// volume, the place in the song, Tab). Not asked while a text field has the keyboard: letters and Backspace repeat there.
+fn left_out(e: ui.engine.HostEvent) -> bool {
+    if (e.kind != ui.engine.EV_KEY && e.kind != ui.engine.EV_TEXT) || (e.mods & ui.engine.MOD_REPEAT) == 0 { return false }
+    match ui.engine.mac_key(e.a) {
+        .Up | .Down | .PageUp | .PageDown | .Tab => false
+        .Left | .Right => ui.engine.mac_mods(e.mods).cmd
+        _ => true
+    }
+}
+
 /// Moves the loaded song to `ms`.
 priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
     match s.song.take() {
@@ -2043,19 +2054,29 @@ pub fn main() -> u8 {
                     defer thread.join_ok()
                     defer pics_end(asks)
                     // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are
-                    // (learn), and gets the covers the window shows. Without anything to do it comes round 60 times a second.
+                    // (learn), gets the covers the window shows, and leaves some events out. Without anything to do it comes round 60 times a second.
                     let wanted: Vec<Wanted> = Vec.new()
                     let moving = false
                     loop {
                         let kind = scene.step_host_with(s, mut sh, draw)
                         let more = scene.wants_frame()
-                        if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) { let _ = sh.present(mut scene, kind, more) }
+                        if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) {
+                            let _ = sh.present(mut scene, kind, more)
+                            wanted = covers_shown(s, scene.vp())
+                        }
                         moving = more
-                        if !(kind is .Idle) { wanted = covers_shown(s, scene.vp()) }
                         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
-                        let open = sh.poll_inputs_with(16u64, mut into, mut scene, mut s, ui.OutlineText {}, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
-                            answer(mut st, move sent, move cmds, host)
-                        })
+                        let came_in = sh.poll_window(16u64, mut into, mut scene, ui.OutlineText {})
+                        let open = !scene.quit
+                        for i in 0..came_in {
+                            let e = events[i]
+                            if left_out(e) && scene.field_route(scene.focused()) is .None { continue }
+                            // A key goes to what stands in the window after the events before it, a dialog one of them opened for instance.
+                            if ui.engine.ev_needs_routes(e) && scene.needs_routes_step() { let _ = scene.step_host_with(s, mut sh, draw) }
+                            open = open && sh.route_event_with(e, mut scene, mut s, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                                answer(mut st, move sent, move cmds, host)
+                            })
+                        }
                         if !open { break }
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)
                         if learn(mut s, scene) || came { scene.invalidate() }
