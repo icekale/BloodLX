@@ -40,6 +40,58 @@ test "a song file's extension comes from its first bytes" {
     assert audio_ext(std.bytes.of_str("ID3")) == "mp3" && audio_ext(std.bytes.of_str("")) == "mp3"
 }
 
+test "a picture's extension comes from its first bytes, and bytes that are not a JPEG or PNG give none" {
+    assert image_ext([255u8, 216u8, 255u8, 224u8]) == "jpg"
+    assert image_ext([137u8, 80u8, 78u8, 71u8, 13u8]) == "png"
+    assert image_ext(std.bytes.of_str("GIF89a")) == "" && image_ext(std.bytes.of_str("")) == ""
+}
+
+test "the download folder is the one set, trimmed, else Music/BloodLX in the user's folder" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/u")
+        assert download_folder("  /data/歌  ") == "/data/歌"
+        assert download_folder(" ") == std.path.join(std.path.join("/home/u", "Music"), "BloodLX")
+    }
+}
+
+test "the download queue takes a platform song once, in order, and never JOOX's or a local song" {
+    let s = State {}
+    let a = lxsdk.Song { platform: "tx", songmid: "A", name: "a", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    let b = lxsdk.Song { platform: "kg", songmid: "A", name: "b", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    let jx = lxsdk.Song { platform: "jx", songmid: "J", name: "j", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    let local = lxsdk.Song { platform: "", songmid: "L", name: "l", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    assert queue_download(mut s, a.clone(), .Search) && queue_download(mut s, b, .Charts)
+    assert !queue_download(mut s, a, .Search) && !queue_download(mut s, jx, .Search) && !queue_download(mut s, local, .Search)
+    assert s.downloads.len() == 2 && s.downloads[0].song.name == "a" && s.downloads[1].page == .Charts
+    provide { playback.Native } {
+        update(mut s, .StopDownloads)
+        assert s.downloads.is_empty()
+    }
+}
+
+@tag("sdk-engine")
+test "download all queues a board's songs, tries each, and says how many were saved; a queue waits behind a running request" {
+    provide { lxsdk.Native } {
+        // No source offers Migu here, so each song fails to start, and the queue goes on to the next one.
+        let tx = lxsdk.Song { platform: "mg", songmid: "60054702", name: "慢性病", singer: "周深", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let other = lxsdk.Song { platform: "mg", songmid: "60054703", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let jx = lxsdk.Song { platform: "jx", songmid: "J", name: "j", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let s = State { page: .Charts, board_songs: [tx.clone(), other, jx] }
+        assert !download_all(mut s)
+        assert s.downloads.is_empty() && s.job == 0 && !s.saving && s.download_tried == 0
+        assert s.board_note == "下载结束：0 首已保存，2 首失败。" && s.note.is_empty()
+        let none = State { page: .Charts }
+        assert !download_all(mut none) && none.board_note == "这里没有可以下载的在线歌曲。"
+        // While another request runs, the song waits in the queue, and the window's poll starts it later.
+        let busy = State { page: .Search, hits: [tx], job: 3 }
+        assert !begin_download(mut busy, 0) && busy.downloads.len() == 1 && busy.job == 3
+        assert busy.note == "已加入下载队列（1 首），当前请求结束后开始。"
+        busy.job = 0
+        assert !next_download(mut busy) && busy.downloads.is_empty()
+        assert busy.note == "没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
+    }
+}
+
 test "a platform song's menu has Download after Like, a local song's has none, and Download closes the menu" {
     let hits = State { page: .Search, hits: hit_songs(3), sel: .Some(1), menu: .Some(1) }
     let items = menu_items(hits, 1)
@@ -64,7 +116,7 @@ test "a local row downloads nothing, and a Kuwo song without a numeric id says s
 }
 
 @tag("sdk-engine")
-test "a downloaded song is saved into Music/BloodLX as singer - name, its temporary file goes, and a second copy is not written" {
+test "a downloaded song is saved into Music/BloodLX as singer - name, its temporary file goes, a second copy is not written, and a lyric there is kept" {
     provide { lxsdk.Native } {
         provide { playback.Native } {
             provide { std.sys.Host } {
@@ -72,7 +124,7 @@ test "a downloaded song is saved into Music/BloodLX as singer - name, its tempor
                 defer std.r#test.TempDir.close_quiet(move t)
                 provide { std.sys.Env.Test } {
                     std.sys.Env.TestControl.set("HOME", t.path())
-                    let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                    let song = lxsdk.Song { platform: "fs", songmid: "228908|yc", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
                     let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "周杰伦 - 晴天.flac")
                     for round in 0..2 {
                         let tmp = std.path.join(t.path(), "dl-$round")
@@ -83,17 +135,23 @@ test "a downloaded song is saved into Music/BloodLX as singer - name, its tempor
                         assert s.note == if round == 0 { "已下载到 ${dest}" } else { "已经下载过：${dest}" }
                     }
                     assert std.sys.Fs.read_text(dest)? == "fLaC audio"
+                    // A lyric or picture already beside the song is kept, and nothing is written for no bytes.
+                    let lrc = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "周杰伦 - 晴天.lrc")
+                    let k = State {}
+                    assert keep_extra(k, song, "lrc", std.bytes.of_str("[00:01.00]a"))
+                    assert !keep_extra(k, song, "lrc", std.bytes.of_str("[00:01.00]b")) && !keep_extra(k, song, "jpg", Vec.new())
+                    assert std.sys.Fs.read_text(lrc)? == "[00:01.00]a"
                 }
             }
         }
     }
 }
 
-// Live: asks Kuwo for 晴天 (rid 228908) at 320k with no source imported, and downloads it whole (about 10 MB). If Kuwo drops the song
-// or changes the API, this fails at the link.
+// Live: asks Kuwo for 晴天 (rid 228908) at 320k with no source imported, and downloads it whole (about 10 MB), then its lyric and
+// picture through the SDK. If Kuwo drops the song or changes the API, this fails at the link.
 @tag("sdk-engine")
 @timeout(ms: 180000)
-test "with no source imported, a Kuwo hit downloads through Kuwo's own link" {
+test "with no source imported, a Kuwo hit downloads through Kuwo's own link, with its lyric and picture beside it" {
     provide { lxsdk.Native } {
         provide { playback.Native } {
             provide { std.sys.Host } {
@@ -109,9 +167,14 @@ test "with no source imported, a Kuwo hit downloads through Kuwo's own link" {
                         playback.sleep_ms(10)
                         rounds += 1
                     }
-                    let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "周杰伦 - 晴天.mp3")
-                    assert s.note == "已下载到 ${dest}"
+                    let dir = std.path.join(std.path.join(t.path(), "Music"), "BloodLX")
+                    let dest = std.path.join(dir, "周杰伦 - 晴天.mp3")
+                    assert s.note == "已下载到 ${dest}" && s.job == 0
                     assert std.sys.Fs.read(dest)?.len() > 5000000
+                    // Kuwo has a lyric and a picture in the SDK, saved beside the song under its name.
+                    assert std.sys.Fs.read_text(std.path.join(dir, "周杰伦 - 晴天.lrc"))?.contains("[00:")
+                    let pic = std.path.join(dir, "周杰伦 - 晴天.jpg")
+                    assert std.sys.Fs.exists(pic)? && cover_file(dest) == pic
                 }
             }
         }
@@ -305,6 +368,75 @@ test "Soda's free track is looked up by its link and downloads, and a member's t
                         searched += 1
                     }
                     assert ks.job == 0 && ks.hits.len() > 1 && ks.hits[0].platform == "qs" && !ks.hits[0].songmid.is_empty()
+                }
+            }
+        }
+    }
+}
+
+priv fn builtin_song(platform: str, songmid: str, hash: str, name: str) -> lxsdk.Song {
+    lxsdk.Song { platform: platform.clone(), songmid: songmid.clone(), name: name.clone(), singer: "", album: "", interval: "", tiers: "", hash: hash.clone(), song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+}
+
+test "NetEase's level and file type follow the quality, and its answer gives the address of a whole song only" {
+    assert netease_level("flac24bit") == "hires" && netease_level("flac") == "lossless" && netease_level("320k") == "exhigh" && netease_level("128k") == "standard"
+    assert netease_link_request("1330348068", "320k") == "https://music.163.com/api/song/enhance/player/url/v1?ids=%5B1330348068%5D&level=exhigh&encodeType=mp3"
+    assert netease_link_request("1330348068", "flac").contains("&level=lossless&encodeType=flac")
+    let whole = "{\"data\":[{\"id\":1330348068,\"url\":\"http://m801.example/a.mp3\",\"br\":320000,\"freeTrialInfo\":null,\"code\":200}],\"code\":200}"
+    assert netease_link_of(whole) == "http://m801.example/a.mp3"
+    assert netease_link_of("{\"data\":[{\"id\":1,\"url\":\"http://m.example/a.mp3\",\"freeTrialInfo\":{\"start\":0,\"end\":30}}]}") == ""
+    assert netease_link_of("{\"data\":[{\"id\":1,\"url\":\"\",\"code\":404}]}") == "" && netease_link_of("{\"data\":[]}") == "" && netease_link_of("not json") == ""
+}
+
+test "Kugou's address takes a hash of letters and digits, and its answer gives the address of a free song only" {
+    assert kugou_link_request("48c685f679ffc7cf08b8a8341ca9db44") == "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=48c685f679ffc7cf08b8a8341ca9db44"
+    assert kugou_link_of("{\"status\":1,\"error\":\"\",\"url\":\"https://sharefs.example/a.mp3\",\"bitRate\":128}") == "https://sharefs.example/a.mp3"
+    assert kugou_link_of("{\"status\":0,\"error\":\"需要付费\",\"url\":\"\"}") == "" && kugou_link_of("not json") == ""
+}
+
+test "QQ Music's request carries the song mid in its JSON, and its answer gives the purl on the stream host" {
+    let req = qq_link_request("0023kJ2p0xKlZt")
+    assert req.starts_with("https://u.y.qq.com/cgi-bin/musicu.fcg?data=%7B") && req.contains("M5000023kJ2p0xKlZt0023kJ2p0xKlZt.mp3")
+    let answer = "{\"code\":0,\"req_1\":{\"code\":0,\"data\":{\"midurlinfo\":[{\"songmid\":\"0023kJ2p0xKlZt\",\"purl\":\"M5000049hjWq1RSHQ0.mp3?guid=8364125790&vkey=30E9\",\"result\":0}]}}}"
+    assert qq_link_of(answer) == "https://ws.stream.qqmusic.qq.com/M5000049hjWq1RSHQ0.mp3?guid=8364125790&vkey=30E9"
+    assert qq_link_of("{\"req_1\":{\"data\":{\"midurlinfo\":[{\"songmid\":\"x\",\"purl\":\"\",\"result\":104003}]}}}") == "" && qq_link_of("{}") == "" && qq_link_of("not json") == ""
+}
+
+test "a song is asked of its own site only with the id that site takes, and JOOX, Migu and local songs are asked of none" {
+    assert builtin_request(builtin_song("wy", "1330348068", "", "a"), "320k").contains("ids=%5B1330348068%5D")
+    assert builtin_request(builtin_song("wy", "13/3", "", "a"), "320k") == ""
+    assert builtin_request(builtin_song("kg", "x", "48c685f679ffc7cf08b8a8341ca9db44", "a"), "320k").contains("hash=48c685f679ffc7cf08b8a8341ca9db44")
+    assert builtin_request(builtin_song("kg", "x", "../etc", "a"), "320k") == "" && builtin_request(builtin_song("kg", "x", "", "a"), "320k") == ""
+    assert builtin_request(builtin_song("tx", "0023kJ2p0xKlZt", "", "a"), "128k").starts_with("https://u.y.qq.com/") && builtin_request(builtin_song("tx", "a b", "", "a"), "128k") == ""
+    assert builtin_request(builtin_song("mg", "1", "", "a"), "320k") == "" && builtin_request(builtin_song("jx", "1", "", "a"), "320k") == ""
+    assert builtin_link_of("wy", "not json") == "" && builtin_link_of("mg", "{}") == ""
+}
+
+// Live: with no source imported, a NetEase, a Kugou and a QQ Music song each get their own play address and are downloaded into Music/BloodLX.
+// If one of the three sites changes its API, this fails at that song's link.
+@tag("sdk-engine")
+@timeout(ms: 300000)
+test "NetEase, Kugou and QQ Music songs download through their own links with no source imported" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-builtin")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.TestControl.set("HOME", t.path())
+                    let songs = [builtin_song("wy", "1330348068", "", "wy probe"), builtin_song("kg", "x", "48c685f679ffc7cf08b8a8341ca9db44", "kg probe"), builtin_song("tx", "0023kJ2p0xKlZt", "", "tx probe")]
+                    for song in songs {
+                        let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "${song.name}.mp3")
+                        let s = State { page: .Search, hits: [song.clone()], play_qualitys: ["128k"] }
+                        assert begin_download(mut s, 0) && s.job == 27
+                        let rounds: u64 = 0
+                        while !poll_sources(mut s) && rounds < 17000 {
+                            playback.sleep_ms(10)
+                            rounds += 1
+                        }
+                        assert s.note == "已下载到 ${dest}"
+                        assert std.sys.Fs.read(dest)?.len() > 500000
+                    }
                 }
             }
         }

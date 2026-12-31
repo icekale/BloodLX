@@ -2,9 +2,11 @@
 /// own link for a song when no imported source offers Kuwo (music-lib's kuwo package: fetchKuwoAudioInfoWithUser, GetDownloadURLWithQuality
 /// and kuwoAudioQuality), 5sing's own link (music-lib's fivesing package), Soda Music's free full tracks (music-lib's
 /// soda package: sodaSeoTrackURL and url_player_info, plus Soda's unsigned luna/pc/search/all web search for names), and the song menu's
+/// NetEase's public player address, Kugou's playInfo address and QQ Music's vkey request (music-lib's netease and kugou packages; QQ's
+/// request is not in music-lib, see NOTICE), used when no imported source offers the platform, and the song menu's
 /// download, saved as go-music-dl's default name template "{artist} - {name}" (core/download.go).
 /// shortcut: JOOX plays nothing, since its link needs a login and a fixed address from music-lib that BloodLX does not carry; upgrade with the user's own JOOX login.
-/// shortcut: only Kuwo, 5sing and Soda get their own links; the other platforms still need an imported source, upgrade with music-lib's netease, kugou and migu links.
+/// shortcut: Migu still needs an imported source, since its link needs a content id the search does not give; upgrade when the search gives one.
 /// shortcut: Soda's unsigned search/all page gives about 6 to 12 songs and some are member tracks that only have previews; its signed track search and decryption are not used.
 namespace bloodlx
 
@@ -523,20 +525,261 @@ priv fn poll_soda_link(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } 
     }
 }
 
-/// Starts the download of the platform song at row `i` of the song table: its link is asked and downloaded as a play does, then
-/// save_download keeps the file in the download folder instead of playing it. False when nothing started; the page's line says why.
-pub fn begin_download(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
-    let .Some(tr) = table_track(s, i) else { return false }
-    if !is_platform(tr.source) { return false }
-    s.saving = true
-    if play_song(mut s, song_of_track(tr), s.page) { return true }
-    s.saving = false
+/// Whether `s` is letters and digits only, so it cannot change the address it is put in: a Kugou file hash, or a QQ Music song mid.
+priv fn is_alnum(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false }
+    }
+    true
+}
+
+/// The NetEase level that gives a quality, as its player API names it (music-lib's netease package).
+pub fn netease_level(quality: str) -> str {
+    if quality == "flac24bit" { "hires" } else if quality == "flac" { "lossless" } else if quality == "320k" { "exhigh" } else { "standard" }
+}
+
+/// The address that asks NetEase for the play address of song `song_id` at `quality`; netease_link_of reads its answer.
+/// shortcut: NetEase grants a lower level when the song lacks the one asked, as its own player does; the FLAC request is not tested on a FLAC song, since the live check had none; upgrade with a live check on one.
+pub fn netease_link_request(song_id: str, quality: str) -> str {
+    let kind = if quality == "flac" || quality == "flac24bit" { "flac" } else { "mp3" }
+    "https://music.163.com/api/song/enhance/player/url/v1?ids=%5B${song_id}%5D&level=${netease_level(quality)}&encodeType=${kind}"
+}
+
+/// The play address in NetEase's answer `body`: "" when the answer is not JSON or has no address, or when it is a free trial clip (freeTrialInfo
+/// is set), which has only part of the song.
+pub fn netease_link_of(body: str) -> str {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 16) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    let list = items(doc, "data")
+    let item = match list.get_cloned(0) {
+        .Some(x) => x
+        .None => return ""
+    }
+    let trial = match try item.get("freeTrialInfo") {
+        .Ok(x) => !x.is_null()
+        .Err(_) => false
+    }
+    if trial { return "" }
+    lxsdk.text_of(item, "url")
+}
+
+/// The address that asks Kugou for the play address of the file with `hash`; kugou_link_of reads its answer.
+pub fn kugou_link_request(hash: str) -> str {
+    "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${hash}"
+}
+
+/// The play address in Kugou's answer `body`: "" unless its status is 1 (a paid song answers 0 with a notice) and it has an address.
+/// shortcut: this address gives the 128 kbps file only, so the quality setting is not asked; upgrade when a live check finds Kugou's higher files at an address like it.
+pub fn kugou_link_of(body: str) -> str {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 16) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    if lxsdk.text_of(doc, "status") != "1" { return "" }
+    lxsdk.text_of(doc, "url")
+}
+
+/// The address that asks QQ Music for the play address of song `mid` as its 128 kbps MP3, with the request JSON in `data` (QQ's vkey
+/// module, GetVkeyServer/CgiGetVkey); qq_link_of reads its answer.
+/// shortcut: only the 128 kbps MP3 is asked, since QQ's 320 kbps (M800) and FLAC (F000) files gave no address in a live check; a fixed guid stands for the device, as Kuwo's fixed user does; upgrade when a song with those files is checked.
+pub fn qq_link_request(mid: str) -> str {
+    let body = "{\"comm\":{\"cv\":4747474,\"ct\":24,\"platform\":\"yqq.json\",\"needNewCode\":1,\"uin\":0},\"req_1\":{\"module\":\"vkey.GetVkeyServer\",\"method\":\"CgiGetVkey\",\"param\":{\"guid\":\"8364125790\",\"songmid\":[\"${mid}\"],\"songtype\":[0],\"uin\":\"0\",\"loginflag\":1,\"platform\":\"20\",\"filename\":[\"M500${mid}${mid}.mp3\"]}}}"
+    "https://u.y.qq.com/cgi-bin/musicu.fcg?data=${pct_encode(body)}"
+}
+
+/// The play address in QQ Music's answer `body`: its purl on QQ's stream host. "" when the answer is not JSON or gives no purl, which QQ
+/// does for a song this request may not play.
+pub fn qq_link_of(body: str) -> str {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 16) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    let req = match try doc.get("req_1") {
+        .Ok(r) => r
+        .Err(_) => return ""
+    }
+    let data = match try req.get("data") {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    let list = items(data, "midurlinfo")
+    let item = match list.get_cloned(0) {
+        .Some(x) => x
+        .None => return ""
+    }
+    let purl = lxsdk.text_of(item, "purl")
+    if purl.is_empty() { return "" }
+    "https://ws.stream.qqmusic.qq.com/${purl}"
+}
+
+/// The address that asks NetEase, Kugou or QQ Music for `song`'s play address, from the id, hash or mid the song has; "" when the song has none
+/// that the address can take. `quality` is the first quality checked in the settings.
+pub fn builtin_request(song: lxsdk.Song, quality: str) -> str {
+    if song.platform == "wy" && is_digits(song.songmid) { return netease_link_request(song.songmid, quality) }
+    if song.platform == "kg" && is_alnum(song.hash) { return kugou_link_request(song.hash) }
+    if song.platform == "tx" && is_alnum(song.songmid) { return qq_link_request(song.songmid) }
+    ""
+}
+
+/// The play address in the answer `body` of the platform's own site, for `platform` (wy, kg or tx); "" for any other platform.
+pub fn builtin_link_of(platform: str, body: str) -> str {
+    if platform == "wy" { netease_link_of(body) } else if platform == "kg" { kugou_link_of(body) } else if platform == "tx" { qq_link_of(body) } else { "" }
+}
+
+/// Starts the play address of `song` on its own site (NetEase, Kugou or QQ Music), for a play with no source that offers its platform. Its
+/// answer is read by poll_builtin (job 27) and downloaded as a source's link is. False when nothing started; the page's line says why.
+pub fn begin_builtin(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    let first = s.play_qualitys.get_cloned(0) ?? "320k"
+    let url = builtin_request(song, first)
+    if url.is_empty() {
+        set_note(mut s, t(s.lang, "这首歌没有可用的歌曲 ID。", "This song has no usable song id."))
+        return false
+    }
+    if !lxsdk.begin_fetch(url) {
+        set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
+        return false
+    }
+    s.job = 27
+    s.play_hit = .Some(song.clone())
+    s.play_from = ""
+    set_note(mut s, t(s.lang, "正在取播放地址（内置${platform_label(song.platform, s.lang)}）…", "Getting the play address (built-in ${platform_label(song.platform, s.lang)})…"))
+    true
+}
+
+/// The platform's answer (job 27): its play address is downloaded as a source's link is (fetch_link). False while a request is on its way.
+priv fn poll_builtin(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => failed_at(mut s, t(s.lang, "取地址", "Get address"), message)
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            let platform = match s.play_hit.clone() {
+                .Some(h) => h.platform.clone()
+                .None => ""
+            }
+            let link = builtin_link_of(platform.clone(), body ?? "")
+            if link.is_empty() { return failed_at(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "${platform_label(platform, s.lang)} 没有这首歌的播放地址。", "${platform_label(platform, s.lang)} has no play address for this song.")) }
+            fetch_link(mut s, link)
+        }
+    }
+}
+
+/// A song waiting in the download queue, and the page whose line shows its steps.
+pub struct Download {
+    pub song: lxsdk.Song
+    pub page: Page
+}
+
+/// Whether songs of `platform` can be downloaded: a platform's, but not JOOX's, whose link needs a login.
+pub fn can_download(platform: str) -> bool { is_platform(platform) && platform != "jx" }
+
+/// Puts `song` at the end of the download queue, its steps shown on the line of page `page`. False when its platform cannot be
+/// downloaded or the song already waits.
+pub fn queue_download(mut s: State, song: lxsdk.Song, page: Page) -> bool {
+    if !can_download(song.platform) { return false }
+    for i in 0..s.downloads.len() {
+        if s.downloads[i].song.platform == song.platform && s.downloads[i].song.songmid == song.songmid { return false }
+    }
+    s.downloads.push(Download { song: song.clone(), page: page })
+    true
+}
+
+/// Starts the next song of the download queue when no other request runs: its link is asked and downloaded as a play's is, then
+/// save_download keeps the file. A song that cannot start is counted as failed and the next one is tried. Once the queue is empty after
+/// more than one song, the line of the last song's page says how many were saved. True when a download started.
+pub fn next_download(mut s: State) -> bool needs { lxsdk.Native } {
+    while s.job == 0 && !s.downloads.is_empty() {
+        let d = s.downloads[0].clone()
+        s.downloads = s.downloads.slice(1, s.downloads.len())
+        s.download_tried += 1
+        s.saving = true
+        if play_song(mut s, d.song, d.page) { return true }
+        s.saving = false
+    }
+    if s.job == 0 && s.download_tried > 0 {
+        if s.download_tried > 1 {
+            let failed = s.download_tried - s.download_ok
+            set_note(mut s, t(s.lang, "下载结束：${s.download_ok} 首已保存，${failed} 首失败。", "Downloads done: ${s.download_ok} saved, ${failed} failed."))
+        }
+        s.download_tried = 0
+        s.download_ok = 0
+    }
     false
 }
 
-/// The folder songs are downloaded to: Music/BloodLX in the user's folder (USERPROFILE on Windows, else HOME).
-/// shortcut: the folder is fixed, upgrade with a setting when someone needs another one.
-pub fn download_dir() -> str needs { std.sys.Env } {
+/// Starts the queue after songs were put in it from page `page`. True when a download started; when another request runs, the line says
+/// the songs wait, and the window's poll starts them once it ends.
+priv fn start_downloads(mut s: State, page: Page) -> bool needs { lxsdk.Native } {
+    if next_download(mut s) { return true }
+    if !s.downloads.is_empty() {
+        write_note(mut s, page, t(s.lang, "已加入下载队列（${s.downloads.len()} 首），当前请求结束后开始。", "Added to the download queue (${s.downloads.len()}); it starts when the current request ends."))
+    }
+    false
+}
+
+/// Puts the platform song at row `i` of the song table into the download queue and starts it (next_download). True when a download
+/// started. False when nothing started; the page's line says why.
+pub fn begin_download(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    let .Some(tr) = table_track(s, i) else { return false }
+    let page = s.page
+    if !queue_download(mut s, song_of_track(tr), page) { return false }
+    start_downloads(mut s, page)
+}
+
+/// Puts the song at row `i` of the open song list (`list`) or of the board shown into the download queue, and starts it. False when
+/// nothing started.
+pub fn begin_song_download(mut s: State, list: bool, i: u64) -> bool needs { lxsdk.Native } {
+    let page: Page = if list { .Discover } else { .Charts }
+    let got = if list { s.list_songs.get_cloned(i) } else { s.board_songs.get_cloned(i) }
+    let .Some(song) = got else { return false }
+    if !queue_download(mut s, song, page) { return false }
+    start_downloads(mut s, page)
+}
+
+/// Puts every song of the page that can be downloaded into the queue: the board's on the leaderboards, the open list's on the
+/// recommended page, else the table's. Songs already waiting are not put in twice. False when nothing started; the line says why.
+pub fn download_all(mut s: State) -> bool needs { lxsdk.Native } {
+    let page = s.page
+    let songs: Vec<lxsdk.Song> = Vec.new()
+    if page == .Charts {
+        songs = s.board_songs.clone()
+    } else if page == .Discover {
+        songs = s.list_songs.clone()
+    } else {
+        for i in 0..table_len(s) {
+            if table_track(s, i) is .Some(tr) { songs.push(song_of_track(tr)) }
+        }
+    }
+    let added: u64 = 0
+    for song in songs {
+        if queue_download(mut s, song, page) { added += 1 }
+    }
+    if added == 0 {
+        if s.downloads.is_empty() { write_note(mut s, page, t(s.lang, "这里没有可以下载的在线歌曲。", "There are no online songs to download here.")) }
+        return false
+    }
+    start_downloads(mut s, page)
+}
+
+/// The button over a whole list: “全部下载” puts its songs in the queue (download_all), and while the queue holds songs it stops the queue
+/// instead; the song being downloaded still finishes.
+pub fn download_all_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str) {
+    if s.downloads.is_empty() {
+        pill_button(mut v, c, key, t(s.lang, "全部下载", "Download all"), .DownloadAll)
+    } else {
+        pill_button(mut v, c, key, t(s.lang, "停止下载（还剩 ${s.downloads.len()} 首）", "Stop downloads (${s.downloads.len()} left)"), .StopDownloads)
+    }
+}
+
+/// The folder songs are downloaded to: `setting` (Settings › General) when it is set, else Music/BloodLX in the user's folder
+/// (USERPROFILE on Windows, else HOME).
+pub fn download_folder(setting: str) -> str needs { std.sys.Env } {
+    let set = setting.trim()
+    if !set.is_empty() { return set.clone() }
     let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
     std.path.join(std.path.join(home, "Music"), "BloodLX")
 }
@@ -566,6 +809,11 @@ pub fn audio_ext(head: [u8]) -> str {
     if has_at(head, 0, "fLaC") { "flac" } else if has_at(head, 4, "ftyp") { "m4a" } else if has_at(head, 0, "OggS") { "ogg" } else if has_at(head, 0, "RIFF") { "wav" } else { "mp3" }
 }
 
+/// The extension of a picture from its first bytes: jpg or png, else "" for bytes this does not save.
+pub fn image_ext(head: [u8]) -> str {
+    if head.len() >= 3 && head[0] == 255u8 && head[1] == 216u8 && head[2] == 255u8 { "jpg" } else if head.len() >= 4 && head[0] == 137u8 && has_at(head, 1, "PNG") { "png" } else { "" }
+}
+
 priv fn has_at(bytes: [u8], at: u64, tag: str) -> bool {
     let want = std.bytes.of_str(tag)
     if bytes.len() < at + want.len() { return false }
@@ -575,18 +823,21 @@ priv fn has_at(bytes: [u8], at: u64, tag: str) -> bool {
     true
 }
 
-/// Saves the song just downloaded to `path`, a temporary file deleted here, into the download folder under download_name, and ends the
-/// download with a line saying where it went. A file of that name already there is kept, and the song is not written again.
+/// Saves the song just downloaded to `path`, a temporary file deleted here, into the download folder under download_name, then asks its
+/// lyric and picture (begin_extras). A file of that name already there is kept, the song is not written again, and nothing more is asked.
 /// shortcut: the whole file is read into memory to be written out (the download caps it at 200 MB), upgrade to a copy when std has a move across folders.
 priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
     let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
     let _ = lxsdk.delete_file(path)
     let .Some(song) = s.play_hit.take() else { return play_done(mut s, "") }
     let .Some(bytes) = read else { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "读不到下载的文件。", "The downloaded file cannot be read.")) }
-    let dir = download_dir()
+    let dir = download_folder(s.download_dir)
     let dest = std.path.join(dir, download_name(song.singer, song.name, audio_ext(bytes)))
     match try std.sys.Fs.exists(dest) {
-        .Ok(there) => if there { return play_done(mut s, t(s.lang, "已经下载过：${dest}", "Already downloaded: ${dest}")) }
+        .Ok(there) => if there {
+            s.download_ok += 1
+            return play_done(mut s, t(s.lang, "已经下载过：${dest}", "Already downloaded: ${dest}"))
+        }
         .Err(_) => {}
     }
     let saved = match try std.sys.Fs.make_dir_all(dir) {
@@ -595,5 +846,79 @@ priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, std
     }
     if !saved { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "写不进 ${dest}。", "Could not write ${dest}.")) }
     set_source_error(mut s, "")
-    play_done(mut s, t(s.lang, "已下载到 ${dest}", "Saved to ${dest}"))
+    s.download_ok += 1
+    s.save_dest = dest
+    begin_extras(mut s, song)
+}
+
+/// Whether the SDK has a lyric and a picture for songs of `platform`: Kuwo, QQ Music, Kugou and Migu.
+pub fn has_extras(platform: str) -> bool { platform == "kw" || platform == "tx" || platform == "kg" || platform == "mg" }
+
+/// Asks the lyric of the song just saved (job 24), then its picture (jobs 25 and 26, begin_picture_save). They are saved beside the song
+/// under its name, as .lrc and .jpg or .png, where BloodLX reads them (lrc_path, cover_file). A step that fails or finds nothing is
+/// skipped. True when the download is over.
+/// shortcut: the lyric and picture are files beside the song, not written into its tags as go-music-dl does, upgrade when BloodLX writes tags.
+/// shortcut: only the lyric's own text is saved, not its translation, upgrade when someone wants the translation in the file.
+priv fn begin_extras(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    if has_extras(song.platform) && lxsdk.begin_lyric(song) {
+        s.play_hit = .Some(song.clone())
+        s.job = 24
+        progress(mut s, t(s.lang, "正在取歌词…", "Getting the lyric…"))
+        return false
+    }
+    begin_picture_save(mut s, song)
+}
+
+/// Asks the picture address of the song just saved (job 25). True when the download is over.
+priv fn begin_picture_save(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    if has_extras(song.platform) && lxsdk.begin_picture(song) {
+        s.play_hit = .Some(song.clone())
+        s.job = 25
+        progress(mut s, t(s.lang, "正在取封面…", "Getting the cover…"))
+        return false
+    }
+    play_done(mut s, t(s.lang, "已下载到 ${s.save_dest}", "Saved to ${s.save_dest}"))
+}
+
+/// The answers for the saved song's lyric (job 24), its picture's address (job 25) and the picture's bytes (job 26). True when the
+/// download is over.
+pub fn poll_extras(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
+    let .Some(song) = s.play_hit.clone() else { return play_done(mut s, "") }
+    if s.job == 24 {
+        match lxsdk.poll(song.platform) {
+            .Pending => return false
+            .Lyrics { lyric } => { let _ = keep_extra(s, song, "lrc", std.bytes.of_str(lyric.text)) }
+            _ => {}
+        }
+        return begin_picture_save(mut s, song)
+    }
+    match lxsdk.poll_text() {
+        .Pending => return false
+        .Text { text } => {
+            if s.job == 25 {
+                if !text.is_empty() && lxsdk.begin_image(text) {
+                    s.job = 26
+                    return false
+                }
+            } else {
+                let bytes = lxsdk.hex_bytes(text)
+                let ext = image_ext(bytes)
+                if !ext.is_empty() { let _ = keep_extra(s, song, ext, move bytes) }
+            }
+        }
+        _ => {}
+    }
+    play_done(mut s, t(s.lang, "已下载到 ${s.save_dest}", "Saved to ${s.save_dest}"))
+}
+
+/// Writes `bytes` beside the saved song, under its name with `ext`. Nothing is written when `bytes` is empty or a file of that name is
+/// there. False when nothing was written.
+priv fn keep_extra(s: State, song: lxsdk.Song, ext: str, move bytes: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if bytes.is_empty() { return false }
+    let dest = std.path.join(download_folder(s.download_dir), download_name(song.singer, song.name, ext))
+    match try std.sys.Fs.exists(dest) {
+        .Ok(there) => if there { return false }
+        .Err(_) => return false
+    }
+    (try std.sys.Fs.write(dest, bytes)).is_ok()
 }
