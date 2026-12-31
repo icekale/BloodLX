@@ -9,8 +9,8 @@ namespace bloodlx
 priv const BLUR_PX: u64 = 96
 /// The size of a picture of the backdrop. The window stretches it: in a window wider than high its colours depend on the place relative to the window only.
 /// shortcut: a window higher than wide shows the same picture, where Lilt's glows then stay round, upgrade when the play page is made for such a window.
-pub const FLOW_W: u32 = 150
-pub const FLOW_H: u32 = 100
+priv const FLOW_W: u64 = 150
+priv const FLOW_H: u64 = 100
 
 /// One pass of a blur 15 pixels wide along the lines of a picture: a line's pixels are `step` apart, the lines `line`. The edge pixels go on outside.
 priv fn box_blur(px: [[f32; 3]], step: u64, line: u64) -> Vec<[f32; 3]> {
@@ -152,22 +152,19 @@ priv fn shade(px: [[f32; 3]], m: Moment, u: f32, v: f32) -> [f32; 3] {
     [(mid + fit * delta[0]) * light, (mid + fit * delta[1]) * light, (mid + fit * delta[2]) * light]
 }
 
-/// The backdrop of the blurred cover `px` at `t` seconds, as FLOW_W by FLOW_H pixels of RGBA. Without a cover it is a grey green that gets darker
-/// to the foot, and stands still.
-priv fn flow_picture(px: [[f32; 3]], t: f32) -> Vec<u8> {
-    let plain = px.len == 0
-    let m = if plain { Moment { t: 0.0, cos: 1.0, sin: 0.0, glows: [] } } else { moment_of(px, t) }
-    let out: Vec<u8> = Vec.new()
-    for j in 0..FLOW_H {
-        let v = (j.to_f32() + 0.5) / FLOW_H.to_f32()
+/// Paints pictures of the backdrop of the blurred cover `px`, each FLOW_W by FLOW_H pixels of RGBA, one under the other from the one for the half second
+/// `step` of its clock on: the rows after those `out` holds already, up to `to` rows. Without a cover it is a grey green that gets darker to the foot.
+priv fn paint_rows(mut out: Vec<u8>, px: [[f32; 3]], step: u64, to: u64) {
+    for j in out.len() / (FLOW_W * 4)..to {
+        let m = if px.len == 0 { Moment { t: 0.0, cos: 1.0, sin: 0.0, glows: [] } } else { moment_of(px, (step + j / FLOW_H).to_f32() * FLOW_STEP) }
+        let v = ((j % FLOW_H).to_f32() + 0.5) / FLOW_H.to_f32()
         for i in 0..FLOW_W {
             let u = (i.to_f32() + 0.5) / FLOW_W.to_f32()
-            let c = if plain { bare(u, v) } else { shade(px, m, u, v) }
+            let c = if px.len == 0 { bare(u, v) } else { shade(px, m, u, v) }
             for n in 0u64..3 { out.push((c[n] * 255.0).clamp(0.0, 255.0).round().to_u8()) }
             out.push(255)
         }
     }
-    out
 }
 
 priv fn bare(u: f32, v: f32) -> [f32; 3] {
@@ -175,14 +172,14 @@ priv fn bare(u: f32, v: f32) -> [f32; 3] {
     [f32.lerp(79.0, 54.0, v) * light, f32.lerp(89.0, 61.0, v) * light, f32.lerp(85.0, 58.0, v) * light]
 }
 
-/// A picture of the backdrop as the window holds it, and its colours at SPOTS_X by SPOTS_Y places from corner to corner.
+/// A picture of the backdrop as the window holds it, and its colours, as light, in the middles of the SPOTS_X by SPOTS_Y squares it can be cut into.
 pub struct FlowPic {
     pub id: Option<ui.ImageId> = .None
     pub spots: Vec<[f32; 3]> = []
 }
 
-priv const SPOTS_X: u64 = 10
-priv const SPOTS_Y: u64 = 7
+priv const SPOTS_X: u64 = 30
+priv const SPOTS_Y: u64 = 20
 
 /// The backdrop as the window shows it: two pictures, half a second of its clock apart, of which the later comes up over the earlier; and for a
 /// moment after a change of song the one before over both.
@@ -198,6 +195,8 @@ pub struct Flow {
     pub step: u64 = 0
     pub low: FlowPic = FlowPic {}
     pub top: FlowPic = FlowPic {}
+    /// The rows of the pictures to come that are painted already. Each tick adds a few, as a whole picture takes 3 ms.
+    ahead: Vec<u8> = []
     /// The picture of the song before, and how much of its 700 ms is left, 1 to 0.
     pub old: FlowPic = FlowPic {}
     pub left: f32 = 0.0
@@ -212,6 +211,13 @@ pub fn flow_speed(speed: f32, to: f32, dt: f32) -> f32 {
     if std.f32.abs(to - next) <= 0.005 { to } else { next }
 }
 
+/// From now on the backdrop is made of the blurred cover `px`, or of none, and starts anew. `ahead` holds what is painted of it already.
+pub fn Flow.take(mut f: Flow, move px: Vec<[f32; 3]>, move ahead: Vec<u8>) {
+    f.px = px
+    f.ahead = ahead
+    f.fresh = true
+}
+
 /// Whether the backdrop still moves or fades, so the page must be drawn again.
 pub fn Flow.busy(f: Flow) -> bool { f.speed > 0.0 || f.left > 0.0 }
 
@@ -219,12 +225,12 @@ pub fn Flow.busy(f: Flow) -> bool { f.speed > 0.0 || f.left > 0.0 }
 pub fn Flow.mix(f: Flow) -> f32 { std.num.clamp(f.clock / FLOW_STEP - f.step.to_f32(), 0.0, 1.0) }
 pub fn Flow.late(f: Flow) -> f32 { f.left * f.left * f.left }
 
-/// The colour that shows at u, v, each 0 to 1 over the window: what lies see-through on the page is mixed for it. Before the first picture it is the
-/// page's own.
+/// The colour that shows at u, v, each 0 to 1 over the window: what lies see-through on the page is mixed for it, and the frost of the wall is made of
+/// it. Before the first picture it is the page's own.
 pub fn Flow.at(f: Flow, u: f32, v: f32) -> ui.Color {
     if f.low.spots.is_empty() { return ui.Color.srgb(16u8, 18u8, 17u8, 1.0) }
     let c = f.old.over(f.top.over(f.low.spot(u, v), f.mix(), u, v), f.late(), u, v)
-    ui.Color.srgb((c[0] * 255.0 + 0.5).to_u8(), (c[1] * 255.0 + 0.5).to_u8(), (c[2] * 255.0 + 0.5).to_u8(), 1.0)
+    ui.Color { r: c[0], g: c[1], b: c[2], a: 1.0 }
 }
 
 /// The colour at u, v where `part` of a picture lies over the colour `under`.
@@ -234,21 +240,22 @@ priv fn FlowPic.over(p: FlowPic, under: [f32; 3], part: f32, u: f32, v: f32) -> 
     [f32.lerp(under[0], c[0], part), f32.lerp(under[1], c[1], part), f32.lerp(under[2], c[2], part)]
 }
 
-/// The colour of a picture at u, v, between its places too.
+/// The colour of a picture at u, v, between its places too, and beyond the outer ones as it changes between them.
 priv fn FlowPic.spot(p: FlowPic, u: f32, v: f32) -> [f32; 3] {
-    let (x, y) = (clamp01(u) * (SPOTS_X - 1).to_f32(), clamp01(v) * (SPOTS_Y - 1).to_f32())
-    let (col, row) = (std.num.min(x.to_u64(), SPOTS_X - 2), std.num.min(y.to_u64(), SPOTS_Y - 2))
+    let (x, y) = (clamp01(u) * SPOTS_X.to_f32() - 0.5, clamp01(v) * SPOTS_Y.to_f32() - 0.5)
+    let (col, row) = (std.num.min(std.num.max(x, 0.0).to_u64(), SPOTS_X - 2), std.num.min(std.num.max(y, 0.0).to_u64(), SPOTS_Y - 2))
     let (across, down) = (x - col.to_f32(), y - row.to_f32())
     let at = row * SPOTS_X + col
     let out: [f32; 3] = [0.0, 0.0, 0.0]
     for n in 0u64..3 {
-        out[n] = f32.lerp(f32.lerp(p.spots[at][n], p.spots[at + 1][n], across), f32.lerp(p.spots[at + SPOTS_X][n], p.spots[at + SPOTS_X + 1][n], across), down)
+        let top = f32.lerp(p.spots[at][n], p.spots[at + 1][n], across)
+        out[n] = std.num.max(f32.lerp(top, f32.lerp(p.spots[at + SPOTS_X][n], p.spots[at + SPOTS_X + 1][n], across), down), 0.0)
     }
     out
 }
 
 /// Brings the backdrop to the time `now`. Without `moves` it stands at the start of its clock; with it the clock runs while the song plays (`play`).
-/// A new picture is made each half second of the clock and as the song changes, in about 2 ms each.
+/// Each half second of the clock the next picture is hung up; a new cover brings two.
 pub fn flow_tick(mut f: Flow, host: u64, now: u64, moves: bool, play: bool) needs { ui.WindowHost } {
     let since = if now > f.seen { now - f.seen } else { 0u64 }
     let first = f.seen == 0 || since > 1_000_000_000
@@ -261,9 +268,11 @@ pub fn flow_tick(mut f: Flow, host: u64, now: u64, moves: bool, play: bool) need
         f.speed = 0.0
         if !moves { f.clock = 0.0 }
     }
+    if f.fresh { f.clock = 0.0 }
     f.left = if first { 0.0 } else { std.num.max(f.left - dt / 0.7, 0.0) }
     let step = (f.clock / FLOW_STEP).to_u64()
-    if f.fresh || step != f.step && step != f.step + 1 || f.low.spots.is_empty() {
+    if f.fresh || step != f.step && step != f.step + 1 {
+        if !f.fresh { f.ahead = [] }
         // The one of the two that showed more stays over the new song's and fades.
         if f.fresh && !first && f.low.id is .Some(_) {
             drop_flow(mut f.old, host)
@@ -278,32 +287,38 @@ pub fn flow_tick(mut f: Flow, host: u64, now: u64, moves: bool, play: bool) need
         }
         f.fresh = false
         f.step = step
-        paint_flow(mut f.low, host, f.px, step)
-        paint_flow(mut f.top, host, f.px, step + 1)
+        hang_flow(mut f.low, host, mut f.ahead, f.px, step)
+        hang_flow(mut f.top, host, mut f.ahead, f.px, step + 1)
     } else if step != f.step {
         f.step = step
         let shown = f.top.clone()
         f.top = f.low.clone()
         f.low = shown
-        paint_flow(mut f.top, host, f.px, step + 1)
+        hang_flow(mut f.top, host, mut f.ahead, f.px, step + 1)
+    } else if f.speed > 0.0 {
+        paint_rows(mut f.ahead, f.px, step + 2, std.num.min((f.mix() * 1.2 * FLOW_H.to_f32()).ceil().to_u64(), FLOW_H))
     }
     if f.left <= 0.0 { drop_flow(mut f.old, host) }
 }
 
-/// Paints the backdrop of the blurred cover `px` at the half second `step` of its clock, over the picture `p` held before.
-priv fn paint_flow(mut p: FlowPic, host: u64, px: [[f32; 3]], step: u64) needs { ui.WindowHost } {
-    let pixels = flow_picture(px, step.to_f32() * FLOW_STEP)
+/// Hangs the picture for the half second `step` where `p` held one before. It takes its rows from `ahead`, and paints those that are not there yet.
+priv fn hang_flow(mut p: FlowPic, host: u64, mut ahead: Vec<u8>, px: [[f32; 3]], step: u64) needs { ui.WindowHost } {
+    paint_rows(mut ahead, px, step, FLOW_H)
     p.spots = []
     for j in 0..SPOTS_Y {
         for i in 0..SPOTS_X {
-            let at = (j * (FLOW_H.to_u64() - 1) / (SPOTS_Y - 1) * FLOW_W.to_u64() + i * (FLOW_W.to_u64() - 1) / (SPOTS_X - 1)) * 4
-            p.spots.push([pixels[at].to_f32() / 255.0, pixels[at + 1].to_f32() / 255.0, pixels[at + 2].to_f32() / 255.0])
+            let at = ((2 * j + 1) * FLOW_H / (2 * SPOTS_Y) * FLOW_W + (2 * i + 1) * FLOW_W / (2 * SPOTS_X)) * 4
+            let c = ui.Color.srgb(ahead[at], ahead[at + 1], ahead[at + 2], 1.0)
+            p.spots.push([c.r, c.g, c.b])
         }
     }
-    if host == 0 { return }
-    let was = match p.id { .Some(i) => i.raw.to_u64(), .None => 0u64 }
-    let got = ui.ImageId { raw: ui.WindowHost.image(host, was, pixels, FLOW_W.to_u64(), FLOW_H.to_u64()).to_u32() }
-    p.id = if got.is_none() { .None } else { .Some(got) }
+    let size = FLOW_W * FLOW_H * 4
+    if host != 0 {
+        let was = match p.id { .Some(i) => i.raw.to_u64(), .None => 0u64 }
+        let got = ui.ImageId { raw: ui.WindowHost.image(host, was, ahead[0..size], FLOW_W, FLOW_H).to_u32() }
+        p.id = if got.is_none() { .None } else { .Some(got) }
+    }
+    ahead = ahead[size..ahead.len()].to_vec()
 }
 
 /// Gives a picture back to the window.

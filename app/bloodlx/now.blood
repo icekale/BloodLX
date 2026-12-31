@@ -32,6 +32,8 @@ pub struct Now {
     pub reveal: bool = false
     /// The volume before it was muted.
     pub loud: f32 = 0.0
+    /// How the wall of covers lies.
+    pub wall: Wall = Wall {}
     /// What the pointer holds, and how the cover it has thrown goes on.
     pub held: Option<Held> = .None
     pub thrown: Option<f32> = .None
@@ -55,7 +57,7 @@ pub enum NowPart { Page, Cover }
 /// is two fingers on a touchpad, of which nobody tells when they are lifted.
 @derive(Copy)
 pub struct Held {
-    pub part: NowPart
+    pub part: NowPart = .Page
     pub from: f32 = 0.0
     pub by: f32 = 0.0
     pub speed: f32 = 0.0
@@ -100,6 +102,7 @@ pub enum NowMsg {
     Drop(f32, u64)
     /// Two fingers push a cover of that width aside by so many points at that time.
     Swipe(f32, f32, u64)
+    Wall(WallMsg)
 }
 
 pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
@@ -132,6 +135,7 @@ pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
             let h = s.now.held ?? Held { part: .Cover, swipe: true }
             if h.swipe { s.now.held = .Some(Held { by: h.by + by, at_ns: now, ..h }) }
         }
+        .Wall(m) => move_wall(mut s, m)
     }
 }
 
@@ -146,11 +150,14 @@ pub fn Now.show_pop(mut n: Now, open: bool, mark: Option<u64> = .None, down: boo
 pub const SWIPE_REST: u64 = 140_000_000
 
 /// What is held after the pointer has come `by` points at `now`. Its speed is that of the last 40 ms or so, as a mouse moves in uneven steps.
-priv fn Held.moved(h: Held, by: f32, now: u64) -> Held {
+pub fn Held.moved(h: Held, by: f32, now: u64) -> Held {
     if now <= h.at_ns { return Held { by, ..h } }
     let took = (now - h.at_ns).to_f32() / 1000000000.0
     Held { by, speed: lerp(h.speed, (by - h.by) / took, std.num.min(took / 0.04, 1.0)), at_ns: now, ..h }
 }
+
+/// How fast it goes on when it is let go at `now`: not at all once the pointer has rested.
+pub fn Held.pace(h: Held, now: u64) -> f32 { if now - h.at_ns < 100_000_000 { std.num.clamp(h.speed, -8000.0, 8000.0) } else { 0.0 } }
 
 /// Lets go of what is held. The page closes when it was pulled down by a fifth of its height, or by a little and fast; the cover flies off to the
 /// next song or the one before when it is on its way out by two fifths of its width.
@@ -160,12 +167,12 @@ priv fn drop_held(mut s: State, size: f32, now: u64) needs { playback.Native } {
     if h.swipe && now != h.at_ns + SWIPE_REST { return }
     s.now.held = .None
     if now < h.at_ns { return }
-    let speed = if now - h.at_ns < 100_000_000 { h.speed } else { 0.0 }
+    let speed = h.pace(now)
     if h.part is .Page {
         if h.by > 0.2 * size || h.by > 24.0 && speed > 700.0 { s.now_open = false }
         return
     }
-    let (to, far) = if h.swipe { (h.by, 0.3 * size) } else { (h.by + 0.499 * std.num.clamp(speed, -8000.0, 8000.0), 0.4 * size) }
+    let (to, far) = if h.swipe { (h.by, 0.3 * size) } else { (h.by + 0.499 * speed, 0.4 * size) }
     if std.f32.abs(to) <= far || std.f32.abs(h.by) < 3.0 { return }
     s.now.thrown = .Some(to)
     update(mut s, if to < 0.0 { .Next } else { .Prev })
@@ -188,11 +195,13 @@ pub fn step_dir(from: u64, to: u64, n: u64) -> f32 {
 pub fn toggle_now(mut s: State) {
     s.now_open = !s.now_open && s.queue.at is .Some(_)
     s.pop = .None
+    s.now.wall = Wall {}
     let pane = s.now.pane
     show_pane(mut s, pane)
 }
 
 priv fn show_pane(mut s: State, pane: NowPane) {
+    if pane != s.now.pane { s.now.wall = Wall {} }
     s.now.pane = pane
     if pane is .Lyrics | .Stage { s.now.on_stage = pane is .Stage }
     s.now.show_pop(false)
@@ -259,8 +268,16 @@ pub fn now_busy(s: State) -> bool {
     s.now_open && (s.now.flow.busy() || s.now.flow_for != s.now.song || s.now.pane is .Lyrics | .Stage && waits_for_words(s))
 }
 
-/// A picture has shown the page: what it shows is not new any more. True when the next picture is to follow at once, as what moves in starts there.
-pub fn now_shown(mut s: State) -> bool {
+/// A picture has shown the page in a window of `win` points: what it shows is not new any more, and the wall of covers stays where it was drawn. True
+/// when the next picture is to follow at once, as what moves in starts there.
+pub fn now_shown(mut s: State, win: ui.Size) -> bool {
+    if s.now_open && s.now.pane is .Wall && s.now.wall.hand is .None {
+        let at = wall_rest(s, wall_in(s, win.w, win.h))
+        if s.now.wall.at != .Some(at) {
+            s.now.wall.at = .Some(at)
+            s.now.wall.glides = false
+        }
+    }
     let was = s.now.fresh
     s.now.fresh = false
     was
@@ -269,15 +286,14 @@ pub fn now_shown(mut s: State) -> bool {
 /// From now on the page has the colours of the cover of `song`, or none.
 pub fn Now.take_tones(mut n: Now, song: str, of: Option<Tones>) {
     n.flow_for = song.clone()
-    n.flow.fresh = true
     match of {
         .Some(t) => {
             n.tint = .Some(t.tint)
-            n.flow.px = t.soft.clone()
+            n.flow.take(t.soft.clone(), t.start.clone())
         }
         .None => {
             n.tint = .None
-            n.flow.px = []
+            n.flow.take([], [])
         }
     }
 }
