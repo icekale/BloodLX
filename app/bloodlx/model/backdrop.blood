@@ -1,14 +1,16 @@
-/// The picture behind the play page: the song's cover, blurred, darkened and lit by three soft glows of its own colours. The blur and the colours
-/// are ported from Lilt (internal/app/artwork.go, blurImage and boxBlur; internal/app/backdrop.go, flowSource) with its clock at 0, which is how it
-/// looks while the backdrop does not move; see NOTICE.
+/// The picture behind the play page: the song's cover, blurred, darkened and lit by three soft glows of its own colours, and all of it turning slowly
+/// while the song plays. The blur, the colours and the movement are ported from Lilt (internal/app/artwork.go, blurImage and boxBlur;
+/// internal/app/backdrop.go); see NOTICE.
+/// shortcut: Lilt paints it anew for every pixel 30 times a second and lays a fine grain over it; here a small picture is stretched over the window and
+/// the next one, half a second of the clock on, comes up over it, upgrade when pkg/ui runs a shader of the app.
 namespace bloodlx
 
 /// The pixels the blurred cover is across.
 priv const BLUR_PX: u64 = 96
-/// The size of the backdrop. The window stretches it: in a window wider than high its colours depend on the place relative to the window only.
+/// The size of a picture of the backdrop. The window stretches it: in a window wider than high its colours depend on the place relative to the window only.
 /// shortcut: a window higher than wide shows the same picture, where Lilt's glows then stay round, upgrade when the play page is made for such a window.
-priv const BACKDROP_W: u32 = 320
-priv const BACKDROP_H: u32 = 212
+pub const FLOW_W: u32 = 150
+pub const FLOW_H: u32 = 100
 
 /// One pass of a blur 15 pixels wide along the lines of a picture: a line's pixels are `step` apart, the lines `line`. The edge pixels go on outside.
 priv fn box_blur(px: [[f32; 3]], step: u64, line: u64) -> Vec<[f32; 3]> {
@@ -27,13 +29,15 @@ priv fn box_blur(px: [[f32; 3]], step: u64, line: u64) -> Vec<[f32; 3]> {
     out
 }
 
-/// A cover of 96 by 96 pixels, its colours a quarter stronger, blurred: red, green and blue of each pixel, 0 to 1.
-priv fn blur_cover(small: image.Image) -> Vec<[f32; 3]> {
+/// A cover as 96 by 96 pixels, its colours a quarter stronger, blurred: what the backdrop is made from. None for a cover without pixels.
+pub fn soft_pic(cover: image.Image) -> Option<image.Image> {
+    let small: Option<image.Image> = try image.resize(cover, BLUR_PX.to_u32(), BLUR_PX.to_u32())
+    let .Some(pic) = small else { return .None }
     let px: Vec<[f32; 3]> = Vec.new()
     for i in 0..BLUR_PX * BLUR_PX {
-        let r = small.pixels[i * 4].to_f32()
-        let g = small.pixels[i * 4 + 1].to_f32()
-        let b = small.pixels[i * 4 + 2].to_f32()
+        let r = pic.pixels[i * 4].to_f32()
+        let g = pic.pixels[i * 4 + 1].to_f32()
+        let b = pic.pixels[i * 4 + 2].to_f32()
         let grey = 0.3 * r + 0.59 * g + 0.11 * b
         px.push([grey + (r - grey) * 1.25, grey + (g - grey) * 1.25, grey + (b - grey) * 1.25])
     }
@@ -41,10 +45,19 @@ priv fn blur_cover(small: image.Image) -> Vec<[f32; 3]> {
         px = box_blur(px, 1, BLUR_PX)
         px = box_blur(px, BLUR_PX, 1)
     }
-    for i in 0..px.len() {
-        for c in 0u64..3 { px[i][c] = px[i][c].clamp(0.0, 255.0).round() / 255.0 }
+    let out: Vec<u8> = Vec.with_capacity(px.len() * 4)
+    for p in px {
+        for c in 0u64..3 { out.push(p[c].clamp(0.0, 255.0).round().to_u8()) }
+        out.push(255)
     }
-    px
+    .Some(image.Image { w: BLUR_PX.to_u32(), h: BLUR_PX.to_u32(), pixels: out })
+}
+
+/// Red, green and blue of each pixel of such a cover, 0 to 1; none for none.
+pub fn soft_px(pixels: [u8]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.new()
+    for i in 0..(pixels.len / 4) { out.push([pixels[i * 4].to_f32() / 255.0, pixels[i * 4 + 1].to_f32() / 255.0, pixels[i * 4 + 2].to_f32() / 255.0]) }
+    out
 }
 
 /// The blurred cover's colour at x, y from its middle, each -0.5 to 0.5 inside it, between its pixels too.
@@ -73,28 +86,44 @@ priv struct Glow {
     turn: f32
 }
 
-/// The three glows, each with a colour of the cover a third from its middle.
-priv fn glows_of(px: [[f32; 3]]) -> Vec<Glow> {
+/// What all pixels of the backdrop share at one time: the clock in seconds, the cosine and the sine of how far the cover has turned, and the glows.
+priv struct Moment {
+    t: f32
+    cos: f32
+    sin: f32
+    glows: Vec<Glow>
+}
+
+/// The backdrop at `t` seconds: the cover turns round in 27 of them, and the three glows wander, each with a colour of the cover a third from its middle.
+priv fn moment_of(px: [[f32; 3]], t: f32) -> Moment {
     let list: Vec<Glow> = Vec.new()
     for (phase, turn) in [(0.3f32, 0.18f32), (2.4, 0.0), (4.5, -0.23)] {
-        list.push(Glow { x: 0.35 * phase.sin(), y: 0.28 * (2.0 * phase).sin(), colour: cover_at(px, 0.32 * phase.cos(), 0.32 * phase.sin()), turn: turn })
+        let round = phase + 0.22 * t
+        list.push(Glow { x: 0.35 * (0.36 * t + phase).sin(), y: 0.28 * (0.29 * t + 2.0 * phase).sin(), colour: cover_at(px, 0.32 * round.cos(), 0.32 * round.sin()), turn: turn })
     }
-    list
+    Moment { t: t, cos: (0.23 * t).cos(), sin: (0.23 * t).sin(), glows: list }
 }
 
 priv fn luma_of(c: [f32; 3]) -> f32 { 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] }
 
+/// How much light the backdrop keeps at x, y from its middle: less to the foot, and a little less to the corners.
+priv fn light_at(x: f32, y: f32) -> f32 {
+    (1.0 - 56.0 / 255.0 * f32.smoothstep(0.62, 1.0, y + 0.5)) * (1.0 - 0.06 * f32.smoothstep(0.25, 0.75, x.hypot(y)))
+}
+
 /// The backdrop's colour at u, v, each 0 to 1 over the window. The names and numbers are Lilt's.
-priv fn shade(px: [[f32; 3]], glows: [Glow], u: f32, v: f32) -> [f32; 3] {
+priv fn shade(px: [[f32; 3]], m: Moment, u: f32, v: f32) -> [f32; 3] {
     let x = u - 0.5
     let y = v - 0.5
-    // The cover a little enlarged and bent, with the glows laid over it as light.
-    let base = cover_at(px, 0.91 * x + 0.09 * (4.0 * y).sin(), 0.91 * y + 0.09 * (4.0 * x).cos())
+    // The cover a little enlarged, bent and turned, with the glows laid over it as light.
+    let bent_x = 0.91 * x + 0.09 * (4.0 * y + 0.34 * m.t).sin()
+    let bent_y = 0.91 * y + 0.09 * (4.0 * x - 0.31 * m.t).cos()
+    let base = cover_at(px, m.cos * bent_x - m.sin * bent_y, m.sin * bent_x + m.cos * bent_y)
     let dark: [f32; 3] = [1.0 - base[0], 1.0 - base[1], 1.0 - base[2]]
     let unlit: f32 = 1.0
     let sum: f32 = 0.0
     let turn: f32 = 0.0
-    for g in glows {
+    for g in m.glows {
         let dx = (x - g.x) / 0.33
         let dy = (y - g.y) / 0.39
         let a = (0.0 - dx * dx - dy * dy).exp()
@@ -130,32 +159,166 @@ priv fn shade(px: [[f32; 3]], glows: [Glow], u: f32, v: f32) -> [f32; 3] {
         delta[c] = gain * (delta[c] - off)
         fit = fit.min(mid * (1.0 - 0.38 * vivid) / (0.0 - delta[c]).max(0.0001))
     }
-    // Darker to the foot, and a little to the corners.
-    let light = (1.0 - 56.0 / 255.0 * f32.smoothstep(0.62, 1.0, v)) * (1.0 - 0.06 * f32.smoothstep(0.25, 0.75, x.hypot(y)))
+    let light = light_at(x, y)
     [(mid + fit * delta[0]) * light, (mid + fit * delta[1]) * light, (mid + fit * delta[2]) * light]
 }
 
-/// Noise between -1 and 1 for a pixel, small values more often than large ones: it keeps the steps of a slow change of colour from showing as bands.
-priv fn dither(x: f32, y: f32) -> f32 {
-    (52.9829189 * (0.06711056 * x + 0.00583715 * y).fract()).fract() - (52.9829189 * (0.06711056 * (y + 31.0) - 0.00583715 * (x + 17.0)).fract()).fract()
-}
-
-/// The backdrop of the play page for `cover`, to be stretched over the window; None for a cover without pixels. It takes about 12 ms, so the thread
-/// of pics.blood makes it.
-pub fn backdrop_of(cover: image.Image) -> Option<image.Image> {
-    let px = match try image.resize(cover, BLUR_PX.to_u32(), BLUR_PX.to_u32()) {
-        .Ok(small) => blur_cover(small)
-        .Err(_) => return .None
-    }
-    let glows = glows_of(px)
-    let pixels: Vec<u8> = Vec.new()
-    for y in 0..BACKDROP_H {
-        for x in 0..BACKDROP_W {
-            let c = shade(px, glows, (x.to_f32() + 0.5) / BACKDROP_W.to_f32(), (y.to_f32() + 0.5) / BACKDROP_H.to_f32())
-            let noise = dither(x.to_f32(), y.to_f32())
-            for i in 0u64..3 { pixels.push((c[i] * 255.0 + noise).clamp(0.0, 255.0).round().to_u8()) }
-            pixels.push(255)
+/// The backdrop of the blurred cover `px` at `t` seconds, as FLOW_W by FLOW_H pixels of RGBA. Without a cover it is a grey green that gets darker
+/// to the foot, and stands still.
+priv fn flow_picture(px: [[f32; 3]], t: f32) -> Vec<u8> {
+    let plain = px.len == 0
+    let m = if plain { Moment { t: 0.0, cos: 1.0, sin: 0.0, glows: [] } } else { moment_of(px, t) }
+    let out: Vec<u8> = Vec.new()
+    for j in 0..FLOW_H {
+        let v = (j.to_f32() + 0.5) / FLOW_H.to_f32()
+        for i in 0..FLOW_W {
+            let u = (i.to_f32() + 0.5) / FLOW_W.to_f32()
+            let c = if plain { bare(u, v) } else { shade(px, m, u, v) }
+            for n in 0u64..3 { out.push((c[n] * 255.0).clamp(0.0, 255.0).round().to_u8()) }
+            out.push(255)
         }
     }
-    .Some(image.Image { w: BACKDROP_W, h: BACKDROP_H, pixels: pixels })
+    out
+}
+
+priv fn bare(u: f32, v: f32) -> [f32; 3] {
+    let light = light_at(u - 0.5, v - 0.5) / 255.0
+    [f32.lerp(79.0, 54.0, v) * light, f32.lerp(89.0, 61.0, v) * light, f32.lerp(85.0, 58.0, v) * light]
+}
+
+/// A picture of the backdrop as the window holds it, and its colours at SPOTS_X by SPOTS_Y places from corner to corner.
+pub struct FlowPic {
+    pub id: Option<ui.ImageId> = .None
+    pub spots: Vec<[f32; 3]> = []
+}
+
+priv const SPOTS_X: u64 = 10
+priv const SPOTS_Y: u64 = 7
+
+/// The backdrop as the window shows it: two pictures, half a second of its clock apart, of which the later comes up over the earlier; and for a
+/// moment after a change of song the one before over both.
+pub struct Flow {
+    /// The blurred cover it is made of, empty without one, and whether it has come since the pictures were made.
+    pub px: Vec<[f32; 3]> = []
+    pub fresh: bool = true
+    /// Its clock in seconds, how fast that runs, 0 to 1, and when it last ran, in nanoseconds.
+    pub clock: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub seen: u64 = 0
+    /// The picture for the half second `step` of the clock, and the one for the next.
+    pub step: u64 = 0
+    pub low: FlowPic = FlowPic {}
+    pub top: FlowPic = FlowPic {}
+    /// The picture of the song before, and how much of its 700 ms is left, 1 to 0.
+    pub old: FlowPic = FlowPic {}
+    pub left: f32 = 0.0
+}
+
+/// The seconds between two pictures of the moving backdrop. In one it changes by less than one can see, so mixing two is as good as painting.
+priv const FLOW_STEP: f32 = 0.5
+
+/// The speed after `dt` seconds of going from `speed` to `to`: it comes up and dies down in about 2 seconds.
+pub fn flow_speed(speed: f32, to: f32, dt: f32) -> f32 {
+    let next = speed + (to - speed) * std.num.min(1.0, 2.5 * dt)
+    if std.f32.abs(to - next) <= 0.005 { to } else { next }
+}
+
+/// Whether the backdrop still moves or fades, so the page must be drawn again.
+pub fn Flow.busy(f: Flow) -> bool { f.speed > 0.0 || f.left > 0.0 }
+
+/// How much of the later picture shows over the earlier one, and how much of the song's before over both.
+pub fn Flow.mix(f: Flow) -> f32 { std.num.clamp(f.clock / FLOW_STEP - f.step.to_f32(), 0.0, 1.0) }
+pub fn Flow.late(f: Flow) -> f32 { f.left * f.left * f.left }
+
+/// The colour that shows at u, v, each 0 to 1 over the window: what lies see-through on the page is mixed for it. Before the first picture it is the
+/// page's own.
+pub fn Flow.at(f: Flow, u: f32, v: f32) -> ui.Color {
+    if f.low.spots.is_empty() { return ui.Color.srgb(16u8, 18u8, 17u8, 1.0) }
+    let c = f.old.over(f.top.over(f.low.spot(u, v), f.mix(), u, v), f.late(), u, v)
+    ui.Color.srgb((c[0] * 255.0 + 0.5).to_u8(), (c[1] * 255.0 + 0.5).to_u8(), (c[2] * 255.0 + 0.5).to_u8(), 1.0)
+}
+
+/// The colour at u, v where `part` of a picture lies over the colour `under`.
+priv fn FlowPic.over(p: FlowPic, under: [f32; 3], part: f32, u: f32, v: f32) -> [f32; 3] {
+    if part <= 0.0 || p.spots.is_empty() { return under }
+    let c = p.spot(u, v)
+    [f32.lerp(under[0], c[0], part), f32.lerp(under[1], c[1], part), f32.lerp(under[2], c[2], part)]
+}
+
+/// The colour of a picture at u, v, between its places too.
+priv fn FlowPic.spot(p: FlowPic, u: f32, v: f32) -> [f32; 3] {
+    let (x, y) = (clamp01(u) * (SPOTS_X - 1).to_f32(), clamp01(v) * (SPOTS_Y - 1).to_f32())
+    let (col, row) = (std.num.min(x.to_u64(), SPOTS_X - 2), std.num.min(y.to_u64(), SPOTS_Y - 2))
+    let (across, down) = (x - col.to_f32(), y - row.to_f32())
+    let at = row * SPOTS_X + col
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for n in 0u64..3 {
+        out[n] = f32.lerp(f32.lerp(p.spots[at][n], p.spots[at + 1][n], across), f32.lerp(p.spots[at + SPOTS_X][n], p.spots[at + SPOTS_X + 1][n], across), down)
+    }
+    out
+}
+
+/// Brings the backdrop to the time `now`. Without `moves` it stands at the start of its clock; with it the clock runs while the song plays (`play`).
+/// A new picture is made each half second of the clock and as the song changes, in about 2 ms each.
+pub fn flow_tick(mut f: Flow, host: u64, now: u64, moves: bool, play: bool) needs { ui.WindowHost } {
+    let since = if now > f.seen { now - f.seen } else { 0u64 }
+    let first = f.seen == 0 || since > 1_000_000_000
+    let dt = if f.seen == 0 || since > 200_000_000 { 0.033 } else { since.to_f32() / 1000000000.0 }
+    f.seen = now
+    if moves && f.px.len() > 0 {
+        f.speed = flow_speed(f.speed, if play { 1.0 } else { 0.0 }, dt)
+        f.clock += f.speed * dt
+    } else {
+        f.speed = 0.0
+        if !moves { f.clock = 0.0 }
+    }
+    f.left = if first { 0.0 } else { std.num.max(f.left - dt / 0.7, 0.0) }
+    let step = (f.clock / FLOW_STEP).to_u64()
+    if f.fresh || step != f.step && step != f.step + 1 || f.low.spots.is_empty() {
+        // The one of the two that showed more stays over the new song's and fades.
+        if f.fresh && !first && f.low.id is .Some(_) {
+            drop_flow(mut f.old, host)
+            if f.mix() > 0.5 && f.top.id is .Some(_) {
+                f.old = f.top.clone()
+                f.top = FlowPic {}
+            } else {
+                f.old = f.low.clone()
+                f.low = FlowPic {}
+            }
+            f.left = 1.0
+        }
+        f.fresh = false
+        f.step = step
+        paint_flow(mut f.low, host, f.px, step)
+        paint_flow(mut f.top, host, f.px, step + 1)
+    } else if step != f.step {
+        f.step = step
+        let shown = f.top.clone()
+        f.top = f.low.clone()
+        f.low = shown
+        paint_flow(mut f.top, host, f.px, step + 1)
+    }
+    if f.left <= 0.0 { drop_flow(mut f.old, host) }
+}
+
+/// Paints the backdrop of the blurred cover `px` at the half second `step` of its clock, over the picture `p` held before.
+priv fn paint_flow(mut p: FlowPic, host: u64, px: [[f32; 3]], step: u64) needs { ui.WindowHost } {
+    let pixels = flow_picture(px, step.to_f32() * FLOW_STEP)
+    p.spots = []
+    for j in 0..SPOTS_Y {
+        for i in 0..SPOTS_X {
+            let at = (j * (FLOW_H.to_u64() - 1) / (SPOTS_Y - 1) * FLOW_W.to_u64() + i * (FLOW_W.to_u64() - 1) / (SPOTS_X - 1)) * 4
+            p.spots.push([pixels[at].to_f32() / 255.0, pixels[at + 1].to_f32() / 255.0, pixels[at + 2].to_f32() / 255.0])
+        }
+    }
+    if host == 0 { return }
+    let was = match p.id { .Some(i) => i.raw.to_u64(), .None => 0u64 }
+    let got = ui.ImageId { raw: ui.WindowHost.image(host, was, pixels, FLOW_W.to_u64(), FLOW_H.to_u64()).to_u32() }
+    p.id = if got.is_none() { .None } else { .Some(got) }
+}
+
+/// Gives a picture back to the window.
+priv fn drop_flow(mut p: FlowPic, host: u64) needs { ui.WindowHost } {
+    if p.id is .Some(id) { release_picture(host, id) }
+    p = FlowPic {}
 }

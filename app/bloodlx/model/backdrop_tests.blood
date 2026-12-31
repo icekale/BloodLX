@@ -15,13 +15,18 @@ priv fn test_cover(colour: (u32, u32) -> [u8; 3]) -> image.Image {
 /// Redder to the right, greener to the foot.
 priv fn slope_cover() -> image.Image { test_cover(|x, y| [(x * 255 / 95).to_u8(), (y * 255 / 95).to_u8(), 128]) }
 
+priv fn soft_of_cover(cover: image.Image) -> Vec<[f32; 3]> {
+    match soft_pic(cover) { .Some(pic) => soft_px(pic.pixels), .None => [] }
+}
+
 test "the backdrop has the colours of Lilt's, computed with its shader for a window of 1180 by 780" {
-    let slope = blur_cover(slope_cover())
+    let slope = soft_of_cover(slope_cover())
     for (i, want) in [(0u64, [8.0f32, 8.0, 154.0]), (48 * 96 + 48, [128.0, 128.0, 128.0]), (95 * 96 + 95, [247.0, 247.0, 102.0])] {
         for c in 0u64..3 { assert (slope[i][c] * 255.0 - want[c]).abs() < 0.01 }
     }
+    assert soft_pic(image.Image { w: 0, h: 0, pixels: [] }) is .None
     // Red, green, blue and yellow: colours so strong that the shader holds them back.
-    let fields = blur_cover(test_cover(|x, y| if y < 48 { if x < 48 { [255, 0, 0] } else { [0, 255, 0] } } else { if x < 48 { [0, 0, 255] } else { [255, 255, 0] } }))
+    let fields = soft_of_cover(test_cover(|x, y| if y < 48 { if x < 48 { [255, 0, 0] } else { [0, 255, 0] } } else { if x < 48 { [0, 0, 255] } else { [255, 255, 0] } }))
     for (px, x, y, want) in [
         (slope.view_of(), 0.0f32, 0.0f32, [33.37f32, 27.09, 105.40])
         (slope.view_of(), 295.0, 195.0, [58.67, 81.59, 133.03])
@@ -34,37 +39,86 @@ test "the backdrop has the colours of Lilt's, computed with its shader for a win
         (fields.view_of(), 885.0, 624.0, [89.12, 84.55, 31.03])
         (fields.view_of(), 1121.0, 741.0, [59.80, 63.69, 22.76])
     ] {
-        let c = shade(px, glows_of(px), (x + 0.5) / 1180.0, (y + 0.5) / 780.0)
+        let c = shade(px, moment_of(px, 0.0), (x + 0.5) / 1180.0, (y + 0.5) / 780.0)
         for i in 0u64..3 { assert (c[i] * 255.0 - want[i]).abs() < 0.01 }
+    }
+    // Ten seconds on, the cover has turned and the glows have wandered.
+    for (x, y, want) in [(295.0f32, 195.0f32, [149.41f32, 109.97, 89.14]), (590.0, 390.0, [117.64, 112.97, 107.29]), (1179.0, 779.0, [13.60, 66.12, 75.91])] {
+        let c = shade(slope, moment_of(slope, 10.0), (x + 0.5) / 1180.0, (y + 0.5) / 780.0)
+        for i in 0u64..3 { assert (c[i] * 255.0 - want[i]).abs() < 0.02 }
     }
 }
 
-test "the backdrop is a whole picture of any cover, with noise of one step around its smooth colours" {
-    let cover = slope_cover()
-    let px = blur_cover(cover)
-    let glows = glows_of(px)
-    let pic = backdrop_of(cover).get()?
-    assert pic.w == 320 && pic.h == 212 && pic.pixels.len() == 320 * 212 * 4
-    let noisy: u64 = 0
-    let sum: f32 = 0.0
-    for y in [0u64, 106, 211] {
-        for x in 0u64..320 {
-            let c = shade(px, glows, (x.to_f32() + 0.5) / 320.0, (y.to_f32() + 0.5) / 212.0)
-            let at = (y * 320 + x) * 4
-            assert pic.pixels[at + 3] == 255
-            for i in 0u64..3 {
-                let off = pic.pixels[at + i].to_f32() - c[i] * 255.0
-                assert off.abs() < 1.5
-                if off.abs() > 0.5 { noisy += 1 }
-                sum += off
-            }
-        }
+test "without a cover the backdrop is Lilt's grey green" {
+    let pic = flow_picture([], 3.0)
+    assert pic.len() == FLOW_W.to_u64() * FLOW_H.to_u64() * 4
+    // Lilt's picture at 20, 20 and at 1040, 1600 of 2348 by 1712.
+    for (at, want) in [(FLOW_W.to_u64() + 1, [74.1f32, 83.5, 79.8]), (93 * FLOW_W.to_u64() + 66, [43.3, 49.0, 46.6])] {
+        for c in 0u64..3 { assert (pic[at * 4 + c].to_f32() - want[c]).abs() <= 1.0 }
     }
-    // Of 2,880 values.
-    assert noisy > 700 && (sum / 2880.0).abs() < 0.1
-    for (x, y, want) in [(0.0f32, 0.0f32, -0.9866f32), (1.0, 0.0, -0.1216), (0.0, 1.0, -0.2501), (100.0, 200.0, 0.1203)] { assert (dither(x, y) - want).abs() < 0.001 }
+}
 
-    // White, black, and nothing at all.
-    for level in [255u8, 0] { assert backdrop_of(image.Image { w: 1, h: 1, pixels: [level, level, level, 255] }) is .Some(_) }
-    assert backdrop_of(image.Image { w: 0, h: 0, pixels: [] }) is .None
+test "the backdrop's clock comes to rest two seconds after the song, stands where it was, and a new song's fades in over 700 ms" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(64.0, 64.0, "t", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+        defer sh.close()
+        let host = sh.host_handle()
+        let ms: u64 = 1_000_000
+        let f = Flow { px: soft_of_cover(slope_cover()) }
+        let now: u64 = 1_000 * ms
+        flow_tick(mut f, host, now, true, true)
+        assert f.low.id is .Some(_) && f.top.id is .Some(_) && f.old.id is .None && !f.fresh
+        for _ in 0u64..200 {
+            now += 16 * ms
+            flow_tick(mut f, host, now, true, true)
+        }
+        assert f.speed == 1.0 && f.step == (f.clock / 0.5).to_u64() && f.clock > 2.5 && f.clock < 3.2
+        let ran: u64 = 0
+        while f.busy() && ran < 400 {
+            now += 16 * ms
+            flow_tick(mut f, host, now, true, false)
+            ran += 1
+        }
+        assert ran > 100 && ran < 180
+        let stood = f.clock
+        flow_tick(mut f, host, now + 16 * ms, true, false)
+        assert f.clock == stood
+
+        f.px = soft_of_cover(test_cover(|_x, _y| [200u8, 40, 40]))
+        f.fresh = true
+        flow_tick(mut f, host, now + 32 * ms, true, false)
+        assert f.old.id is .Some(_) && f.left == 1.0 && f.low.id is .Some(_) && f.top.id is .Some(_) && f.low.id != f.old.id && f.top.id != f.old.id
+        now += 32 * ms
+        for _ in 0u64..45 {
+            now += 16 * ms
+            flow_tick(mut f, host, now, true, false)
+        }
+        assert f.old.id is .None && f.left == 0.0
+        // Set to stand still, it goes back to its start; opened again later, a new song's backdrop is there at once.
+        flow_tick(mut f, host, now + 16 * ms, false, true)
+        assert f.clock == 0.0 && f.step == 0 && !f.busy()
+        f.fresh = true
+        flow_tick(mut f, host, now + 5_000 * ms, false, true)
+        assert f.old.id is .None && !f.busy()
+    }
+}
+
+test "the colour of the backdrop at a place is the one its pictures show there, the later over the earlier and the song's before over both" {
+    provide { ui.WindowHost } {
+        let f = Flow { px: soft_of_cover(slope_cover()) }
+        // Without a window the colours are there all the same.
+        flow_tick(mut f, 0, 1_000_000_000, true, true)
+        assert f.low.id is .None && f.low.spots.len() == SPOTS_X * SPOTS_Y
+        let c = shade(f.px, moment_of(f.px, 0.0), 0.7, 0.4)
+        let want = ui.Color.srgb((c[0] * 255.0).to_u8(), (c[1] * 255.0).to_u8(), (c[2] * 255.0).to_u8(), 1.0)
+        assert (f.at(0.7, 0.4).r - want.r).abs() + (f.at(0.7, 0.4).g - want.g).abs() + (f.at(0.7, 0.4).b - want.b).abs() < 0.03
+        f.clock = 0.5
+        let later = f.at(0.7, 0.4)
+        f.low = f.top.clone()
+        f.clock = 0.0
+        assert f.at(0.7, 0.4) == later
+        f.old.spots = Vec.filled(SPOTS_X * SPOTS_Y, [1.0, 0.0, 0.0])
+        f.left = 1.0
+        assert f.at(0.7, 0.4) == ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+    }
 }
