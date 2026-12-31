@@ -159,9 +159,6 @@ pub enum Msg {
     OpenGiven
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the page then shows row `to`.
     MoveRow(u64, u64)
-    /// Remote: a folder opened by its row, or the folder above the open one.
-    OpenRemote(u64)
-    RemoteUp
     /// What the pointer does to a part that scrolls (Pane.take).
     Pane(Area, PaneMsg)
     /// Back from the play page, or to the page this one was opened from.
@@ -200,6 +197,8 @@ pub enum Msg {
     Home(HomeMsg)
     /// The page 本地与下载 (local.blood).
     Local(LocalMsg)
+    /// The page 网盘 (remote.blood).
+    Remote(RemoteMsg)
 }
 
 /// A list the user made: its name, and its songs in the order added.
@@ -228,12 +227,9 @@ pub struct State {
     /// The lists the user made, the newest first, and the one the list page shows.
     pub mine: Vec<UserList> = Vec.new()
     pub mine_open: u64 = 0
-    /// The WebDAV server from the config, its listing (the folder shown, "" until one is read, and the folder asked for last), and how far that is.
+    /// The WebDAV server from the config, and its folder that the page 网盘 shows.
     pub webdav: Webdav = Webdav {}
-    pub remote: Vec<RemoteEntry> = Vec.new()
-    pub remote_path: str = ""
-    pub remote_next: str = ""
-    pub remote_load: Load = .None
+    pub remote: Remote = Remote {}
     /// 0 to 1. Shown; dragging it is not wired yet.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
@@ -415,6 +411,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Daily(m) => take_daily(mut s, m)
         .Home(m) => take_home(mut s, m)
         .Local(m) => take_local(mut s, m)
+        .Remote(m) => take_remote(mut s, m)
         .Open(h) => open_head(mut s, h)
         .PlayHead(h) => play_head(mut s, h)
         .RowMenu(a, i, x, y) => row_menu(mut s, a, i, x, y)
@@ -549,8 +546,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .DownloadDir(d) => s.download_dir = d.clone()
         .MusicDir(d) => s.music_dir = d.clone()
         .PickMusicDir | .ReadMusicDir | .PickFiles | .OpenGiven => {}
-        .OpenRemote(i) => if s.remote.get_cloned(i) is .Some(e) && e.dir { open_folder(mut s, e.href) }
-        .RemoteUp => if configured(s.webdav.clone()) { open_folder(mut s, parent_of(s.remote_path.clone(), root_of(s.webdav.url.clone()))) }
         .SeekLine(ms) => {
             s.now.browse = .None
             seek_to_ms(mut s, ms)
@@ -624,10 +619,7 @@ pub fn play_list(mut s: State, songs: Vec<Track>) needs { playback.Native } {
 /// The WebDAV login or address changed: the listing shown is from the old server, so the remote page reads the root again when it opens. An
 /// answer still on its way is the old server's too, and is dropped (poll_want).
 priv fn forget_remote(mut s: State) {
-    s.remote_next = ""
-    s.remote = Vec.new()
-    s.remote_path = ""
-    s.remote_load = .None
+    s.remote = Remote {}
     s.net.wants.retain(|w| !(w is .Folder(_)))
     if s.net.asking is .Some(w) && w is .Folder(_) { s.net.halted = true }
 }
@@ -693,10 +685,11 @@ priv fn remember_length(mut s: State) {
     match s.queue.at {
         .Some(i) => {
             s.queue.tracks[i].interval_ms = s.length_ms
-            let path = s.queue.tracks[i].path.clone()
+            let (path, id) = (s.queue.tracks[i].path.clone(), s.queue.tracks[i].id.clone())
             for k in 0..s.library.len() { if s.library[k].path == path { s.library[k].interval_ms = s.length_ms } }
             for k in 0..s.local.saved.len() { if s.local.saved[k].path == path { s.local.saved[k].interval_ms = s.length_ms } }
             for k in 0..s.local.opened.len() { if s.local.opened[k].path == path { s.local.opened[k].interval_ms = s.length_ms } }
+            for k in 0..s.remote.songs.len() { if s.remote.songs[k].id == id { s.remote.songs[k].interval_ms = s.length_ms } }
         }
         .None => {}
     }
@@ -1071,7 +1064,7 @@ pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
             .Files => body(s.library.view_of())
             .Tasks => body([])
         }
-        .Remote => body(remote_songs(s).view_of())
+        .Remote => body(s.remote.songs.view_of())
         .Love => body(s.loved.view_of())
         .Recent => body(s.recent.view_of())
         .Mine => if s.mine_open < s.mine.len() { body(s.mine[s.mine_open].tracks.view_of()) } else { body([]) }
@@ -1225,7 +1218,7 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Shelf | .Love | .Mine => songs_page(s, mut v, c)
             .Recent => recent_page(s, mut v, c)
             .Local => local_page(s, mut v, c)
-            .Remote => songs_page(s, mut v, c)
+            .Remote => remote_page(s, mut v, c)
             .Settings => settings_page(s, mut v, c)
         }
     }
@@ -1241,7 +1234,6 @@ priv fn page_head(s: State, mut v: ui.View<Msg>, c: Palette) {
     page_top(s, mut v, c)
     match s.page {
         .Search => search_top(s, mut v, c)
-        .Remote => remote_top(s, mut v, c)
         .Mine => mine_actions(s, mut v, c)
         _ => if table_len(s) > 0 { table_actions(s, mut v, c) }
     }
@@ -1259,10 +1251,9 @@ priv fn page_foot(s: State, mut v: ui.View<Msg>, c: Palette) {
     match s.page {
         .Shelf => load_line(s, mut v, c, s.shelf.songs.load)
         .Search => if s.net.find.songs.load == .Here { placeholder(mut v, c, t(s.lang, "没有找到。", "No results.")) } else { load_line(s, mut v, c, s.net.find.songs.load) }
-        .Remote => remote_foot(s, mut v, c)
         .Love => placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it."))
         .Mine => placeholder(mut v, c, t(s.lang, "歌单还是空的。在别的页面右击歌曲，选「添加到歌单」。", "This playlist is empty. Right-click any song and choose “Add to playlist”."))
-        .Home | .Charts | .Square | .Settings | .Recent | .Local => {}
+        .Home | .Charts | .Square | .Settings | .Recent | .Local | .Remote => {}
     }
 }
 
@@ -1283,10 +1274,9 @@ pub fn search_field_id() -> ui.Id { Area.Page.id().child("list").child("body").c
 priv fn subtitle_of(s: State) -> str {
     match s.page {
         .Love => songs_of(s.loved.len(), s.lang)
-        .Remote => pct_decode(s.remote_path.clone())
         .Mine => songs_of(table_len(s), s.lang)
         .Home | .Charts | .Square | .Shelf => "${t(s.lang, "数据来自 ", "From ")}${platform_label("tx", s.lang)}"
-        .Search | .Settings | .Recent | .Local => ""
+        .Search | .Settings | .Recent | .Local | .Remote => ""
     }
 }
 

@@ -128,33 +128,80 @@ pub fn pct_encode(s: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Reads the folder at `path` of the server (folder_arrived takes the answer). The folder shown stays until then.
+/// The folder that the page 网盘 shows (remote_page.blood).
+pub struct Remote {
+    /// Its path on the server, from the moment it is asked for; "" before the first one.
+    pub path: str = ""
+    pub load: Load = .None
+    pub folders: Vec<RemoteEntry> = Vec.new()
+    pub songs: Vec<Track> = Vec.new()
+}
+
+@derive(Eq)
+pub enum RemoteMsg {
+    /// Shows a folder, or reads the one shown again.
+    Open(str)
+    /// Goes to the server's address in the settings.
+    SetUp
+}
+
+pub fn take_remote(mut s: State, msg: RemoteMsg) needs { playback.Native } {
+    match msg {
+        .Open(path) => {
+            open_folder(mut s, path)
+            // The row that was pressed goes with its folder. The keyboard goes on from the folder's name, just before the new rows.
+            if !s.ring.is_none() { s.layers.errands.push(.Focus(here_id(s))) }
+        }
+        .SetUp => {
+            update(mut s, .Go(.Settings))
+            s.prefs.to_group = "webdav"
+        }
+    }
+}
+
+/// Reads the folder at `path` of the server (folder_arrived takes the answer). The one shown already keeps its rows until then.
 pub fn open_folder(mut s: State, path: str) {
-    if !configured(s.webdav.clone()) { return }
-    s.remote_next = path.clone()
-    s.remote_load = .Coming
+    if !configured(s.webdav) { return }
+    if !same_folder(path, s.remote.path) {
+        s.remote = Remote {}
+        if s.page == .Remote { fresh(mut s) }
+    }
+    s.remote.path = path.clone()
+    s.remote.load = .Coming
     ask(mut s, .Folder(path.clone()))
 }
 
 /// Takes the server's answer for the folder at `path`: its entries, or that it is no folder.
 pub fn folder_arrived(mut s: State, path: str, text: str) {
     // shortcut: an answer over the SDK's 8 MiB reply buffer is cut short and cannot be read, upgrade by listing a folder in pages.
-    if !is_listing(text.clone()) {
-        s.remote_load = .Failed(t(s.lang, "服务器返回的不是文件列表", "The server did not return a file list"))
-        return
+    if !is_listing(text) { return folder_failed(mut s, t(s.lang, "服务器返回的不是文件列表", "The server did not return a file list")) }
+    let songs: Vec<Track> = Vec.new()
+    s.remote.folders = Vec.new()
+    for e in entries_of(text, path) {
+        if e.dir { s.remote.folders.push(e.clone()) } else { songs.push(Track { id: "webdav:${e.href}", name: stem_of(e.name), source: "webdav" }) }
     }
-    s.remote = entries_of(text, path.clone())
-    s.remote_path = path.clone()
-    s.remote_load = .Here
-    if s.page == .Remote { fresh(mut s) }
+    keep_lengths(mut songs, s.queue.tracks)
+    s.remote.songs = songs
+    s.remote.load = .Here
+    // The songs begin at another place now.
+    if s.page == .Remote { s.panes[Area.Page.ix()].head = -1.0 }
 }
 
-/// The songs of the folder shown, without its folders, as every list of BloodLX holds them.
-pub fn remote_songs(s: State) -> Vec<Track> {
-    let out: Vec<Track> = Vec.new()
-    for e in s.remote {
-        if !e.dir { out.push(track_of_song(lxsdk.Song { platform: "webdav", songmid: e.href.clone(), name: e.name.clone(), singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })) }
+/// The folder asked for cannot be shown, and why.
+pub fn folder_failed(mut s: State, why: str) { s.remote = Remote { path: s.remote.path.clone(), load: .Failed(why.clone()) } }
+
+/// The folders from the one the server starts in down to the one shown, each with its name and path. The first is named by the server.
+pub fn way_to(s: State) -> Vec<(str, str)> {
+    let root = root_of(s.webdav.url)
+    let out: Vec<(str, str)> = Vec.new()
+    let at = s.remote.path.clone()
+    while !at.is_empty() && !same_folder(at, root) {
+        out.push((name_of(at), at.clone()))
+        at = parent_of(at, root)
     }
+    // An address can hold a login, which is nobody's to read.
+    out.push((after_last(host_of(s.webdav.url), '@'), root))
+    out.reverse()
     out
 }
 
@@ -175,32 +222,6 @@ pub fn begin_webdav_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.N
     s.play_hit = .Some(song.clone())
     set_note(mut s, t(s.lang, "正在下载…", "Downloading…"))
     true
-}
-
-/// What stands over the songs of the server's folder: the way up, and the folders in it. An address that is missing is asked for.
-/// shortcut: all folders are drawn, also those out of sight, upgrade when a server with thousands in one folder turns up.
-pub fn remote_top(s: State, mut v: ui.View<Msg>, c: Palette) {
-    if !configured(s.webdav.clone()) { return }
-    if !s.remote_path.is_empty() && !same_folder(s.remote_path.clone(), root_of(s.webdav.url.clone())) {
-        v.row("remote-up", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0, specified: true } }) { mut v => pill(s, mut v, c, "up", .Some(.Up), t(s.lang, "上一级", "Up"), true, .RemoteUp) }
-    }
-    if s.remote_load != .Here { return }
-    let row = v.style(ui.Style { radius: 10.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(12.0, 0.0) })
-    for i in 0..s.remote.len() {
-        if !s.remote[i].dir { continue }
-        v.row_at("folder", i, ui.Box { h: .Fixed { pt: 40.0 }, gap: 12.0, align: .Center, style: row }) { mut v =>
-            press(s, mut v, .OpenRemote(i))
-            draw_icon(mut v, c, "icon", .Folder, 18.0, c.muted)
-            words(mut v, "name", s.remote[i].name.clone(), 14.0, ui.FACE_MEDIUM, c.text)
-        }
-    }
-}
-
-/// What stands in the place of the songs of a folder that has none, or is not read yet.
-pub fn remote_foot(s: State, mut v: ui.View<Msg>, c: Palette) {
-    if !configured(s.webdav.clone()) { return placeholder(mut v, c, t(s.lang, "还没有远程列表。在设置里填写 WebDAV 的地址、账号和密码。", "No remote list yet. Enter the WebDAV address, user and password in Settings.")) }
-    if s.remote.is_empty() && s.remote_load == .Here { return placeholder(mut v, c, t(s.lang, "这个文件夹里没有可播放的歌曲（FLAC、MP3、WAV）。", "This folder has no playable songs (FLAC, MP3, WAV).")) }
-    load_line(s, mut v, c, s.remote_load)
 }
 
 /// Whether `path` is `root` or a folder inside it, both read with their escapes decoded.
