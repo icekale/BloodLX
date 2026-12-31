@@ -2902,7 +2902,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       if (++retryNum > 3) return Promise.reject(new Error("try max num"));
       if (limit == null) limit = this.limit;
       return this.musicSearch(str, page, limit).then((result) => {
-        if (!result || result.error_code !== 0) return this.search(str, page, limit, retryNum);
+        if (!result || result.error_code !== 0 && result.error_code !== 149) return this.search(str, page, limit, retryNum);
         let list = this.handleResult(result.data.lists);
         if (list == null) return this.search(str, page, limit, retryNum);
         this.total = result.data.total;

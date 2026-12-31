@@ -49,6 +49,9 @@ assert.deepEqual([opened.value.info.id, opened.value.info.name, opened.value.inf
 // A search for playlists that found none: QQ's answer has no data then.
 assert.deepEqual((await call({ client_music_search_songlist: { code: 0 } }, 'tx.songList', 'search', '没有', 1)).value.list, []);
 
+// Kugou has an error code for the page after the last one of a search.
+assert.deepEqual((await call({ song_search_v2: { error_code: 149, error_msg: 'Out Page Range', data: { total: 0, lists: [] } } }, 'kg.musicSearch', 'search', '周杰伦', 17, 30)).value.list, []);
+
 // The hot words and suggestions of each platform. An answer of another shape has no list.
 const hot = {
   kw: { tagvalue: [{ key: '白日梦醒' }] },
