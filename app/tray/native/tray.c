@@ -1,11 +1,11 @@
 /*
  * The native half of `tray`: the notification-area icon, the window's close button, moving a window that has no title bar, dragging its
- * edges, files dropped on it and one running copy at a time, on Windows.
+ * edges, files dropped on it and one running copy at a time, on Windows. And, on every system, text in GBK.
  *
  * The icon's clicks and menu come back to the window as messages, which this file's window procedure takes before the
  * toolkit's. A menu command that plays, pauses or skips posts the media key's hotkey id to the window, so it takes the
  * same path as the key. Dropped paths are kept here until the app takes them, and a posted hotkey id wakes it. Elsewhere nothing is
- * shown and every call does nothing.
+ * shown and all of these calls do nothing.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -352,3 +352,41 @@ void bl_tray_paths_take(uint8_t *out, size_t cap) {
 }
 
 #endif
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreFoundation/CFStringEncodingExt.h>
+#elif !defined(_WIN32)
+#include <iconv.h>
+#endif
+
+/* Reads text in GB 18030, which holds all of GBK, by the system's own table, and writes it as UTF-8. The bytes written, or 0 when the text is
+ * not GB 18030. tray.blood sees to it that `len` is 1 to 2^24 and `cap` twice as much, which is enough: 2 bytes become 4 at the most. */
+uint64_t bl_tray_from_gbk(const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+#if defined(_WIN32)
+    /* A UTF-16 unit takes a byte of the text or more, so `len` units hold it all. */
+    wchar_t *wide = (wchar_t *)malloc(len * sizeof(wchar_t));
+    if (wide == NULL) return 0u;
+    int n = MultiByteToWideChar(54936u, MB_ERR_INVALID_CHARS, (const char *)text, (int)len, wide, (int)len);
+    if (n > 0) n = WideCharToMultiByte(CP_UTF8, 0u, wide, n, (char *)out, (int)cap, NULL, NULL);
+    free(wide);
+    return n > 0 ? (uint64_t)n : 0u;
+#elif defined(__APPLE__)
+    CFStringRef s = CFStringCreateWithBytes(NULL, text, (CFIndex)len, kCFStringEncodingGB_18030_2000, false);
+    if (s == NULL) return 0u;
+    CFIndex units = CFStringGetLength(s);
+    CFIndex used = 0;
+    CFIndex done = CFStringGetBytes(s, CFRangeMake(0, units), kCFStringEncodingUTF8, 0, false, out, (CFIndex)cap, &used);
+    CFRelease(s);
+    return done == units ? (uint64_t)used : 0u;
+#else
+    iconv_t to_utf8 = iconv_open("UTF-8", "GB18030");
+    if (to_utf8 == (iconv_t)-1) return 0u;
+    char *from = (char *)text;
+    char *to = (char *)out;
+    size_t room = cap;
+    size_t lost = iconv(to_utf8, &from, &len, &to, &room);
+    (void)iconv_close(to_utf8);
+    return lost == (size_t)-1 ? 0u : (uint64_t)(cap - room);
+#endif
+}
