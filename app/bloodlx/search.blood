@@ -4,10 +4,11 @@ namespace bloodlx
 
 /// The platform of the chip at `i`, in the order the chips are drawn.
 pub fn platform_id_at(i: u64) -> str {
-    if i == 0 { "kw" } else if i == 1 { "tx" } else if i == 2 { "kg" } else if i == 3 { "mg" } else { "wy" }
+    if i == 0 { "kw" } else if i == 1 { "tx" } else if i == 2 { "kg" } else if i == 3 { "mg" } else if i == 4 { "wy" } else if i == 5 { "fs" } else if i == 6 { "jx" } else { "qs" }
 }
 
-/// Starts the search for the typed words on the chosen platform, in the background. False when it did not start.
+/// Starts the search for the typed words on the chosen platform, in the background. False when it did not start. 5sing and JOOX are
+/// searched by BloodLX (job 19), Soda Music by name the same way (job 19) or by id/link (job 21), and the others are searched by the SDK (job 1).
 pub fn begin_search(mut s: State) -> bool needs { lxsdk.Native } {
     // A finished request is kept until it is polled: a new one would replace its answer.
     if s.job != 0 {
@@ -18,11 +19,14 @@ pub fn begin_search(mut s: State) -> bool needs { lxsdk.Native } {
         s.note = t(s.lang, "先输入歌名或歌手。", "Enter a song or singer first.")
         return false
     }
-    if !lxsdk.begin_search(s.platform_id, s.query) {
+    if s.platform_id == "qs" { return begin_soda_search(mut s) }
+    let site = is_site_platform(s.platform_id)
+    let started = if site { lxsdk.begin_fetch(site_search_request(s.platform_id, s.query)) } else { lxsdk.begin_search(s.platform_id, s.query) }
+    if !started {
         s.note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
         return false
     }
-    s.job = 1
+    s.job = if site { 19 } else { 1 }
     s.job_platform = s.platform_id.clone()
     s.note = t(s.lang, "正在搜索…", "Searching…")
     s.hits = Vec.new()
@@ -35,10 +39,10 @@ pub fn begin_search(mut s: State) -> bool needs { lxsdk.Native } {
 /// in the background, and poll_online then asks for the lyric of its first matching hit. False when nothing started, and the next
 /// message tries again.
 /// shortcut: the search is the file's name, which is not split into singer and name, so a file named "singer - name" rarely matches; upgrade when the tags are read.
-/// shortcut: only the platform chosen on the search page is searched, and Netease has no lyric, so it makes no request; upgrade when the SDK bundle has a Netease lyric module.
+/// shortcut: only the platform chosen on the search page is searched, and Netease and the platforms BloodLX asks itself (5sing, JOOX, Soda) have no lyric, so they make no request; upgrade when the SDK bundle has a Netease lyric module.
 pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     let path = s.lrc_path.clone()
-    if path.is_empty() || s.lrc_local || s.job != 0 || s.platform_id == "wy" || s.online.contains(path.clone()) { return false }
+    if path.is_empty() || s.lrc_local || s.job != 0 || s.platform_id == "wy" || s.platform_id == "qs" || is_site_platform(s.platform_id) || s.online.contains(path.clone()) { return false }
     let track = match s.queue.current() {
         .Some(t) => t
         .None => return false
@@ -56,10 +60,10 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
 /// search runs in the background, and poll_cover then asks for the picture of its first matching hit. False when nothing started,
 /// and the next message tries again.
 /// shortcut: the search is the file's name, as the lyric's is, so a file named "singer - name" rarely matches, upgrade when the tags are read.
-/// shortcut: the picture is searched on the platform chosen on the search page, as the lyric is, and Netease makes no request, upgrade when the SDK bundle has a Netease picture module.
+/// shortcut: the picture is searched on the platform chosen on the search page, as the lyric is, and Netease, 5sing, JOOX and Soda make no request, upgrade when the SDK bundle has a Netease picture module.
 pub fn begin_online_cover(mut s: State) -> bool needs { lxsdk.Native } {
     let path = playing_path(s)
-    if path.is_empty() || s.cover is .Some(_) || s.platform_id == "wy" || s.job != 0 || s.online_covers.contains(path.clone()) { return false }
+    if path.is_empty() || s.cover is .Some(_) || s.platform_id == "wy" || s.platform_id == "qs" || is_site_platform(s.platform_id) || s.job != 0 || s.online_covers.contains(path.clone()) { return false }
     let track = match s.queue.current() {
         .Some(t) => t
         .None => return false
@@ -89,6 +93,12 @@ pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
     }
     if s.job == 17 {
         return poll_list_cover(mut s)
+    }
+    if s.job == 19 {
+        return poll_site_search(mut s)
+    }
+    if s.job == 21 {
+        return poll_soda_search(mut s)
     }
     if s.job >= 8 {
         return poll_sources(mut s)
@@ -227,7 +237,7 @@ pub fn platform_chips(picked: str, lang: Lang, mut v: ui.View<Msg>, c: Palette) 
     let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     let chip_on = v.style(ui.Style { bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
     v.row("platform-chips", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
-        for i in 0..5 {
+        for i in 0..8 {
             let id = platform_id_at(i)
             let on = picked == id
             v.row("platform-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if on { chip_on } else { chip } }) { mut v =>

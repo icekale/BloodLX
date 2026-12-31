@@ -529,6 +529,14 @@ pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lx
     let k = match source_offering(s.sources, song.platform.clone(), s.play_qualitys.clone()) {
         .Some(k) => k
         .None => {
+            // With no source for Kuwo, 5sing or Soda, its own link (ported from go-music-dl) is asked. JOOX's link needs a login BloodLX does not have.
+            if song.platform == "kw" { return begin_kuwo(mut s, song) }
+            if song.platform == "fs" { return begin_fivesing(mut s, song) }
+            if song.platform == "qs" { return begin_soda(mut s, song) }
+            if song.platform == "jx" {
+                set_note(mut s, t(s.lang, "JOOX 的播放地址需要它的账号登录，BloodLX 暂不取，可以搜索和查看。", "JOOX's play address needs its login, which BloodLX does not have. You can search and view JOOX songs."))
+                return false
+            }
             set_note(mut s, t(s.lang, "没有启用的音源提供${platform_label(song.platform.clone(), s.lang)}的所选音质，请先在设置 › 音源中导入或启用，或调整音质。", "No enabled source offers the chosen qualities for ${platform_label(song.platform.clone(), s.lang)}. Import or enable one in Settings › Sources, or change the quality."))
             return false
         }
@@ -545,10 +553,14 @@ pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lx
     true
 }
 
-/// The reply to the background request of an import (job 8), or of a play (jobs 9 and 10). True when there is nothing left to wait for.
+/// The reply to the background request of an import (job 8), or of a play (jobs 9, 10 and 18). True when there is nothing left to wait for.
 pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
     if s.job == 8 { return poll_import(mut s) }
     if s.job == 11 { return poll_download(mut s) }
+    if s.job == 18 { return poll_kuwo(mut s) }
+    if s.job == 20 { return poll_fivesing(mut s) }
+    if s.job == 22 { return poll_soda_play(mut s) }
+    if s.job == 23 { return poll_soda_link(mut s) }
     poll_play(mut s)
 }
 
@@ -628,8 +640,8 @@ priv fn poll_import(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
-/// The link of the song to play (job 9), then the file it is downloaded to (job 10), which joins the queue and plays.
-priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
+/// The link of the song to play (job 9), then the file it is downloaded to (job 10), which joins the queue and plays, or is saved.
+priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
     match lxsdk.poll_text() {
         .Pending => false
         .Text { text } => if s.job == 9 { fetch_link(mut s, text) } else { add_and_play(mut s, text) }
@@ -705,13 +717,15 @@ pub fn keep_replay(mut s: State, at: u64, song: lxsdk.Song, path: str) needs { p
 }
 
 /// Adds the downloaded file to the queue as the song's track, and plays it. A saved song asked again for its link keeps the file on its track.
-priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, lxsdk.Native } {
+/// A download from the song menu is saved into the download folder instead (save_download).
+priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, lxsdk.Native, std.sys.Fs, std.sys.Env } {
     if s.checking {
         let ok = check_decoded(mut s, path)
         // shortcut: a download that cannot be deleted stays in the temp folder without a note; upgrade when the self-test reports it.
         let _ = lxsdk.delete_file(path)
         return ok
     }
+    if s.saving { return save_download(mut s, path) }
     // Only what the decoder reads is queued: a file it cannot read (HE-AAC, Ogg) is deleted and the play fails at decode.
     match try playback.file_info(path.clone()) {
         .Ok(_) => {}
@@ -778,6 +792,7 @@ priv fn play_done(mut s: State, note: str) -> bool {
     s.job = 0
     s.play_hit = .None
     s.play_from = ""
+    s.saving = false
     s.replay = .None
     if s.checking { s.source_note = note.clone(); s.import_step = 6 } else { set_note(mut s, note.clone()) }
     s.checking = false
@@ -786,7 +801,7 @@ priv fn play_done(mut s: State, note: str) -> bool {
 
 /// Ends a play or a self-test that failed at `step`, saying the step and why; the note is kept as the source's last error.
 priv fn failed_at(mut s: State, step: str, why: str) -> bool {
-    let kind = if s.checking { t(s.lang, "自检", "Self-test") } else { t(s.lang, "播放", "Play") }
+    let kind = if s.checking { t(s.lang, "自检", "Self-test") } else if s.saving { t(s.lang, "下载", "Download") } else { t(s.lang, "播放", "Play") }
     let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
     set_source_error(mut s, note.clone())
     play_done(mut s, note)

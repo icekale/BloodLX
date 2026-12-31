@@ -1,0 +1,312 @@
+namespace bloodlx
+
+test "Kuwo's answer gives its link only for the song and the quality asked" {
+    let ok = "{\"code\":200,\"data\":{\"bitrate\":320,\"format\":\"mp3\",\"rid\":228908,\"url\":\"http://kw-er.kuwo.cn/a/M8.mp3?bitrate$$320\\u0026format$$mp3\"}}"
+    assert kuwo_link_of(ok, "228908", "320k") == "http://kw-er.kuwo.cn/a/M8.mp3?bitrate$$320&format$$mp3"
+    assert kuwo_link_of(ok, "228908", "flac") == ""
+    // For a quality the song lacks, Kuwo answers with an 11-second notice of another id, or a lower quality of the song.
+    let notice = "{\"code\":200,\"data\":{\"bitrate\":1,\"format\":\"mp3\",\"rid\":260839262,\"url\":\"http://kw-er.kuwo.cn/n.mp3\"}}"
+    assert kuwo_link_of(notice, "228908", "flac") == ""
+    let lower = "{\"code\":200,\"data\":{\"bitrate\":48,\"format\":\"aac\",\"rid\":228908,\"url\":\"http://kw-er.kuwo.cn/c.m4a\"}}"
+    assert kuwo_link_of(lower, "228908", "flac") == ""
+    assert kuwo_link_of("not json", "228908", "320k") == "" && kuwo_link_of("{\"code\":200}", "228908", "320k") == ""
+}
+
+test "Kuwo's qualities map to and from its bitrate codes, and only a song id of digits goes into the address" {
+    assert kuwo_br("flac24bit") == "2000kflac" && kuwo_br("flac") == "flac" && kuwo_br("320k") == "320kmp3" && kuwo_br("128k") == "128kmp3"
+    assert kuwo_quality(2000, "flac") == "flac24bit" && kuwo_quality(900, "flac") == "flac" && kuwo_quality(320000, "mp3") == "320k"
+    assert kuwo_quality(192, "mp3") == "128k" && kuwo_quality(48, "aac") == ""
+    assert kuwo_link_request("228908", "320k").contains("&br=320kmp3&rid=228908&")
+    assert is_digits("228908") && !is_digits("") && !is_digits("1&br=flac") && !is_digits("MUSIC_1")
+}
+
+test "a download's name is singer - name, and cannot leave the folder or use a character Windows refuses" {
+    assert download_name("周杰伦", "晴天", "mp3") == "周杰伦 - 晴天.mp3"
+    assert download_name("", " 晴天 ", "flac") == "晴天.flac"
+    assert download_name("AC/DC", "a:b?\"c\"<d>|*\\", "mp3") == "AC_DC - a_b__c__d____.mp3"
+    assert download_name("", "../..", "mp3") == "_.mp3"
+    assert download_name("a\nb", "c", "mp3") == "a_b - c.mp3"
+    assert download_name(" ", " . ", "mp3") == "song.mp3"
+    let long = ""
+    for _ in 0..100 { long.push("晴") }
+    let cut = download_name("", long, "mp3")
+    assert cut.len() <= 204 && cut.ends_with("晴.mp3")
+}
+
+test "a song file's extension comes from its first bytes" {
+    assert audio_ext(std.bytes.of_str("fLaC\u{0}\u{0}")) == "flac"
+    assert audio_ext(std.bytes.of_str("\u{0}\u{0}\u{0} ftypM4A ")) == "m4a"
+    assert audio_ext(std.bytes.of_str("OggS")) == "ogg" && audio_ext(std.bytes.of_str("RIFF")) == "wav"
+    assert audio_ext(std.bytes.of_str("ID3")) == "mp3" && audio_ext(std.bytes.of_str("")) == "mp3"
+}
+
+test "a platform song's menu has Download after Like, a local song's has none, and Download closes the menu" {
+    let hits = State { page: .Search, hits: hit_songs(3), sel: .Some(1), menu: .Some(1) }
+    let items = menu_items(hits, 1)
+    assert items.len() == 5 && items[4] == .Download
+    assert !menu_items(State { queue: Queue { tracks: many_songs(3) } }, 1).contains(.Download)
+    provide { playback.Native } {
+        update(mut hits, .Download(1))
+        assert hits.menu == .None
+    }
+}
+
+@tag("sdk-engine")
+test "a local row downloads nothing, and a Kuwo song without a numeric id says so" {
+    provide { lxsdk.Native } {
+        let s = State { queue: Queue { tracks: many_songs(3) } }
+        assert !begin_download(mut s, 0) && !s.saving && s.job == 0
+        let song = lxsdk.Song { platform: "kw", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let hit = State { page: .Search, hits: [song] }
+        assert !begin_download(mut hit, 0) && !hit.saving && hit.job == 0
+        assert hit.note == "这首歌没有酷我的歌曲 ID。"
+    }
+}
+
+@tag("sdk-engine")
+test "a downloaded song is saved into Music/BloodLX as singer - name, its temporary file goes, and a second copy is not written" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-dl")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.TestControl.set("HOME", t.path())
+                    let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                    let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "周杰伦 - 晴天.flac")
+                    for round in 0..2 {
+                        let tmp = std.path.join(t.path(), "dl-$round")
+                        std.sys.write_text(tmp, "fLaC audio")?
+                        let s = State { page: .Search, play_page: .Search, play_hit: .Some(song.clone()), saving: true, job: 10 }
+                        assert add_and_play(mut s, tmp.clone())
+                        assert s.job == 0 && !s.saving && s.queue.tracks.is_empty() && !std.sys.Fs.exists(tmp)?
+                        assert s.note == if round == 0 { "已下载到 ${dest}" } else { "已经下载过：${dest}" }
+                    }
+                    assert std.sys.Fs.read_text(dest)? == "fLaC audio"
+                }
+            }
+        }
+    }
+}
+
+// Live: asks Kuwo for 晴天 (rid 228908) at 320k with no source imported, and downloads it whole (about 10 MB). If Kuwo drops the song
+// or changes the API, this fails at the link.
+@tag("sdk-engine")
+@timeout(ms: 180000)
+test "with no source imported, a Kuwo hit downloads through Kuwo's own link" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-kw")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.TestControl.set("HOME", t.path())
+                    let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                    let s = State { page: .Search, hits: [song], play_qualitys: ["flac", "320k"] }
+                    assert begin_download(mut s, 0) && s.job == 18
+                    let rounds: u64 = 0
+                    while !poll_sources(mut s) && rounds < 17000 {
+                        playback.sleep_ms(10)
+                        rounds += 1
+                    }
+                    let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "周杰伦 - 晴天.mp3")
+                    assert s.note == "已下载到 ${dest}"
+                    assert std.sys.Fs.read(dest)?.len() > 5000000
+                }
+            }
+        }
+    }
+}
+
+test "a 5sing answer gives its songs by song id and kind, and a JOOX answer gives its songs by id, with their names and singers cleaned" {
+    let fs = "{\"list\":[{\"songId\":15622111,\"songName\":\"<em class=\\\"keyword\\\">晴天</em> &amp; x\",\"singer\":\"Vk\",\"songSize\":10462607,\"typeEname\":\"fc\"},{\"songId\":\"bad\",\"songName\":\"x\",\"typeEname\":\"fc\"}]}"
+    let hits = site_songs("fs", fs)
+    assert hits.len() == 1
+    assert hits[0].platform == "fs" && hits[0].songmid == "15622111|fc" && hits[0].name == "晴天 & x" && hits[0].singer == "Vk" && hits[0].interval == "4:21"
+    let jx = "{\"section_list\":[{\"item_list\":[{\"song\":[{\"song_info\":{\"id\":\"bLnv0PqDX_qAlIqapc+Okw==\",\"name\":\"晴天\",\"album_name\":\"葉惠美\",\"artist_list\":[{\"name\":\"周杰倫\"},{\"name\":\"Vk\"}],\"play_duration\":269}}]}]}]}"
+    let songs = site_songs("jx", jx)
+    assert songs.len() == 1 && songs[0].songmid == "bLnv0PqDX_qAlIqapc+Okw==" && songs[0].singer == "周杰倫 / Vk" && songs[0].interval == "4:29" && songs[0].album == "葉惠美"
+    assert site_songs("fs", "not json").is_empty() && site_songs("jx", "{}").is_empty()
+}
+
+test "the 5sing and JOOX searches percent-encode the words, and 5sing's link answer gives its best tier, or none" {
+    assert site_search_request("fs", "晴天").starts_with("http://search.5sing.kugou.com/home/json?keyword=%E6%99%B4%E5%A4%A9&sort=1")
+    assert site_search_request("jx", "a b").contains("&keyword=a%20b")
+    assert fivesing_link_request("3529943", "yc") == "http://mobileapi.5sing.kugou.com/song/getSongUrl?songid=3529943&songtype=yc"
+    let ok = "{\"code\":1000,\"data\":{\"squrl\":\"\",\"squrl_backup\":\"\",\"hqurl\":\"https://h.example/hq.mp3\",\"hqurl_backup\":\"https://h.example/hq2.mp3\",\"lqurl\":\"https://h.example/lq.mp3\",\"lqurl_backup\":\"\"}}"
+    assert fivesing_link_of(ok) == "https://h.example/hq.mp3"
+    assert fivesing_link_of("{\"code\":1001,\"data\":{\"squrl\":\"https://h.example/sq.mp3\"}}") == "" && fivesing_link_of("{\"code\":1000,\"data\":{}}") == "" && fivesing_link_of("not json") == ""
+}
+
+test "5sing and JOOX are searched by BloodLX, each has a chip and a label, and only 5sing's hits have a Download" {
+    assert platform_id_at(4) == "wy" && platform_id_at(5) == "fs" && platform_id_at(6) == "jx"
+    assert is_site_platform("fs") && is_site_platform("jx") && !is_site_platform("kw")
+    assert platform_label("fs", .En) == "5sing" && platform_label("jx", .En) == "JOOX"
+    assert is_platform("fs") && is_platform("jx")
+    let jx = lxsdk.Song { platform: "jx", songmid: "x", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    let fs = lxsdk.Song { platform: "fs", songmid: "1|yc", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "1", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    assert !menu_items(State { page: .Search, hits: [jx], sel: .Some(0), menu: .Some(0) }, 0).contains(.Download)
+    assert menu_items(State { page: .Search, hits: [fs], sel: .Some(0), menu: .Some(0) }, 0).contains(.Download)
+}
+
+@tag("sdk-engine")
+test "a 5sing hit with no numeric song id says so, and a JOOX play says it has no link" {
+    provide { lxsdk.Native } {
+        let fs = lxsdk.Song { platform: "fs", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let hit = State { page: .Search, hits: [fs] }
+        assert !begin_download(mut hit, 0) && hit.job == 0
+        assert hit.note == "这首歌没有 5sing 的歌曲 ID。"
+        let jx = lxsdk.Song { platform: "jx", songmid: "x", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let play = State { page: .Search, hits: [jx] }
+        assert !begin_play(mut play, 0) && play.job == 0
+        assert play.note == "JOOX 的播放地址需要它的账号登录，BloodLX 暂不取，可以搜索和查看。"
+    }
+}
+
+// Live: asks 5sing and JOOX for 晴天, then downloads 5sing's song 3529943 (yc, about 11 MB) through its own link with no source imported.
+// If either site changes its API, this fails at the search or the link.
+@tag("sdk-engine")
+@timeout(ms: 180000)
+test "5sing and JOOX search live, and a 5sing hit downloads through 5sing's own link" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-fs")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.TestControl.set("HOME", t.path())
+                    for platform in ["fs", "jx"] {
+                        let s = State { page: .Search, platform_id: platform.clone(), query: "晴天" }
+                        assert begin_search(mut s) && s.job == 19
+                        let rounds: u64 = 0
+                        while !poll_reply(mut s) && rounds < 17000 {
+                            playback.sleep_ms(10)
+                            rounds += 1
+                        }
+                        assert !s.hits.is_empty() && s.hits[0].platform == platform
+                    }
+                    let song = lxsdk.Song { platform: "fs", songmid: "3529943|yc", name: "5sing probe", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "3529943", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                    let s = State { page: .Search, hits: [song], play_qualitys: ["320k"] }
+                    assert begin_download(mut s, 0) && s.job == 20
+                    let rounds: u64 = 0
+                    while !poll_sources(mut s) && rounds < 17000 {
+                        playback.sleep_ms(10)
+                        rounds += 1
+                    }
+                    let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "5sing probe.mp3")
+                    assert s.note == "已下载到 ${dest}"
+                    assert std.sys.Fs.read(dest)?.len() > 5000000
+                }
+            }
+        }
+    }
+}
+
+test "a Soda track id comes from the id itself or its /track/ link, and a short share link gives none" {
+    assert soda_track_id("7654496187366426641") == "7654496187366426641"
+    assert soda_track_id(" https://www.qishui.com/track/7654496187366426641?from=share ") == "7654496187366426641"
+    assert soda_track_id("https://qishui.douyin.com/s/iQeFw9cE/") == "" && soda_track_id("晴天") == "" && soda_track_id("/track/") == ""
+    assert soda_seo_request("7654496187366426641").contains("track_id=7654496187366426641&device_platform=web")
+}
+
+test "a Soda page answer gives its track as a hit, and an answer with no track gives none" {
+    let page = "{\"seo_track\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"梦的翅膀受了伤（SouMix Remix）\",\"duration\":133594,\"artists\":[{\"name\":\"A\"},{\"name\":\"B\"}],\"album\":{\"name\":\"专辑\"}}}}"
+    assert soda_song_of(page).is_some()
+    if soda_song_of(page) is .Some(song) {
+        assert song.platform == "qs" && song.songmid == "7654496187366426641" && song.name == "梦的翅膀受了伤（SouMix Remix）"
+        assert song.singer == "A / B" && song.album == "专辑" && song.interval == "2:13"
+    }
+    assert soda_song_of("{}").is_none() && soda_song_of("not json").is_none()
+}
+
+test "Soda's play info gives its highest file that is plain and not a preview, and nothing for a preview or an encrypted file" {
+    assert soda_player_url("{\"track_player\":{\"url_player_info\":\"https://vod.example/info?x=1\"}}") == "https://vod.example/info?x=1"
+    assert soda_player_url("{}") == ""
+    let info = "{\"Result\":{\"Data\":{\"PlayInfoList\":[{\"Bitrate\":65635,\"Size\":1093670,\"EncryptionMethod\":\"\",\"PlayAuth\":\"\",\"MainPlayUrl\":\"https://a.example/m.m4a\"},{\"Bitrate\":129645,\"Size\":2162271,\"EncryptionMethod\":\"\",\"PlayAuth\":\"\",\"MainPlayUrl\":\"https://a.example/h.m4a\"},{\"Bitrate\":257695,\"Size\":4300744,\"EncryptionMethod\":\"\",\"PlayAuth\":\"x\",\"MainPlayUrl\":\"https://a.example/x.m4a\"}]}}}"
+    assert soda_plain_link(info, 133594) == "https://a.example/h.m4a"
+    let preview = "{\"Result\":{\"Data\":{\"PlayInfoList\":[{\"Bitrate\":65635,\"Size\":492272,\"EncryptionMethod\":\"\",\"PlayAuth\":\"\",\"MainPlayUrl\":\"https://a.example/p.m4a\"}]}}}"
+    assert soda_plain_link(preview, 180822) == "" && soda_plain_link(info, 0) == "" && soda_plain_link("not json", 133594) == ""
+}
+
+test "Soda Music has the eighth chip and a label, and its songs have Download" {
+    assert platform_id_at(7) == "qs" && platform_label("qs", .En) == "Soda Music"
+    assert is_platform("qs") && !is_site_platform("qs")
+    let qs = lxsdk.Song { platform: "qs", songmid: "7654496187366426641", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+    assert menu_items(State { page: .Search, hits: [qs], sel: .Some(0), menu: .Some(0) }, 0).contains(.Download)
+}
+
+test "Soda's search-all answer gives only its tracks, without repeats, through an unsigned request" {
+    let url = soda_search_request("a b 晴天")
+    assert url.starts_with("https://api.qishui.com/luna/pc/search/all?q=a%20b%20%E6%99%B4%E5%A4%A9&cursor=0") && url.contains("aid=386088&device_platform=web")
+    let body = "{\"result_groups\":[{\"data\":[{\"entity\":{\"track\":{\"id\":\"11\",\"name\":\"一\",\"duration\":61000,\"artists\":[{\"name\":\"甲\"}]}}},{\"entity\":{\"album\":{\"id\":\"22\",\"name\":\"碟\"}}}]},{\"data\":[{\"entity\":{\"track\":{\"id\":\"11\",\"name\":\"一\",\"duration\":61000,\"artists\":[{\"name\":\"甲\"}]}}},{\"entity\":{\"track\":{\"id\":\"abc\",\"name\":\"坏\",\"duration\":1}}},{\"entity\":{\"track\":{\"id\":\"33\",\"name\":\"三\",\"duration\":125000,\"artists\":[{\"name\":\"甲\"},{\"name\":\"乙\"}],\"album\":{\"name\":\"专\"}}}}]}]}"
+    let songs = soda_search_songs(body)
+    assert songs.len() == 2 && site_songs("qs", body).len() == 2
+    assert songs[0].songmid == "11" && songs[0].singer == "甲" && songs[0].interval == "1:01" && songs[1].songmid == "33" && songs[1].singer == "甲 / 乙" && songs[1].album == "专" && songs[1].interval == "2:05"
+    assert songs[0].platform == "qs" && songs[0].name == "一"
+    assert soda_search_songs("{}").is_empty() && soda_search_songs("not json").is_empty()
+}
+
+@tag("sdk-engine")
+test "a Soda song without a numeric id says so" {
+    provide { lxsdk.Native } {
+        let qs = lxsdk.Song { platform: "qs", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+        let play = State { page: .Search, hits: [qs] }
+        assert !begin_play(mut play, 0) && play.job == 0
+        assert play.note == "这首歌没有汽水的歌曲 ID。"
+    }
+}
+
+// Live: looks up Soda's free track 梦的翅膀受了伤 (7654496187366426641, about 2 min) by its /track/ link and downloads its highest plain file.
+// Then plays the member track 7304719759323564095, which Soda gives only as 60 s previews: it must play nothing.
+// If Soda changes its page or its play info, this fails at the look-up or the download.
+@tag("sdk-engine")
+@timeout(ms: 180000)
+test "Soda's free track is looked up by its link and downloads, and a member's track plays nothing" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-qs")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.TestControl.set("HOME", t.path())
+                    let s = State { page: .Search, platform_id: "qs", query: "https://www.qishui.com/track/7654496187366426641" }
+                    assert begin_search(mut s) && s.job == 21
+                    let rounds: u64 = 0
+                    while !poll_reply(mut s) && rounds < 17000 {
+                        playback.sleep_ms(10)
+                        rounds += 1
+                    }
+                    assert s.hits.len() == 1 && s.hits[0].platform == "qs" && s.hits[0].songmid == "7654496187366426641"
+                    let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), download_name(s.hits[0].singer.clone(), s.hits[0].name.clone(), "m4a"))
+                    assert begin_download(mut s, 0) && s.job == 22
+                    let fetched: u64 = 0
+                    while !poll_sources(mut s) && fetched < 17000 {
+                        playback.sleep_ms(10)
+                        fetched += 1
+                    }
+                    assert s.note == "已下载到 ${dest}"
+                    assert std.sys.Fs.read(dest)?.len() > 1000000
+
+                    let member = lxsdk.Song { platform: "qs", songmid: "7304719759323564095", name: "落了白", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+                    let m = State { page: .Search, hits: [member] }
+                    assert begin_play(mut m, 0) && m.job == 22
+                    let previews: u64 = 0
+                    while !poll_sources(mut m) && previews < 17000 {
+                        playback.sleep_ms(10)
+                        previews += 1
+                    }
+                    assert m.job == 0 && m.note.contains("会员曲目只有试听片段")
+
+                    let ks = State { page: .Search, platform_id: "qs", query: "孤勇者" }
+                    assert begin_search(mut ks) && ks.job == 19
+                    let searched: u64 = 0
+                    while !poll_reply(mut ks) && searched < 17000 {
+                        playback.sleep_ms(10)
+                        searched += 1
+                    }
+                    assert ks.job == 0 && ks.hits.len() > 1 && ks.hits[0].platform == "qs" && !ks.hits[0].songmid.is_empty()
+                }
+            }
+        }
+    }
+}
