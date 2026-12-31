@@ -33,6 +33,8 @@ pub struct Song {
     pub trc_url: str
     /// The album id, which Kugou's and Tencent's pictures need; "" on other platforms.
     pub album_id: str = ""
+    /// The address of its picture, which QQ Music and Migu give with a song; "" on other platforms, where begin_picture asks for it.
+    pub img: str = ""
 }
 
 /// A song's lyric as LX gives it: the text with its time tags, and the translation when there is one.
@@ -195,6 +197,7 @@ priv fn song_of(platform: str, v: std.json.Value) -> Song {
         mrc_url: text_of(v, "mrcUrl"),
         trc_url: text_of(v, "trcUrl"),
         album_id: text_of(v, "albumId"),
+        img: text_of(v, "img"),
     }
 }
 
@@ -215,11 +218,14 @@ priv fn songs_from(platform: str, list: std.json.Value) -> Vec<Song> {
     songs
 }
 
-/// The request for a platform's search.
-priv fn search_request(platform: str, keyword: str) -> str {
-    let module = json_string("${platform}.musicSearch")
-    let args = "[${json_string(keyword)},1,30]"
-    "{\"module\":${module},\"method\":\"search\",\"args\":${args}}"
+/// The request for a method of an SDK module; `args` are its arguments as JSON, with commas between them.
+priv fn request(module: str, method: str, args: str) -> str {
+    "{\"module\":${json_string(module)},\"method\":${json_string(method)},\"args\":[${args}]}"
+}
+
+/// The request for one page of a platform's search, 30 songs a page.
+priv fn search_request(platform: str, keyword: str, page: u64) -> str {
+    request("${platform}.musicSearch", "search", "${json_string(keyword)},$page,30")
 }
 
 /// A song as the SDK's lyric and picture methods take it: its ids, name, singer and album id. The songmid is the platform's song id
@@ -261,7 +267,7 @@ priv fn lyric_of(value: std.json.Value) -> Lyric {
 
 /// Searches a platform for `keyword`, and returns the songs it finds (up to what the platform gives on the first page).
 pub fn search(platform: str, keyword: str) -> Vec<Song> needs { Native } fails { Error } {
-    let value = value_of(host_call(search_request(platform, keyword))?)?
+    let value = value_of(host_call(search_request(platform, keyword, 1))?)?
     match try value.get("list") {
         .Ok(list) => songs_from(platform, list)
         .Err(_) => Vec.new()
@@ -276,7 +282,13 @@ pub fn lyric(song: Song) -> Lyric needs { Native } fails { Error } {
 
 /// Starts a search in the background. False when another request is still running, or the request cannot be made.
 pub fn begin_search(platform: str, keyword: str) -> bool needs { Native } {
-    host_start(search_request(platform, keyword))
+    begin_search_page(platform, keyword, 1)
+}
+
+/// Starts one page of a search, the first is 1; `poll` gives its songs, none after the last page. Kugou and Migu give more than the 30 songs
+/// asked for. False as with begin_search.
+pub fn begin_search_page(platform: str, keyword: str, page: u64) -> bool needs { Native } {
+    host_start(search_request(platform, keyword, page))
 }
 
 /// Starts a song's lyric in the background. False when another request is still running, or the song has no lyric.
