@@ -112,7 +112,7 @@ pub fn toggle_quality(mut s: State, i: u64) {
     let q = quality_at(i)
     if has_quality(s.play_qualitys.clone(), q.clone()) {
         if s.play_qualitys.len() == 1 {
-            s.problem = t(s.lang, "至少要选一种音质。", "Choose at least one quality.")
+            say_failed(mut s, t(s.lang, "至少要选一种音质。", "Choose at least one quality."))
             return
         }
         let kept: Vec<str> = Vec.new()
@@ -123,7 +123,6 @@ pub fn toggle_quality(mut s: State, i: u64) {
     } else {
         s.play_qualitys.push(q.clone())
     }
-    if s.problem == t(s.lang, "至少要选一种音质。", "Choose at least one quality.") { s.problem = "" }
 }
 
 /// The quality asked of a source for a platform: "" when it does not offer that platform at a checked quality.
@@ -797,15 +796,16 @@ priv fn progress(mut s: State, note: str) {
     if s.checking { s.source_note = note.clone() } else { set_note(mut s, note.clone()) }
 }
 
-/// Ends a play, a download or a self-test. `note` says why it failed, or where the song was saved; "" leaves the line in the player bar as it is.
+/// Ends a play, a download or a self-test. `note` says why it failed, "" when it went well.
 priv fn play_done(mut s: State, note: str) -> bool {
     // A finished replay took s.replay, so one that is still there with a note has failed.
     if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { replay_failed(mut s, note) }
     if s.checking {
         s.source_note = note.clone()
         s.import_step = 6
-    } else if s.saving && !note.is_empty() {
-        s.download_note = note.clone()
+    } else if s.saving {
+        // Its page may be left by now, so a toast tells how it went.
+        if note.is_empty() { say(mut s, t(s.lang, "下载完成", "Downloaded")) } else { say_failed(mut s, note) }
     }
     s.job = 0
     s.play_hit = .None
@@ -918,119 +918,4 @@ priv fn platforms_text(offers: [lxsdk.Offer], lang: Lang) -> str {
         out = if out.is_empty() { name } else { "$out · $name" }
     }
     out
-}
-
-/// The sources, in the settings' Sources group: the path field and the import button, the note, the import's steps and card, the default platform, then each
-/// source with its switch and its place in the order.
-pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
-    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let chip = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let chip_on = v.style(ui.Style { bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let danger = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.danger) })
-    let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(12.0, 9.0) })
-    v.row("source-bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
-        v.field("source-path", "", s.source_path.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .SourcePath(p) })
-        keep_arrows(mut v)
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Import)
-        v.row("source-import", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: chip_on }) { mut v =>
-            v.on_click(.Import)
-            v.text("source-import-text", t(s.lang, "导入", "Import"), on_label)
-        }
-    }
-    v.spacer("gap-source-bar", .Fill, .Fixed { pt: 12.0 })
-    v.text("source-note", s.source_note.clone(), note)
-    v.spacer("gap-source-note", .Fill, .Fixed { pt: 10.0 })
-    if s.import_step > 0 {
-        let step = s.import_step
-        let names = [t(s.lang, "选择", "Choose"), t(s.lang, "读取", "Read"), t(s.lang, "确认", "Confirm"), t(s.lang, "安装", "Install"), t(s.lang, "自检", "Self-test"), t(s.lang, "结果", "Result")]
-        v.row("import-steps", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
-            for k in 0..6 {
-                let now = k + 1 == step
-                v.row("import-step-$k", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if now { chip_on } else { chip } }) { mut v =>
-                    v.text("import-step-text-$k", names[k], if now { on_label } else { label })
-                }
-            }
-        }
-        v.spacer("gap-import-steps", .Fill, .Fixed { pt: 10.0 })
-    }
-    if s.importing is .Some(cand) {
-        if s.job != 8 {
-            let card_st = v.style(ui.Style { bg: .Some(c.hover), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
-            v.col("import-card", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
-                v.text("import-name", cand.source.name.clone(), name_st)
-                v.text("import-info", t(s.lang, "作者 ${cand.author} · 版本 ${cand.version}", "By ${cand.author} · version ${cand.version}"), dim)
-                if !cand.homepage.is_empty() {
-                    v.text("import-home", t(s.lang, "主页 ${cand.homepage}", "Home ${cand.homepage}"), dim)
-                }
-                v.text("import-offers", t(s.lang, "平台：${platforms_text(cand.source.offers.clone(), s.lang)} · ${cand.source.path}", "Platforms: ${platforms_text(cand.source.offers.clone(), s.lang)} · ${cand.source.path}"), dim)
-                v.row("import-buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.row("import-install", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip_on }) { mut v =>
-                        v.on_click(.InstallImport)
-                        v.text("import-install-text", t(s.lang, "安装", "Install"), on_label)
-                    }
-                    v.row("import-cancel", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
-                        v.on_click(.CancelImport)
-                        v.text("import-cancel-text", t(s.lang, "取消", "Cancel"), label)
-                    }
-                }
-            }
-            v.spacer("gap-import-card", .Fill, .Fixed { pt: 10.0 })
-        }
-    }
-    v.text("sources-platform-label", t(s.lang, "默认搜索平台，搜索页也用这个", "Default search platform, also used on the Search page"), note)
-    v.spacer("gap-platform", .Fill, .Fixed { pt: 6.0 })
-    platform_chips(s.platform_id.clone(), s.lang, mut v, c)
-    v.spacer("gap-platform-chips", .Fill, .Fixed { pt: 12.0 })
-    v.text("sources-rule", t(s.lang, "播放时按列表顺序取第一个启用、且有所选音质的音源。", "A play asks the first enabled source in list order that has a chosen quality."), note)
-    v.spacer("gap-sources-rule", .Fill, .Fixed { pt: 10.0 })
-    v.col("sources", ui.Box { w: .Fill }) { mut v =>
-        for i in 0..s.sources.len() {
-            let src = s.sources[i].clone()
-            let ok = src.enabled && src.last_error.is_empty()
-            v.row("source-$i", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
-                v.col("source-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                    v.text("source-name-$i", src.name.clone(), name_st)
-                    v.text("source-meta-$i", if src.version.is_empty() { "${platforms_text(src.offers.clone(), s.lang)} · ${src.path}" } else { t(s.lang, "版本 ${src.version} · ${platforms_text(src.offers.clone(), s.lang)} · ${src.path}", "Version ${src.version} · ${platforms_text(src.offers.clone(), s.lang)} · ${src.path}") }, dim)
-                    if !src.last_error.is_empty() {
-                        v.text("source-error-$i", t(s.lang, "上次失败：${src.last_error}", "Last failure: ${src.last_error}"), dim)
-                        v.text("source-error-hint-$i", t(s.lang, "脚本的单次请求 20 秒没有返回就算失败。", "A script request that has not returned in 20 seconds fails."), dim)
-                    }
-                }
-                v.row("source-status-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if ok { chip_on } else { chip } }) { mut v =>
-                    v.text("source-status-text-$i", if !src.enabled { t(s.lang, "已停用", "Disabled") } else if ok { t(s.lang, "可用", "Ready") } else { t(s.lang, "出错", "Error") }, if ok { on_label } else { label })
-                }
-                v.row("source-toggle-$i", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                    v.on_click(.ToggleSource(i))
-                    v.describe(if src.enabled { ui.CHECKED } else { 0u8 }, t(s.lang, "启用 ${src.name}", "Enable ${src.name}"))
-                    switch_control(mut v, c, "source-switch-$i", src.enabled)
-                }
-                v.row("source-up-slot-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
-                    if i > 0 {
-                        v.row("source-up-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
-                            v.on_click(.SourceUp(i))
-                            v.describe(0u8, t(s.lang, "上移 ${src.name}", "Move ${src.name} up"))
-                            draw_icon(mut v, c, "source-up-icon-$i", .Up, 12.0, c.text)
-                        }
-                    }
-                }
-                v.row("source-down-slot-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
-                    if i + 1 < s.sources.len() {
-                        v.row("source-down-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
-                            v.on_click(.SourceDown(i))
-                            v.describe(0u8, t(s.lang, "下移 ${src.name}", "Move ${src.name} down"))
-                            draw_icon(mut v, c, "source-down-icon-$i", .Down, 12.0, c.text)
-                        }
-                    }
-                }
-                v.row("source-delete-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
-                    v.on_click(.DeleteSource(i))
-                    v.text("source-delete-text-$i", t(s.lang, "删除", "Delete"), danger)
-                }
-            }
-        }
-    }
 }

@@ -1,0 +1,188 @@
+namespace bloodlx
+
+/// The page of the liked songs with the first two rows ticked.
+priv fn two_ticked() -> State needs { playback.Native } {
+    let s = State { lang: .En, page: .Love, loved: [net_song(1), net_song(2), net_song(3)], queue: Queue { tracks: many_songs(1), at: .Some(0) } }
+    for i in [0u64, 1] { update(mut s, .Mark(.Row(i))) }
+    s
+}
+
+/// The button of a bar of batch selection.
+priv fn batch_id(top: bool, key: str) -> ui.Id {
+    let name = if top { "batch-top" } else { "batch-foot" }
+    ui.key("window").child("$name-at").child(name).child("bar").child(key)
+}
+
+/// Whether a bar has a button, and one that can be pressed.
+priv fn batch_has(s: State, key: str) -> (bool, bool) needs { playback.Native } {
+    let (w, sh): (ui.Scene<Msg>, ui.Window) = (ui.Scene.new(WINDOW_W, WINDOW_H), ui.Window.headless(ui.tokens.Theme.Dark))
+    let st = s.clone()
+    lay_out(mut w, mut sh, st)
+    let .Some(r) = w.rect_of(batch_id(false, key)) else { return (false, false) }
+    st.problem = ""
+    for ev in [ui.Input.Move { x: r.x + 9.0, y: r.y + 9.0 }, ui.Input.Down { x: r.x + 9.0, y: r.y + 9.0 }, ui.Input.Up { x: r.x + 9.0, y: r.y + 9.0 }] {
+        w.input_with(mut st, ev, draw, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            if msg is .Layer(.Bar(_)) || msg is .Layer(.BarLists(_, _, _, _)) { app.problem = "pressed" }
+            cmds
+        })
+    }
+    (true, st.problem == "pressed")
+}
+
+test "the bars count the songs ticked, those that play, can be downloaded and are not liked" {
+    let s = State { page: .Love, loved: [net_song(1)] }
+    let songs: Vec<Track> = [net_song(1), net_song(2), Track { id: "jx:1", name: "J", source: "jx" }, Track { id: "t0", name: "T" }]
+    assert tally_of(s, songs) == Tally { all: 4, plays: 3, online: 2, unloved: 3 }
+    assert tally_of(State { page: .Love }, []) == Tally { nothing: true }
+}
+
+test "each page has its own way to take songs out, and what it cannot do has no button" {
+    provide { playback.Native } {
+        assert removal_of(.Net, 2, .En) is .None && removal_of(.Queue(0), 2, .En) is .None
+        for (from, title) in [
+            (MenuFrom.Love, "Unlike"), (.Recent, "Remove from recent"), (.Mine(0), "Remove from playlist"), (.Local, "Remove from the list"),
+            (.Saved, "Delete downloads"),
+        ] {
+            let .Some(r) = removal_of(from, 2, .En) else { assert false; return }
+            assert r.title == title
+        }
+        let s = two_ticked()
+        for key in ["next", "download", "lists", "remove"] { assert batch_has(s, key) == (true, true) }
+        assert batch_has(s, "love") == (false, false)
+        // Songs of this computer: nothing to download, and here nothing to like.
+        let local = State { page: .Local, library: many_songs(3) }
+        update(mut local, .Mark(.Row(0)))
+        assert batch_has(local, "download") == (false, false) && batch_has(local, "love") == (false, false) && batch_has(local, "remove") == (true, true)
+        // The recent page can like, but not what is liked already.
+        let recent = State { page: .Recent, recent: many_songs(3) }
+        update(mut recent, .Mark(.Row(0)))
+        assert batch_has(recent, "love") == (true, true) && batch_has(recent, "download") == (true, false)
+        toggle_loved(mut recent, recent.recent[0].clone())
+        assert batch_has(recent, "love") == (true, false)
+        // With no song ticked every button is off, and the bars stay.
+        update(mut recent, .Mark(.Row(0)))
+        for key in ["next", "lists", "remove"] { assert batch_has(recent, key) == (true, false) }
+        assert batch_has(State { page: .Recent, recent: many_songs(3) }, "next") == (false, false)
+    }
+}
+
+test "the upper bar ticks all songs, takes all ticks away and ends the selection" {
+    provide { playback.Native } {
+        let s = two_ticked()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        let .Some(top) = w.rect_of(ui.key("window").child("batch-top-at").child("batch-top")) else { assert false; return }
+        assert top.y == 50.0 && top.h == 40.0
+        let .Some(foot) = w.rect_of(ui.key("window").child("batch-foot-at").child("batch-foot")) else { assert false; return }
+        assert foot.y + foot.h == WINDOW_H - 98.0 && foot.h == 48.0
+        let (x, y) = middle(w, batch_id(true, "all"))
+        live_click(mut w, mut sh, mut s, x, y)
+        assert s.layers.tally.all == 3 && marked(s).len() == 3
+        live_click(mut w, mut sh, mut s, x, y)
+        assert s.layers.tally.all == 0 && s.marks.on
+        let (cx, cy) = middle(w, batch_id(true, "none"))
+        live_click(mut w, mut sh, mut s, cx, cy)
+        assert !s.marks.on
+    }
+}
+
+test "Tab comes to the bars' buttons with the page left where it is, and goes past every surface" {
+    provide { playback.Native } {
+        let s = State { lang: .En, page: .Love, loved: many_songs(60) }
+        update(mut s, .Mark(.Row(0)))
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        assert w.a11y.speak(batch_id(true, "none")).contains("Cancel") && w.a11y.speak(batch_id(false, "lists")) == "button, Add to playlist"
+        live_key(mut w, mut sh, mut s, .Tab)
+        assert w.a11y.speak(w.focused()) == "Home, button"
+        live_key(mut w, mut sh, mut s, .Tab, ui.Mods { shift: true })
+        let last = batch_id(false, "remove")
+        assert w.focused() == last && s.ring_at == w.rect_of(last) && s.panes[0].y == 0.0
+        live_key(mut w, mut sh, mut s, .Tab)
+        assert w.a11y.speak(w.focused()) == "Home, button"
+        // A press on the strip leaves the keyboard there, and a key pressed then shows no ring round it.
+        live_click(mut w, mut sh, mut s, 600.0, 20.0)
+        live_key(mut w, mut sh, mut s, .End)
+        assert w.focused() == s.layers.bare && w.focus_visible() && s.ring_at is .None
+        // A screen reader presses a button without a place for the menu.
+        live(mut w, mut sh, mut s, ui.Input.Activate { id: batch_id(false, "lists") })
+        assert menu_line(s) == "New playlist…"
+    }
+}
+
+test "an action of the lower bar does it with the songs ticked and ends the selection" {
+    provide { playback.Native } {
+        let s = two_ticked()
+        update(mut s, .Layer(.Bar(.Next)))
+        assert !s.marks.on && s.queue.tracks.len() == 3 && s.queue.tracks[1].id == "tx:1" && toasts_said(s) == "2 songs will play next"
+        let d = two_ticked()
+        update(mut d, .Layer(.Bar(.Download)))
+        assert !d.marks.on && d.downloads.len() == 2 && toasts_said(d) == "Downloading 2 songs"
+        let l = State { lang: .En, page: .Recent, recent: many_songs(3), loved: [many_songs(1)[0].clone()] }
+        for i in [0u64, 1] { update(mut l, .Mark(.Row(i))) }
+        update(mut l, .Layer(.Bar(.Love)))
+        assert !l.marks.on && l.loved.len() == 2 && toasts_said(l) == "You like 1 song more"
+    }
+}
+
+test "the bar's playlists open over its button, and the one picked gets the songs" {
+    provide { playback.Native } {
+        let s = two_ticked()
+        s.mine.push(UserList { name: "Drive", tracks: [] })
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        let (x, y) = middle(w, batch_id(false, "lists"))
+        live_click(mut w, mut sh, mut s, x, y)
+        let .Some(m) = s.layers.menu else { assert false; return }
+        assert menu_line(s) == "New playlist…, -, Drive" && s.marks.on && w.rect_of(batch_id(false, "lists")) == .Some(m.at)
+        update(mut s, .Layer(.Menu(.Do(.AddTo(0)))))
+        assert !s.marks.on && s.mine[0].tracks.len() == 2 && toasts_said(s) == "Added 2 songs to the playlist"
+    }
+}
+
+test "taking the songs ticked out asks first: leaving the question keeps the selection, its button takes them out and ends it" {
+    provide { playback.Native } {
+        let s = two_ticked()
+        update(mut s, .Layer(.Bar(.TakeOut)))
+        assert s.layers.dialog.open && s.layers.dialog.title == "Unlike" && s.layers.dialog.red
+        assert s.layers.dialog.words == "Take the 2 songs selected out of your liked songs?"
+        update(mut s, .Layer(.Shut))
+        assert s.marks.on && s.loved.len() == 3
+        update(mut s, .Layer(.Bar(.TakeOut)))
+        update(mut s, .Layer(.Yes))
+        assert !s.marks.on && s.loved.len() == 1 && s.loved[0].id == "tx:3" && toasts_said(s) == "Unliked 2 songs"
+    }
+}
+
+test "Ctrl+A ticks every song and Escape ends the selection, before it closes anything else" {
+    provide { playback.Native } {
+        let s = State { page: .Recent, recent: many_songs(3) }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w, mut sh, s)
+        live_key(mut w, mut sh, mut s, ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true })
+        assert s.marks.on && s.layers.tally.all == 3
+        live_key(mut w, mut sh, mut s, .Escape)
+        assert !s.marks.on
+    }
+}
+
+test "deleting downloads takes their files, words and covers off the disk and the songs off the list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-erase")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["a.mp3", "a.lrc", "a.jpg", "b.mp3"] { std.sys.write_text(std.path.join(t.path(), name), "x")? }
+        let files: Vec<Track> = Vec.new()
+        for id in ["a", "b", "c"] { files.push(Track { id: id.clone(), name: id.clone(), path: std.path.join(t.path(), "$id.mp3") }) }
+        let s = State { lang: .En, library: files.clone() }
+        // The third one's file is not there.
+        s.layers.songs = [files[0].clone(), files[2].clone()]
+        erase_files(mut s)
+        assert s.library.len() == 2 && s.library[0].id == "b" && toasts_said(s) == "Deleted 1 song; can't delete 1"
+        for name in ["a.mp3", "a.lrc", "a.jpg"] { assert !std.sys.Fs.exists(std.path.join(t.path(), name))? }
+        assert std.sys.Fs.exists(files[1].path)?
+    }
+}

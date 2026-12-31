@@ -4,9 +4,10 @@
 /// the pictures (pics_work): a large one takes longer than a frame has.
 namespace bloodlx
 
-/// How a cover is shown: in a row, on a card, on the play page, or as the backdrop of that page, which is made from it blurred (backdrop.blood).
+/// How a cover is shown: in a row, on a card or on the play page. The card of the day shows it turned, and that card and the play page's backdrop need
+/// its colours, which are no picture (turned.blood).
 @derive(Copy, Eq, Hash)
-pub enum PicSize { Row, Card, Large, Backdrop }
+pub enum PicSize { Row, Card, Large, Turned(Turn), Tones }
 
 /// A cover to show: its address as the platform's list gave it, or `file:` and the path of the song it lies beside (cover_of), and how large.
 @derive(Eq, Hash)
@@ -37,12 +38,12 @@ priv struct Pic {
     /// The address it is downloaded from, and the name of its file in the folder. Without an address it is not downloaded: `file:` and a song's path.
     url: str
     file: str
-    /// The pixels of a cover for the backdrop, which the window does not hold.
-    soft: Vec<u8> = []
     /// Whether the thread was asked for it and has not answered yet.
     asked: bool = false
     /// The last pass it was wanted in.
     seen: u64 = 0
+    /// The one thing there is instead of a picture for `.Tones`; a Vec, as that can be lent out.
+    tones: Vec<Tones> = Vec.new()
 }
 
 /// The covers the window holds, and those on their way.
@@ -60,10 +61,11 @@ pub struct PicAsk {
     file: str
 }
 
-/// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file.
+/// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file; and its colours, for `.Tones`.
 pub struct PicGot {
     key: Wanted
     pic: Option<image.Image>
+    tones: Vec<Tones> = Vec.new()
 }
 
 /// The window holds at most 256 pictures for all of the app, and can bring back 64 MB of them when the graphics card is reset.
@@ -77,9 +79,10 @@ priv const PIC_AGAIN_NS: u64 = 300_000_000_000
 /// The pixels a cover of this size is across.
 priv fn pic_px(size: PicSize) -> u64 {
     match size {
-        .Row | .Backdrop => 96
+        .Row | .Tones => 96
         .Card => 400
         .Large => 840
+        .Turned(t) => (2.0 * poses_of(t).side).to_u64()
     }
 }
 
@@ -95,10 +98,15 @@ priv struct SizedServer {
 /// The address of `img` in the smallest size its server has that is large enough, or `img` itself when the server is not known.
 pub fn pic_address(img: str, size: PicSize) -> str {
     let query = img.find("?") ?? img.len()
+    // The covers of the card of the day come from the files that rows and cards have.
+    let at: u64 = match size { .Row | .Tones | .Turned(.Label) => 0, .Card | .Turned(_) => 1, .Large => 2 }
     // NetEase makes any size.
-    if img.contains(".music.126.net/") { return "${img[0..query]}?param=${pic_px(size)}y${pic_px(size)}" }
+    if img.contains(".music.126.net/") {
+        let px = ["96", "400", "840"][at]
+        return "${img[0..query]}?param=${px}y$px"
+    }
     // The song lists of QQ Music: the size is the last part of the path, on the newer server the question.
-    let n = match size { .Row | .Backdrop => "120", .Card => "600", .Large => "1000" }
+    let n = ["120", "600", "1000"][at]
     if img.contains("//music-file.y.qq.com/") { return "${img[0..query]}?imageView2/4/w/$n/h/$n" }
     if img.contains("//p.qpic.cn/music_cover/") || img.contains("//qpic.y.qq.com/music_cover/") {
         let last = img[0..query].rfind("/") ?? 0
@@ -117,10 +125,10 @@ pub fn pic_address(img: str, size: PicSize) -> str {
         SizedServer { mark: ".kugou.com/stdmusic/", end: "/", row: "120", card: "400", large: "1000" }
     ] {
         match try img.find(s.mark) {
-            .Ok(at) => {
-                let from = at + s.mark.len()
+            .Ok(mark) => {
+                let from = mark + s.mark.len()
                 let to = img.find_from(s.end, from) ?? from
-                let n = match size { .Row | .Backdrop => s.row, .Card => s.card, .Large => s.large }
+                let n = match at { 0 => s.row, 1 => s.card, _ => s.large }
                 return "${img[0..from]}$n${img[to..]}"
             }
             .Err(_) => {}
@@ -153,22 +161,40 @@ pub fn picture_of(p: Pics, img: str, size: PicSize) -> ui.ImageId {
     }
 }
 
-/// The pixels of the blurred cover (soft_pic) the backdrop is made from; empty while they are not there.
-pub fn soft_of(p: Pics, img: str) -> Vec<u8> {
-    match p.held.get_view(Wanted { img: img.clone(), size: .Backdrop }) {
-        .Some(e) => e.soft.clone()
-        .None => []
+/// The colours of a cover, or None while they are not there.
+pub fn tones_at(p: Pics, img: str) -> Option<view Tones> {
+    match p.held.get_view(Wanted { img: img.clone(), size: .Tones }) {
+        .Some(e) => e.tones.get_view(0)
+        .None => .None
     }
 }
 
-/// Whether that cover is on its way, or not asked for yet.
-pub fn soft_comes(p: Pics, img: str) -> bool {
-    match p.held.get_view(Wanted { img: img.clone(), size: .Backdrop }) {
+/// Whether they are on their way, or not asked for yet.
+pub fn tones_come(p: Pics, img: str) -> bool {
+    match p.held.get_view(Wanted { img: img.clone(), size: .Tones }) {
         .Some(e) => match e.step {
             .Ready(_, _) | .Failed(_) => false
             _ => true
         }
         .None => !img.is_empty()
+    }
+}
+
+/// Takes in the cover in the file at `path` as the one at the address `img`, at once: for pictures of the app that are made without its loop.
+pub fn pics_load(mut p: Pics, path: str, img: str, size: PicSize, host: u64) needs { std.sys.Fs, ui.WindowHost } {
+    let got = read_ask(path, Wanted { img: img.clone(), size: size })
+    let .Some(pic) = got.pic else { return }
+    let step = pic_step(mut p, host, pic, !got.tones.is_empty()) ?? return
+    let _ = p.held.insert(got.key, Pic { url: img.clone(), file: pic_file(img), step: step, tones: got.tones })
+}
+
+/// How far a cover is once the window has taken it in: None when it could not. Of one whose colours alone are wanted it takes nothing.
+priv fn pic_step(mut p: Pics, host: u64, move pic: image.Image, tones: bool) -> Option<PicStep> needs { ui.WindowHost } {
+    if tones { return .Some(.Ready(ui.ImageId.none(), 0)) }
+    let bytes = pic.pixels.len()
+    match pics_upload(mut p, host, .Some(pic)) {
+        .Some(id) => .Some(.Ready(id, bytes))
+        .None => .None
     }
 }
 
@@ -318,13 +344,12 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
             .Ok(a) => a
             .Err(_) => return came
         }
-        let key = answer.key
-        match answer.pic {
+        let PicGot { key, pic: got_pic, tones } = answer
+        match got_pic {
             .None => pic_missing(mut p, key, now)
             .Some(pic) => {
                 let pass = p.pass
                 let bytes = pic.pixels.len()
-                let soft: Vec<u8> = if key.size == .Backdrop { pic.pixels.clone() } else { [] }
                 let step = PicStep.Look
                 // A cover the page has left stays in its folder, and is not taken into the window.
                 let shown = match p.held.get_view(key) {
@@ -333,18 +358,13 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
                 }
                 if shown {
                     while drop_pic(mut p, bytes, host) {}
-                    step = if key.size == .Backdrop { .Ready(ui.ImageId.none(), bytes) } else {
-                        match pics_upload(mut p, host, .Some(pic)) {
-                            .Some(id) => .Ready(id, bytes)
-                            .None => .Failed(now + PIC_AGAIN_NS)
-                        }
-                    }
+                    step = pic_step(mut p, host, pic, !tones.is_empty()) ?? .Failed(now + PIC_AGAIN_NS)
                     came = came || step is .Ready(_, _)
                 }
                 let _ = p.held.modify(key, |mut e| {
                     e.asked = false
                     e.step = step
-                    e.soft = soft.clone()
+                    e.tones = tones.clone()
                 })
             }
         }
@@ -421,13 +441,24 @@ priv fn read_pic(path: str, size: PicSize) -> Option<image.Image> needs { std.sy
     match try std.sys.Fs.read_regular_bounded(path, 32 * 1024 * 1024) {
         .Ok(bytes) => match decode_cover(bytes) {
             .Some(pic) => match square_of(pic, pic_px(size).to_u32()) {
-                .Some(square) => if size == .Backdrop { soft_pic(square) } else { .Some(square) }
+                .Some(square) => match size {
+                    .Turned(t) => .Some(turned_of(square, t))
+                    _ => .Some(square)
+                }
                 .None => .None
             }
             .None => .None
         }
         .Err(_) => .None
     }
+}
+
+/// The answer to the question about the cover `key`, whose file is at `path`.
+priv fn read_ask(path: str, move key: Wanted) -> PicGot needs { std.sys.Fs } {
+    let pic = read_pic(path, key.size)
+    let tones: Vec<Tones> = Vec.new()
+    if key.size == .Tones && pic is .Some(small) && tones_of(small) is .Some(of) { tones.push(of) }
+    PicGot { key: key, pic: pic, tones: tones }
 }
 
 /// A file of the folder: its name, its bytes, and when it was written.
@@ -484,8 +515,8 @@ pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel
             }
         }
         if asks.is_closed() { return }
-        let pic = read_pic(pic_path(dir, ask.file), ask.key.size)
-        if pic is .Some(_) { read += 1 }
-        let _ = got.try_send(PicGot { key: ask.key, pic: pic })
+        let answer = read_ask(pic_path(dir, ask.file), ask.key)
+        if answer.pic is .Some(_) { read += 1 }
+        let _ = got.try_send(answer)
     }
 }

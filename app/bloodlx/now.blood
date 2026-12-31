@@ -30,14 +30,15 @@ pub struct Now {
     pub held: Option<Held> = .None
     pub thrown: Option<f32> = .None
     /// How the cover changed last, and the cover and the place in the queue it shows now.
-    pub turn: Turn = Turn {}
+    pub turn: CoverTurn = CoverTurn {}
     pub img: str = ""
     pub place: u64 = 0
     /// Whether the window's caption buttons are those of the page, which is always dark.
     pub dark: bool = false
     pub flow: Flow = Flow {}
-    /// The song the backdrop is of.
+    /// The song the backdrop is of, and the main colour of its cover.
     pub flow_for: str = ""
+    pub tint: Option<[f32; 3]> = .None
 }
 
 /// What of the page the pointer can hold: the page itself, which it pulls down to close it, or the cover, which it throws aside for another song.
@@ -58,7 +59,7 @@ pub struct Held {
 
 /// How the cover changed last: the `n`th time, the new one from `way` times its width to the right of its place while the one before, `gone`, leaves
 /// as far to the left.
-pub struct Turn {
+pub struct CoverTurn {
     pub n: u64 = 0
     pub way: f32 = 0.0
     pub gone: str = ""
@@ -240,6 +241,22 @@ pub fn now_busy(s: State) -> bool {
     s.now_open && (s.now.flow.busy() || s.now.fresh || s.now.flow_for != s.now.song || s.now.liked != 0 || s.now.pane is .Lyrics && waits_for_words(s))
 }
 
+/// From now on the page has the colours of the cover of `song`, or none.
+pub fn Now.take_tones(mut n: Now, song: str, of: Option<Tones>) {
+    n.flow_for = song.clone()
+    n.flow.fresh = true
+    match of {
+        .Some(t) => {
+            n.tint = .Some(t.tint)
+            n.flow.px = t.soft.clone()
+        }
+        .None => {
+            n.tint = .None
+            n.flow.px = []
+        }
+    }
+}
+
 /// Called after each message, once the covers have moved on: the caption buttons turn light as the page opens and back as it closes, a new song starts
 /// its page anew, and the backdrop goes on. `now` is the time of the window's clock (ui.WindowHost.now_ns).
 pub fn now_tick(mut s: State, host: u64, now: u64) needs { ui.WindowHost } {
@@ -262,20 +279,15 @@ pub fn now_tick(mut s: State, host: u64, now: u64) needs { ui.WindowHost } {
         // The new cover comes from the side the songs come from; one song of a random order leads on to any place.
         let on = if s.queue.mode is .Random { if place + 1 == s.now.place { -1.0 } else { 1.0 } } else { step_dir(s.now.place, place, n) }
         let way = match thrown { .Some(to) => if to < 0.0 { 1.5 } else { -1.5 }, .None => 0.5 * on }
-        s.now.turn = Turn { n: s.now.turn.n + 1, way, gone: s.now.img.clone() }
+        s.now.turn = CoverTurn { n: s.now.turn.n + 1, way, gone: s.now.img.clone() }
     }
     let img = match s.queue.current() { .Some(tr) => cover_of(tr), .None => "" }
     s.now.img = img.clone()
     s.now.place = place
     if s.now.flow_for != song || s.now.flow.px.is_empty() {
-        let soft = soft_of(s.pics, img)
+        let of: Option<Tones> = match tones_at(s.pics, img) { .Some(t) => .Some(t.to_owned()), .None => .None }
         // Until the new song's cover is there, the backdrop stays the last one's.
-        let none = s.now.flow_for != song && !soft_comes(s.pics, img) && !cover_comes(s)
-        if !soft.is_empty() || none {
-            s.now.flow.fresh = true
-            s.now.flow.px = soft_px(soft)
-            s.now.flow_for = song
-        }
+        if of is .Some(_) || s.now.flow_for != song && !tones_come(s.pics, img) && !cover_comes(s) { s.now.take_tones(song, of) }
     }
     let (moves, plays) = (s.flow, s.playing)
     flow_tick(mut s.now.flow, host, now, moves, plays)
