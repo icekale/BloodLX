@@ -95,11 +95,8 @@ pub enum Msg {
     WebdavUrl(str)
     WebdavUser(str)
     WebdavPassword(str)
-    /// Search: the text typed, the platform chip picked, and the search started.
-    Query(str)
+    /// Search: the platform picked, a tab picked, a search for a hot word or an earlier search, and an earlier search, or all of them, forgotten.
     PlatformAt(u64)
-    Submit
-    /// Search: a tab picked, a search for the words of a suggestion, a hot word or an earlier search, and an earlier search, or all of them, forgotten.
     FindIn(FindTab)
     SearchFor(str)
     ForgetSearch(u64)
@@ -186,6 +183,8 @@ pub enum Msg {
     Daily(DailyMsg)
     /// The shelves of the page 首页 (home.blood).
     Home(HomeMsg)
+    /// The search page and its field (finder.blood).
+    Find(FindMsg)
     /// The page 本地与下载 (local.blood).
     Local(LocalMsg)
     /// The page 网盘 (remote.blood).
@@ -352,7 +351,7 @@ pub struct State {
     /// Files and folders to open, given at start, dropped on the window or sent by a second start; the window's loop opens them (open_paths).
     pub given: Vec<str> = []
     /// The parts that scroll by themselves (Area). None of this group is kept across runs.
-    pub panes: [Pane; 5] = [Pane {}; 5]
+    pub panes: [Pane; 7] = [Pane {}; 7]
     /// The hint of the button under the pointer, the words of a page's head in full, and what is open over the player bar.
     pub hint: Hint = Hint {}
     pub reading: Reading = Reading {}
@@ -365,6 +364,8 @@ pub struct State {
     /// What moves on the card of the day (daily.blood).
     pub daily: Daily = Daily {}
     pub home: Home = Home {}
+    /// The search field, its suggestions and what else the search page keeps (finder.blood).
+    pub finder: Finder = Finder {}
     /// Whether the next Beat is on its way.
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
@@ -386,12 +387,15 @@ pub struct State {
 pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
     match msg {
         .Go(p) => {
-            if p == .Square {
-                go_on(mut s, p)
+            if p == .Square { return go_on(mut s, p) }
+            if p == .Search && s.page == p {
+                // It is there already, as it was left.
+                s.now_open = false
             } else {
                 s.trail = Vec.new()
                 turn_to(mut s, p)
             }
+            if p == .Search { to_field(mut s) }
         }
         .Mark(m) => {
             take_mark(mut s, m)
@@ -441,27 +445,13 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             start_current(mut s)
         }
         .LoveShelf(i) => if table_track(s, i) is .Some(t) { press_heart(mut s, t) }
-        .Query(q) => s.query = q.clone()
         .PlatformAt(i) => pick_platform(mut s, platform_id_at(i))
-        .Submit => {
-            update(mut s, .Go(.Search))
-            search(mut s, s.query.clone())
-        }
-        .SearchFor(words) => {
-            s.find_tab = .All
-            update(mut s, .Go(.Search))
-            search(mut s, words)
-        }
-        .FindIn(tab) => {
-            s.find_tab = tab
-            fresh(mut s)
-        }
+        .Find(m) => take_find(mut s, m)
+        .SearchFor(words) => search_for(mut s, words)
+        .FindIn(tab) => pick_tab(mut s, tab)
         .ForgetSearch(i) => { let _ = s.searches.try_remove(i) }
         .ForgetSearches => s.searches = Vec.new()
-        .PickTag(id) => {
-            pick_tag(mut s, id)
-            fresh(mut s)
-        }
+        .PickTag(id) => pick_tag(mut s, id)
         .Head(m) => take_head(mut s, m)
         .Again => again(mut s)
         .Poll => {}
@@ -474,9 +464,16 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.panes[a.ix()] = p
         }
         .Back => go_back(mut s)
-        .Pop(p) => s.pop = p
+        .Pop(.None) => shut_pop(mut s)
+        .Pop(p) => {
+            s.pop = p
+            s.layers.opener = s.layers.focused
+            // The list of all tags opens at its top.
+            if p == .Tags { s.panes[Area.Tags.ix()] = Pane { visit: s.panes[Area.Tags.ix()].visit + 1 } }
+        }
         .ShowQueue(y, most) => {
             s.pop = .Queue
+            s.layers.opener = s.layers.focused
             s.panes[Area.Queue.ix()] = Pane { y: std.num.clamp(y, 0.0, most), most, visit: s.panes[Area.Queue.ix()].visit + 1 }
         }
         .Hint(words, x, y, w, h) => s.hint = Hint { words: words.clone(), at: ui.Rect { x, y, w, h }, shown: false, run: s.hint.run + 1 }
@@ -490,8 +487,12 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         // The window moves in the window loop, which holds it.
         .MoveWindow => {}
         .FoldLists => s.lists_shut = !s.lists_shut
-        // The focus moves in the window loop, which holds the commands.
-        .FocusSearch => if s.page == .Search { s.now_open = false } else { update(mut s, .Go(.Search)) }
+        .FocusSearch => {
+            update(mut s, .Go(.Search))
+            let f = find_field(s)
+            f.select_all()
+            s.finder.field = f
+        }
         .StageStyle(k) => {
             s.stage_style = k
             s.now.show_pop(false)
@@ -1075,7 +1076,12 @@ pub fn toggle_loved(mut s: State, t: Track) {
 /// Runs `body` over the songs the rows of the page show, which are not copied for it.
 pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
     match s.page {
-        .Search => if s.find_tab == .Mine { body(found_mine(s).view_of()) } else { body(s.net.find.songs.list.view_of()) }
+        .Search => match s.find_tab {
+            .All => body(all_songs(s).view_of())
+            .Songs => body(s.net.find.songs.list.view_of())
+            .Mine => body(s.finder.mine.view_of())
+            _ => body([])
+        }
         .Shelf => with_shelf(s, |p: Paged<Track>| -> R { body(p.list.view_of()) })
         .Local => match s.local.tab {
             .Saved => body(s.local.saved.view_of())
@@ -1214,50 +1220,20 @@ pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sy
 }
 
 priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    // Its field and its tabs stay over what scrolls.
+    if s.page == .Search { return search_page(s, mut v, c) }
     v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         match s.page {
             .Home => home_page(s, mut v, c)
-            .Search => songs_page(s, mut v, c)
             .Charts => charts_page(s, mut v, c)
-            .Square => cards_page(s, mut v, c)
+            .Square => square_page(s, mut v, c)
             .Shelf | .Love | .Mine => heads_page(s, mut v, c)
             .Recent => recent_page(s, mut v, c)
             .Local => local_page(s, mut v, c)
             .Remote => remote_page(s, mut v, c)
             .Settings => settings_page(s, mut v, c)
+            .Search => {}
         }
-    }
-}
-
-/// The search page with the old title and buttons, until it has a file of its own.
-priv fn songs_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let load = s.net.find.songs.load
-    track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () {
-        page_top(s, mut v, c)
-        search_top(s, mut v, c)
-    }, |mut v: ui.View<Msg>| -> () {
-        if table_len(s) == 0 && load == .Here { placeholder(mut v, c, t(s.lang, "没有找到。", "No results.")) } else { load_line(s, mut v, c, load) }
-    })
-}
-
-/// The page's title, and what it holds.
-pub fn page_top(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let title = v.style(ui.Style { font: font(22.0, ui.FACE_BOLD), color: .Some(c.text) })
-    let sub = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    v.col("page-top", ui.Box { w: .Fill, h: .Fixed { pt: TOP_H + PAGE_GAP }, gap: 4.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        v.text("page-title", s.page.title(s.lang), title)
-        v.text("page-sub", subtitle_of(s), sub)
-    }
-}
-
-/// The search page's field, which Ctrl+F focuses.
-pub fn search_field_id() -> ui.Id { Area.Page.id().child("list").child("body").child("head").child("search-row").child("search-field") }
-
-/// The line under a page's title: what the page holds.
-priv fn subtitle_of(s: State) -> str {
-    match s.page {
-        .Square => "${t(s.lang, "数据来自 ", "From ")}${platform_label("tx", s.lang)}"
-        _ => ""
     }
 }
 
@@ -1283,11 +1259,6 @@ priv fn dialog_paths(mut s: State, picked: Option<Vec<str>>) -> Vec<str> {
             []
         }
     }
-}
-
-priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
-    let st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.faint), pad: ui.Insets { left: 0.0, top: 32.0, right: 0.0, bottom: 0.0, specified: true } })
-    v.text("placeholder", words, st)
 }
 
 /// `n` placeholder rows of `h` points, `gap` apart, while a request runs: a cover block and two bars where a song's name and singer go.
@@ -1394,9 +1365,11 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             update(mut st, .Hint(words, x, y, w, h))
             c.after(std.time.millis(600), .HintShow(st.hint.run))
         }
-        .FocusSearch => {
-            update(mut st, .FocusSearch)
-            c.focus(search_field_id())
+        .Find(m) => {
+            let run = st.finder.run
+            update(mut st, .Find(m))
+            // QQ Music is asked what goes with the letters once no key has followed for a moment.
+            if st.finder.run != run { c.after(std.time.millis(220), .Find(.Rest(st.finder.run))) }
         }
         .Pane(a, m) if m is .Over(_) || m is .By(_) => {
             update(mut st, .Pane(a, m))
@@ -1449,6 +1422,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     refresh_lyric(mut st)
     now_tick(mut st, host, ui.WindowHost.now_ns())
     st.popped.tick(ui.WindowHost.now_ns())
+    find_tick(mut st, ui.WindowHost.now_ns())
     // What the page shows is asked for by itself, however the page was opened.
     need(mut st)
     if near_end(st) { need_more(mut st) }
@@ -1467,7 +1441,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
         .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) | .Now(.Wall(.Over(_))) => {}
-        .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) | .Prefs(.Over(_, _, _)) => {}
+        .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) | .Prefs(.Over(_, _, _)) | .Find(.At(_)) | .Find(.Rest(_)) => {}
         _ => {
             st.hint.shown = false
             st.hint.run += 1
@@ -1477,7 +1451,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     if msg == .Beat { st.daily.step(std.sys.Clock.now(), st.playing && day_ours(st)) }
     // The wave of the progress bar and the play page move with every picture, and so do the card of the day and the light over what still loads. A
     // window that is hidden draws none, and this keeps its loop from spinning.
-    if (st.playing || now_busy(st) || st.popped.at != 0 || st.daily.moves() || page_waits(st)) && !st.beating {
+    if (st.playing || now_busy(st) || st.popped.at != 0 || st.finder.lit_at != 0 || st.daily.moves() || page_waits(st)) && !st.beating {
         st.beating = true
         c.after(std.time.millis(16), .Beat)
     }
@@ -1501,8 +1475,8 @@ priv fn stands_in(scene: ui.Scene<Msg>, at: ui.Id, whole: ui.Id) -> bool {
 pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let was = s.ring
     past_link(mut s, scene)
-    let news = learn_focus(mut s, scene.focused(), scene.focus_visible()) || scene.pressed() != s.pressed
-    s.pressed = scene.pressed()
+    let pressed = learn_press(mut s, scene.pressed())
+    let news = learn_focus(mut s, scene.focused(), scene.focus_visible()) || pressed
     // A press on segments or a select is over, however it ended.
     if s.prefs.held && scene.eph.input_grip is .None {
         s.prefs.held = false
@@ -1560,7 +1534,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         news = true
     }
     let moved = hold_list(mut s, scene)
-    find_group(mut s, scene) || moved || news
+    let found = learn_find(mut s)
+    find_group(mut s, scene) || moved || found || news
 }
 
 pub fn main() -> u8 {
@@ -1655,10 +1630,7 @@ pub fn main() -> u8 {
                                 answer(mut st, move sent, move cmds, host)
                             })
                             // A tap goes down and up between two pictures, and what it presses asks which control that was.
-                            if scene.pressed() != s.pressed {
-                                s.pressed = scene.pressed()
-                                scene.invalidate()
-                            }
+                            if learn_press(mut s, scene.pressed()) { scene.invalidate() }
                         }
                         if !open { break }
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)

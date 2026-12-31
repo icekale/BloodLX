@@ -19,11 +19,13 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 |---|---|
 | `/tmp/bloodlx-shots/shot/library.png` | 本地与下载页，播放页关闭，正在播放第 2 首 |
 | `/tmp/bloodlx-shots/shot/love.png` | 我喜欢页：页头的封面是一颗心，下面是五首歌（固定数据） |
-| `/tmp/bloodlx-shots/shot/search.png` | 搜索页，平台芯片选中酷我，备注「找到 5 首。」，5 首示例结果是 7 列的歌曲表（固定数据） |
-| `/tmp/bloodlx-shots/shot/search-loading.png` | 搜索页，搜索进行中：备注「正在搜索…」，表头和 6 行占位（骨架），没有结果（固定数据） |
-| `/tmp/bloodlx-shots/shot/song-menu.png` | 搜索页，第 2 首的右键菜单，用按键走到「添加到歌单」并打开它的子菜单（`OVER_SHOTS`，由应用自己的消息打开） |
+| `/tmp/bloodlx-shots/shot/search.png` | 搜索页的「综合」：和搜索词同名的歌手、五首示例单曲（标题旁是八个平台，选中酷我）和两张专辑（固定数据，不联网，没有图片） |
+| `/tmp/bloodlx-shots/shot/search-loading.png` | 搜索页的「单曲」，搜索进行中：灰色的占位行，没有结果（固定数据） |
+| `/tmp/bloodlx-shots/shot/search-start.png` | 搜索页，搜索之前：左边是最近搜索，右边是热门搜索（固定数据） |
+| `/tmp/bloodlx-shots/shot/square.png` | 歌单广场：「推荐」和六个分类，下面是和首页相同的五张歌单（固定数据，不联网） |
+| `/tmp/bloodlx-shots/shot/song-menu.png` | 搜索页的「单曲」，第 2 首的右键菜单，用按键走到「添加到歌单」并打开它的子菜单（`OVER_SHOTS`，由应用自己的消息打开） |
 | `/tmp/bloodlx-shots/shot/new-playlist.png` | 搜索页上的「新建歌单」对话框：名称为空，「创建」不可用 |
-| `/tmp/bloodlx-shots/shot/batch.png` | 搜索页，多选中：选了第 1、3、4 首，页面上方是「已选 3 首」，下方是操作条 |
+| `/tmp/bloodlx-shots/shot/batch.png` | 搜索页的「单曲」，多选中：选了第 1、3、4 首，页面上方是「已选 3 首」，下方是操作条 |
 | `/tmp/bloodlx-shots/shot/toasts.png` | 搜索页，两条短消息叠在播放条上方 |
 | `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0），播放位置 23.275 秒，正唱的 Gulls 一行停在窗格高度的 30% 处 |
 | `/tmp/bloodlx-shots/shot/play-lyric-large.png` | 同 `play-lyric.png`，歌词字号 38 点（`lyric_size`），译文关闭（`show_translation` false），标签右侧的字号滑块在对应位置 |

@@ -24,6 +24,17 @@ pub fn Paged.take<T>(mut p: Paged<T>, move list: Vec<T>, page: u64) {
     p.load = .Here
 }
 
+/// Adds a page of playlists, albums or artists. A platform may send some again that are there already, and a page with no new one is the end.
+priv fn take_heads(mut p: Paged<Head>, move heads: Vec<Head>, page: u64) {
+    if page > 1 { heads.retain(|h| !has_head(p.list, h)) }
+    p.take(heads, page)
+}
+
+priv fn has_head(list: Vec<Head>, h: Head) -> bool {
+    for x in list { if x.same(h) { return true } }
+    false
+}
+
 /// Whether the next page can be asked for.
 pub fn Paged.has_more<T>(p: Paged<T>) -> bool { p.load == .Here && !p.ended }
 
@@ -81,6 +92,9 @@ pub struct Find {
     pub lists: Paged<Head> = Paged {}
 }
 
+/// The playlists of a tag, and how far they are scrolled.
+pub struct Seen { pub tag: str, pub square: Paged<Head> = Paged {}, pub y: f32 = 0.0 }
+
 /// The network's answers, and the questions that wait for one. None of it is kept across runs.
 pub struct Net {
     pub wants: Vec<Want> = Vec.new()
@@ -107,6 +121,8 @@ pub struct Net {
     /// The tag the playlist square shows ("" for all), and its playlists.
     pub tag: str = ""
     pub square: Paged<Head> = Paged {}
+    /// The tags it showed before, as they were left.
+    pub seen: Vec<Seen> = Vec.new()
     pub find: Find = Find {}
     pub hot: Paged<str> = Paged {}
     /// The suggestions, and the letters they are for.
@@ -183,17 +199,12 @@ pub fn forget_daily(mut s: State) {
     s.net.newest = Paged {}
 }
 
-/// What the tab of the search page lacks. The suggestions go with what is typed; of the answers the songs come first, as most searches are for them.
+/// What the tab of the search page lacks. The suggestions are for what is typed; of the answers the songs come first, as most searches are for them.
 priv fn need_found(mut s: State) {
     let words = s.net.find.words.clone()
     let tab = s.find_tab
-    let typed = s.query.trim().clone()
-    if !typed.is_empty() && typed != words && typed != s.net.tips_for {
-        // Only the last letters typed matter.
-        let last: Want = .Tips(typed)
-        s.net.wants.retain(|w| !(w is .Tips(_)) || w == last)
-        ask(mut s, last)
-    }
+    let asks = s.finder.asks.clone()
+    if s.finder.open && !asks.is_empty() && asks != s.net.tips_for { ask(mut s, .Tips(asks)) }
     if words.is_empty() {
         if s.net.hot.load == .None {
             s.net.hot.load = .Coming
@@ -245,8 +256,14 @@ pub fn page_waits(s: State) -> bool {
     match s.page {
         .Home => s.net.daily.awaited() || s.net.heard.awaited() || s.net.newest.awaited() || s.net.picks.awaited()
         .Charts => s.net.boards.awaited()
-        .Search => f.songs.awaited() || f.artists.awaited() || f.albums.awaited() || f.lists.awaited() || s.net.hot.awaited()
-        .Square => s.net.square.awaited()
+        .Search => match s.find_tab {
+            .Songs => f.songs.awaited()
+            .Artists => f.artists.awaited()
+            .Albums => f.albums.awaited()
+            .Lists => f.lists.awaited()
+            .All | .Mine => false
+        }
+        .Square => s.net.square.awaited() || s.net.tags.awaited()
         .Shelf => !on_works(s) && with_shelf(s, |p: Paged<Track>| -> bool { p.awaited() })
         .Remote => s.remote.load == .Coming && s.remote.folders.is_empty() && s.remote.songs.is_empty()
         _ => false
@@ -289,12 +306,10 @@ pub fn search(mut s: State, words: str) {
     if w.is_empty() { return }
     s.query = w.clone()
     s.net.find = Find { words: w.clone() }
-    s.net.tips = Vec.new()
-    s.net.tips_for = ""
-    let kept: Vec<str> = [w.clone()]
-    for h in s.searches { if h != w && kept.len() < SEARCHES_KEPT { kept.push(h.clone()) } }
-    s.searches = kept
-    s.config_dirty = true
+    s.finder.pinned = .None
+    s.finder.ys = [0.0; 6]
+    match_mine(mut s)
+    remember(mut s, w)
 }
 
 /// How many of the last searches are kept.
@@ -304,15 +319,26 @@ pub const SEARCHES_KEPT: u64 = 50
 pub fn pick_platform(mut s: State, id: str) {
     if s.platform_id == id { return }
     s.platform_id = id.clone()
-    s.net.find.songs = Paged {}
-    fresh(mut s)
+    s.net.find.songs = songs_anew(s)
+    // The tab 综合 and the settings stay where they are.
+    if s.page == .Search && s.find_tab == .Songs { fresh(mut s) }
 }
 
-/// Shows the playlists of a tag on the playlist square.
+/// Shows the playlists of a tag on the playlist square. A tag that was shown before is as it was left.
 pub fn pick_tag(mut s: State, id: str) {
+    shut_pop(mut s)
     if s.net.tag == id { return }
+    let left = Seen { tag: s.net.tag.clone(), square: s.net.square.clone(), y: s.panes[Area.Page.ix()].y }
+    // The question on its way for it is dropped (useful).
+    left.square.reset()
+    let now = Seen { tag: id.clone() }
+    for x in s.net.seen { if x.tag == id { now = x.clone() } }
+    s.net.seen.retain(|x| x.tag != id)
+    s.net.seen.push(left)
     s.net.tag = id.clone()
-    s.net.square = Paged {}
+    s.net.square = now.square.clone()
+    fresh(mut s)
+    s.panes[Area.Page.ix()].y = now.y
 }
 
 /// Asks for the next page of the list the page ends with; the window loop calls it when that end is near (near_end).
@@ -374,7 +400,7 @@ priv fn useful(s: State, w: Want) -> bool {
         .Play(kind, id) => s.net.play is .Some(h) && h.kind == kind && h.id == id
         .Songs(p, words, _) => p == s.platform_id && words == s.net.find.words
         .Artists(words, _) | .Albums(words, _) | .Lists(words, _) => words == s.net.find.words
-        .Tips(typed) => typed == s.query.trim() && typed != s.net.find.words
+        .Tips(typed) => s.finder.open && typed == s.finder.asks
         .Folder(path) => path == s.remote.path
     }
 }
@@ -557,7 +583,11 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
                 let heads: Vec<Head> = Vec.new()
                 for l in list { heads.push(head_of_list(l)) }
                 if keep {
-                    if w is .Picks(_) { s.net.picks.take(heads, page) } else if w is .Square(_, _) { s.net.square.take(heads, page) } else { s.net.find.lists.take(heads, page) }
+                    match w {
+                        .Picks(_) => take_heads(mut s.net.picks, heads, page)
+                        .Square(_, _) => take_heads(mut s.net.square, heads, page)
+                        _ => take_heads(mut s.net.find.lists, heads, page)
+                    }
                 }
             }
             .Failed { message } => why = .Some(message)
@@ -603,7 +633,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Ready { value } => {
                 let heads: Vec<Head> = Vec.new()
                 for a in value { heads.push(head_of_album(a)) }
-                if keep { if w is .Works(_, _) { s.shelf.albums.take(heads, page) } else { s.net.find.albums.take(heads, page) } }
+                if keep && w is .Works(_, _) { take_heads(mut s.shelf.albums, heads, page) } else if keep { take_heads(mut s.net.find.albums, heads, page) }
             }
             .Failed { message } => why = .Some(message)
         }
@@ -612,7 +642,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Ready { value } => {
                 let heads: Vec<Head> = Vec.new()
                 for a in value { heads.push(head_of_artist(a)) }
-                if keep { s.net.find.artists.take(heads, page) }
+                if keep { take_heads(mut s.net.find.artists, heads, page) }
             }
             .Failed { message } => why = .Some(message)
         }
@@ -638,6 +668,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Pending => return false
             .Ready { value } => if keep {
                 s.net.find.songs.take(value.clone(), page)
+                if page <= 1 && s.finder.pinned is .Some(pin) { pin_first(mut s.net.find.songs.list, pin) }
                 // BloodLX asks the platforms it searches itself for one page.
                 if p == "qs" || is_site_platform(p) { s.net.find.songs.ended = true }
             }
@@ -653,10 +684,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
         }
         .Tips(typed) => match lxsdk.poll_suggestions() {
             .Pending => return false
-            .Ready { value } => if keep {
-                s.net.tips = value.clone()
-                s.net.tips_for = typed.clone()
-            }
+            .Ready { value } => if keep { tips_here(mut s, value, typed) }
             .Failed { message } => why = .Some(message)
         }
         .Folder(path) => match lxsdk.poll_text() {
@@ -727,10 +755,7 @@ priv fn failed(mut s: State, w: Want, why: str) {
         .Lists(_, _) => s.net.find.lists.load = bad
         .Hot => s.net.hot.load = bad
         // Without suggestions the field works as before. They are not asked for again until something else is typed.
-        .Tips(typed) => {
-            s.net.tips = Vec.new()
-            s.net.tips_for = typed.clone()
-        }
+        .Tips(typed) => tips_here(mut s, Vec.new(), typed)
         .Folder(_) => folder_failed(mut s, why)
     }
 }
