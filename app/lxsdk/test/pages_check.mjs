@@ -1,21 +1,25 @@
 // Runs the bundle's pages and words (sdk/shims/qq.js, words.js) on cut answers of the platforms, without a network: each comes in the shape
-// lxsdk.blood reads, a song LX would throw for is left out, and a platform that does not answer has something standing in or fails.
+// lxsdk.blood reads, a song LX would throw for is left out, and a platform that does not answer has something standing in or fails. Kuwo's lyric
+// goes through the same shims.
 // usage: node app/lxsdk/test/pages_check.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 
 const bundle = fs.readFileSync(new URL('../resources/lx-sdk.js', import.meta.url), 'utf8');
 
-// One call of the bundle, as the host makes it. A request is answered by the first of `answers` whose key is in its address or body; any other fails.
+// One call of the bundle, as the host makes it. A request is answered by the first of `answers` whose key is in its address or body, as text, as bytes
+// or as JSON; any other fails.
 const call = async (answers, module, method, ...args) => {
   const request = (url, options, done) => {
     const key = Object.keys(answers).find((k) => (url + options.body).includes(k));
-    const raw = typeof answers[key] === 'string' ? answers[key] : JSON.stringify(answers[key]);
+    const raw = typeof answers[key] === 'string' || answers[key] instanceof Uint8Array ? answers[key] : JSON.stringify(answers[key]);
     setTimeout(() => (key ? done(null, { statusCode: 200, headers: {}, raw }, raw) : done(new Error('curl: (7) no answer'))), 0);
     return () => {};
   };
-  const context = vm.createContext({ lx: { request, utils: {}, env: 'desktop' }, setTimeout, clearTimeout, console, __decode: () => new Uint8Array(), __encode: () => '' });
+  const host = { __decode: (text, enc) => new Uint8Array(Buffer.from(text, enc)), __encode: (bytes, enc) => Buffer.from(bytes).toString(enc), __inflate: (b) => zlib.inflateSync(b) };
+  const context = vm.createContext({ lx: { request, utils: {}, env: 'desktop' }, setTimeout, clearTimeout, console, ...host });
   vm.runInContext(`${bundle}\n__sdkCall(${JSON.stringify({ module, method, args })})`, context);
   while (!context.__sdkResult) await new Promise((r) => setTimeout(r, 1));
   return JSON.parse(JSON.stringify(context.__sdkResult));
@@ -96,6 +100,12 @@ assert.deepEqual((await call({ client_music_search_songlist: { code: 0 } }, 'tx.
 
 // Kugou gives 480 songs of a search, and an error code for the pages after them.
 assert.deepEqual((await call({ song_search_v2: { error_code: 149, error_msg: 'Out Page Range', data: { total: 0, lists: [] } } }, 'kg.musicSearch', 'search', '周杰伦', 17, 30)).value.list, []);
+
+// Kuwo's lyric: the time before each word, which looks like a tag of a web page but is none, comes beside the plain text, and what is one goes.
+const veil = (text) => zlib.deflateSync(Buffer.from(text).map((b, i) => b ^ 'yeelion'.charCodeAt(i % 7)).toString('base64'));
+const kuwo = Buffer.concat([Buffer.from('TP=content\r\n\r\n'), veil('[kuwo:125]\n[00:01.000]<1500,-1500><b>Hold</b> <6300,3300>on\n[00:03.000]<2000,-2000>R&amp;B\n')]);
+const sung = (await call({ 'mlyric.kuwo.cn': kuwo }, 'kw.lyric', 'getLyric', { songmid: '94237' }, true)).value;
+assert.deepEqual([sung.lyric, sung.lxlyric], ['[kuwo:125]\n[00:01.000]Hold on\n[00:03.000]R&B\n', '[00:01.000]<0,300>Hold <600,300>on\n[00:03.000]<0,400>R&B']);
 
 // The hot words and suggestions of each platform. An answer of another shape has no list.
 const hot = {

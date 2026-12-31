@@ -2,7 +2,6 @@
 /// They glide on with the song until the wheel looks around in them, and then a button leads back. A click on a line plays from there.
 /// They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_nowplaying.go, as of December 20th,
 /// 2026, and ui_lyrics_size.go.
-/// shortcut: a line lights up as a whole, where Lilt lets the light run through its words, upgrade when the lyrics carry the time of each word.
 namespace bloodlx
 
 /// The size of the lyrics in points: at first, at least and at most.
@@ -45,26 +44,62 @@ pub fn is_sung(l: LrcLine) -> bool { !l.text.is_empty() && !l.text.contains("没
 /// The rows a line of the lyrics may break into: as many as it needs.
 priv const MOST_ROWS: u64 = 99
 
-/// The lines that have words, laid out from `top` down in rows `room` points wide, and where the last one ends.
+/// The rows in which `text` stands in the lyrics, each at most `room` points wide.
 /// shortcut: every line is measured for each picture, which the window's memory of a thousand widths makes cheap; of a text with more than 400 lines
 /// a line that is too long is cut instead, upgrade when songs come with longer ones.
+priv fn rows_of(s: State, mut v: ui.View<Msg>, text: str, face: ui.Font, room: f32) -> Vec<str> {
+    lines(mut v, text, face, room, if s.lrc.len() > 400 { 1 } else { MOST_ROWS })
+}
+
+/// The lines that have words, laid out from `top` down in rows `room` points wide, and where the last one ends.
 priv fn lyric_rows(s: State, mut v: ui.View<Msg>, l: LyricLook, room: f32, top: f32) -> (Vec<LyricRow>, f32) {
     let rows: Vec<LyricRow> = []
     let y = top
     let (face, small) = (font(l.size, ui.FACE_BOLD), font(l.small, ui.FACE_SEMIBOLD))
-    let long = s.lrc.len() > 400
     for i in 0..s.lrc.len() {
         if !is_sung(s.lrc[i]) { continue }
-        let n = if long { 1u64 } else { lines(mut v, s.lrc[i].text, face, room, MOST_ROWS).len() }
-        let h = 2.0 * l.pad + n.to_f32() * l.row
+        let h = 2.0 * l.pad + rows_of(s, mut v, s.lrc[i].text, face, room).len().to_f32() * l.row
         if s.show_translation && !s.lrc[i].translation.is_empty() {
-            h += l.gap + (if long { 1u64 } else { lines(mut v, s.lrc[i].translation, small, room, MOST_ROWS).len() }).to_f32() * l.small_row
+            h += l.gap + rows_of(s, mut v, s.lrc[i].translation, small, room).len().to_f32() * l.small_row
         }
         rows.push(LyricRow { of: i, y, h })
         // The lines are 4 points apart.
         y += h + 4.0
     }
     (rows, std.num.max(y - 4.0, top))
+}
+
+/// How bright the words of a line are at `pos` ms, as shares of the line's own light, each with the byte of the text up to which it goes: a word and
+/// the space after it. Those of the line that is sung light up one after the other, when their times are known; any other line is lit as a whole.
+pub fn word_inks(line: LrcLine, on: bool, pos: u64) -> Vec<(u64, f32)> {
+    if !on || line.words.is_empty() { return [(line.text.len, 1.0)] }
+    let out: Vec<(u64, f32)> = []
+    for i in 0..line.words.len() {
+        let w = line.words[i]
+        let sung = if pos >= w.end { 1.0 } else if pos <= w.start { 0.0 } else { (pos - w.start).to_f32() / (w.end - w.start).to_f32() }
+        out.push((if i + 1 < line.words.len() { line.words[i + 1].from } else { line.text.len }, 0.38 + 0.62 * sung))
+    }
+    out
+}
+
+/// The pieces of `text` as it stands in `rows`: the row, from which byte of the text to which, and how bright, as `inks` says it.
+pub fn row_pieces(text: str, rows: [str], inks: [(u64, f32)]) -> Vec<(u64, u64, u64, f32)> {
+    let out: Vec<(u64, u64, u64, f32)> = []
+    let (at, n) = (0u64, 0u64)
+    for row in 0..rows.len() {
+        // The spaces between two rows stand in neither.
+        let from = text.find_from(rows[row], at) ?? at
+        at = from + rows[row].len
+        while from < at && n < inks.len() {
+            let to = std.num.min(inks[n].0, at)
+            if to > from {
+                out.push((row, from, to, inks[n].1))
+                from = to
+            }
+            if inks[n].0 <= at { n += 1 }
+        }
+    }
+    out
 }
 
 /// How bright a line is by its distance to the one sung: -1 is the line before it. Before the first line all are the same.
@@ -112,7 +147,8 @@ pub fn lyric_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     let place = "lyric-y-${s.now.song}-${z.w.to_u64()}-${z.h.to_u64()}-${s.lyric_size}-${s.show_translation}"
     let y = v.spring(place, to, over(if s.now.browse is .Some(_) { 0.15 } else { 0.5 }))
     if rows.is_empty() {
-        if waits_for_words(s) { words_to_come(s, mut v, z) } else { no_words(s, mut v, now_inks(s, z, z.at.pane_x + z.at.pane_w / 2.0, NOW_BODY + view / 2.0), view, 24.0) }
+        let c = now_inks(s, z, z.at.pane_x + z.at.pane_w / 2.0, NOW_BODY + view / 2.0)
+        if waits_for_words(s) { words_to_come(s, mut v, z) } else { no_words(s, mut v, c, view, 24.0) }
         return
     }
     let looks = v.spring("lyric-browse", if s.now.browse is .Some(_) { 1.0 } else { 0.0 }, over(0.18))
@@ -128,7 +164,8 @@ pub fn lyric_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
                 let away: Option<i64> = match sung { .Some(at) => .Some(n.to_i64() - at.to_i64()), .None => .None }
                 // The words fade towards the pane's edges; a row is only ever near one of them.
                 let fade = if top + rows[n].h / 2.0 < LYRIC_READ * view { std.num.min(head, 64.0) } else { 76.0 + 38.0 * looks }
-                lyric_line(s, mut v, now_inks(s, z, z.at.pane_x + 0.4 * z.at.pane_w, NOW_BODY + top + rows[n].h / 2.0), l, rows[n], top, away, room, fade, still)
+                let c = now_inks(s, z, z.at.pane_x + 0.4 * z.at.pane_w, NOW_BODY + top + rows[n].h / 2.0)
+                lyric_line(s, mut v, c, l, rows[n], top, away, room, fade, still)
             }
         }
     }
@@ -156,23 +193,34 @@ priv fn lyric_line(s: State, mut v: ui.View<Msg>, c: Palette, l: LyricLook, r: L
         v.col("line", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: r.h }, pad: ui.Insets.xy(0.0, l.pad), style: look }) { mut v =>
             v.on_click(.SeekLine(line.start))
             v.describe(if on { ui.SELECTED } else { 0u8 }, line.text)
-            lyric_words(mut v, "words", line.text, l.size, ui.FACE_BOLD, l.row, room, pale(c, seen), fade)
+            lyric_words(s, mut v, "words", line.text, l.size, ui.FACE_BOLD, l.row, room, c, seen, fade, word_inks(line, on, s.position_ms))
             if s.show_translation && !line.translation.is_empty() {
                 v.spacer("gap", .Fill, .Fixed { pt: l.gap })
-                lyric_words(mut v, "under", line.translation, l.small, ui.FACE_SEMIBOLD, l.small_row, room, pale(c, 0.7 * seen), fade)
+                let ink = [(line.translation.len, 1.0f32)]
+                lyric_words(s, mut v, "under", line.translation, l.small, ui.FACE_SEMIBOLD, l.small_row, room, c, 0.7 * seen, fade, ink)
             }
         }
     }
 }
 
-/// A line's words in rows of `row` points.
-priv fn lyric_words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, row: f32, room: f32, ink: ui.Color, fade: f32) {
-    let look = v.style(ui.Style { font: font(size, face), color: .Some(ink) })
-    let rows = lines(mut v, text, font(size, face), room - 4.0, MOST_ROWS)
+/// A line's words in rows of `row` points, as bright as `inks` says of `seen`.
+priv fn lyric_words(
+    s: State, mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, row: f32, room: f32, c: Palette, seen: f32, fade: f32, inks: [(u64, f32)]
+) {
+    let look = font(size, face)
+    let rows = rows_of(s, mut v, text, look, room - 4.0)
+    let pieces = row_pieces(text, rows, inks)
     for i in 0..rows.len() {
-        v.row_at(key, i, ui.Box { w: .Fill, h: .Fixed { pt: row }, align: .Center }) { mut v =>
-            v.text_box("row", rows[i], .Fill, .Fixed { pt: 2.0 * size }, look)
-            let _ = v.slide_text(0.0, 0.0, fade)
+        v.row_at(key, i, ui.Box { w: .Fill, h: .Fixed { pt: row } }) { mut v =>
+            let x: f32 = 0.0
+            for (of, from, to, ink) in pieces {
+                if of != i { continue }
+                let w = v.measure_text(text[from..to], look)
+                // The piece lies in the middle of a box that is wider than it, as a letter may reach out of its place.
+                let at = ui.Rect.new(x - size, 0.5 * row - size, w + 2.0 * size, 2.0 * size)
+                let _ = v.paint_text(text[from..to], ui.PaintText { at, color: pale(c, seen * ink), font: ui.Font { align: .Center, ..look }, fade_y: fade })
+                x += w
+            }
         }
     }
 }
@@ -185,22 +233,25 @@ priv fn back_pill(s: State, mut v: ui.View<Msg>, c: Palette, w: f32, view: f32, 
     if !shown && k <= 0.01 { return }
     let label = if up { t(s.lang, "回到上方的当前歌词", "Back up to the line sung") } else { t(s.lang, "回到下方的当前歌词", "Back down to the line sung") }
     let ground = Palette { bg: c.bg.over_srgb(rgb(0x171918u32), 0.84), ..c }
-    v.col("lyric-back-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: view }, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 + 4.0 * k, specified: true } }) { mut v =>
+    let foot = sides(0.0, 0.0, 0.0, 6.0 + 4.0 * k)
+    v.col("lyric-back-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: view }, align: .Center, justify: .End, pad: foot }) { mut v =>
         let hot = lit(s, mut v, "lyric-back")
         let look = v.style(ui.Style {
             bg: .Some(plate(ground, 0.1 * hot).bg), pressed_bg: .Some(plate(ground, 0.15).bg), radius: 999.0, border: .Some(pale(c, 0.15)), border_w: 0.5
-            shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: black(0.2).a, opacity: k, scale: squeeze(s, mut v, "lyric-back", 0.96, over(0.14)), transition: .Snap
+            shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: black(0.2).a, opacity: k
+            scale: squeeze(s, mut v, "lyric-back", 0.96, over(0.14)), transition: .Snap
         })
-        v.row("lyric-back", ui.Box { w: .Hug, h: .Fixed { pt: 33.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.5, top: 0.0, right: 14.5, bottom: 0.0, specified: true }, style: look }) { mut v =>
+        v.row("lyric-back", ui.Box { w: .Hug, h: .Fixed { pt: 33.0 }, gap: 6.0, align: .Center, pad: sides(12.5, 0.0, 14.5, 0.0), style: look }) { mut v =>
             v.on_click(.Now(.Follow))
             v.describe(0u8, label)
             let ink = firm(ground, 0.86)
             v.canvas("arrow", ui.Size { w: 13.0, h: 13.0 }) { mut cx, _t =>
                 // The arrow of the icon set, 24 points wide there, turned about its middle.
-                let (cos, sin) = (std.f32.cos(3.1415927 * turn), std.f32.sin(3.1415927 * turn))
+                let (cos, sin) = (std.f32.cos(3.1415927 * turn) * 13.0 / 24.0, std.f32.sin(3.1415927 * turn) * 13.0 / 24.0)
                 let look = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+                let tip = ui.canvas.Pt.new(6.5 - 7.0 * sin, 6.5 + 7.0 * cos)
                 for (x, y) in [(0.0f32, -7.0f32), (-7.0, 0.0), (7.0, 0.0)] {
-                    cx.line(ui.canvas.Pt.new(6.5 + (x * cos - y * sin) * 13.0 / 24.0, 6.5 + (x * sin + y * cos) * 13.0 / 24.0), ui.canvas.Pt.new(6.5 - 7.0 * sin * 13.0 / 24.0, 6.5 + 7.0 * cos * 13.0 / 24.0), look)
+                    cx.line(ui.canvas.Pt.new(6.5 + x * cos - y * sin, 6.5 + x * sin + y * cos), tip, look)
                 }
             }
             v.text("name", t(s.lang, "回到当前", "Back to now"), v.style(ui.Style { font: font(12.5, ui.FACE_MEDIUM), color: .Some(rgb(0xeceeedu32)) }))
@@ -219,7 +270,8 @@ pub fn no_words(s: State, mut v: ui.View<Msg>, c: Palette, view: f32, size: f32)
     // Why there are none, when it is not that the song has no words.
     let why = no_lyric_reason(s)
     v.col("no-words", ui.Box { w: .Fill, h: .Fixed { pt: view }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-        v.text("words", t(s.lang, "纯音乐，请欣赏", "Instrumental. Enjoy the music."), v.style(ui.Style { font: font(size, ui.FACE_BOLD), color: .Some(pale(c, 0.4)) }))
+        let words = t(s.lang, "纯音乐，请欣赏", "Instrumental. Enjoy the music.")
+        v.text("words", words, v.style(ui.Style { font: font(size, ui.FACE_BOLD), color: .Some(pale(c, 0.4)) }))
         if !why.is_empty() { v.text("why", why, v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(pale(c, 0.4)) })) }
     }
 }
@@ -273,7 +325,8 @@ priv const POP: motion.Token = motion.Token {
 pub fn head_right() -> f32 { if title_bar_inset() > 0.0 { 12.0 } else { 150.0 } }
 
 /// The layer of a popover under the header's right end, `w` by `h` points: a press beside it or Escape closes it. The press that opens it goes on to
-/// its button until it ends. The popover drops out of the button as it comes and goes back up. `body` draws what is in it and names its keys, with the window's (shortcuts) after its own, as the first use of a key counts.
+/// its button until it ends. The popover drops out of the button as it comes and goes back up. `body` draws what is in it and names its keys, with
+/// the window's (shortcuts) after its own, as the first use of a key counts.
 pub fn head_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, name: str, open: bool, w: f32, h: f32, body: |mut ui.View<Msg>, Palette| -> ()) {
     let k = v.spring("${name}-k", if open { 1.0 } else { 0.0 }, POP)
     if !open && k <= 0.001 { return }
@@ -285,9 +338,13 @@ pub fn head_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, name: str, open: boo
         v.on_click(.Now(.Pop(false)))
         v.decorative()
         let (up, small) = if open { (6.0f32, 0.04f32) } else { (4.0f32, 0.03f32) }
-        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 48.0 - up * (1.0 - k), right, bottom: 0.0, specified: true }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let through = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .End, pad: sides(0.0, 48.0 - up * (1.0 - k), right, 0.0), style: through }) { mut v =>
             // The first picture must be seen, or the popover takes no focus.
-            let seen = v.style(ui.Style { opacity: std.num.max(k, 0.01), scale: 1.0 - small * (1.0 - k), anchor_x: 1.0, anchor_y: 0.0, overlay: true, blocks_input: solid, transition: .Snap })
+            let seen = v.style(ui.Style {
+                opacity: std.num.max(k, 0.01), scale: 1.0 - small * (1.0 - k), anchor_x: 1.0, anchor_y: 0.0
+                overlay: true, blocks_input: solid, transition: .Snap
+            })
             v.stack("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: seen }) { mut v =>
                 cast(mut v, "shadow", 14.0, 36.0, 6.0, 14.0, 0.6)
                 let look = v.style(ui.Style { bg: .Some(ground.bg), border: .Some(under.bg.over_srgb(rgb(WHITE), 0.16)), border_w: 0.5, radius: 14.0 })
@@ -307,7 +364,8 @@ pub fn size_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, open: bool) {
             v.row("size-head", ui.Box { w: .Fill, h: .Fixed { pt: 19.3 }, align: .Center, pad: left }) { mut v =>
                 v.text("name", t(s.lang, "歌词字号", "Lyric size"), v.style(ui.Style { font: font(12.5, ui.FACE_SEMIBOLD), color: .Some(pale(c, 0.92)) }))
                 v.spacer("gap", .Fill, .Fill)
-                v.row("size-now", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(8.0, 2.0), style: v.style(ui.Style { bg: .Some(pale(c, 0.09)), radius: 999.0 }) }) { mut v =>
+                let ground = v.style(ui.Style { bg: .Some(pale(c, 0.09)), radius: 999.0 })
+                v.row("size-now", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(8.0, 2.0), style: ground }) { mut v =>
                     v.text("points", "${s.lyric_size}", v.style(ui.Style { font: font(11.5, ui.FACE_SEMIBOLD), color: .Some(pale(plate(c, 0.09), 0.78)) }))
                 }
             }
@@ -316,9 +374,14 @@ pub fn size_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, open: bool) {
                 size_slider(s, mut v, c, 252.0 - 32.0 - 20.0 - 19.0)
                 v.text("large", "A", v.style(ui.Style { font: font(16.0, ui.FACE_SEMIBOLD), color: .Some(pale(c, 0.76)) }))
             }
-            v.row("size-rule", ui.Box { w: .Fill, h: .Fixed { pt: 0.5 }, pad: left }) { mut v => v.rect("rule", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(pale(c, 0.08)) }) }) }
+            v.row("size-rule", ui.Box { w: .Fill, h: .Fixed { pt: 0.5 }, pad: left }) { mut v =>
+                v.rect("rule", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(pale(c, 0.08)) }) })
+            }
             let hot = lit(s, mut v, "size-reset")
-            let look = v.style(ui.Style { bg: .Some(pale(c, 0.09 * hot)), pressed_bg: .Some(pale(c, 0.15)), radius: 8.0, scale: squeeze(s, mut v, "size-reset", 0.96, over(0.14)), transition: .Snap })
+            let look = v.style(ui.Style {
+                bg: .Some(pale(c, 0.09 * hot)), pressed_bg: .Some(pale(c, 0.15)), radius: 8.0
+                scale: squeeze(s, mut v, "size-reset", 0.96, over(0.14)), transition: .Snap
+            })
             v.row("size-reset", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: look }) { mut v =>
                 v.on_click(.LyricSize(LYRIC_SIZE))
                 v.describe(0u8, t(s.lang, "恢复默认字号", "Back to the size at first"))

@@ -13,8 +13,9 @@
       return Object.prototype.hasOwnProperty.call(NAMED, name) ? NAMED[name] : whole;
     });
   }
+  // As in a browser, a tag has a letter, a slash or a mark after its <: the <300,-300> before a word of Kuwo's lyric is text.
   function textOf(html) {
-    return decode(String(html).replace(/<[^>]*>/g, ''));
+    return decode(String(html).replace(/<[a-z/!?][^>]*>/gi, ''));
   }
   // Legacy RegExp.$1..$9 and RegExp.lastMatch, which the SDK's lyric parser reads after exec/test. QuickJS has none.
   // shortcut: set on each exec, so it follows the last match made through exec (test and match go through it too).
