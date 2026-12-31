@@ -12,14 +12,15 @@ pub struct Home {
     pub batch: u64 = 0
     /// A song of the page each shelf is turned to.
     pub first: [u64; 2] = [0, 0]
+    priv swipes: [Swipe; 2] = [Swipe {}, Swipe {}]
 }
 
 @derive(Eq)
 pub enum HomeMsg {
     /// Other songs on both shelves.
     Others
-    /// A shelf turns to the page that holds this song.
-    Turn(u64, u64)
+    /// A shelf turns to another page.
+    Turn(u64, ShelfTurn)
     /// A song of a shelf is played with those beside it, liked, or shows its menu at a place in the window.
     Play(u64, u64)
     Love(u64, u64)
@@ -30,7 +31,11 @@ pub enum HomeMsg {
 pub fn take_home(mut s: State, m: HomeMsg) needs { playback.Native } {
     match m {
         .Others => s.home = Home { batch: s.home.batch + 1 }
-        .Turn(shelf, first) => s.home.first[shelf] = first
+        .Turn(shelf, .To(first, button)) => {
+            s.home.first[shelf] = first
+            give_focus(mut s, button)
+        }
+        .Turn(shelf, .Swipe(dx, now, sides)) => if s.home.swipes[shelf].turns(dx, now) { s.home.first[shelf] = sides[if dx > 0.0 { 1u64 } else { 0 }] }
         .Play(shelf, i) => {
             let songs = shelf_songs(s, shelf)
             if i < songs.len() {
@@ -39,7 +44,7 @@ pub fn take_home(mut s: State, m: HomeMsg) needs { playback.Native } {
                 start_current(mut s)
             }
         }
-        .Love(shelf, i) => if shelf_songs(s, shelf).get_cloned(i) is .Some(song) { toggle_loved(mut s, song) }
+        .Love(shelf, i) => if shelf_songs(s, shelf).get_cloned(i) is .Some(song) { press_heart(mut s, song) }
         .Menu(shelf, i, x, y) => if shelf_songs(s, shelf).get_cloned(i) is .Some(song) { open_song_menu(mut s, [song], .Net, x, y) }
     }
 }
@@ -174,11 +179,9 @@ pub fn home_page(s: State, mut v: ui.View<Msg>, c: Palette) {
 /// A shelf of the page, or its grey stand-in.
 priv fn home_shelf(s: State, mut v: ui.View<Msg>, c: Palette, shelf: u64, title: str, x: f32, w: f32) {
     if with_chart(s, shelf, |chart: Paged<Track>| -> bool { chart.awaited() }) { return shelf_bones(mut v, c, "shelf-bones-$shelf", x, w) }
-    let songs = shelf_songs(s, shelf)
-    if songs.is_empty() { return }
     song_shelf(
-        s, mut v, c, "shelf-$shelf", title, songs, s.home.first[shelf], w
-        |i| .Home(.Play(shelf, i)), |i| .Home(.Love(shelf, i)), |i, x, y| .Home(.Menu(shelf, i, x, y)), |first| .Home(.Turn(shelf, first))
+        s, mut v, c, "shelf-$shelf", title, shelf_songs(s, shelf), s.home.first[shelf], w
+        |i| .Home(.Play(shelf, i)), |i| .Home(.Love(shelf, i)), |i, x, y| .Home(.Menu(shelf, i, x, y)), |turn| .Home(.Turn(shelf, turn))
     )
 }
 

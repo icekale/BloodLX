@@ -108,12 +108,12 @@ priv fn a_card(s: State, mut v: ui.View<Msg>) {
             "artist" => artist_card(s, mut v, c, "card", singer, 180.0)
             "board" => board_card(s, mut v, c, "card", board, 300.0)
             "strip" => entity_strip(s, mut v, c, "card", singer, 500.0, false)
-            "tile" => song_tile(s, mut v, c, "card", s.library[0], 270.0, .PlayShelf(3), .LoveShelf(3), |x, y| .RowMenu(.Page, 3, x, y))
+            "tile" => song_tile(s, mut v, c, "card", s.library[0], 270.0, true, .PlayShelf(3), .LoveShelf(3), |x, y| .RowMenu(.Page, 3, x, y)) { _e => .Pass }
             "head" | "narrow head" => {
                 let w = if s.query == "head" { 700.0 } else { 300.0 }
                 cover_head(s, mut v, c, Head { by: "A singer、Another", ..album }, w) { mut v => pill(s, mut v, c, "go", .Some(.Play), "Play", false, .PlayAll) }
             }
-            _ => song_shelf(s, mut v, c, "card", "Songs", s.library, 6, 862.0, |i| .PlayShelf(i), |i| .LoveShelf(i), |i, x, y| .RowMenu(.Page, i, x, y), |i| .Daily(.Play(i)))
+            _ => song_shelf(s, mut v, c, "card", "Songs", s.library, 6, 862.0, |i| .PlayShelf(i), |i| .LoveShelf(i), |i, x, y| .RowMenu(.Page, i, x, y), |to| .Home(.Turn(0, to)))
         }
     }
 }
@@ -128,9 +128,9 @@ priv fn said(m: Msg) -> str {
         .PlayShelf(i) => "song ${i}"
         .LoveShelf(i) => "love ${i}"
         .RowMenu(_, i, x, y) => "menu $i at $x $y"
-        // No message turns the shelf yet: this one, with a number too, stands for it.
-        .Daily(.Play(i)) => "page ${i}"
-        .Hint(_, _, _, _, _) | .HintOff => ""
+        .Home(.Turn(_, .To(i, _))) => "page ${i}"
+        .Home(.Turn(_, .Swipe(dx, _, sides))) => "swipe $dx to ${sides[0]} or ${sides[1]}"
+        .Hint(_, _, _, _, _) | .HintOff | .Layer(.Past(_)) => ""
         .Pane(.Page, .By(_)) => "scroll"
         _ => "other"
     }
@@ -208,12 +208,28 @@ test "the shelf's songs and its page buttons send their place in the whole list"
     // The second page: songs 6 to 11, in three columns. The back button stands 84 points from the right edge, 28 down.
     assert pressed_card(s, 60.0, 28.0 + 32.0 + 10.0 + 40.0) == "song 6"
     assert pressed_card(s, 60.0, 28.0 + 32.0 + 10.0 + 120.0) == "song 9"
-    // Tab comes to the two buttons first. The first tile's foot lies 146 points down.
-    assert keyed_card(s, 3, .Char { ch: 'm' }) == "menu 6 at 24.0 146.0"
+    // Tab comes to the shelf itself first, which the window passes over, and then to the two buttons. The first tile's foot lies 146 points down.
+    assert keyed_card(s, 4, .Char { ch: 'm' }) == "menu 6 at 24.0 146.0"
     assert pressed_card(s, 862.0 - 56.0, 28.0 + 16.0) == "page 0"
     assert pressed_card(s, 862.0 - 16.0, 28.0 + 16.0) == "page 12"
-    // The button hears the pointer for its hint, and so the wheel as well: the page scrolls all the same.
-    assert sent_card(s, [ui.Input.Move { x: 846.0, y: 44.0 }, ui.Input.Wheel { x: 846.0, y: 44.0, dy: 30.0 }]) == "scroll"
+    // The wheel reaches one part of the shelf only: a tile, its heart, a button, the title, or what lies between two tiles. Each turns the page by it
+    // when it goes sideways, and scrolls otherwise.
+    for (x, y) in [(60.0f32, 110.0f32), (254.0, 110.0), (846.0, 44.0), (60.0, 44.0), (284.0, 110.0)] {
+        let over_it = ui.Input.Move { x: x, y: y }
+        assert sent_card(s, [over_it.clone(), ui.Input.Wheel { x: x, y: y, dx: -30.0, dy: 8.0, precise: true }]) == "swipe -30.0 to 0 or 12"
+        assert sent_card(s, [over_it, ui.Input.Wheel { x: x, y: y, dx: -8.0, dy: 30.0 }]) == "scroll"
+    }
+}
+
+test "a swipe over a shelf turns one page, however long it goes on, and the next one another" {
+    let w = Swipe {}
+    // Events in ms from the start: 48 points turn. What runs on turns nothing more, the other way turns back, and after a pause a new swipe begins.
+    for (at, dx, turned) in [
+        (1000u64, 24.0f32, false), (1016, 24.0, true), (1100, 100.0, false), (1200, 100.0, false), (1216, -60.0, true)
+        (2200, 60.0, true), (3200, 40.0, false), (3400, 40.0, false), (3500, 8.0, true)
+    ] {
+        assert w.turns(dx, at * 1000000) == turned
+    }
 }
 
 test "a song that is the one playing stops and goes on at a press on its tile" {

@@ -14,6 +14,9 @@ priv fn home_of(n: u64, m: u64) -> State {
 
 priv fn home_id(key: str) -> ui.Id { Area.Page.id().child("list").child("body").child("home").child(key) }
 
+/// Song `i` in the first row of the first shelf.
+priv fn tile_id(i: u64) -> ui.Id { home_id("shelf-0").child("slide").child("reel").child("rows").child("row").index(0).child("tile-$i") }
+
 test "each press on 换一批 goes on to the next songs of the chart, and after its last one it begins anew" {
     let chart = numbered(0, 60)
     assert ids_of(batch_of(chart, 0)) == ids_of(numbered(0, 24)) && ids_of(batch_of(chart, 1)) == ids_of(numbered(24, 48))
@@ -25,7 +28,7 @@ test "each press on 换一批 goes on to the next songs of the chart, and after 
 test "a song of a shelf is played with those beside it, and liked where it stands" {
     provide { playback.Native } {
         let s = home_of(60, 12)
-        update(mut s, .Home(.Turn(1, 6)))
+        update(mut s, .Home(.Turn(1, .To(6, ui.Id.none()))))
         assert s.home.first == [0, 6]
         update(mut s, .Home(.Others))
         assert s.home.first == [0, 0]
@@ -33,6 +36,7 @@ test "a song of a shelf is played with those beside it, and liked where it stand
         assert s.queue.tracks.len() == 24 && s.queue.at == .Some(2) && s.queue.tracks[2].id == "s1026"
         update(mut s, .Home(.Love(0, 3)))
         assert s.loved.len() == 1 && s.loved[0].id == "s27" && saves_config(.Home(.Love(0, 3)))
+        assert s.popped.loved && s.popped.at == 1
         // A song that is not there does nothing.
         update(mut s, .Home(.Play(0, 24)))
         assert s.queue.at == .Some(2)
@@ -111,5 +115,69 @@ test "the page leads to the playlist square and to the sources, and asks again f
         assert w.rect_of(home_id("greeting")) is .None
         click_id(mut w, mut none, Area.Page.id().child("list").child("body").child("nothing").child("failed").child("again"))
         assert none.net.daily.load == .None && none.net.newest.load == .None && none.net.picks.load == .None
+    }
+}
+
+test "the keyboard stays in a shelf as it turns the pages, by its buttons and by the arrows" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(1174.0, 1600.0)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = home_of(60, 3)
+        lay_out(mut w, mut sh, s)
+        let head = home_id("shelf-0").child("head")
+        let (back, next) = (head.child("back"), head.child("next"))
+        // Four pages of six songs. The button that has nothing more to turn to hands the keyboard to the other one.
+        tab_to(mut w, mut sh, mut s, next)
+        for (key, first, at) in [
+            (ui.KeyIn.Left, 0u64, next), (.Enter, 6, next), (.Right, 12, next), (.Enter, 18, back), (.Right, 18, back)
+            (.Enter, 12, back), (.Left, 6, back), (.Left, 0, next), (.Left, 0, next)
+        ] {
+            live_key(mut w, mut sh, mut s, key)
+            assert s.home.first[0] == first && s.ring == at && w.focused() == at
+        }
+        // From a song and from its heart as well.
+        for id in [tile_id(0), tile_id(1).child("love-at").child("shown").child("love")] {
+            s.home.first[0] = 0
+            lay_out(mut w, mut sh, s)
+            tab_to(mut w, mut sh, mut s, id)
+            live_key(mut w, mut sh, mut s, .Right)
+            assert s.home.first == [6, 0] && s.ring == next
+        }
+        // A press gives it the button too, without a ring.
+        for _ in 0u64..2 {
+            let (x, y) = middle(w, next)
+            live_click(mut w, mut sh, mut s, x, y)
+        }
+        assert s.home.first[0] == 18 && w.focused() == back && s.ring.is_none()
+    }
+}
+
+test "a shelf slides to the page it is turned to, and other songs or another number of columns are there at once" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(1174.0, 1600.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = home_of(60, 3)
+        let place = SIDEBAR_W + 1.0 + PAGE_PAD
+        draw_at(mut w, mut sh, s, 0)
+        // The next page comes from the right, the one before from the left.
+        for (first, from, side) in [(18u64, 0u64, 1.0f32), (6, 1000, -1.0)] {
+            update(mut s, .Home(.Turn(0, .To(first, ui.Id.none()))))
+            for at in [from + 16, from + 60] { draw_at(mut w, mut sh, s, at) }
+            assert w.rect_of(tile_id(first)) is .Some(r) && (r.x - place) * side > 1.0
+            draw_at(mut w, mut sh, s, from + 600)
+            assert w.rect_of(tile_id(first)) is .Some(r) && r.x == place
+        }
+        // Song 6 began a page of six songs. In two columns it is the third of the four songs of a page that begins with song 4.
+        send(mut w, mut s, ui.Input.Resize { width: 880.0, height: 1600.0 })
+        for at in [2016u64, 2060] {
+            draw_at(mut w, mut sh, s, at)
+            assert w.rect_of(tile_id(4)) is .Some(r) && r.x == place
+        }
+        update(mut s, .Home(.Others))
+        for at in [2076u64, 2120] {
+            draw_at(mut w, mut sh, s, at)
+            assert w.rect_of(tile_id(0)) is .Some(r) && r.x == place
+        }
     }
 }
