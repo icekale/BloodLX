@@ -150,15 +150,17 @@ pub enum Msg {
     /// The play panel beside the page, shown or hidden (Ctrl or ⌘ L, or its buttons). The queue icon of the bar shows the queue on it.
     TogglePanel
     ShowQueue
-    /// The table: a row selected by a click, or by the arrows with the offset that brings it into view (SelectAt); the offset the wheel scrolls to
-    /// (TableScroll); a row's "…" menu opened, or closed; and the search field focused (Ctrl or ⌘ F).
+    /// The table: a row selected by a click, or by the arrows with the offset that brings it into view (SelectAt); the wheel's points and
+    /// the largest offset it can take (TableScroll); a row's "…" menu opened, or closed; and the search field focused (Ctrl or ⌘ F).
     SelectRow(u64)
     SelectAt(u64, f32)
-    TableScroll(f32)
+    TableScroll(f32, f32)
     /// The queue pane's wheel: the points it moves by, and the largest offset it can take (QueueScroll).
     QueueScroll(f32, f32)
     OpenMenu(u64)
     CloseMenu
+    /// The item of the open song menu the keyboard is on, counted from the top (↑ and ↓).
+    MenuPick(u64)
     FocusSearch
 }
 
@@ -323,6 +325,8 @@ pub struct State {
     /// The row of the song table selected by a click or the arrows, and the row whose "…" menu is open. Not kept across runs.
     pub sel: Option<u64> = .None
     pub menu: Option<u64> = .None
+    /// The item of the open song menu the keyboard is on, counted from the top. Not kept across runs.
+    pub menu_pick: u64 = 0
     /// How far the song table is scrolled, in points from its first row. Not kept across runs.
     pub table_y: f32 = 0.0
     /// How far the queue pane is scrolled, in points from the song playing on. Not kept across runs.
@@ -411,13 +415,15 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
                 s.table_y = y
             }
         }
-        .TableScroll(y) => s.table_y = y
+        .TableScroll(dy, most) => s.table_y = std.num.clamp(s.table_y + dy, 0.0, most)
         .QueueScroll(dy, most) => s.queue_y = std.num.clamp(s.queue_y + dy, 0.0, most)
         .OpenMenu(i) => {
             s.menu = .Some(i)
             s.sel = .Some(i)
+            s.menu_pick = 0
         }
         .CloseMenu => s.menu = .None
+        .MenuPick(k) => s.menu_pick = k
         // The focus moves in the window loop, which holds the commands.
         .FocusSearch => {}
         .NowTab(t) => s.now_tab = t
@@ -447,7 +453,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .DeleteSource(i) => delete_source(mut s, i)
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
-        .PlayHit(_) => {}
+        .PlayHit(_) => s.menu = .None
         .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
@@ -726,7 +732,8 @@ pub const MEDIA_NEXT: u32 = 2
 pub const MEDIA_PREV: u32 = 3
 
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, and ↑ and ↓ move the volume 5%.
-/// With a song table shown, ↑ and ↓ move its selection instead, Enter plays the selected row, and Escape closes a song's menu.
+/// With a song table shown, ↑ and ↓ move its selection instead, Enter plays the selected row, L likes it, and M opens its "…" menu.
+/// While that menu is open, its own keys take ↑, ↓, Enter and Escape (`song_menu`), and the window's keys are off.
 /// Ctrl (⌘ on macOS) with ↑ or ↓ moves the volume, with L shows or hides the play panel, and with F goes to the search field.
 /// The media keys (registered in `main`) play or pause, skip on and skip back, with the window hidden too.
 /// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut.
@@ -742,8 +749,10 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(.Char { ch: ']' }, plain, .Next)
     v.key(.Left, plain, .SeekBy(-5000))
     v.key(.Right, plain, .SeekBy(5000))
-    // A song table takes the arrows for its selection; with none shown they move the volume.
+    // A song table takes the arrows for its selection; with none shown, they move the volume. A song's menu takes its own keys
+    // in its overlay (`song_menu`), since the window's keys sit behind its backdrop.
     let rows = table_rows(s)
+    let win_h = v.vp().h
     if rows > 0 {
         let up = match s.sel {
             .Some(i) => { if i > 0 { i - 1 } else { 0u64 } }
@@ -753,10 +762,14 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
             .Some(i) => { if i + 1 < rows { i + 1 } else { i } }
             .None => 0u64
         }
-        let win_h = v.vp().h
         v.key(.Up, plain, .SelectAt(up, reveal_y(s, win_h, up)))
         v.key(.Down, plain, .SelectAt(down, reveal_y(s, win_h, down)))
-        if s.sel is .Some(i) { v.key(ui.KeyIn.Enter, plain, play_row(s, i)) }
+        if s.sel is .Some(i) {
+            v.key(ui.KeyIn.Enter, plain, play_row(s, i))
+            // L likes the selected row and M opens its menu, as its heart and "…" do.
+            v.key(.Char { ch: 'l' }, plain, like_msg(s, i))
+            v.key(.Char { ch: 'm' }, plain, .OpenMenu(i))
+        }
         // On a playlist, Alt+↑/↓ moves the selected row one place, and the table follows it.
         let alt = ui.Mods { opt: true }
         if s.page == .Mine {
@@ -773,7 +786,6 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(.Down, cmd, .VolumeBy(-0.05))
     v.key(.Char { ch: 'l' }, cmd, .TogglePanel)
     if !s.now_open { v.key(.Char { ch: 'f' }, cmd, .FocusSearch) }
-    if s.menu is .Some(_) { v.key(.Escape, plain, .CloseMenu) }
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
@@ -792,6 +804,72 @@ priv fn play_row(s: State, i: u64) -> Msg {
         .Local => .PlayAt(i)
         .Search => .PlayHit(i)
         _ => .PlayShelf(i)
+    }
+}
+
+/// What a row's heart sends: the queue's like on the local page, else the like in the page's own list.
+priv fn like_msg(s: State, i: u64) -> Msg {
+    if s.page == .Local { .Love(i) } else { .LoveShelf(i) }
+}
+
+/// The items of a song's menu, from the top: the moves and the removal are on a playlist only.
+@derive(Copy, Eq)
+enum MenuItem {
+    Play
+    Next
+    Add
+    Like
+    Up
+    Down
+    Remove
+}
+
+/// The items of the song's menu for row `i`, in the order they show; none when the row has no song.
+priv fn menu_items(s: State, i: u64) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = Vec.new()
+    if table_track(s, i) is .Some(_) {
+        out.push(.Play)
+        out.push(.Next)
+        out.push(.Add)
+        out.push(.Like)
+        if s.page == .Mine {
+            if i > 0 { out.push(.Up) }
+            if i + 1 < table_len(s) { out.push(.Down) }
+            out.push(.Remove)
+        }
+    }
+    out
+}
+
+/// The words of a menu item for row `i`.
+priv fn menu_label(s: State, i: u64, item: MenuItem) -> str {
+    match item {
+        .Play => t(s.lang, "播放", "Play")
+        .Next => t(s.lang, "加入下一首", "Play next")
+        .Add => t(s.lang, "加入歌单", "Add to playlist")
+        .Like => {
+            let liked = match table_track(s, i) {
+                .Some(tr) => s.loves(tr)
+                .None => false
+            }
+            if liked { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
+        }
+        .Up => t(s.lang, "上移", "Move up")
+        .Down => t(s.lang, "下移", "Move down")
+        .Remove => t(s.lang, "从歌单移除", "Remove from playlist")
+    }
+}
+
+/// The message a menu item sends for row `i`, as its button does; a move reveals the row it moves to in a table `win_h` tall.
+priv fn menu_msg(s: State, i: u64, item: MenuItem, win_h: f32) -> Msg {
+    match item {
+        .Play => play_row(s, i)
+        .Next => .PlayNext(i)
+        .Add => .AddRow(i)
+        .Like => like_msg(s, i)
+        .Up => .MoveRow(i, i - 1, reveal_y(s, win_h, i - 1))
+        .Down => .MoveRow(i, i + 1, reveal_y(s, win_h, i + 1))
+        .Remove => .RemoveRow(i)
     }
 }
 
@@ -1709,7 +1787,7 @@ priv fn eq_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.row("eq-band-slot-$b", ui.Box { w: .Fixed { pt: 64.0 }, align: .Center }) { mut v =>
                     v.text("eq-band-$b", names[b], row)
                 }
-                ratio_slider(mut v, c, "eq-$b", 220.0, eq_ratio(s.eq[b]), |r: f32| -> Msg { .SetEq(b, eq_db_at(r)) })
+                ratio_slider(mut v, c, "eq-$b", 220.0, eq_ratio(s.eq[b]), names[b], |r: f32| -> Msg { .SetEq(b, eq_db_at(r)) })
                 v.row("eq-value-slot-$b", ui.Box { w: .Fixed { pt: 72.0 }, align: .Center, justify: ui.Justify.End }) { mut v =>
                     v.text("eq-value-$b", eq_db_label(s.eq[b]), row)
                 }
@@ -1724,8 +1802,8 @@ priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let row = v.style(ui.Style { font: font(13.5, ui.FACE_MEDIUM), color: .Some(c.text) })
     let key = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted) })
     let note = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let acts = [t(s.lang, "播放和暂停", "Play and pause"), t(s.lang, "上一首、下一首", "Previous, next"), t(s.lang, "快退、快进 5 秒", "Back, forward 5 s"), t(s.lang, "音量增大、减小 5%", "Volume up, down 5%"), t(s.lang, "搜索（正在播放的全屏页里不可用）", "Search (not on the full-screen Now Playing page)"), t(s.lang, "显示或隐藏播放面板", "Show or hide the play panel"), t(s.lang, "列表里选上一行、下一行", "Select the row above or below in a list"), t(s.lang, "播放选中的一行", "Play the selected row"), t(s.lang, "歌单里上移、下移选中的一行", "Move the selected row up or down in a playlist")]
-    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "Ctrl/⌘ + ↑ 和 ↓", "Ctrl/⌘ + ↑ and ↓"), "Ctrl/⌘ + F", "Ctrl/⌘ + L", t(s.lang, "↑ 和 ↓", "↑ and ↓"), "Enter", "Alt/⌥ + ↑ 和 ↓"]
+    let acts = [t(s.lang, "播放和暂停", "Play and pause"), t(s.lang, "上一首、下一首", "Previous, next"), t(s.lang, "快退、快进 5 秒", "Back, forward 5 s"), t(s.lang, "音量增大、减小 5%", "Volume up, down 5%"), t(s.lang, "搜索（正在播放的全屏页里不可用）", "Search (not on the full-screen Now Playing page)"), t(s.lang, "显示或隐藏播放面板", "Show or hide the play panel"), t(s.lang, "列表里选上一行、下一行", "Select the row above or below in a list"), t(s.lang, "播放、喜欢或打开菜单选中的一行", "Play, like or open the menu of the selected row"), t(s.lang, "歌单里上移、下移选中的一行", "Move the selected row up or down in a playlist")]
+    let keys = [t(s.lang, "空格", "Space"), t(s.lang, "[ 和 ]", "[ and ]"), t(s.lang, "← 和 →", "← and →"), t(s.lang, "Ctrl/⌘ + ↑ 和 ↓", "Ctrl/⌘ + ↑ and ↓"), "Ctrl/⌘ + F", "Ctrl/⌘ + L", t(s.lang, "↑ 和 ↓", "↑ and ↓"), t(s.lang, "Enter、L、M", "Enter, L, M"), "Alt/⌥ + ↑ 和 ↓"]
     v.col("settings-keys", ui.Box { gap: 12.0 }) { mut v =>
         for i in 0u64..9u64 {
             v.row("key-row-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
@@ -1733,7 +1811,7 @@ priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text("key-name-$i", keys[i], key)
             }
         }
-        v.text("keys-note", t(s.lang, "输入框里打字时，空格、方向键、Enter 和 [ ] 留给输入框，不算快捷键。没有列表的页面上，↑ 和 ↓ 调音量。", "While typing in a text field, Space, the arrow keys, Enter and [ ] belong to the field, not the shortcuts. Where no list is on the page, ↑ and ↓ change the volume."), note)
+        v.text("keys-note", t(s.lang, "输入框里打字时，空格、方向键、Enter、L、M 和 [ ] 留给输入框，不算快捷键。没有列表的页面上，↑ 和 ↓ 调音量。", "While typing in a text field, Space, the arrow keys, Enter, L, M and [ ] belong to the field, not the shortcuts. Where no list is on the page, ↑ and ↓ change the volume."), note)
     }
 }
 
@@ -1986,7 +2064,7 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
                 v.text_box("format-$i", fmt_text, .Fixed { pt: FORMAT_COL }, .Hug, dim)
                 v.text_box("time-$i", format_interval(tr.interval_ms), .Fixed { pt: TIME_COL }, .Hug, if on { time_on } else { time })
                 v.row("love-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-                    if shelf { v.on_click(.LoveShelf(i)) } else { v.on_click(.Love(i)) }
+                    v.on_click(like_msg(s, i))
                     draw_icon(mut v, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
                 }
                 v.row("more-$i", ui.Box { w: .Fixed { pt: MORE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
@@ -1996,22 +2074,19 @@ priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
         }
     }
-    // The wheel moves the window by its points and stops at the first and last row; clicks and keys pass on.
+    // The wheel moves the window by its points; the table stops them at its first and last row. Clicks and keys pass on.
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         match e.kind {
-            .Wheel { dx: _, dy, precise: _ } => {
-                let next = std.num.clamp(top + dy, 0.0, most)
-                if next == top { .Take } else { .Send(.TableScroll(next)) }
-            }
+            .Wheel { dx: _, dy, precise: _ } => .Send(.TableScroll(dy, most))
             _ => .Pass
         }
     })
 }
 
-/// A song's menu, opened by its "…": play, add to a list, like or unlike, and on a list take it out. A click outside the card, or Escape, closes it.
+/// A song's menu, opened by its "…": play, add to a list, like or unlike, and on a list take it out. A click outside the card, or Escape,
+/// closes it; the arrows move its highlight and Enter presses the item it is on (shortcuts).
 priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
     if table_track(s, i) is .Some(tr) {
-        let shelf = s.page != .Local
         let scrim_alpha: f32 = if s.is_dark { 0.56 } else { 0.36 }
         let scrim = ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)
         let stack_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) })
@@ -2019,49 +2094,32 @@ priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
         let card_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), radius: 12.0, pad: ui.Insets.all(8.0) })
         let title_st = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted), pad: ui.Insets.xy(10.0, 6.0) })
         let item_row = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(10.0, 0.0) })
+        // The item the keyboard is on is filled as a hovered one is.
+        let item_on = v.style(ui.Style { radius: 8.0, bg: .Some(c.hover), pad: ui.Insets.xy(10.0, 0.0) })
         let item_text = v.style(ui.Style { font: font(14.0, ui.FACE_REGULAR), color: .Some(c.text) })
-        let liked = s.loves(tr.clone())
-        let like_label = if liked { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
-        let like_msg: Msg = if shelf { .LoveShelf(i) } else { .Love(i) }
+        let items = menu_items(s, i)
+        let pick = std.num.min(s.menu_pick, items.len() - 1)
+        let win_h = v.vp().h
         v.stack("song-menu", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+            // The menu's keys are its own, since the window's sit behind its backdrop: ↑ and ↓ move the highlight, Enter presses the item
+            // it is on, and Escape closes the menu.
+            let plain = ui.Mods {}
+            if pick > 0 { v.key(.Up, plain, .MenuPick(pick - 1)) }
+            if pick + 1 < items.len() { v.key(.Down, plain, .MenuPick(pick + 1)) }
+            v.key(ui.KeyIn.Enter, plain, menu_msg(s, i, items[pick], win_h))
+            v.key(.Escape, plain, .CloseMenu)
             v.rect("menu-backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
             v.on_click(.CloseMenu)
             v.decorative()
             v.col("menu-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.col("menu-card", ui.Box { w: .Fixed { pt: 280.0 }, gap: 2.0, style: card_st }) { mut v =>
                     v.text("menu-title", tr.name.clone(), title_st)
-                    v.row("menu-play", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
-                        v.on_click(play_row(s, i))
-                        v.text("menu-play-label", t(s.lang, "播放", "Play"), item_text)
-                    }
-                    v.row("menu-next", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
-                        v.on_click(.PlayNext(i))
-                        v.text("menu-next-label", t(s.lang, "加入下一首", "Play next"), item_text)
-                    }
-                    v.row("menu-add", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
-                        v.on_click(.AddRow(i))
-                        v.text("menu-add-label", t(s.lang, "加入歌单", "Add to playlist"), item_text)
-                    }
-                    v.row("menu-like", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
-                        v.on_click(like_msg)
-                        v.text("menu-like-label", like_label, item_text)
-                    }
-                    if s.page == .Mine {
-                        if i > 0 {
-                            v.row("menu-up", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
-                                v.on_click(.MoveRow(i, i - 1, reveal_y(s, v.vp().h, i - 1)))
-                                v.text("menu-up-label", t(s.lang, "上移", "Move up"), item_text)
-                            }
-                        }
-                        if i + 1 < table_len(s) {
-                            v.row("menu-down", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
-                                v.on_click(.MoveRow(i, i + 1, reveal_y(s, v.vp().h, i + 1)))
-                                v.text("menu-down-label", t(s.lang, "下移", "Move down"), item_text)
-                            }
-                        }
-                        v.row("menu-remove", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: item_row }) { mut v =>
-                            v.on_click(.RemoveRow(i))
-                            v.text("menu-remove-label", t(s.lang, "从歌单移除", "Remove from playlist"), item_text)
+                    for k in 0..items.len() {
+                        let item = items[k]
+                        let st = if k == pick { item_on } else { item_row }
+                        v.row("menu-$k", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: st }) { mut v =>
+                            v.on_click(menu_msg(s, i, item, win_h))
+                            v.text("menu-$k-label", menu_label(s, i, item), item_text)
                         }
                     }
                 }
