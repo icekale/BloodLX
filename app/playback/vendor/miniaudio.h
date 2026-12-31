@@ -23701,6 +23701,42 @@ typedef struct
     ma_device_id id;
 } ma_device_init_internal_data__wasapi;
 
+/*
+BloodLX change: the format the caller asked for, when the device takes it in exclusive mode. miniaudio itself only tries the device's current
+format, so a song at another rate would be resampled. A device may take 24 bits in 32 only when told that 24 of them count.
+*/
+static ma_bool32 ma_exclusive_format_as_asked__wasapi(ma_IAudioClient* pAudioClient, ma_format format, ma_uint32 channels, ma_uint32 sampleRate, MA_WAVEFORMATEXTENSIBLE* pWF)
+{
+    ma_channel channelMap[MA_MAX_CHANNELS];
+    WORD validBits;
+
+    if (format == ma_format_unknown || channels == 0 || channels > MA_MAX_CHANNELS || sampleRate == 0) {
+        return MA_FALSE;
+    }
+
+    ma_channel_map_init_standard(ma_standard_channel_map_microsoft, channelMap, ma_countof(channelMap), channels);
+    MA_ZERO_OBJECT(pWF);
+    pWF->cbSize          = (WORD)(sizeof(*pWF) - sizeof(MA_WAVEFORMATEX));
+    pWF->wFormatTag      = WAVE_FORMAT_EXTENSIBLE;
+    pWF->nChannels       = (WORD)channels;
+    pWF->nSamplesPerSec  = sampleRate;
+    pWF->wBitsPerSample  = (WORD)(ma_get_bytes_per_sample(format)*8);
+    pWF->nBlockAlign     = (WORD)(pWF->nChannels * pWF->wBitsPerSample / 8);
+    pWF->nAvgBytesPerSec = pWF->nBlockAlign * pWF->nSamplesPerSec;
+    pWF->dwChannelMask   = ma_channel_map_to_channel_mask__win32(channelMap, channels);
+    pWF->SubFormat       = (format == ma_format_f32) ? MA_GUID_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : MA_GUID_KSDATAFORMAT_SUBTYPE_PCM;
+
+    for (validBits = pWF->wBitsPerSample; validBits != 0; validBits = (format == ma_format_s32 && validBits == 32) ? 24 : 0) {
+        pWF->Samples.wValidBitsPerSample = validBits;
+        if (ma_IAudioClient_IsFormatSupported(pAudioClient, MA_AUDCLNT_SHAREMODE_EXCLUSIVE, (MA_WAVEFORMATEX*)pWF, NULL) == S_OK) {
+            return MA_TRUE;
+        }
+    }
+
+    MA_ZERO_OBJECT(pWF);
+    return MA_FALSE;
+}
+
 static ma_result ma_device_init_internal__wasapi(ma_context* pContext, ma_device_type deviceType, const ma_device_id* pDeviceID, ma_device_init_internal_data__wasapi* pData)
 {
     HRESULT hr;
@@ -23771,10 +23807,11 @@ static ma_result ma_device_init_internal__wasapi(ma_context* pContext, ma_device
     result = MA_FORMAT_NOT_SUPPORTED;
     if (pData->shareMode == ma_share_mode_exclusive) {
     #if defined(MA_WIN32_DESKTOP) || defined(MA_WIN32_GDK)
-        /* In exclusive mode on desktop we always use the backend's native format. */
+        /* BloodLX change: the format asked for comes first. Otherwise in exclusive mode on desktop we always use the backend's native format. */
         ma_IPropertyStore* pStore = NULL;
-        hr = ma_IMMDevice_OpenPropertyStore(pDeviceInterface, STGM_READ, &pStore);
-        if (SUCCEEDED(hr)) {
+        ma_bool32 asAsked = ma_exclusive_format_as_asked__wasapi((ma_IAudioClient*)pData->pAudioClient, pData->formatIn, pData->channelsIn, pData->sampleRateIn, &wf);
+        hr = asAsked ? S_OK : ma_IMMDevice_OpenPropertyStore(pDeviceInterface, STGM_READ, &pStore);
+        if (!asAsked && SUCCEEDED(hr)) {
             MA_PROPVARIANT prop;
             ma_PropVariantInit(&prop);
             hr = ma_IPropertyStore_GetValue(pStore, &MA_PKEY_AudioEngine_DeviceFormat, &prop);

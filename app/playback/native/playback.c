@@ -442,7 +442,14 @@ static void bl_pb_device_cb(ma_device *dev, void *out, const void *in, ma_uint32
     }
 }
 
-/* Opens the device in `fmt` at `rate` (0 = the device's own rate). It succeeds only when the device runs exactly so. */
+/* Whether the sound reaches the device in this format and rate. `internal*` is what the device runs at: `sampleRate` and `format` only repeat
+ * what was asked for, and miniaudio converts when they differ. */
+static int bl_pb_runs_as_asked(const ma_device *d, uint32_t rate, ma_format fmt) {
+    return d->playback.internalFormat == fmt && d->playback.internalChannels == BL_PB_CHANNELS && d->playback.internalSampleRate == rate;
+}
+
+/* Opens the device in `fmt` at `rate` (0 = the device's own rate). An exclusive device is refused unless it runs exactly so; a shared one
+ * may convert. */
 static ma_result bl_pb_device_open(bl_pb_engine *e, uint32_t rate, ma_format fmt, int exclusive) {
     ma_device_config dc = ma_device_config_init(ma_device_type_playback);
     dc.playback.format = fmt;
@@ -451,10 +458,12 @@ static ma_result bl_pb_device_open(bl_pb_engine *e, uint32_t rate, ma_format fmt
     dc.sampleRate = rate;
     dc.dataCallback = bl_pb_device_cb;
     dc.pUserData = e;
-    ma_result r = ma_device_init(NULL, &dc, &e->device);
+    /* Only WASAPI has a real exclusive mode. Left to choose, miniaudio goes on to DirectSound, whose "exclusive" Windows still mixes and converts. */
+    static const ma_backend wasapi = ma_backend_wasapi;
+    ma_result r = exclusive ? ma_device_init_ex(&wasapi, 1, NULL, &dc, &e->device) : ma_device_init(NULL, &dc, &e->device);
     if (r != MA_SUCCESS) return r;
     if (e->device.playback.format != fmt || e->device.playback.channels != BL_PB_CHANNELS ||
-        (rate != 0 && e->device.sampleRate != rate)) {
+        (rate != 0 && e->device.sampleRate != rate) || (exclusive && !bl_pb_runs_as_asked(&e->device, rate, fmt))) {
         ma_device_uninit(&e->device);
         return MA_INVALID_OPERATION;
     }
