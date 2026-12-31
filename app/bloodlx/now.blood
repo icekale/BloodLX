@@ -13,8 +13,15 @@ pub struct Now {
     pub pane: NowPane = .Lyrics
     /// The share of the song the pointer is at, on a progress bar.
     pub peek: Option<f32> = .None
-    /// Whether the popover of the header is open: the size of the lyrics, or the styles of the stage.
+    /// Whether the popover of the header is open: the size of the lyrics, or the styles of the stage; the row of the styles that is lit; and whether the
+    /// press that opened them still lasts.
     pub pop: bool = false
+    pub mark: Option<u64> = .None
+    pub down: bool = false
+    /// Whether the words of the stage throw sparks as they are sung.
+    pub sparks: bool = false
+    /// The stage was used later than the lyrics, so the page opens on it at the next start.
+    pub on_stage: bool = false
     /// How far the lyrics are scrolled while the user looks around in them. None while they follow the song.
     pub browse: Option<f32> = .None
     /// The song the page shows, and whether no picture has shown it yet (now_shown): its lyrics start at their top and then glide to where the song is,
@@ -78,6 +85,12 @@ pub enum NowMsg {
     Follow
     /// The popover of the header opens or closes.
     Pop(bool)
+    /// The popover with the styles of the stage opens as its button goes down, or opens with that row lit, or lights another of its rows or none.
+    Press
+    Styles(u64)
+    Mark(Option<u64>)
+    /// The words of the stage throw sparks, or do not any more.
+    Sparks
     /// The speaker: silence, or back to the volume before it, half of it at least.
     Mute
     /// The pointer goes down on a part of the page, there down or across the window at that time, moves there with it, and lets it go. The size is
@@ -99,7 +112,14 @@ pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
         }
         .Browse(by, y, most) => s.now.browse = .Some(std.num.clamp((s.now.browse ?? y) + by, 0.0, most))
         .Follow => s.now.browse = .None
-        .Pop(open) => s.now.pop = open
+        .Pop(open) => s.now.show_pop(open)
+        .Press => s.now.show_pop(true, .None, true)
+        .Styles(i) => s.now.show_pop(true, .Some(i))
+        .Mark(i) => s.now.mark = i
+        .Sparks => {
+            s.now.sparks = !s.now.sparks
+            s.now.show_pop(false)
+        }
         .Mute => {
             let was = s.volume
             set_volume(mut s, if was > 0.0 { 0.0 } else { std.num.max(s.now.loud, 0.5) })
@@ -113,6 +133,13 @@ pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
             if h.swipe { s.now.held = .Some(Held { by: h.by + by, at_ns: now, ..h }) }
         }
     }
+}
+
+/// Opens or closes the popover of the header, with that row lit.
+pub fn Now.show_pop(mut n: Now, open: bool, mark: Option<u64> = .None, down: bool = false) {
+    n.pop = open
+    n.mark = mark
+    n.down = down
 }
 
 /// How long two fingers rest before the cover they push goes on by itself.
@@ -167,7 +194,8 @@ pub fn toggle_now(mut s: State) {
 
 priv fn show_pane(mut s: State, pane: NowPane) {
     s.now.pane = pane
-    s.now.pop = false
+    if pane is .Lyrics | .Stage { s.now.on_stage = pane is .Stage }
+    s.now.show_pop(false)
     s.now.peek = .None
 }
 
@@ -224,9 +252,9 @@ pub fn rise(p: f32, n: u64) -> f32 {
 // ---- What the window does for the page ----
 
 /// Whether the page moves without the song: the backdrop waits for a cover, comes to rest or fades from one song's to the next, or a light runs over the
-/// waiting lines.
+/// place of the words that are still to come.
 pub fn now_busy(s: State) -> bool {
-    s.now_open && (s.now.flow.busy() || s.now.flow_for != s.now.song || s.now.pane is .Lyrics && waits_for_words(s))
+    s.now_open && (s.now.flow.busy() || s.now.flow_for != s.now.song || s.now.pane is .Lyrics | .Stage && waits_for_words(s))
 }
 
 /// A picture has shown the page: what it shows is not new any more. True when the next picture is to follow at once, as what moves in starts there.

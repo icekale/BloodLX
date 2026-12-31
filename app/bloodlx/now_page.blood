@@ -117,7 +117,7 @@ priv fn now_page(s: State, mut v: ui.View<Msg>, z: NowSheet) {
                 }
             }
         }
-        .Stage => stage_pane(s, mut v, now_inks(s, z, z.w / 2.0, z.h / 2.0))
+        .Stage => stage_pane(s, mut v, z)
         .Wall => wall_pane(s, mut v, now_inks(s, z, z.w / 2.0, z.h / 2.0))
     }
     now_header(s, mut v, z)
@@ -166,9 +166,9 @@ priv fn now_header(s: State, mut v: ui.View<Msg>, z: NowSheet) {
         v.row("now-tabs", ui.Box { w: .Fill, h: .Fill, gap: if z.w < 960.0 { 14.0 } else { 22.0 }, align: .Center, justify: .Center }) { mut v =>
             for p in NOW_PANES { now_tab(s, mut v, now_inks(s, z, z.w / 2.0, NOW_HEAD / 2.0), z, p) }
         }
-        let right: f32 = if title_bar_inset() > 0.0 { 12.0 } else { 150.0 }
+        let right = head_right()
         v.row("now-tool-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right, bottom: 0.0, specified: true } }) { mut v =>
-            now_tool(s, mut v, now_inks(s, z, z.w - right - 17.0, NOW_HEAD / 2.0))
+            now_tool(s, mut v, z, now_inks(s, z, z.w - right - 17.0, NOW_HEAD / 2.0))
         }
     }
 }
@@ -213,23 +213,41 @@ priv fn now_tab(s: State, mut v: ui.View<Msg>, c: Palette, z: NowSheet, p: NowPa
     }
 }
 
-/// The pane's own button at the right end of the header.
-priv fn now_tool(s: State, mut v: ui.View<Msg>, c: Palette) {
-    if !(s.now.pane is .Lyrics) { return }
-    let label = t(s.lang, "歌词字号", "Lyric size")
-    let k = if s.now.pop { 1.0 } else { lit(s, mut v, "now-tool") }
-    let look = v.style(ui.Style { bg: .Some(pale(c, if s.now.pop { 0.14 } else { 0.09 * k })), pressed_bg: .Some(pale(c, 0.14)), radius: 999.0, transition: .Snap })
-    v.row("now-tool", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: look }) { mut v =>
-        v.on_click(.Now(.Pop(!s.now.pop)))
-        v.describe(if s.now.pop { ui.EXPANDED } else { 0u8 }, label)
-        v.text("name", "Aa", v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(pale(c, lerp(0.65, 1.0, k))) }))
+/// The pane's own button at the right end of the header: the size of the lyrics, or the styles of the stage. Those open like a menu as the button goes
+/// down, and the pointer may stay down until it is on one of them.
+priv fn now_tool(s: State, mut v: ui.View<Msg>, z: NowSheet, c: Palette) {
+    let (open, stage) = (s.now.pop, s.now.pane is .Stage)
+    if !stage && !(s.now.pane is .Lyrics) { return }
+    let label = if stage { t(s.lang, "律动效果", "Stage style") } else { t(s.lang, "歌词字号", "Lyric size") }
+    let k = if open { 1.0 } else { lit(s, mut v, "now-tool") }
+    let turn = v.spring("now-tool-turn", if open { 1.0 } else { 0.0 }, over(0.14))
+    let on = s.ring == v.scope_id().child("now-tool")
+    let look = v.style(ui.Style { bg: .Some(pale(c, if open { 0.14 } else { 0.09 * k })), pressed_bg: .Some(pale(c, 0.14)), radius: 999.0, transition: .Snap })
+    let pad = if stage { sides(10.0, 0.0, 8.0, 0.0) } else { ui.Insets.xy(9.0, 0.0) }
+    v.row("now-tool", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 4.0, align: .Center, pad, style: look }) { mut v =>
+        v.on_click(.Now(.Pop(!open)))
+        if stage && on { for (key, i) in [(ui.KeyIn.Enter, 0u64), (.Space, 0), (.Down, 0), (.Up, 3)] { v.on_key(key, ui.Mods {}, .Now(.Styles(i))) } }
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, label)
+        let (name, face) = if stage { (stage_style_name(s, s.stage_style).0, if open { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }) } else { ("Aa", ui.FACE_SEMIBOLD) }
+        v.text("name", name, v.style(ui.Style { font: font(13.0, face), color: .Some(pale(c, lerp(0.65, 1.0, k))) }))
+        if stage { chevron(mut v, 11.0, pale(c, if open { 1.0 } else { 0.55 }), turn) }
     }
-    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        let at = style_under(z.w, e.rect.x + e.x, e.rect.y + e.y)
+        match e.kind {
+            .Down { button, .. } if stage && button is .Left => .Send(.Now(.Press))
+            .Move if s.now.down => if s.now.mark == at { .Take } else { .Send(.Now(.Mark(at))) }
+            .Up { .. } if s.now.down => .Send(match at { .Some(i) => style_msg(i), .None => .Now(.Pop(true)) })
+            .Cancel if s.now.down => .Send(.Now(.Pop(true)))
+            _ => hint_reply(s, e, label)
+        }
+    })
 }
 
 /// What the header's tool opens.
 priv fn now_pop(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     size_pop(s, mut v, z, s.now.pop && s.now.pane is .Lyrics)
+    style_pop(s, mut v, z, s.now.pop && s.now.pane is .Stage)
 }
 
 // ---- The cover and what lies under it ----
@@ -255,7 +273,8 @@ priv const COVER_REST: motion.Token = motion.Token {
 
 /// The cover of the song that plays, `side` points wide and `r` round with its corner at x, y once the page is up. It flies there from the bar. While the
 /// music rests it has `rest` of its size. One that `slides` goes aside with the pointer and makes room for the next song's; the others are only replaced.
-pub fn now_cover(s: State, mut v: ui.View<Msg>, z: NowSheet, x: f32, y: f32, side: f32, r: f32, rest: f32 = 0.88, slides: bool = false) {
+/// Its shadow lies `drop` points under it and is soft over `soft`.
+pub fn now_cover(s: State, mut v: ui.View<Msg>, z: NowSheet, x: f32, y: f32, side: f32, r: f32, rest: f32 = 0.88, slides: bool = false, drop: f32 = 30.0, soft: f32 = 60.0) {
     let from = bar_cover_rect(z.h)
     let beat = v.spring("now-cover-rest", if sounds(s) { 1.0 } else { rest }, COVER_REST)
     let hot = v.hover_within(v.scope_id().child("now-cover-at").child("now-cover"))
@@ -265,13 +284,14 @@ pub fn now_cover(s: State, mut v: ui.View<Msg>, z: NowSheet, x: f32, y: f32, sid
     let (left, top) = (lerp(from.x, x, z.p) + (small - big) / 2.0, lerp(from.y, y, z.p) + (small - big) / 2.0)
     let part = big / side
     let empty = ui.Gradient { from: plate(now_inks(s, z, x + side / 2.0, y), 0.08).bg, to: plate(now_inks(s, z, x + side / 2.0, y + side), 0.08).bg, vertical: true }
-    let face = CoverFace { side: big, part, r: lerp(BAR_COVER_R, r, z.p) * (big / small), empty }
+    let face = CoverFace { side: big, part, r: lerp(BAR_COVER_R, r, z.p) * (big / small), empty, drop: drop * part, soft: soft * part }
     let swipes = s.now.held is .Some(h) && h.swipe
     v.col("now-cover-at", ui.Box { w: .Hug, h: .Hug, pad: at_point(left, top) }) { mut v =>
         v.row("now-cover", ui.Box { w: .Fixed { pt: big }, h: .Fixed { pt: big }, justify: .Center }) { mut v =>
             v.describe_image(t(s.lang, "专辑封面", "Album cover"))
             if !slides {
-                cover_face(mut v, "face", face, big_picture(s), 0.0, 1.0, 1.0)
+                // A large picture shown this small would sparkle.
+                cover_face(mut v, "face", face, if side < 100.0 { small_picture(s) } else { big_picture(s) }, 0.0, 1.0, 1.0)
                 return
             }
             let turn = s.now.turn
@@ -310,20 +330,22 @@ pub fn now_cover(s: State, mut v: ui.View<Msg>, z: NowSheet, x: f32, y: f32, sid
     }
 }
 
-/// How a cover of the page looks: its side in the window, that as a share of its own, its corners, and what shows until its picture is there.
+/// How a cover of the page looks: its side in the window, that as a share of its own, its corners, what shows until its picture is there, and its shadow.
 @derive(Copy)
 priv struct CoverFace {
     pub side: f32
     pub part: f32
     pub r: f32
     pub empty: ui.Gradient
+    pub drop: f32
+    pub soft: f32
 }
 
 /// One cover with its shadow, `x` points into the box it lies in, seen at `seen` and `size` times as large.
 priv fn cover_face(mut v: ui.View<Msg>, key: str, f: CoverFace, pic: Option<ui.ImageId>, x: f32, seen: f32, size: f32) {
     v.col("${key}-at", ui.Box { w: .Hug, h: .Hug, pad: at_point(x, 0.0) }) { mut v =>
         v.stack(key, ui.Box { w: .Fixed { pt: f.side }, h: .Fixed { pt: f.side }, style: v.style(ui.Style { opacity: seen, scale: size, transition: .Snap }) }) { mut v =>
-            cast(mut v, "shade", 30.0 * f.part, 60.0 * f.part, 12.0 * f.part, f.r, 0.55)
+            if f.soft > 0.0 { cast(mut v, "shade", f.drop, f.soft, 12.0 * f.part, f.r, 0.55) }
             v.stack("plate", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { gradient: .Some(f.empty), radius: f.r, clip_children: true, transition: .Snap }) }) { mut v =>
                 if pic is .Some(id) { v.image("picture", ui.Size { w: f.side, h: f.side }, id) }
             }
@@ -339,6 +361,12 @@ priv fn big_picture(s: State) -> Option<ui.ImageId> {
     let .Some(tr) = s.queue.current() else { return .None }
     let id = picture_of(s.pics, cover_of(tr), .Large)
     if id.is_none() { song_pic(s, tr, true) } else { .Some(id) }
+}
+
+/// The song's cover as the player bar has it.
+pub fn small_picture(s: State) -> Option<ui.ImageId> {
+    let .Some(tr) = s.queue.current() else { return .None }
+    song_pic(s, tr, true)
 }
 
 /// One line of text, its box a third higher than its size, ending in "…" where it is too long.
@@ -402,6 +430,15 @@ pub fn by_line(s: State, mut v: ui.View<Msg>, c: Palette, tr: Track, whole: bool
             if left < 8.0 { break }
         }
     }
+}
+
+/// How wide by_line draws the song's singers where it has the room.
+pub fn by_width(s: State, mut v: ui.View<Msg>, tr: Track, size: f32) -> f32 {
+    let (people, face) = (singers_of(tr.singer), font(size, ui.FACE_REGULAR))
+    if !is_platform(tr.source) { return v.measure_text(if people.is_empty() { t(s.lang, "本地文件", "Local file") } else { tr.singer }, face) + 2.0 }
+    let wide: f32 = 0.0
+    for i in 0..people.len() { wide += std.f32.ceil(v.measure_text(people[i], face)) + 1.0 + if i > 0 { v.measure_text(", ", face) } else { 0.0 } }
+    wide
 }
 
 /// The times under the bar, and between them what a file without loss is called.
