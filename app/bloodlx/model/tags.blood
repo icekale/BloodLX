@@ -1,0 +1,741 @@
+/// What stands inside a song's file: its names, its length, its picture and its words. MP3, FLAC and WAV are read as Lilt 0.8.3 reads them
+/// (internal/localmusic, ported; see NOTICE), and M4A, Ogg, AIFF and AAC in the same small way. A file is known by what is in it, not by its name.
+/// Files are not to be trusted: `Pieces` is the only place that reads, it never goes past the end of the file, whatever a part of it says of its
+/// size, and every walk over parts has an end.
+namespace bloodlx
+
+/// What to read beside the names: the length needs a look at the sound, and the picture and the words are large.
+@derive(Copy, Eq)
+pub enum TagWant { Length, Picture, Words }
+
+pub struct Tags {
+    /// The names, "" where the file gives none. Several singers are joined with "、".
+    pub title: str = ""
+    pub singer: str = ""
+    pub album: str = ""
+    /// In milliseconds, 0 when the file does not say. Read for `.Length`.
+    pub ms: u64 = 0
+    /// Whether there is a picture inside. Its bytes are read for `.Picture`.
+    pub picture: bool = false
+    pub pic: Vec<u8> = []
+    /// Read for `.Words`.
+    pub words: str = ""
+}
+
+/// The most that is read of a name, of the words and of a picture, in bytes. A larger picture is left out.
+const NAME_MAX: u64 = 4096
+const WORDS_MAX: u64 = 1048576
+const PIC_MAX: u64 = 33554432
+/// What is read of a picture when only its presence is asked: its kind and what is said of it stand in front.
+const PIC_HEAD: u64 = 1024
+/// The most frames, blocks, boxes or pages a walk goes over; real files have some dozens, and a large picture in an Ogg file some hundreds.
+const PARTS_MAX: u64 = 4096
+/// One read brings at least this much, as small parts stand close together.
+const CHUNK: u64 = 16384
+
+/// A piece of a file.
+@derive(Copy)
+priv struct Span { at: u64, len: u64 }
+
+/// A piece of a file that has a name, as frames, chunks and boxes do.
+priv struct Named { name: str, body: Span }
+
+/// The bytes a walk goes over: pieces of the file, one after the other, and the piece of the file read last.
+priv struct Pieces {
+    pieces: Vec<Span>
+    /// The length of the file.
+    end: u64
+    held: Vec<u8> = []
+    from: u64 = 0
+}
+
+/// What the parts of a file have said so far.
+priv struct Found {
+    want: TagWant
+    tags: Tags = Tags {}
+    singers: Vec<str> = []
+    /// The singers of the album, for a song that names none of its own.
+    hosts: Vec<str> = []
+    /// What a poorer tag in the same file says; it counts where the better one is silent.
+    spare: Tags = Tags {}
+    /// Whether the picture kept is the front cover, which wins over the others.
+    front: bool = false
+    /// The length an ID3 tag gives.
+    said_ms: u64 = 0
+}
+
+/// What the file at `path` says of its song. None when it cannot be read.
+pub fn read_tags(path: str, want: TagWant) -> Option<Tags> needs { std.sys.Fs, tray.Native } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(fd) => fd
+        .Err(_) => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = match try std.sys.Fs.size(fd) {
+        // No song has 1 TiB, and below it no sum of sizes comes near the end of the numbers.
+        .Ok(n) if n < 1099511627776 => n
+        _ => return .None
+    }
+    let s = Pieces { pieces: [Span { at: 0, len: size }], end: size }
+    let f = Found { want }
+    let at: u64 = 0
+    for _ in 0..PARTS_MAX {
+        let next = id3v2(mut s, fd, at, size, mut f)
+        if next == at { break }
+        at = next
+    }
+    let head = s.cut(fd, at, 8)
+    let inside = Span { at: at + 12, len: size - std.num.min(size, at + 12) }
+    match name_at(head, 0, 4) {
+        "fLaC" => flac(mut s, fd, at + 4, mut f)
+        "OggS" => ogg(mut s, fd, at, mut f)
+        "RIFF" => chunks(mut s, fd, inside, .Wav, mut f)
+        "FORM" => chunks(mut s, fd, inside, .Aiff, mut f)
+        _ => if name_at(head, 4, 4) == "ftyp" { mp4(mut s, fd, mut f) } else { frames_of_sound(mut s, fd, at, mut f) }
+    }
+    let Found { tags, singers, hosts, spare, .. } = move f
+    if tags.title.is_empty() { tags.title = spare.title.clone() }
+    if tags.album.is_empty() { tags.album = spare.album.clone() }
+    if singers.is_empty() { singers.push(spare.singer.clone()) }
+    let own = split_singers(singers)
+    tags.singer = std.text.join(if own.is_empty() { split_singers(hosts) } else { own }, "、")
+    .Some(tags)
+}
+
+/// The singers that `values` name, each once. A file gives them as one text or as several.
+pub fn split_singers(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        let row = if std.text.eq_ignore_ascii_case(v.trim(), "AC/DC") { v.clone() } else { v.replace("/", "、").replace(";", "、").replace("；", "、") }
+        for one in std.text.split(row, "、") {
+            if !one.trim().is_empty() && !out.contains(one.trim()) { out.push(one.trim()) }
+        }
+    }
+    out
+}
+
+/// Text that does not say how it is written: by its mark, as UTF-8, as GBK, which old Chinese files are in, or as Windows-1252.
+pub fn text_of(b: [u8]) -> str needs { tray.Native } {
+    if b.len() >= 2 && (b[0] == 0xFFu8 && b[1] == 0xFEu8 || b[0] == 0xFEu8 && b[1] == 0xFFu8) { return utf16_text(b) }
+    let b = if b.len() >= 3 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 { b[3..] } else { b }
+    match try std.text.from_utf8_slice(b) {
+        .Ok(text) => text
+        // A name that was cut to fit its place may end in half a character.
+        .Err(_) => if western(b) { std.text.from_windows_1252(b) } else { tray.from_gbk(b) ?? tray.from_gbk(b[..b.len() - 1]) ?? std.text.from_utf8_lossy(b) }
+    }
+}
+
+/// Whether the bytes above 127 can be the accents of a western text: a letter, a blank or nothing comes behind each. Behind the first byte of a
+/// Chinese character mostly another one above 127 comes.
+/// shortcut: two accents in a row, as in "Größe", are taken for a Chinese character, as Lilt takes every accent; upgrade when such a name turns up.
+priv fn western(b: [u8]) -> bool {
+    for i in 1..b.len() {
+        if b[i - 1] >= 128u8 && b[i] >= 64u8 && !std.text.is_ascii_alpha(b[i]) { return false }
+    }
+    true
+}
+
+/// UTF-16: the low byte first when its mark says so, else the high byte first.
+priv fn utf16_text(b: [u8]) -> str {
+    let low_first = b.len() >= 2 && b[0] == 0xFFu8 && b[1] == 0xFEu8
+    let units: Vec<u16> = []
+    for i in 0..b.len() / 2 {
+        units.push(if low_first { std.bytes.load_u16_le(b, i * 2) } else { std.bytes.load_u16_be(b, i * 2) })
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// A name as one line: without the marks and control characters some files hold, and not endless.
+priv fn name_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if out.len() >= 600 { break }
+        if c < 32 || c == 127 { out.push(" ") } else if c != 0xFEFF { out.push_scalar(c) }
+    }
+    out.trim()
+}
+
+/// Words as lines, without the marks and zeros some files hold.
+priv fn clean_words(text: str) -> str { text.replace("\0", "").replace("\u{FEFF}", "").trim() }
+
+/// A number of samples as milliseconds; 0 for one that no song has.
+priv fn ms_of(samples: u64, rate: u64) -> u64 {
+    // Seven days, which also keeps the product small.
+    if rate == 0 || samples / rate > 604800 { 0 } else { samples * 1000 / rate }
+}
+
+/// A number with its high byte first; `b` has 8 bytes at the most.
+priv fn be(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { n = n << 8 | x.to_u64() }
+    n
+}
+
+/// A number with its low byte first.
+priv fn le(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() { n = n << 8 | b[b.len() - 1 - i].to_u64() }
+    n
+}
+
+/// A number of ID3: 7 bits in each byte.
+priv fn sevens(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { n = n << 7 | (x & 0x7Fu8).to_u64() }
+    n
+}
+
+/// The name of `n` bytes at `at`, as frames, chunks and boxes have it; "" when `b` is shorter.
+priv fn name_at(b: [u8], at: u64, n: u64) -> str {
+    if b.len() < at + n { "" } else { std.text.from_windows_1252(b[at..at + n]) }
+}
+
+/// The `n` bytes at `at`, or as many as there are.
+priv fn Pieces.cut(mut s: Pieces, fd: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    let (at, n) = (at, n)
+    for i in 0..s.pieces.len() {
+        let p = s.pieces[i]
+        if at >= p.len {
+            at -= p.len
+            continue
+        }
+        let part = std.num.min(n, p.len - at)
+        s.add(fd, p.at + at, part, mut out)
+        n -= part
+        at = 0
+        if n == 0 { break }
+    }
+    out
+}
+
+/// Adds the `n` bytes at `at` of the file to `out`; none when it ends before.
+priv fn Pieces.add(mut s: Pieces, fd: std.os.Fd, at: u64, n: u64, mut out: Vec<u8>) needs { std.sys.Fs } {
+    let left = s.end - std.num.min(s.end, at)
+    if at < s.from || at + n > s.from + s.held.len() {
+        s.held = std.sys.Fs.read_exact_at(fd, at, std.num.min(std.num.max(n, CHUNK), left)) ?? []
+        s.from = at
+    }
+    if at + n <= s.from + s.held.len() { out.push_bytes(s.held[at - s.from..at - s.from + n]) }
+}
+
+/// Reads the ID3v2 tag at `at`, when one stands there before `end`, and answers where it ends.
+priv fn id3v2(mut s: Pieces, fd: std.os.Fd, at: u64, end: u64, mut f: Found) -> u64 needs { std.sys.Fs, tray.Native } {
+    let h = s.cut(fd, at, 10)
+    if h.len() < 10 || name_at(h, 0, 3) != "ID3" { return at }
+    let (version, flags, from, len) = (h[3], h[5], at + 10, sevens(h[6..10]))
+    let to = std.num.min(from + len, end)
+    if version >= 2u8 && version <= 4u8 && from <= to {
+        if flags & 0x80u8 == 0u8 {
+            id3_frames(mut s, fd, Span { at: from, len: to - from }, version, flags, mut f)
+        } else if to - from <= PIC_MAX {
+            // A zero was put behind each FF of the whole tag; the sizes in it count without them.
+            let whole = without_zeros(s.cut(fd, from, to - from))
+            let all = Span { at: 0, len: whole.len() }
+            let inner = Pieces { pieces: [all], end: all.len, held: whole }
+            id3_frames(mut inner, fd, all, version, flags, mut f)
+        }
+    }
+    from + len + if version == 4u8 && flags & 0x10u8 != 0u8 { 10 } else { 0 }
+}
+
+/// Without the zero that ID3 puts behind each FF.
+priv fn without_zeros(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        if b[i] != 0u8 || i == 0 || b[i - 1] != 0xFFu8 { out.push(b[i]) }
+    }
+    out
+}
+
+priv fn id3_frames(mut s: Pieces, fd: std.os.Fd, all: Span, version: u8, flags: u8, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let (at, end, old) = (all.at, all.at + all.len, version == 2u8)
+    if !old && flags & 0x40u8 != 0u8 {
+        // More about the tag, of no use here. Version 2.4 counts these 4 bytes too.
+        let b = s.cut(fd, at, 4)
+        let more = if version == 4u8 { sevens(b) } else { be(b) + 4 }
+        if more >= 4 && more <= end - at { at += more }
+    }
+    let (letters, head): (u64, u64) = if old { (3, 6) } else { (4, 10) }
+    for _ in 0..PARTS_MAX {
+        if end - at < head { return }
+        let h = s.cut(fd, at, head)
+        if h.len() < head { return }
+        for i in 0..letters { if !std.text.is_ascii_upper(h[i]) && !std.text.is_ascii_digit(h[i]) { return } }
+        let size = h[letters..letters * 2].to_vec()
+        // Version 2.4 has 7 bits in a byte, but some programs wrote 8.
+        let plain = version != 4u8 || be(size) & 0x80808080 != 0
+        let len = if plain { be(size) } else { sevens(size) }
+        at += head
+        if len > end - at { return }
+        id3_frame(mut s, fd, Named { name: name_at(h, 0, letters), body: Span { at, len } }, version, if old { 0u8 } else { h[9] }, mut f)
+        at += len
+    }
+}
+
+priv fn id3_frame(mut s: Pieces, fd: std.os.Fd, p: Named, version: u8, flags: u8, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let most = match p.name {
+        "TIT2" | "TT2" | "TALB" | "TAL" | "TPE1" | "TP1" | "TPE2" | "TP2" | "TLEN" | "TLE" => NAME_MAX
+        "USLT" | "ULT" if f.want == .Words => WORDS_MAX
+        "APIC" | "PIC" if p.body.len <= PIC_MAX => if f.want == .Picture { PIC_MAX } else { PIC_HEAD }
+        _ => return
+    }
+    let b = id3_body(s.cut(fd, p.body.at, std.num.min(p.body.len, most)), version, flags)
+    match p.name {
+        "TIT2" | "TT2" => if f.tags.title.is_empty() { f.tags.title = id3_values(b).get_cloned(0) ?? "" }
+        "TALB" | "TAL" => if f.tags.album.is_empty() { f.tags.album = id3_values(b).get_cloned(0) ?? "" }
+        "TPE1" | "TP1" => f.singers.append_move(id3_values(b))
+        "TPE2" | "TP2" => f.hosts.append_move(id3_values(b))
+        "TLEN" | "TLE" => if f.said_ms == 0 {
+            let ms: Option<u64> = try std.num.parse_u64(id3_values(b).get_cloned(0) ?? "")
+            f.said_ms = ms_of(ms ?? 0, 1000)
+        }
+        "USLT" | "ULT" => if f.tags.words.is_empty() && b.len() > 4 {
+            // The language stands in front, 3 letters, and what the words are.
+            if behind_text(b, 4, b[0]) is .Some(at) { f.tags.words = clean_words(id3_text(b[0], b[at..])) }
+        }
+        _ => id3_picture(b, version == 2u8, mut f)
+    }
+}
+
+/// What a frame holds, without what its flags put in front of it and in between; nothing when it is encrypted or damaged.
+priv fn id3_body(b: Vec<u8>, version: u8, flags: u8) -> Vec<u8> {
+    // Encrypted, a group in 1 byte, a length in 4 bytes, a zero behind each FF, packed.
+    let (locked, group, long, zeros, packed): (u8, u8, u8, u8, u8) = if version == 4u8 { (4, 64, 1, 2, 8) } else { (64, 32, 128, 0, 128) }
+    let front: u64 = (if flags & group != 0u8 { 1 } else { 0 }) + (if flags & long != 0u8 { 4 } else { 0 })
+    if flags & locked != 0u8 || front > b.len() { return [] }
+    let body = if flags & zeros != 0u8 { without_zeros(b[front..]) } else { b[front..].to_vec() }
+    if flags & packed == 0u8 { return body }
+    std.compress.deflate.inflate_zlib(body, .{ max_out: PIC_MAX }) ?? []
+}
+
+/// The values of a text frame: there is a zero between several.
+priv fn id3_values(b: [u8]) -> Vec<str> needs { tray.Native } {
+    let out: Vec<str> = []
+    if b.len() < 2 { return out }
+    for v in std.text.split(id3_text(b[0], b[1..]), "\0") {
+        let name = name_line(v)
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+/// The text of a frame, whose first byte says how it is written: 1 and 2 are UTF-16, 0 is Latin-1, which many files say of GBK, and 3 is UTF-8.
+priv fn id3_text(kind: u8, b: [u8]) -> str needs { tray.Native } { if kind == 1u8 || kind == 2u8 { utf16_text(b) } else { text_of(b) } }
+
+/// Behind the text that starts at `at` and ends with a zero, of two bytes when it is UTF-16. None when it does not end.
+priv fn behind_text(b: [u8], at: u64, kind: u8) -> Option<u64> {
+    let step: u64 = if kind == 1u8 || kind == 2u8 { 2 } else { 1 }
+    let at = at
+    while at + step <= b.len() {
+        if b[at] == 0u8 && b[at + step - 1] == 0u8 { return .Some(at + step) }
+        at += step
+    }
+    .None
+}
+
+/// The picture of an ID3 frame: how the text on it is written, its type, what it shows, that text, and its bytes.
+priv fn id3_picture(b: [u8], old: bool, mut f: Found) {
+    if b.len() < 5 { return }
+    // The type is "image/png" and a zero, or in version 2.2 "PNG". "-->" stands for an address in place of the picture.
+    let end = if old { 4 } else { b.find_byte(1, b.len(), 0u8) + 1 }
+    if end >= b.len() || name_at(b, 1, 3) == "-->" { return }
+    if behind_text(b, end + 1, b[0]) is .Some(at) { f.see(b[end] == 3u8, b[at..]) }
+}
+
+/// Takes a picture's bytes, or the first of them: the first picture, unless the front cover comes later.
+priv fn Found.see(mut f: Found, front: bool, b: [u8]) {
+    if b.is_empty() || f.tags.picture && (f.front || !front) { return }
+    f.tags.picture = true
+    f.front = front
+    if f.want == .Picture { f.tags.pic = b.to_vec() }
+}
+
+/// A FLAC file: blocks, each with its kind and its size in front.
+priv fn flac(mut s: Pieces, fd: std.os.Fd, from: u64, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let at = from
+    for _ in 0..PARTS_MAX {
+        let h = s.cut(fd, at, 4)
+        if h.len() < 4 { return }
+        let body = Span { at: at + 4, len: be(h[1..4]) }
+        match h[0] & 0x7Fu8 {
+            0 => {
+                let b = s.cut(fd, body.at, 18)
+                // The rate has 20 bits, and the number of samples 36.
+                if b.len() == 18 { f.tags.ms = ms_of(be(b[13..18]) & 0xFFFFFFFFF, be(b[10..13]) >> 4) }
+            }
+            4 => comments(mut s, fd, body, mut f)
+            6 => if body.len <= PIC_MAX {
+                let b = s.cut(fd, body.at, if f.want == .Picture { body.len } else { std.num.min(body.len, PIC_HEAD) })
+                flac_picture(b, body.len, mut f)
+            }
+            _ => {}
+        }
+        at = body.at + body.len
+        if h[0] >= 128u8 { return }
+    }
+}
+
+/// A FLAC picture block of `len` bytes, or the first of them.
+priv fn flac_picture(b: [u8], len: u64, mut f: Found) {
+    let r = std.bytes.Reader.new(b)
+    let .Some(kind) = r.u32_be() else { return }
+    let .Some(n) = r.u32_be() else { return }
+    let .Some(mime) = r.take(n.to_u64()) else { return }
+    let .Some(n) = r.u32_be() else { return }
+    // Behind the text on the picture: its width, height, depth and number of colours.
+    let .Some(_) = r.skip(n.to_u64() + 16) else { return }
+    let .Some(n) = r.u32_be() else { return }
+    let from = r.pos()
+    if from + n.to_u64() > len || std.bytes.eq(mime, b"-->") { return }
+    f.see(kind == 3u32, b[from..std.num.min(b.len(), from + n.to_u64())])
+}
+
+/// The comments of FLAC and Ogg files: who wrote them, and then lines like "TITLE=…" in UTF-8.
+priv fn comments(mut s: Pieces, fd: std.os.Fd, all: Span, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let end = all.at + all.len
+    let at = all.at + 4 + le(s.cut(fd, all.at, 4))
+    let count = le(s.cut(fd, at, 4))
+    at += 4
+    for _ in 0..std.num.min(count, PARTS_MAX) {
+        let len = le(s.cut(fd, at, 4))
+        at += 4
+        if at >= end || len > end - at { return }
+        let h = s.cut(fd, at, std.num.min(len, 32))
+        let key = h[..].find_byte(0, h.len(), '=')
+        let value = Span { at: at + key + 1, len: len - std.num.min(len, key + 1) }
+        at += len
+        let name = std.text.upper(name_at(h, 0, key))
+        let most = match name {
+            "TITLE" | "ARTIST" | "ALBUMARTIST" | "ALBUM" => NAME_MAX
+            "LYRICS" | "UNSYNCEDLYRICS" if f.want == .Words => WORDS_MAX
+            // In base64, 4 letters for 3 bytes.
+            "METADATA_BLOCK_PICTURE" if value.len <= PIC_MAX => if f.want == .Picture { PIC_MAX } else { PIC_HEAD }
+            _ => continue
+        }
+        let b = s.cut(fd, value.at, std.num.min(value.len, most))
+        match name {
+            "TITLE" => if f.tags.title.is_empty() { f.tags.title = name_line(text_of(b)) }
+            "ALBUM" => if f.tags.album.is_empty() { f.tags.album = name_line(text_of(b)) }
+            "ARTIST" => f.singers.push(name_line(text_of(b)))
+            "ALBUMARTIST" => f.hosts.push(name_line(text_of(b)))
+            "METADATA_BLOCK_PICTURE" => flac_picture(std.enc.base64_decode_vec(b, .Standard) ?? [], value.len / 4 * 3, mut f)
+            _ => if f.tags.words.is_empty() { f.tags.words = clean_words(text_of(b)) }
+        }
+    }
+}
+
+/// A page of an Ogg file: the number of the stream it belongs to, the sizes of its pieces, and where they are.
+priv struct OggPage { stream: Vec<u8>, sizes: Vec<u8>, body: Span }
+
+priv fn ogg_page(mut s: Pieces, fd: std.os.Fd, at: u64) -> Option<OggPage> needs { std.sys.Fs } {
+    let h = s.cut(fd, at, 27)
+    if h.len() < 27 || name_at(h, 0, 4) != "OggS" { return .None }
+    let sizes = s.cut(fd, at + 27, h[26].to_u64())
+    let len: u64 = 0
+    for n in sizes { len += n.to_u64() }
+    .Some(OggPage { stream: h[14..18].to_vec(), body: Span { at: at + 27 + sizes.len(), len }, sizes })
+}
+
+/// An Ogg file with Vorbis or Opus. Its first page says how it sounds, the comments begin on the second, and the last one counts the samples.
+priv fn ogg(mut s: Pieces, fd: std.os.Fd, from: u64, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let .Some(first) = ogg_page(mut s, fd, from) else { return }
+    let head = s.cut(fd, first.body.at, 19)
+    let opus = name_at(head, 0, 8) == "OpusHead"
+    if head.len() < 19 || !opus && name_at(head, 1, 6) != "vorbis" { return }
+    let packet: Vec<Span> = []
+    let len: u64 = 0
+    let at = first.body.at + first.body.len
+    for _ in 0..PARTS_MAX {
+        let .Some(p) = ogg_page(mut s, fd, at) else { break }
+        at = p.body.at + p.body.len
+        if p.stream != first.stream { continue }
+        let piece = Span { at: p.body.at, len: 0 }
+        let done = false
+        for n in p.sizes {
+            piece.len += n.to_u64()
+            // The comments end with a piece of less than 255 bytes.
+            if n < 255u8 {
+                done = true
+                break
+            }
+        }
+        len += piece.len
+        packet.push(piece)
+        if done { break }
+    }
+    // "OpusTags", or a number and "vorbis", stands in front of the comments.
+    let front: u64 = if opus { 8 } else { 7 }
+    let inner = Pieces { pieces: packet, end: s.end }
+    if len > front { comments(mut inner, fd, Span { at: front, len: len - front }, mut f) }
+    if f.want != .Length { return }
+    // The largest page there is.
+    let tail = s.cut(fd, s.end - std.num.min(s.end, 65307), 65307)
+    let to = tail.len()
+    while std.bytes.rfind(tail[..to], b"OggS") is .Some(i) {
+        to = i
+        // A page on which no packet ends counts nothing.
+        if i + 18 <= tail.len() && tail[i + 14..i + 18] == first.stream && le(tail[i + 6..i + 14]) != 0xFFFFFFFFFFFFFFFF {
+            let samples = le(tail[i + 6..i + 14])
+            // Opus counts 48,000 a second, whatever went in, and says how many of the first ones to leave out.
+            let (skip, rate): (u64, u64) = if opus { (le(head[10..12]), 48000) } else { (0, le(head[12..16])) }
+            f.tags.ms = ms_of(samples - std.num.min(samples, skip), rate)
+            return
+        }
+    }
+}
+
+/// What a row of chunks is: a WAV file, whose sizes have their low byte first, the names in it, or an AIFF file.
+@derive(Copy, Eq)
+priv enum Chunks { Wav, Names, Aiff }
+
+/// The chunks of a WAV or AIFF file, each with its name and its size in front.
+priv fn chunks(mut s: Pieces, fd: std.os.Fd, all: Span, kind: Chunks, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let (at, end) = (all.at, all.at + all.len)
+    // The bytes of a second, and of the sound.
+    let (rate, sound): (u64, u64) = (0, 0)
+    for _ in 0..PARTS_MAX {
+        let h = if at + 8 <= end { s.cut(fd, at, 8) } else { [] }
+        if h.len() < 8 { break }
+        let said = if kind == .Aiff { be(h[4..8]) } else { le(h[4..8]) }
+        at += 8
+        let len = std.num.min(said, end - at)
+        match name_at(h, 0, 4) {
+            "fmt " => rate = le(s.cut(fd, at + 8, 4))
+            // A file written while it was recorded says 0, or more than there is.
+            "data" => if sound == 0 { sound = if said == 0 { end - at } else { len } }
+            "COMM" if kind == .Aiff => {
+                let b = s.cut(fd, at, 18)
+                if b.len() == 18 {
+                    // The rate is a number with 80 bits, whose first 16 say where its point is.
+                    let power = be(b[8..10])
+                    f.tags.ms = ms_of(be(b[2..6]), if power >= 16383 && power <= 16446 { be(b[10..18]) >> (16446 - power) } else { 0 })
+                }
+            }
+            "LIST" if kind == .Wav && len >= 4 => {
+                if name_at(s.cut(fd, at, 4), 0, 4) == "INFO" { chunks(mut s, fd, Span { at: at + 4, len: len - 4 }, .Names, mut f) }
+            }
+            "INAM" | "NAME" => f.spare.title = name_line(text_of(s.cut(fd, at, std.num.min(len, NAME_MAX))))
+            "IART" | "AUTH" => f.spare.singer = name_line(text_of(s.cut(fd, at, std.num.min(len, NAME_MAX))))
+            "IPRD" | "IALB" => f.spare.album = name_line(text_of(s.cut(fd, at, std.num.min(len, NAME_MAX))))
+            "id3 " | "ID3 " => { let _ = id3v2(mut s, fd, at, at + len, mut f) }
+            _ => {}
+        }
+        at += said + said % 2
+    }
+    if rate > 0 { f.tags.ms = ms_of(sound, rate) }
+}
+
+/// Takes the first box off `rest`. None when there is none, or it says it is larger than what is left.
+priv fn next_box(mut s: Pieces, fd: std.os.Fd, mut rest: Span) -> Option<Named> needs { std.sys.Fs } {
+    let h = s.cut(fd, rest.at, std.num.min(rest.len, 16))
+    if h.len() < 8 { return .None }
+    // 1 says that the size stands behind the name in 8 bytes, 0 that the box goes to the end.
+    let (size, head): (u64, u64) = match be(h[0..4]) {
+        0 => (rest.len, 8)
+        1 if h.len() == 16 => (be(h[8..16]), 16)
+        n => (n, 8)
+    }
+    if size < head || size > rest.len { return .None }
+    let body = Span { at: rest.at + head, len: size - head }
+    rest = Span { at: rest.at + size, len: rest.len - size }
+    .Some(Named { name: name_at(h, 4, 4), body })
+}
+
+/// What is in the first box of `all` with the first name of `path`, in there in the first one with the second name, and so on.
+priv fn box_in(mut s: Pieces, fd: std.os.Fd, all: Span, path: [str]) -> Option<Span> needs { std.sys.Fs } {
+    let all = all
+    for name in path {
+        let found: Option<Span> = .None
+        for _ in 0..PARTS_MAX {
+            let .Some(b) = next_box(mut s, fd, mut all) else { break }
+            if b.name == name {
+                found = .Some(b.body)
+                break
+            }
+        }
+        let .Some(inside) = found else { return .None }
+        all = inside
+    }
+    .Some(all)
+}
+
+/// The length of an M4A file as its moov gives it, for all of it or for its first track. A file that was written in pieces gives none there: each
+/// of its pieces, moof, counts its frames, which have 1024 samples.
+priv fn mp4_ms(mut s: Pieces, fd: std.os.Fd, moov: Span) -> u64 needs { std.sys.Fs } {
+    let rate: u64 = 0
+    for one in [box_in(mut s, fd, moov, ["mvhd"]), box_in(mut s, fd, moov, ["trak", "mdia", "mdhd"])] {
+        let .Some(at) = one else { return 0 }
+        // Its version says whether the times have 4 bytes or 8.
+        let b = s.cut(fd, at.at, 32)
+        if b.len() < 32 { return 0 }
+        let len = if b[0] == 1u8 { be(b[24..32]) } else { be(b[16..20]) }
+        rate = if b[0] == 1u8 { be(b[20..24]) } else { be(b[12..16]) }
+        // All ones stand for a length nobody knew.
+        if len > 0 && len != 0xFFFFFFFF { return ms_of(len, rate) }
+    }
+    let (rest, count) = (Span { at: 0, len: s.end }, 0u64)
+    for _ in 0..PARTS_MAX {
+        let .Some(b) = next_box(mut s, fd, mut rest) else { return ms_of(count * 1024, rate) }
+        if b.name == "moof" && box_in(mut s, fd, b.body, ["traf", "trun"]) is .Some(run) { count += be(s.cut(fd, run.at + 4, 4)) }
+    }
+    0
+}
+
+/// An M4A file: boxes in boxes.
+priv fn mp4(mut s: Pieces, fd: std.os.Fd, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let .Some(moov) = box_in(mut s, fd, Span { at: 0, len: s.end }, ["moov"]) else { return }
+    if f.want == .Length { f.tags.ms = mp4_ms(mut s, fd, moov) }
+    let .Some(meta) = box_in(mut s, fd, moov, ["udta", "meta"]) else { return }
+    // 4 bytes more stand in front of its boxes, but not in a file for QuickTime.
+    let more = if name_at(s.cut(fd, meta.at, 8), 4, 4) == "hdlr" { 0 } else { std.num.min(meta.len, 4) }
+    let .Some(items) = box_in(mut s, fd, Span { at: meta.at + more, len: meta.len - more }, ["ilst"]) else { return }
+    for _ in 0..PARTS_MAX {
+        let .Some(item) = next_box(mut s, fd, mut items) else { return }
+        let most = match item.name {
+            "©nam" | "©ART" | "aART" | "©alb" => NAME_MAX
+            "©lyr" if f.want == .Words => WORDS_MAX
+            "covr" if item.body.len <= PIC_MAX => if f.want == .Picture { PIC_MAX } else { PIC_HEAD }
+            _ => continue
+        }
+        let values = item.body
+        for _ in 0..PARTS_MAX {
+            let .Some(v) = next_box(mut s, fd, mut values) else { break }
+            // What the value is, 2 for UTF-16, and its language stand in front of it.
+            let b = s.cut(fd, v.body.at, std.num.min(v.body.len, most))
+            if v.name != "data" || b.len() <= 8 { continue }
+            if item.name == "covr" {
+                f.see(false, b[8..])
+                continue
+            }
+            let text = if b[3] == 2u8 { utf16_text(b[8..]) } else { text_of(b[8..]) }
+            match item.name {
+                "©nam" => if f.tags.title.is_empty() { f.tags.title = name_line(text) }
+                "©alb" => if f.tags.album.is_empty() { f.tags.album = name_line(text) }
+                "©ART" => f.singers.push(name_line(text))
+                "aART" => f.hosts.push(name_line(text))
+                _ => if f.tags.words.is_empty() { f.tags.words = clean_words(text) }
+            }
+        }
+    }
+}
+
+/// One frame of MP3 or AAC: its bytes, its samples and how many of them make a second; and of MP3 its kilobits a second, and where the first frame
+/// of a file says how many there are.
+@derive(Copy)
+priv struct SoundFrame { size: u64, samples: u64, rate: u64, kbit: u64 = 0, count_at: u64 = 0 }
+
+const AAC_RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+const MPEG_RATES: [u64; 3] = [44100, 48000, 32000]
+/// The kilobits a second of MPEG 1 layer I, II and III, of MPEG 2 layer I, and of its layers II and III.
+const MPEG_KBIT: [u64; 70] = [
+    32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+    32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+    8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
+]
+
+/// The frame whose first bytes, 7 of them, are `b`. None when they are not the head of a frame.
+priv fn sound_frame(b: [u8]) -> Option<SoundFrame> {
+    if b.len() < 4 || b[0] != 0xFFu8 || b[1] < 0xE0u8 { return .None }
+    let (version, layer) = (b[1] >> 3 & 3u8, b[1] >> 1 & 3u8)
+    if layer == 0u8 {
+        // AAC in ADTS.
+        let ix = (b[2] >> 2 & 15u8).to_u64()
+        if b.len() < 7 || b[1] < 0xF0u8 || ix >= 13 { return .None }
+        let size = be(b[3..6]) >> 5 & 0x1FFF
+        if size < 7 { return .None }
+        return .Some(SoundFrame { size, samples: 1024 * (1 + (b[6] & 3u8).to_u64()), rate: AAC_RATES[ix] })
+    }
+    let (ix, speed) = ((b[2] >> 4).to_u64(), (b[2] >> 2 & 3u8).to_u64())
+    if version == 1u8 || ix == 0 || ix == 15 || speed == 3 || b[3] & 3u8 == 2u8 { return .None }
+    // Version 3 is MPEG 1; 2 is MPEG 2, with half of its rates, and 0 MPEG 2.5, with a quarter. Layer 3 is I, 2 is II and 1 is III.
+    let (first, mono) = (version == 3u8, b[3] >> 6 == 3u8)
+    let row: u64 = if first { 3 - layer.to_u64() } else if layer == 3u8 { 3 } else { 4 }
+    let kbit = MPEG_KBIT[row * 14 + ix - 1]
+    let rate = MPEG_RATES[speed] / if first { 1 } else if version == 2u8 { 2 } else { 4 }
+    let samples: u64 = if layer == 3u8 { 384 } else if layer == 2u8 || first { 1152 } else { 576 }
+    let more = (b[2] >> 1 & 1u8).to_u64()
+    // Layer I counts in 4 bytes.
+    let size = if layer == 3u8 { (12 * kbit * 1000 / rate + more) * 4 } else { samples / 8 * kbit * 1000 / rate + more }
+    let count_at: u64 = 4 + if first && mono { 17 } else if first { 32 } else if mono { 9 } else { 17 }
+    .Some(SoundFrame { size, samples, rate, kbit, count_at })
+}
+
+/// MP3 and AAC: a row of frames. A tag behind them, of 128 bytes, says in an old way what the one in front leaves out.
+priv fn frames_of_sound(mut s: Pieces, fd: std.os.Fd, from: u64, mut f: Found) needs { std.sys.Fs, tray.Native } {
+    let end = s.end
+    let last = s.cut(fd, end - std.num.min(end, 160), 160)
+    let n = last.len()
+    if n >= 128 && name_at(last, n - 128, 3) == "TAG" {
+        n -= 128
+        f.spare = Tags { title: old_name(last[n + 3..n + 33]), singer: old_name(last[n + 33..n + 63]), album: old_name(last[n + 63..n + 93]) }
+    }
+    if f.want != .Length { return }
+    if n >= 32 && name_at(last, n - 32, 8) == "APETAGEX" {
+        // Another tag that is no sound. Its size leaves out the head it may have.
+        end -= std.num.min(end, le(last[n - 20..n - 16]) + if last[n - 9] >= 128u8 { 32 } else { 0 })
+    }
+    f.tags.ms = if f.said_ms > 0 { f.said_ms } else { sound_ms(mut s, fd, from, end) }
+}
+
+/// A name of the old tag, which fills its place up with zeros or blanks.
+priv fn old_name(b: [u8]) -> str needs { tray.Native } { name_line(text_of(b[..b.find_byte(0, b.len(), 0u8)])) }
+
+/// The length of the sound between `from` and `end`: by the count in its first frame; else by its size when one rate goes all through it, as four
+/// looks tell; else by its frames, all of them.
+priv fn sound_ms(mut s: Pieces, fd: std.os.Fd, from: u64, end: u64) -> u64 needs { std.sys.Fs } {
+    let .Some((at, first)) = first_frame(mut s, fd, from, end) else { return 0 }
+    let b = s.cut(fd, at, std.num.min(first.size, 64))
+    // "Xing" or "Info", then what follows, 1 for the count; or "VBRI", always in one place.
+    let n = first.count_at
+    let count = match name_at(b, n, 4) {
+        "Xing" | "Info" if b.len() >= n + 12 && b[n + 7] & 1u8 == 1u8 => be(b[n + 8..n + 12])
+        _ => if name_at(b, 36, 4) == "VBRI" && b.len() >= 54 { be(b[50..54]) } else { 0 }
+    }
+    if count > 0 { return ms_of(count * first.samples, first.rate) }
+    let len = end - at
+    let steady = first.kbit > 0
+    for quarter in 1u64..4 {
+        steady = steady && first_frame(mut s, fd, at + len / 4 * quarter, end) is .Some((_, one)) && one.kbit == first.kbit && one.rate == first.rate
+    }
+    if !steady { return ms_of(counted(mut s, fd, at, end), first.rate) }
+    let bits = first.kbit * 1000 * first.samples
+    ms_of((len * 8 * first.rate + bits / 2) / bits * first.samples, first.rate)
+}
+
+/// The first frame from `from` on. Right there it only has to look like one; further on another one has to follow it.
+priv fn first_frame(mut s: Pieces, fd: std.os.Fd, from: u64, end: u64) -> Option<(u64, SoundFrame)> needs { std.sys.Fs } {
+    if from >= end { return .None }
+    for most in [CHUNK, 1048576u64] {
+        let b = s.cut(fd, from, std.num.min(most, end - from))
+        for i in 0..b.len() {
+            if b[i] != 0xFFu8 { continue }
+            let .Some(one) = sound_frame(b[i..std.num.min(i + 7, b.len())]) else { continue }
+            let next = from + i + one.size
+            if next > end || i > 0 && next + 4 <= end && sound_frame(s.cut(fd, next, 7)) is .None { continue }
+            return .Some((from + i, one))
+        }
+        if b.len() < most { break }
+    }
+    .None
+}
+
+/// The samples of all frames from `at` on, which reads the file to its end; 0 when it is too large for that, or too broken.
+priv fn counted(mut s: Pieces, fd: std.os.Fd, at: u64, end: u64) -> u64 needs { std.sys.Fs } {
+    if end - at > 268435456 { return 0 }
+    let (at, samples, lost): (u64, u64, u64) = (at, 0, 0)
+    while at < end {
+        if sound_frame(s.cut(fd, at, 7)) is .Some(one) {
+            samples += one.samples
+            at += one.size
+            continue
+        }
+        lost += 1
+        if lost > 100 { return 0 }
+        let .Some((next, _)) = first_frame(mut s, fd, at + 1, end) else { break }
+        at = next
+    }
+    samples
+}
