@@ -15,7 +15,7 @@ pub struct Tags {
     pub album: str = ""
     /// In milliseconds, 0 when the file does not say. Read for `.Length`.
     pub ms: u64 = 0
-    /// Whether there is a picture inside. Its bytes are read for `.Picture`.
+    /// Whether there is a picture inside; not looked for beside the words. Its bytes are read for `.Picture`.
     pub picture: bool = false
     pub pic: Vec<u8> = []
     /// Read for `.Words`.
@@ -66,14 +66,15 @@ priv struct Found {
 
 /// What the file at `path` says of its song. None when it cannot be read.
 pub fn read_tags(path: str, want: TagWant) -> Option<Tags> needs { std.sys.Fs, tray.Native } {
-    let fd = match try std.sys.Fs.open(path, .Read) {
+    // Otherwise a pipe with the name of a song would hold up this thread for ever.
+    let fd = match try std.sys.Fs.open(path, .ReadNonBlock) {
         .Ok(fd) => fd
         .Err(_) => return .None
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let size = match try std.sys.Fs.size(fd) {
+    let size = match try std.sys.Fs.stat_fd(fd) {
         // No song has 1 TiB, and below it no sum of sizes comes near the end of the numbers.
-        .Ok(n) if n < 1099511627776 => n
+        .Ok(file) if file.kind is .File && file.len < 1099511627776 => file.len
         _ => return .None
     }
     let s = Pieces { pieces: [Span { at: 0, len: size }], end: size }
@@ -345,7 +346,7 @@ priv fn id3_picture(b: [u8], old: bool, mut f: Found) {
 
 /// Takes a picture's bytes, or the first of them: the first picture, unless the front cover comes later.
 priv fn Found.see(mut f: Found, front: bool, b: [u8]) {
-    if b.is_empty() || f.tags.picture && (f.front || !front) { return }
+    if f.want == .Words || b.is_empty() || f.tags.picture && (f.front || !front) { return }
     f.tags.picture = true
     f.front = front
     if f.want == .Picture { f.tags.pic = b.to_vec() }
