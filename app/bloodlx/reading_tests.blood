@@ -1,0 +1,98 @@
+namespace bloodlx
+
+/// Words that need eight lines of the head and more of the panel than the window has for them.
+priv fn long_words() -> str {
+    let out = ""
+    for i in 0..30 { out = "${out}这是第 $i 段话，写给这张歌单。\n" }
+    out
+}
+
+/// One turn of the window's loop at the time `now`, in milliseconds.
+priv fn turn(mut w: ui.Scene<Msg>, mut sh: ui.Window, mut s: State, now: u64) { if read_on(mut s, w, now) { settle_page(mut w, mut sh, mut s) } }
+
+test "the words of a page's head open in full where the pointer rests on them, and close a moment after it has left both them and the panel" {
+    provide { playback.Native } {
+        let s = headed(.List, 40)
+        s.shelf.head.words = long_words()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        let (x, y) = middle(w, about_id())
+        live(mut w, mut sh, mut s, ui.Input.Move { x, y })
+        for now in [1000u64, 1499] { turn(mut w, mut sh, mut s, now) }
+        assert !s.reading.open
+        turn(mut w, mut sh, mut s, 1500)
+        let (Option.Some(panel), Option.Some(about)) = (w.rect_of(reading_id()), w.rect_of(about_id())) else { assert false; return }
+        assert panel.x == about.x && panel.y == about.y + about.h + 8.0 && panel.w == 480.0 && panel.h == 322.0
+        // On its way to the panel the pointer crosses a gap; on the panel's margin it is there.
+        live(mut w, mut sh, mut s, ui.Input.Move { x, y: panel.y - 4.0 })
+        turn(mut w, mut sh, mut s, 2000)
+        turn(mut w, mut sh, mut s, 2179)
+        live(mut w, mut sh, mut s, ui.Input.Move { x, y: panel.y + 6.0 })
+        for now in [2180u64, 9000] { turn(mut w, mut sh, mut s, now) }
+        // The wheel turns the panel's words and leaves the page where it is.
+        live(mut w, mut sh, mut s, ui.Input.Move { x, y: panel.y + 100.0 })
+        live(mut w, mut sh, mut s, ui.Input.Wheel { x, y: panel.y + 100.0, dy: 24.0 })
+        assert s.reading.open && s.panes[Area.Read.ix()].y > 0.0 && s.panes[Area.Page.ix()].y == 0.0
+        live(mut w, mut sh, mut s, ui.Input.Move { x: panel.x - 20.0, y: panel.y + 100.0 })
+        for now in [10000u64, 10179] { turn(mut w, mut sh, mut s, now) }
+        assert s.reading.open
+        turn(mut w, mut sh, mut s, 10180)
+        assert !s.reading.open && w.rect_of(reading_id()) is .None
+    }
+}
+
+test "Tab opens the words at once, the arrows scroll them, and Escape shuts them until Tab comes again; words that fit are no stop" {
+    provide { playback.Native } {
+        let s = headed(.List, 40)
+        s.shelf.head.words = long_words()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        tab_to(mut w, mut sh, mut s, about_id())
+        for _ in 0..2 {
+            for now in [1u64, 2] { turn(mut w, mut sh, mut s, now) }
+            assert s.reading.open && s.panes[Area.Read.ix()].y == 0.0
+            live_key(mut w, mut sh, mut s, .Down)
+            assert s.panes[Area.Read.ix()].y == 40.0 && s.panes[Area.Page.ix()].y == 0.0
+            live_key(mut w, mut sh, mut s, .Escape)
+            for now in [3u64, 9000] { turn(mut w, mut sh, mut s, now) }
+            assert !s.reading.open
+            live_key(mut w, mut sh, mut s, .Tab)
+            turn(mut w, mut sh, mut s, 9001)
+            live_key(mut w, mut sh, mut s, .Tab, ui.Mods { shift: true })
+        }
+        live_key(mut w, mut sh, mut s, .Tab)
+        s.shelf.head.words = "短"
+        settle_page(mut w, mut sh, mut s)
+        let (x, y) = middle(w, about_id())
+        live(mut w, mut sh, mut s, ui.Input.Move { x, y })
+        for now in [10000u64, 20000] { turn(mut w, mut sh, mut s, now) }
+        assert !s.reading.open
+    }
+}
+
+test "an album's company stands in its line, and where it has no room there a button shows it, on a press at once" {
+    provide { playback.Native } {
+        let long = "一家名字非常长的唱片公司，"
+        for _ in 0..3 { long = "$long$long" }
+        for (company, apart) in [("Night Harbour Records", false), (long, true), ("A\nB", true)] {
+            let s = headed(.Album, 3)
+            s.shelf.head = Head { by: "A singer", date: "2024-05-01", company: company.clone(), ..s.shelf.head.clone() }
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            assert (w.rect_of(company_id()) is .Some(_)) == apart
+            if !apart { continue }
+            click_id(mut w, mut s, company_id())
+            settle_page(mut w, mut sh, mut s)
+            turn(mut w, mut sh, mut s, 5)
+            let (Option.Some(panel), Option.Some(button)) = (w.rect_of(reading_id()), w.rect_of(company_id())) else { assert false; return }
+            assert s.reading.open && panel.x == std.num.min(button.x, WINDOW_W - 4.0 - panel.w) && panel.y == button.y + 30.0
+            // The panel is as narrow as short words let it be.
+            assert (panel.w == 64.0) == company.contains("\n")
+        }
+    }
+}

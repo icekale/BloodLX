@@ -115,7 +115,7 @@ priv fn shot_list(id: str, name: str, by: str, plays: str) -> bloodlx.Head {
     bloodlx.Head { kind: bloodlx.Kind.List, id: id.clone(), name: name.clone(), by: by.clone(), plays: plays.clone() }
 }
 
-/// A playlist's page: its songs, and the chip that saves them as a playlist of the user's own.
+/// A playlist's page: the head with its buttons, and its songs.
 priv fn lists_open_shot_state() -> bloodlx.State {
     let s = bloodlx.State { page: bloodlx.Page.Shelf, shelf: bloodlx.Shelf { head: shot_list("9402769600", "包好听的呀！你想听的热歌我都有", "柳京熙", "358万") } }
     s.shelf.songs.take(shot_songs(), 1)
@@ -159,11 +159,17 @@ priv fn sources_shot_state(importing: bool, step: u64) -> bloodlx.State {
     s
 }
 
-/// The charts: three of them, one with its first songs.
+/// The charts: the first four, one with its first songs, and five that stand under 「全部榜单」. None has a picture, so its name stands for it.
 priv fn charts_shot_state() -> bloodlx.State {
     let s = bloodlx.State { page: bloodlx.Page.Charts }
     let first: Vec<lxsdk.BoardSong> = [lxsdk.BoardSong { name: "白日梦醒", singer: "陈小春" }, lxsdk.BoardSong { name: "心动一半", singer: "Gareth.T" }, lxsdk.BoardSong { name: "好想好想", singer: "古巨基" }]
     s.net.boards.take([lxsdk.Board { bangid: "4", name: "流行指数榜", songs: first }, lxsdk.Board { bangid: "26", name: "热歌榜" }, lxsdk.Board { bangid: "27", name: "新歌榜" }], 1)
+    for name in ["网络歌曲榜", "内地榜", "欧美榜", "影视金曲榜", "国风热歌榜", "动漫音乐榜"] {
+        let b = s.net.boards.list[1].clone()
+        b.bangid = name.clone()
+        b.name = name.clone()
+        s.net.boards.list.push(b)
+    }
     s
 }
 
@@ -221,31 +227,21 @@ priv fn lyric_shot_state(tracks: Vec<bloodlx.Track>, at: u64, ms: u64, move o: b
     s
 }
 
-/// The play page on the song at place `at`, which has no picture of its own, with the picture fixtures/online/cover.jpg held for the song
-/// at place `held_for`: the search found it, and it is kept for that song. Equal places give the picture on its own song; another place
-/// gives the placeholder, as a picture that arrives after the song changed does.
+/// The play page on the song at place `at`, which has no picture of its own, after the search has found fixtures/online/cover.jpg for the song
+/// at place `held_for`. Equal places give the picture on its own song; another place gives the placeholder, as a picture that arrives after the
+/// song changed does.
 priv fn online_cover_shot_state(tracks: Vec<bloodlx.Track>, fixtures: str, at: u64, held_for: u64) -> bloodlx.State needs { std.sys.Fs } {
     let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(at) }, position_ms: SHOT_POS_MS, now_open: true, now: bloodlx.Now { pane: .Queue } }
-    let bytes: Vec<u8> = match try std.sys.Fs.read("${fixtures}/online/cover.jpg") {
-        .Ok(b) => b
-        .Err(_) => Vec.new()
-    }
-    s.online_covers.insert(tracks[held_for].path.clone(), bytes)
+    s.queue.tracks[held_for].img = "${fixtures}/online/cover.jpg"
     bloodlx.refresh_lyric(mut s)
     s
 }
 
 /// The play page on the wall tab, with the song at SHOT_AT playing and marked. Its covers are those beside the songs (kites has one); with
-/// `online`, the song at SHOT_ONLINE_AT has the picture fixtures/online/cover.jpg held for it, as the online search would hold it.
+/// `online`, the search has found fixtures/online/cover.jpg for the song at SHOT_ONLINE_AT.
 priv fn wall_shot_state(tracks: Vec<bloodlx.Track>, fixtures: str, online: bool) -> bloodlx.State needs { std.sys.Fs } {
     let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_AT) }, position_ms: SHOT_POS_MS, now_open: true, now: bloodlx.Now { pane: .Wall } }
-    if online {
-        let bytes: Vec<u8> = match try std.sys.Fs.read("${fixtures}/online/cover.jpg") {
-            .Ok(b) => b
-            .Err(_) => Vec.new()
-        }
-        s.online_covers.insert(tracks[SHOT_ONLINE_AT].path.clone(), bytes)
-    }
+    if online { s.queue.tracks[SHOT_ONLINE_AT].img = "${fixtures}/online/cover.jpg" }
     bloodlx.refresh_lyric(mut s)
     s
 }
@@ -345,9 +341,13 @@ priv fn render_at(mut s: bloodlx.State, w: f32, h: f32, out: str, name: str) -> 
     write_frame(mut sh, out, name)
 }
 
-/// What the window does for the play page after each message: it loads the song's cover and makes the backdrop of it. The song is new only once.
+/// What the window does for the play page in its loop: it loads the covers and makes the backdrop of the playing song's. The song is new only once.
+/// A cover's address is a file's path here.
 priv fn settle(mut s: bloodlx.State, host: u64) needs { std.sys.Fs, ui.WindowHost } {
-    bloodlx.refresh_cover(mut s, host)
+    for want in bloodlx.covers_shown(s, ui.Size { w: bloodlx.WINDOW_W, h: bloodlx.WINDOW_H }) {
+        let path = if want.img.starts_with("file:") { bloodlx.cover_file(want.img[5..]) } else { want.img.clone() }
+        bloodlx.pics_load(mut s.pics, path, want.img, want.size, host)
+    }
     let _ = bloodlx.keep_grain(mut s.pics, host)
     bloodlx.now_tick(mut s, host, 1000000000)
     let _ = bloodlx.now_shown(mut s)

@@ -50,7 +50,8 @@ pub enum Want {
     /// The songs of a playlist, chart, album or artist for its page; or to play them at once.
     Shelf(Kind, str, u64)
     Play(Kind, str)
-    /// The albums of an artist, by its mid.
+    /// The newest songs of an artist and its albums, by its mid.
+    Newest(str, u64)
     Works(str, u64)
     /// The artist with this name, or the album with this name by this singer, whose id is not known.
     Named(Kind, str, str)
@@ -137,14 +138,7 @@ priv fn waits(s: State, w: Want) -> bool {
 pub fn need(mut s: State) {
     match s.page {
         .Home => {
-            if s.net.daily.load == .None {
-                s.net.daily.load = .Coming
-                s.net.heard.load = .Coming
-                s.net.newest.load = .Coming
-                s.net.daily_left = DAILY_BOARDS.len()
-                s.net.daily_pool = Vec.new()
-                for i in 0..DAILY_BOARDS.len() { ask(mut s, .Daily(DAILY_BOARDS[i].clone())) }
-            }
+            need_daily(mut s)
             if s.net.picks.load == .None {
                 s.net.picks.load = .Coming
                 ask(mut s, .Picks(1))
@@ -169,6 +163,24 @@ pub fn need(mut s: State) {
         .Remote => if s.remote.load == .None { open_folder(mut s, root_of(s.webdav.url)) }
         _ => {}
     }
+}
+
+/// The songs of the day, for the page 首页 and for their own.
+priv fn need_daily(mut s: State) {
+    if s.net.daily.load != .None { return }
+    s.net.daily.load = .Coming
+    s.net.heard.load = .Coming
+    s.net.newest.load = .Coming
+    s.net.daily_left = DAILY_BOARDS.len()
+    s.net.daily_pool = Vec.new()
+    for i in 0..DAILY_BOARDS.len() { ask(mut s, .Daily(DAILY_BOARDS[i].clone())) }
+}
+
+/// The songs of the day are asked for anew: another day began, or they did not come.
+pub fn forget_daily(mut s: State) {
+    s.net.daily = Paged {}
+    s.net.heard = Paged {}
+    s.net.newest = Paged {}
 }
 
 /// What the tab of the search page lacks. The suggestions go with what is typed; of the answers the songs come first, as most searches are for them.
@@ -209,14 +221,7 @@ priv fn need_found(mut s: State) {
 
 priv fn need_shelf(mut s: State) {
     let h = s.shelf.head.clone()
-    if h.kind == .Daily {
-        // The home page fetches them, and may have done so before the page was opened.
-        if s.net.daily.load == .Here && s.shelf.songs.load != .Here {
-            s.shelf.songs.take(s.net.daily.list.clone(), 1)
-            s.shelf.songs.ended = true
-        }
-        return
-    }
+    if h.kind == .Daily { return need_daily(mut s) }
     if s.shelf.songs.load == .None {
         s.shelf.songs.load = .Coming
         if h.id.is_empty() {
@@ -225,7 +230,10 @@ priv fn need_shelf(mut s: State) {
             ask(mut s, .Shelf(h.kind, h.id.clone(), 1))
         }
     }
-    if h.kind == .Artist && !h.id.is_empty() && s.shelf.albums.load == .None {
+    if open_tab(s) == .Newest && s.shelf.newest.load == .None {
+        s.shelf.newest.load = .Coming
+        ask(mut s, .Newest(h.id, 1))
+    } else if open_tab(s) == .Albums && s.shelf.albums.load == .None {
         s.shelf.albums.load = .Coming
         ask(mut s, .Works(h.id, 1))
     }
@@ -239,7 +247,7 @@ pub fn page_waits(s: State) -> bool {
         .Charts => s.net.boards.awaited()
         .Search => f.songs.awaited() || f.artists.awaited() || f.albums.awaited() || f.lists.awaited() || s.net.hot.awaited()
         .Square => s.net.square.awaited()
-        .Shelf => if s.shelf.on_albums { s.shelf.albums.awaited() } else { s.shelf.songs.awaited() }
+        .Shelf => !on_works(s) && with_shelf(s, |p: Paged<Track>| -> bool { p.awaited() })
         .Remote => s.remote.load == .Coming && s.remote.folders.is_empty() && s.remote.songs.is_empty()
         _ => false
     }
@@ -249,11 +257,7 @@ pub fn page_waits(s: State) -> bool {
 pub fn again(mut s: State) {
     match s.page {
         .Home => {
-            if s.net.daily.load is .Failed(_) || s.net.heard.load is .Failed(_) || s.net.newest.load is .Failed(_) {
-                s.net.daily = Paged {}
-                s.net.heard = Paged {}
-                s.net.newest = Paged {}
-            }
+            if s.net.daily.load is .Failed(_) || s.net.heard.load is .Failed(_) || s.net.newest.load is .Failed(_) { forget_daily(mut s) }
             s.net.picks.retry()
         }
         .Charts => s.net.boards.retry()
@@ -269,7 +273,9 @@ pub fn again(mut s: State) {
             s.net.square.retry()
         }
         .Shelf => {
+            if s.shelf.head.kind == .Daily && s.net.daily.load is .Failed(_) { forget_daily(mut s) }
             s.shelf.songs.retry()
+            s.shelf.newest.retry()
             s.shelf.albums.retry()
         }
         .Remote => if s.remote.load is .Failed(_) { open_folder(mut s, s.remote.path.clone()) }
@@ -318,10 +324,14 @@ pub fn need_more(mut s: State) {
         .Shelf => {
             let h = s.shelf.head.clone()
             if h.kind != .Artist { return }
-            if !s.shelf.on_albums && s.shelf.songs.has_more() {
+            let tab = open_tab(s)
+            if tab == .Hot && s.shelf.songs.has_more() {
                 s.shelf.songs.load = .Coming
                 ask(mut s, .Shelf(.Artist, h.id, s.shelf.songs.page + 1))
-            } else if s.shelf.on_albums && s.shelf.albums.has_more() {
+            } else if tab == .Newest && s.shelf.newest.has_more() {
+                s.shelf.newest.load = .Coming
+                ask(mut s, .Newest(h.id, s.shelf.newest.page + 1))
+            } else if tab == .Albums && s.shelf.albums.has_more() {
                 s.shelf.albums.load = .Coming
                 ask(mut s, .Works(h.id, s.shelf.albums.page + 1))
             }
@@ -358,7 +368,7 @@ priv fn useful(s: State, w: Want) -> bool {
         .Boards | .Daily(_) | .Picks(_) | .Tags | .Hot => true
         .Square(tag, _) => tag == s.net.tag
         .Shelf(kind, id, _) => s.shelf.head.kind == kind && s.shelf.head.id == id
-        .Works(id, _) => s.shelf.head.kind == .Artist && s.shelf.head.id == id
+        .Newest(id, _) | .Works(id, _) => s.shelf.head.kind == .Artist && s.shelf.head.id == id
         .Named(kind, name, _) => s.shelf.head.kind == kind && s.shelf.head.name == name
         .Play(kind, id) => s.net.play is .Some(h) && h.kind == kind && h.id == id
         .Songs(p, words, _) => p == s.platform_id && words == s.net.find.words
@@ -406,6 +416,7 @@ priv fn start_want(s: State, w: Want) -> bool needs { lxsdk.Native } {
         .Square(tag, page) => lxsdk.begin_lists("-1", tag.clone(), page)
         .Shelf(kind, id, page) => begin_shelf(kind, id, page)
         .Play(kind, id) => begin_shelf(kind, id, 1)
+        .Newest(id, page) => lxsdk.begin_artist(id.clone(), true, page)
         .Works(id, page) => lxsdk.begin_artist_albums(id.clone(), page)
         .Named(kind, name, by) => if kind == .Artist { lxsdk.begin_artists(name.clone(), 1) } else { lxsdk.begin_albums("$name $by".trim().clone(), 1) }
         .Songs(p, words, page) => begin_songs(p, words, page)
@@ -424,7 +435,7 @@ priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native
         .Board => lxsdk.begin_board(id.clone())
         .Album => lxsdk.begin_album(id.clone())
         .Artist => lxsdk.begin_artist(id.clone(), false, page)
-        // The home page fetches these (Want.Daily).
+        // These have their own question (Want.Daily).
         .Daily => false
     }
 }
@@ -569,6 +580,11 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             }
             .Failed { message } => why = .Some(message)
         }
+        .Newest(_, page) => match poll_shelf(.Artist) {
+            .Pending => return false
+            .Ready { value } => if keep { s.shelf.newest.take(value.songs.clone(), page) }
+            .Failed { message } => why = .Some(message)
+        }
         .Play(kind, _) => match poll_shelf(kind) {
             .Pending => return false
             .Ready { value } => if keep {
@@ -686,6 +702,7 @@ priv fn failed(mut s: State, w: Want, why: str) {
         .Tags => s.net.tags.load = bad
         .Square(_, _) => s.net.square.load = bad
         .Shelf(_, _, _) | .Named(_, _, _) => s.shelf.songs.load = bad
+        .Newest(_, _) => s.shelf.newest.load = bad
         .Works(_, _) => s.shelf.albums.load = bad
         .Play(_, _) => {
             let name = play_name(mut s)
@@ -755,6 +772,9 @@ priv fn named_arrived(mut s: State, heads: [Head], name: str, by: str) {
             s.shelf.head = h
             s.shelf.songs.load = .None
         }
-        .None => s.shelf.songs.load = .Failed(t(s.lang, "没有找到「$name」", "$name was not found"))
+        .None => s.shelf.songs.load = .Failed(not_found(name, s.lang))
     }
 }
+
+/// What the page says when the platform has no artist or album of this name.
+pub fn not_found(name: str, lang: Lang) -> str { t(lang, "没有找到「$name」", "$name was not found") }

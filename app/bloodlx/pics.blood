@@ -53,12 +53,15 @@ pub struct Pics {
     priv pass: u64 = 0
     /// Whether a batch was running when the pass began.
     priv batch: bool = false
+    /// Whether the folder is to be emptied: the next pass has the thread do it.
+    pub wipe: bool = false
     /// A tile of the grain (backdrop.blood), which is no cover but lives as long as they do, and the pixels it is across.
     pub grain: Option<ui.ImageId> = .None
     priv grain_px: u32 = 0
 }
 
-/// A question for the thread: the picture in this file of the folder, or beside the song after `file:`.
+/// A question for the thread: the picture in this file of the folder, or beside the song after `file:`. Without a file it empties the folder, and
+/// that has no answer.
 pub struct PicAsk {
     key: Wanted
     file: str
@@ -148,9 +151,17 @@ priv fn is_pic_file(name: str) -> bool {
     name.len() == 68 && name.ends_with(".pic") && std.enc.is_lower_hex(name[0..64])
 }
 
-/// What a song's cover is asked for by: its address, else the song's own file; "" when it has neither.
+/// What a song's cover is asked for by: its address, else the file of a song on this computer; "" when it has neither.
 pub fn cover_of(t: Track) -> str {
-    if !t.img.is_empty() { t.img.clone() } else if !t.path.is_empty() { "file:${t.path}" } else { "" }
+    if !t.img.is_empty() { t.img.clone() } else if t.path.is_empty() || is_fetched(t.source) { "" } else { "file:${t.path}" }
+}
+
+/// Whether there is no picture at `img`, as the row or the colours of the backdrop found, whichever was answered first.
+pub fn pic_failed(p: Pics, img: str) -> bool {
+    for size in [PicSize.Row, PicSize.Tones] {
+        if p.held.get_view(Wanted { img: img.clone(), size }) is .Some(e) && e.step is .Failed(_) { return true }
+    }
+    false
 }
 
 /// The window's picture of a cover, or none (0) while it is not there.
@@ -385,6 +396,10 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
     let grained = keep_grain(mut p, host)
     let list = pics_want(mut p, wanted, now)
     let came = pics_take(mut p, got, now, host)
+    if p.wipe {
+        p.wipe = false
+        let _ = asks.try_send(PicAsk { key: Wanted { img: "", size: .Row }, file: "" })
+    }
     // A batch waits for the answers that are open, so that it is a full one.
     let start = !running && pics_open(p) == 0
     for ask in move pics_ask(mut p, list, running) { let _ = asks.try_send(ask) }
@@ -533,6 +548,10 @@ pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel
             }
         }
         if asks.is_closed() { return }
+        if ask.file.is_empty() {
+            tidy_pics(dir, 0)
+            continue
+        }
         let answer = read_ask(pic_path(dir, ask.file), ask.key)
         if answer.pic is .Some(_) { read += 1 }
         let _ = got.try_send(answer)

@@ -71,7 +71,7 @@ pub fn play_now(mut s: State, t: Track) needs { playback.Native } {
 }
 
 /// Whether the page's songs can be ticked.
-pub fn can_mark(s: State) -> bool { s.page != .Home }
+pub fn can_mark(s: State) -> bool { s.page != .Home && !on_works(s) }
 
 /// Whether a song can play at all. JOOX gives no link without a login, so its songs need a source that offers them (play_song).
 pub fn can_play(s: State, t: Track) -> bool { t.source != "jx" || !t.path.is_empty() || source_offering(s.sources, "jx", s.play_qualitys) is .Some(_) }
@@ -186,7 +186,7 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
     })
     let main: Msg = if s.marks.on { .Mark(.Row(i)) } else if live { .Toggle } else { .PlayShelf(i) }
     v.row_at("track", i, ui.Box { w: .Fill, h: .Fixed { pt: TRACK_H }, gap: 14.0, align: .Center, pad: ui.Insets.xy(ROW_IN, 0.0), style: look }) { mut v =>
-        if plays || s.marks.on { press(s, mut v, main) }
+        press(s, mut v, main)
         if s.page == .Mine && ring {
             if i > 0 { v.on_key(.Up, ui.Mods { opt: true }, .MoveRow(i, i - 1)) }
             v.on_key(.Down, ui.Mods { opt: true }, .MoveRow(i, i + 1))
@@ -280,8 +280,22 @@ priv fn link(mut v: ui.View<Msg>, key: str, word: str, size: f32, w: f32, rest: 
     let face = font(size, ui.FACE_REGULAR)
     let hot = opens is .Some(_) && v.is_hovered(v.scope_id().child(key))
     let wide = std.num.min(std.f32.ceil(v.measure_text(word, face)) + 1.0, w)
-    v.text_box(key, word, .Fixed { pt: wide }, .Fixed { pt: size * 1.33 }, v.style(ui.Style { font: face, color: .Some(if hot { lit } else { rest }) }))
-    if opens is .Some(msg) { v.on_click(move msg) }
+    v.row(key, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: size * 1.33 } }) { mut v =>
+        if opens is .Some(msg) {
+            v.on_click(move msg)
+            v.describe(0u8, word)
+        }
+        v.text_box("link", word, .Fill, .Fill, v.style(ui.Style { font: face, color: .Some(if hot { lit } else { rest }) }))
+    }
+}
+
+/// Tab goes on past a link within a row, whose menu opens the same pages: a row is one stop, and its heart another. pkg/ui makes a stop of each
+/// control and does not say which way Tab went, but only the row itself and the links before it lie to the left of a link.
+pub fn past_link(mut s: State, scene: ui.Scene<Msg>) {
+    let (from, to) = (s.layers.focused, scene.focused())
+    if to == from || !scene.focus_visible() || scene.rect_of(to.child("link")) is .None { return }
+    let (.Some(a), .Some(b)) = (scene.rect_of(from), scene.rect_of(to)) else { return }
+    s.layers.past = .Some(!(a.x < b.x && a.y < b.y + b.h && b.y < a.y + a.h))
 }
 
 /// The singers of a song in one line. Where none are known, the line says where the song is.
@@ -326,11 +340,11 @@ priv fn found_in(s: State, tr: Track) -> str {
     ""
 }
 
-/// A song's picture in the window, if it is there: its own, or that of the song playing.
+/// A song's picture in the window, if it is there. That of the song playing may have been found since the list of this row came (keep_cover).
 pub fn song_pic(s: State, tr: Track, live: bool) -> Option<ui.ImageId> {
-    let pic = picture_of(s.pics, cover_of(tr), .Row)
-    if !pic.is_none() { return .Some(pic) }
-    if live { s.cover } else { .None }
+    let of = if live { s.queue.current() ?? tr.clone() } else { tr.clone() }
+    let pic = picture_of(s.pics, cover_of(of), .Row)
+    if pic.is_none() { .None } else { .Some(pic) }
 }
 
 // ---- The way back to the song playing ----
@@ -358,13 +372,20 @@ priv fn locate_button(s: State, mut v: ui.View<Msg>, c: Palette, songs: [Track],
     let k = v.spring("locate-k", if way != 0 { 1.0 } else { 0.0 }, over(0.14))
     if k <= 0.01 { return }
     let hint = if to < p.y { t(s.lang, "定位上方的当前歌曲", "Go up to the song playing") } else { t(s.lang, "定位下方的当前歌曲", "Go down to the song playing") }
-    let look = v.style(ui.Style { bg: .Some(if c.is_dark { rgb(0x22372eu32) } else { rgb(0xdbf0e3u32) }), radius: 999.0, opacity: k, scale: 0.92 + 0.08 * k, transition: .Snap })
     let foot: f32 = if s.marks.on { 74.0 } else { 20.0 }
     v.col("locate-at", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 20.0, bottom: foot - 6.0 * (1.0 - k), specified: true } }) { mut v =>
-        v.row("locate", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+        let me = v.scope_id().child("locate")
+        let hot = v.spring("hot", if v.hover_within(me) { 1.0 } else { 0.0 }, over(0.12))
+        let held = v.spring("held", if s.pressed == me { 1.0 } else { 0.0 }, over(0.15))
+        let ground = if c.is_dark { rgb(0x22372eu32).mix_srgb(rgb(0x233930u32), hot) } else { rgb(0xdbf0e3u32).mix_srgb(rgb(0xd7efe1u32), hot) }
+        let look = v.style(ui.Style { bg: .Some(ground), radius: 999.0, scale: 0.92 + 0.08 * k + 0.04 * held, transition: .Snap })
+        // Its edge for the keyboard is there all the time, so the window draws no ring of its own round it (wants_ring).
+        let edge = v.style(ui.Style { border: .Some(c.green(8)), border_w: if s.ring == me { 1.5 } else { 0.0 }, radius: 999.0 })
+        v.stack("locate", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, style: look }) { mut v =>
             press(s, mut v, .Pane(.Page, .Glide(to)))
             v.describe(0u8, t(s.lang, "定位当前歌曲", "Go to the song playing"))
-            draw_icon(mut v, c, "icon", .Locate, 16.0, c.live)
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => draw_icon(mut v, c, "icon", .Locate, 16.0, c.live) }
+            v.rect("ring", ui.Box { w: .Fill, h: .Fill, style: edge })
         }
         v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, hint) })
     }

@@ -315,6 +315,8 @@ pub enum Ask {
     /// A playlist of the user's, by its place in `mine`.
     Rename(u64)
     DeleteList(u64)
+    /// A source of the settings, by its place in `sources`.
+    DeleteSource(u64)
     /// Whether to take the songs (`Layers.songs`) out of where they are (`Layers.from`).
     TakeOut
     ClearRecent
@@ -357,6 +359,12 @@ pub fn open_question(mut s: State, what: Ask) {
             let name = s.mine[k].name.clone()
             let words = t(l, "确定删除歌单“$name”吗？删除后无法恢复。", "Delete the playlist “$name”? You can't get it back.")
             Dialog { title: t(l, "删除歌单", "Delete playlist"), words, yes: t(l, "删除", "Delete") }
+        }
+        .DeleteSource(k) => {
+            if k >= s.sources.len() { return }
+            let name = s.sources[k].name.clone()
+            let words = t(l, "确定删除音源“$name”吗？它的脚本文件会保留。", "Delete the source “$name”? Its script file stays.")
+            Dialog { title: t(l, "删除音源", "Delete source"), words, yes: t(l, "删除", "Delete") }
         }
         .TakeOut => {
             let .Some(r) = removal_of(s.layers.from, s.layers.songs.len(), l) else { return }
@@ -401,6 +409,11 @@ priv fn confirm(mut s: State) needs { playback.Native } {
         }
         .Rename(k) => if k < s.mine.len() { s.mine[k].name = name }
         .DeleteList(k) => delete_list(mut s, k)
+        .DeleteSource(k) => {
+            delete_source(mut s, k)
+            // The keyboard was on its bin, which is gone: the next one has it, or the last.
+            if !s.sources.is_empty() { give_focus(mut s, source_id(s, std.num.min(k, s.sources.len() - 1)).child("delete")) }
+        }
         .TakeOut => take_out(mut s)
         .ClearRecent => s.recent = Vec.new()
         .ClearLocal => clear_library(mut s)
@@ -501,12 +514,13 @@ pub fn learn_focus(mut s: State, at: ui.Id, by_keys: bool) -> bool {
         if s.layers.menu is .None { s.layers.keyed = by_keys }
     }
     if s.layers.menu is .None && !s.layers.dialog.open { s.layers.focus = at }
-    // A surface has nothing to press: it shows no ring, and where Tab brought the keyboard, one more goes on.
-    if s.layers.past is .Some(_) { s.layers.bare = at }
+    // A surface has nothing to press: it shows no ring, and where Tab brought the keyboard, one more goes on. So it does from a select whose list it shut.
+    if s.layers.past is .Some(_) && at != s.prefs.list.of { s.layers.bare = at }
     s.layers.tab = if by_keys { s.layers.past } else { .None }
     s.layers.past = .None
-    // A menu has the keyboard itself. The ring stays at what it was opened for, until the pointer comes into the menu (take_menu).
-    let ring = if s.layers.menu is .Some(_) { s.ring } else if by_keys && !quiet && at != s.layers.bare { at } else { ui.Id.none() }
+    // A menu has the keyboard itself. The ring stays at what it was opened for, until the pointer comes into the menu (take_menu). It also stays
+    // while Tab goes on, as what a row shows only for the keyboard would be gone before Tab came to it.
+    let ring = if s.layers.menu is .Some(_) || s.layers.tab is .Some(_) { s.ring } else if by_keys && !quiet && at != s.layers.bare { at } else { ui.Id.none() }
     let news = ring != s.ring || at != s.layers.focused
     s.ring = ring
     s.layers.focused = at
