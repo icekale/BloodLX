@@ -152,6 +152,7 @@ pub enum Msg {
     StopDownloads
     /// The download folder typed in Settings › General.
     DownloadDir(str)
+    MusicDir(str)
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
     MoveRow(u64, u64, f32)
     DeleteList
@@ -343,6 +344,8 @@ pub struct State {
     pub download_ok: u64 = 0
     /// The download folder set in Settings › General; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
+    /// The music folder set in Settings › General; "" for none. At start, its songs are the library unless a folder is given on the command line.
+    pub music_dir: str = ""
     /// Where the song being downloaded was saved, for the line once its lyric and picture are asked (jobs 24 to 26).
     pub save_dest: str = ""
     /// The place in play_qualitys of the quality Kuwo's own link is asked at (job 18).
@@ -488,6 +491,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .BoardDownload(_) | .ListDownload(_) | .DownloadAll => {}
         .StopDownloads => s.downloads = Vec.new()
         .DownloadDir(d) => s.download_dir = d.clone()
+        .MusicDir(d) => s.music_dir = d.clone()
         .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
@@ -1320,6 +1324,17 @@ pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
     State { queue: Queue { tracks } }
 }
 
+/// The saved music folder's songs become the library, in place of the saved queue. A folder that cannot be opened keeps the queue and says so.
+pub fn load_music_dir(mut s: State) needs { std.sys.Fs } {
+    match try scan(s.music_dir.clone()) {
+        .Ok(tracks) => {
+            s.queue.tracks = tracks
+            s.queue.at = .None
+        }
+        .Err(_) => s.problem = t(s.lang, "音乐文件夹打不开，请在设置里检查路径。", "The music folder cannot be opened. Check its path in Settings.")
+    }
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     shortcuts(mut v, s)
     let c = palette(s.is_dark)
@@ -1743,6 +1758,11 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         v.field("download-dir-field", "", s.download_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .DownloadDir(d) })
         keep_arrows(mut v)
         v.text("download-note", t(s.lang, "歌曲菜单、榜单和歌单的“下载”存到这里；留空时存到用户文件夹下的 Music/BloodLX。酷我、QQ音乐、酷狗和咪咕的歌同时存同名的歌词（.lrc）和封面。", "Downloads from the song menu, leaderboards and playlists go here; left empty, they go to Music/BloodLX in your user folder. Kuwo, QQ Music, Kugou and Migu songs also get a lyric (.lrc) and a cover of the same name."), note)
+        settings_rule(mut v, "rule-music", c)
+        v.text("music-label", t(s.lang, "音乐文件夹", "Music folder"), row)
+        v.field("music-dir-field", "", s.music_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .MusicDir(d) })
+        keep_arrows(mut v)
+        v.text("music-note", t(s.lang, "下次启动时，这个文件夹里的歌代替上次的队列成为音乐库；启动时命令行给的文件夹优先。留空则不扫描。文件夹打不开时，状态栏会说明。", "At the next start, the songs in this folder replace the saved queue as the library; a folder given on the command line comes first. Left empty, nothing is scanned. If the folder cannot be opened, the status bar says so."), note)
     }
 }
 
@@ -2318,6 +2338,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
     s.sources = provide { std.sys.Host } { load_saved() }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
+    // A folder given on the command line is the library, as before; the saved music folder only fills in when there is none.
+    if dir.is_empty() && !s.music_dir.is_empty() { provide { std.sys.Host } { load_music_dir(mut s) } }
     s.is_dark = provide { std.sys.Host } { resolve_dark(s.theme) }
     provide { ui.WindowHost } {
         provide { playback.Native } {
