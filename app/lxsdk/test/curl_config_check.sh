@@ -18,6 +18,7 @@ printf payload > "$dir/a\"b\\c"
 # Only web addresses open, also after a redirect.
 check "$("$tool" 'http://h/' | head -2)" "$(printf 'proto = "=http,https"\nproto-redir = "=http,https"')" "only http and https"
 check "$(curl -sS -K <("$tool" "file://$dir/x") 2>/dev/null || echo "exit $?")" "exit 1" "a file address is refused"
+check "$("$tool" "@$dir/x")$("$tool" '')" "" "a file of addresses and an empty address are left out"
 
 # The line itself: a plain URL, then the characters that must be escaped.
 check "$("$tool" 'http://u:p@h/a.wav' | tail -1)" 'url = "http://u:p@h/a.wav"' "plain url"
