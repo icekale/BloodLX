@@ -365,9 +365,10 @@ pub struct State {
     /// Files and folders to open, given at start, dropped on the window or sent by a second start; the window's loop opens them (open_paths).
     pub given: Vec<str> = []
     /// The parts that scroll by themselves (Area). None of this group is kept across runs.
-    pub panes: [Pane; 4] = [Pane {}; 4]
-    /// The hint of the button under the pointer, and what is open over the player bar.
+    pub panes: [Pane; 5] = [Pane {}; 5]
+    /// The hint of the button under the pointer, the words of a page's head in full, and what is open over the player bar.
     pub hint: Hint = Hint {}
+    pub reading: Reading = Reading {}
     pub pop: Pop = .None
     /// Whether the sidebar's playlists are folded away, and the row of the sidebar lit last (side_row_of).
     pub lists_shut: bool = false
@@ -835,7 +836,7 @@ pub const WAKE: u32 = 4
 /// While a menu or a question is open it takes all keys, and the window's are off (menu_layer, dialog_layer).
 /// Ctrl (⌘ on macOS) with ↑ or ↓ moves the volume, with ← or → goes to the song before or after, with L opens or closes the play page, with D
 /// likes the song playing, with N makes a playlist, with F goes to the search field, with , to the settings, with [ back, and with A selects the
-/// songs of the page, which Escape ends.
+/// songs of the page, which Escape ends. Words of a page's head that are open in full scroll in place of the page, and Escape shuts them first.
 /// The media keys (registered in `main`) play or pause, skip on and skip back, with the window hidden too.
 /// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut. A
 /// control Tab has come to takes Space and Enter (press).
@@ -857,16 +858,18 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         let digits: [u32; 4] = ['1', '2', '3', '4']
         for i in 0u64..4 { v.key(.Char { ch: digits[i] }, cmd, pane_msg(s, vp.w, vp.h, NOW_PANES[i])) }
     } else {
-        let p = s.panes[Area.Page.ix()]
+        // Words that are open in full and longer than their panel scroll in place of the page.
+        let a = if s.reading.open && s.panes[Area.Read.ix()].most > 0.5 { Area.Read } else { Area.Page }
+        let p = s.panes[a.ix()]
         let screen = std.num.max(p.view - 40.0, p.view / 2.0)
-        v.key(.Up, plain, .Pane(.Page, .By(-40.0)))
-        v.key(.Down, plain, .Pane(.Page, .By(40.0)))
-        v.key(.PageUp, plain, .Pane(.Page, .By(0.0 - screen)))
-        v.key(.PageDown, plain, .Pane(.Page, .By(screen)))
-        v.key(.Home, plain, .Pane(.Page, .To(0.0)))
-        v.key(.End, plain, .Pane(.Page, .To(p.most)))
+        v.key(.Up, plain, .Pane(a, .By(-40.0)))
+        v.key(.Down, plain, .Pane(a, .By(40.0)))
+        v.key(.PageUp, plain, .Pane(a, .By(0.0 - screen)))
+        v.key(.PageDown, plain, .Pane(a, .By(screen)))
+        v.key(.Home, plain, .Pane(a, .To(0.0)))
+        v.key(.End, plain, .Pane(a, .To(p.most)))
         if can_mark(s) && table_len(s) > 0 && !(s.pop is .Queue) { v.key(.Char { ch: 'a' }, cmd, .Mark(.All)) }
-        if s.marks.on { v.key(.Escape, plain, .Mark(.End)) }
+        if s.reading.open { v.key(.Escape, plain, .Head(.Shut)) } else if s.marks.on { v.key(.Escape, plain, .Mark(.End)) }
     }
     v.key(.Up, cmd, .VolumeBy(0.05))
     v.key(.Down, cmd, .VolumeBy(-0.05))
@@ -1720,7 +1723,8 @@ pub fn main() -> u8 {
                         }
                         if !open { break }
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)
-                        if learn(mut s, scene) || came { scene.invalidate() }
+                        let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
+                        if learn(mut s, scene) || read || came { scene.invalidate() }
                         if s.layers.tab is .Some(back) {
                             let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
                         }

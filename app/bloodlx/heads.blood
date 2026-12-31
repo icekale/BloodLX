@@ -10,6 +10,9 @@ pub enum HeadMsg {
     Turn(ArtistTab)
     /// The heart: the playlist, chart or album becomes a playlist of the user's own, or is let go again.
     Keep
+    /// Opens the panel with an album's company, and shuts the one that is open.
+    Company
+    Shut
 }
 
 pub fn take_head(mut s: State, msg: HeadMsg) needs { playback.Native } {
@@ -23,6 +26,11 @@ pub fn take_head(mut s: State, msg: HeadMsg) needs { playback.Native } {
             s.panes[Area.Page.ix()].y = y
         }
         .Keep => keep_shelf(mut s)
+        .Company => if !s.reading.open { open_reading(mut s, company_id()) }
+        .Shut => {
+            s.reading.open = false
+            s.reading.shut = true
+        }
     }
 }
 
@@ -113,7 +121,8 @@ priv fn songs_foot(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, view: f32
         return
     }
     if s.page == .Mine {
-        if none { nothing_here(mut v, c, t(s.lang, "歌单还是空的。在别的页面右击歌曲，选「添加到歌单」。", "This playlist is empty. Right-click any song and choose “Add to playlist”.")) }
+        let hint = t(s.lang, "歌单还是空的。在别的页面右击歌曲，选「添加到歌单」。", "This playlist is empty. Right-click any song and choose “Add to playlist”.")
+        if none { nothing_here(mut v, c, hint) }
         return
     }
     match with_shelf(s, |p: Paged<Track>| -> Load { p.load.clone() }) {
@@ -176,7 +185,11 @@ pub fn heads_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
     let h = head_of_page(s)
     let (w, view) = page_room(win)
     // The day's cover is painted, in the colours of its songs.
-    if h.kind == .Daily { for key in daily_wants(s, 0.0) { out.push(key.clone()) } } else if !h.pic.is_empty() { out.push(Wanted { img: h.pic.clone(), size: .Card }) }
+    if h.kind == .Daily {
+        for key in daily_wants(s, 0.0) { out.push(key.clone()) }
+    } else if !h.pic.is_empty() {
+        out.push(Wanted { img: h.pic.clone(), size: .Card })
+    }
     if on_works(s) {
         let p = s.panes[Area.Page.ix()]
         return grid_wants(mut out, s.shelf.albums.list, works_grid(w, s.shelf.albums.list.len()), p.y - std.num.max(p.head, 0.0), view)
@@ -244,8 +257,9 @@ pub fn cover_head(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32, ac
             }
             if !day { text_block(mut v, "kind", kind, room, 1, 16.0, 12.0, ui.FACE_SEMIBOLD, c.accent) }
             text_block(mut v, "name", h.name, room, 2, 40.0, 30.0, ui.FACE_BOLD, c.title)
-            // The line keeps its place while nothing is known yet.
-            v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: 17.33 }, align: .Center }) { mut v =>
+            // The line keeps its place while nothing is known yet, and has room for the company's button.
+            let line_h = if h.kind == .Album && !h.company.is_empty() { 22.0 } else { 17.33 }
+            v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: line_h }, align: .Center }) { mut v =>
                 match h.kind {
                     .Album => album_meta(s, mut v, c, h, room)
                     .Daily => if !s.net.daily.list.is_empty() { words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, c.muted) }
@@ -257,37 +271,65 @@ pub fn cover_head(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32, ac
             }
             let about = h.words.replace("\r", "").replace("\n", " ").trim()
             if !about.is_empty() {
+                let face = font(12.5, ui.FACE_REGULAR)
+                let rows = lines(mut v, about, face, room, 2)
                 v.col("about", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                    text_block(mut v, "about-lines", about, room, 2, 18.125, 12.5, ui.FACE_REGULAR, c.muted)
+                    text_rows(mut v, rows, 0, rows.len(), 18.125, 12.5, v.style(ui.Style { font: face, color: .Some(c.muted) }))
+                }
+                // What does not fit can be read in full (read_on); an artist's not, as in Lilt.
+                if h.kind != .Artist && rows.len() == 2 && v.measure_text(rows[1], face) > room {
+                    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                        if e.kind is .Wheel { dx: _, dy, precise } { .Send(wheel(.Page, dy, precise)) } else { .Pass }
+                    })
+                    v.describe(0u8, "${t(s.lang, "简介", "About")}: $about")
                 }
             }
             let over = ui.Insets { left: 0.0, top: if day { 8.0 } else { 10.0 }, right: 0.0, bottom: 0.0 }
             // In the smallest window four buttons need more than the words have: they go on into the page's margin.
-            v.row("actions", ui.Box { w: .Fixed { pt: room + PAGE_PAD }, h: .Fixed { pt: 36.0 + over.top }, gap: 10.0, align: .Center, pad: over }) { mut v => actions(mut v) }
+            v.row("actions", ui.Box { w: .Fixed { pt: room + PAGE_PAD }, h: .Fixed { pt: 36.0 + over.top }, gap: 10.0, align: .Center, pad: over }) { mut v =>
+                actions(mut v)
+            }
         }
     }
 }
 
-/// What is known about an album, in one line of `room` points: its singers, each a link to its page, its day, its songs, and its company when there is
-/// room for that. Where even the first of it is too long it is a line of words without links.
+/// What is known about an album, in one line of `room` points: its singers, each a link to its page, its day, its songs and its company. Where the
+/// company has no room a button stands for it, and where the rest has none it is a line of words without links.
 priv fn album_meta(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, room: f32) {
     let face = font(13.0, ui.FACE_REGULAR)
-    let by = h.by.replace("、", ", ")
-    let known = head_meta(h, s.lang)
-    let tail = if v.measure_text(dotted(dotted(by, known), h.company), face) < room { dotted(known, h.company) } else { known }
-    let line = dotted(by, tail)
-    if by.is_empty() || v.measure_text(line, face) >= room { return words(mut v, "words", line, 13.0, ui.FACE_REGULAR, c.muted) }
     let look = v.style(ui.Style { font: face, color: .Some(c.muted) })
-    let names = h.by.split("、")
-    for i in 0..names.len() {
-        let name = names[i]
-        if i > 0 { v.text("comma-$i", ", ", look) }
-        let hot = v.hover_within(v.scope_id().child("singer-$i"))
-        v.row("singer-$i", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-            press(s, mut v, .Open(Head { kind: .Artist, id: "", name: "$name" }))
-            v.describe(0u8, name)
-            v.text("name", name, if hot { v.style(ui.Style { font: face, color: .Some(c.text) }) } else { look })
+    let (by, known, company) = (h.by.replace("、", ", "), head_meta(h, s.lang), in_full(h.company))
+    let apart = !company.is_empty() && (company.contains("\n") || v.measure_text(dotted(dotted(by, known), company), face) > room - 2.0)
+    let tail = if apart { known } else { dotted(known, company) }
+    let line = dotted(by, tail)
+    let (wide, most) = (std.f32.ceil(v.measure_text(line, face)), if apart { room - 26.0 } else { room })
+    if by.is_empty() || wide >= most {
+        v.text_box("words", line, .Fixed { pt: std.num.min(wide, most) }, .Fixed { pt: 17.33 }, look)
+    } else {
+        let names = h.by.split("、")
+        for i in 0..names.len() {
+            let name = names[i]
+            if i > 0 { v.text("comma-$i", ", ", look) }
+            let hot = v.hover_within(v.scope_id().child("singer-$i"))
+            v.row("singer-$i", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                press(s, mut v, .Open(Head { kind: .Artist, id: "", name: "$name" }))
+                v.describe(0u8, name)
+                v.text("name", name, if hot { v.style(ui.Style { font: face, color: .Some(c.text) }) } else { look })
+            }
         }
+        if !tail.is_empty() { v.text("rest", " · $tail", look) }
     }
-    if !tail.is_empty() { v.text("rest", " · $tail", look) }
+    if !apart { return }
+    v.spacer("beside", .Fixed { pt: 4.0 }, .Fill)
+    // The button that shows the company (read_on): lit under the pointer or the keyboard, and while the panel is open.
+    let me = v.scope_id().child("company")
+    let lit = s.pressed == me || s.ring == me || s.reading.open && s.reading.of == me || v.hover_within(me)
+    let k = v.spring("company-lit", if lit { 1.0 } else { 0.0 }, over(0.12))
+    let fill = (if s.pressed == me { c.press } else { c.hover }).with_alpha(k)
+    let shape = v.style(ui.Style { bg: .Some(fill), radius: 999.0, scale: squeeze(s, mut v, "company", 0.92, over(0.12)), transition: .Snap })
+    v.row("company", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: shape }) { mut v =>
+        press(s, mut v, .Head(.Company))
+        v.describe(0u8, "${t(s.lang, "发行信息", "Release info")}: $company")
+        draw_icon(mut v, c, "icon", .Info, 14.0, c.bg.over_srgb(c.faint, 0.75).mix_srgb(c.text, k))
+    }
 }
