@@ -98,6 +98,7 @@ test "a press, Enter and Space on a control of the settings send what it says, a
         ("storage/card/scan/go", .ReadMusicDir)
         ("storage/card/download/ways/drop", .DownloadDir(""))
         ("storage/card/download/ways/choose", .Prefs(.PickDownloadDir))
+        ("storage/card/cache/clear", .Prefs(.ClearCovers))
         ("about/card/version/releases", .Prefs(.OpenSite("/releases")))
         ("about/card/reports/issues", .Prefs(.OpenSite("/issues")))
     ]
@@ -165,7 +166,7 @@ test "a select opens on a press and on its keys, its light goes by the keys and 
         let w = settings_window(mut s, WINDOW_W, WHOLE_H)
         press_at(mut w, mut s, id, 20.0, 16.0)
         assert s.prefs.list.open
-        press_at(mut w, mut s, ui.Id.root().child("window").child("select-pop").child("select-at").child("select-box"), 30.0, 5.0 + 1.5 * CHOICE_PITCH)
+        press_at(mut w, mut s, ui.Id.root().child("window").child("select-pop").child("select-at").child("select-shade"), 30.0, 5.0 + 1.5 * CHOICE_PITCH)
         assert !s.prefs.list.open && s.start_page == 1
     }
 }
@@ -207,6 +208,24 @@ test "Escape, Tab and a press beside an open list shut it and take nothing" {
     }
 }
 
+test "while a list is open the window's keys rest, but for those that come from outside the window" {
+    provide { playback.Native } {
+        let s = all_settings()
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        focus_on(mut w, mut s, node_at("look/card/start/pick"))
+        key(mut w, mut s, .Down)
+        assert s.prefs.list.open
+        let (plain, cmd) = (ui.Mods {}, ui.Mods { cmd: true })
+        let rest: [(ui.KeyIn, ui.Mods)] = [
+            (.Char { ch: 'l' }, cmd), (.Char { ch: 'f' }, cmd), (.Char { ch: ',' }, cmd), (.Up, cmd), (.Char { ch: ']' }, plain), (.Left, plain)
+        ]
+        for (k, mods) in rest { assert sends(mut w, s, [ui.Input.Key { key: k, mods }]) == .Stay }
+        assert sends(mut w, s, [ui.Input.Key { key: .Tab, mods: ui.Mods { shift: true } }]) == .Prefs(.Shut(true))
+        let outside: [(u32, Msg)] = [(MEDIA_PLAY, .Toggle), (MEDIA_NEXT, .Next), (MEDIA_PREV, .Prev), (WAKE, .OpenGiven)]
+        for (id, msg) in outside { assert sends(mut w, s, [ui.Input.Key { key: ui.KeyIn.Hotkey { id }, mods: plain }]) == msg }
+    }
+}
+
 test "a select's list lies under it, or over it where there is more room, stays in the window, and shows its choice" {
     let names: Vec<str> = []
     for i in 0..20 { names.push("n$i") }
@@ -235,6 +254,41 @@ test "a select's list lies under it, or over it where there is more room, stays 
     // The pointer lights a row that is cut off without moving the list.
     long.light(19, false)
     assert long.hot == 19 && long.y == top
+}
+
+/// Whether a list is open right under the select `id`, with its right end at the select's.
+priv fn hangs(w: ui.Scene<Msg>, s: State, id: ui.Id) -> bool {
+    let l = s.prefs.list
+    let .Some(r) = w.rect_of(id) else { return false }
+    l.open && l.at.x + l.at.w == r.x + r.w && l.at.y == r.y + r.h + 4.0
+}
+
+test "an open list stays by its select as the page glides on or the window changes its size, and goes when its select does" {
+    provide { playback.Native } {
+        let id = node_at("look/card/start/pick")
+        let s = all_settings()
+        let w = settings_window(mut s, WINDOW_W, WINDOW_H)
+        press_at(mut w, mut s, id, 20.0, 16.0)
+        let was = s.prefs.list.at
+        assert hangs(w, s, id)
+        s.panes[Area.Page.ix()].take(.By(30.0))
+        redraw(mut w, mut s)
+        assert hangs(w, s, id) && s.prefs.list.at.y == was.y - 30.0
+        send(mut w, mut s, ui.Input.Resize { width: WIN_MIN_W, height: WIN_MIN_H })
+        redraw(mut w, mut s)
+        assert hangs(w, s, id) && s.prefs.list.at.x < was.x
+        // Out of sight, or on a page that is left.
+        s.panes[Area.Page.ix()].take(.By(900.0))
+        redraw(mut w, mut s)
+        assert !s.prefs.list.open
+        s.panes[Area.Page.ix()].take(.By(-900.0))
+        redraw(mut w, mut s)
+        press_at(mut w, mut s, id, 20.0, 16.0)
+        assert hangs(w, s, id)
+        s.page = .Home
+        redraw(mut w, mut s)
+        assert !s.prefs.list.open
+    }
 }
 
 test "a slider goes where it is pressed and by its step with the arrows, and stops at its ends" {
