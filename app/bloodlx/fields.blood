@@ -179,7 +179,7 @@ pub fn segments(s: State, mut v: ui.View<Msg>, c: Palette, key: str, labels: Vec
                 let line = c.ink(shell, 0.1 * far * (1.0 - 0.8 * std.num.max(warm[i - 1], warm[i])))
                 box_at(mut v, "line-$i", x - 0.5, 8.0, 1.0, 16.0, ui.Style { bg: .Some(line) })
             }
-            let held = s.prefs.held && over_it && s.prefs.part == i
+            let held = s.prefs.held && s.prefs.hot == id && s.prefs.part == i
             if i != on && (held || warm[i] > 0.01) {
                 let (hover, down) = if c.is_dark { (c.sage(4), c.sage(5)) } else { (c.sage(2), c.sage(3)) }
                 box_at(mut v, "slot-$i", x, 3.0, slot, 26.0, ui.Style { bg: .Some(if held { down } else { shell.mix_srgb(hover, warm[i]) }), radius: 5.0 })
@@ -203,18 +203,14 @@ pub fn segments(s: State, mut v: ui.View<Msg>, c: Palette, key: str, labels: Vec
         let i = std.num.min((std.num.max(e.x - 3.0, 0.0) / slot).to_u64(), n - 1)
         let inside = e.x >= 0.0 && e.x < e.rect.w && e.y >= 0.0 && e.y < e.rect.h
         match e.kind {
-            .Move => {
-                let (hot, held) = (if inside { id } else { ui.Id.none() }, s.prefs.held && inside)
-                if s.prefs.hot == hot && s.prefs.part == i && s.prefs.held == held { .Pass } else { .Send(.Prefs(.Over(hot, i, held))) }
-            }
-            .Leave => .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
+            // A press holds down the slot it began on until it ends (learn), and chooses it where it ends on it.
+            .Move => if s.prefs.held || s.prefs.hot == id && s.prefs.part == i { .Pass } else { .Send(.Prefs(.Over(id, i, false))) }
             .Down { button, .. } if button is .Left => .Send(.Prefs(.Over(id, i, true)))
-            .Up { button } if button is .Left && inside => .Send(pick(i))
-            .Up { .. } | .Cancel => .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
+            .Up { .. } if inside && i == s.prefs.part => .Send(pick(i))
             .Wheel { dx: _, dy, precise } => .Send(wheel(.Page, dy, precise))
             // Where only a click left the focus, Space stays the music's (press).
             .Key { key: k, .. } if k is .Space => if s.ring == id { .Take } else { .Pass }
-            .Key { key: k, .. } => {
+            .Key { key: k, .. } if e.mods == ui.Mods {} => {
                 let to = match k {
                     .Right | .Down => (on + 1) % n
                     .Left | .Up => (on + n - 1) % n
@@ -255,15 +251,17 @@ pub struct Choices {
     /// The select it belongs to, and whether it is open: it fades out as it closes.
     pub of: ui.Id = ui.Id.none()
     pub open: bool = false
-    /// Its place in the window, and whether it lies above its select.
+    /// Its place in the window.
     pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
-    pub up: bool = false
     pub names: Vec<str> = []
     pub picks: Vec<Msg> = []
     /// The one chosen, the one the pointer or the keys are on, and how far the list is scrolled.
     pub on: u64 = 0
     pub hot: u64 = 0
     pub y: f32 = 0.0
+    /// The letters typed in it without a pause of a second, and when the last one came.
+    pub typed: str = ""
+    pub typed_at: u64 = 0
 }
 
 /// How far the list scrolls.
@@ -282,6 +280,22 @@ pub fn Choices.light(mut l: Choices, i: u64, show: bool) {
     if !show { return }
     let top = i.to_f32() * CHOICE_PITCH
     l.y = std.num.clamp(l.y, std.num.max(top + 40.0 - l.at.h, 0.0), std.num.max(std.num.min(top, l.most()), 0.0))
+}
+
+/// A letter was typed at `now`, in nanoseconds: the light goes on to the next name that starts with it, and with others typed right after it to the
+/// name that starts with them all.
+pub fn Choices.type_in(mut l: Choices, ch: u32, now: u64) {
+    if now > l.typed_at + 1_000_000_000 { l.typed = "" }
+    l.typed_at = now
+    let letter = std.text.from_scalar(ch)
+    // The same letter again and again is one letter.
+    let alone = l.typed == letter.repeat(l.typed.len())
+    l.typed.push(letter)
+    let n = l.names.len()
+    let (from, start) = if alone { (l.hot + 1, letter) } else { (l.hot, l.typed.clone()) }
+    for k in from..from + n {
+        if lower_ascii(l.names[k % n]).starts_with(start) { return l.light(k % n, true) }
+    }
 }
 
 /// A choice from a list that opens on a press, Enter, Space, Up or Down. `label` is its name for a screen reader, `names` are its choices, `on` is
@@ -310,7 +324,7 @@ pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, n
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         let by_key = match e.kind {
             .Down { button, .. } if button is .Left => false
-            .Key { key: k, .. } if k is .Enter || k is .Up || k is .Down || k is .Space && s.ring == id => true
+            .Key { key: k, .. } if e.mods == ui.Mods {} && (k is .Enter || k is .Up || k is .Down || k is .Space && s.ring == id) => true
             // A press that goes on to the list chooses where it ends.
             .Move if open => return match s.prefs.list.under(e.rect.x + e.x, e.rect.y + e.y) {
                 .Some(i) => if i == s.prefs.list.hot { .Pass } else { .Send(.Prefs(.At(i, false))) }
@@ -318,9 +332,8 @@ pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, n
             }
             .Up { .. } if open => return match s.prefs.list.under(e.rect.x + e.x, e.rect.y + e.y) {
                 .Some(i) => .Send(.Prefs(.Pick(i, false)))
-                .None => .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
+                .None => .Pass
             }
-            .Up { .. } | .Cancel => return .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
             .Wheel { dx: _, dy, precise } => return .Send(wheel(.Page, dy, precise))
             _ => return .Pass
         }
@@ -344,9 +357,9 @@ priv fn choices(id: ui.Id, at: ui.Rect, foot: f32, wide: f32, names: Vec<str>, m
 priv fn Choices.hang(mut l: Choices, at: ui.Rect, foot: f32) {
     let (above, below) = (at.y - STRIP_H - 8.0, foot - at.y - at.h - 8.0)
     let full = list_h(l.names.len())
-    l.up = full > below && above > below
-    let high = std.num.min(full, if l.up { above } else { below })
-    l.at = ui.Rect { x: std.num.max(at.x + at.w - l.at.w, 8.0), y: if l.up { at.y - 4.0 - high } else { at.y + at.h + 4.0 }, w: l.at.w, h: high }
+    let up = full > below && above > below
+    let high = std.num.min(full, if up { above } else { below })
+    l.at = ui.Rect { x: std.num.max(at.x + at.w - l.at.w, 8.0), y: if up { at.y - 4.0 - high } else { at.y + at.h + 4.0 }, w: l.at.w, h: high }
     l.y = std.num.min(l.y, l.most())
 }
 
@@ -386,7 +399,7 @@ priv const LIST_FADE: motion.Token = motion.Token {
 }
 
 /// The open list of a select, over everything. It is asked on every draw, so that it can fade out. The arrow keys, Home, End and the first
-/// letter of a name move the light, Enter and Space take the choice under it, and Escape, Tab or a press beside the list shut it.
+/// letters of a name move the light, Enter and Space take the choice under it, Escape or a press beside the list shut it, and Tab goes on.
 pub fn select_list(s: State, mut v: ui.View<Msg>, c: Palette) {
     let l = s.prefs.list
     let k = v.spring("select-k", if l.open { 1.0 } else { 0.0 }, LIST_FADE)
@@ -396,13 +409,13 @@ pub fn select_list(s: State, mut v: ui.View<Msg>, c: Palette) {
         if l.open {
             list_keys(mut v, l)
             v.rect("away", ui.Box { w: .Fill, h: .Fill })
-            v.on_click(.Prefs(.Shut(false)))
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { if e.kind is .Down { .. } { .Send(.Prefs(.Shut(false))) } else { .Pass } })
             v.decorative()
         }
         // It grows out of the select's right end, from a little nearer to it.
         let small = (if l.open { 0.03 } else { 0.02 }) * (1.0 - k)
         let slide = (if l.open { 4.0 } else { 3.0 }) * (1.0 - k)
-        let (x, y) = (l.at.x + 0.35 * l.at.w * small, l.at.y + if l.up { slide + 0.5 * l.at.h * small } else { 0.0 - slide - 0.5 * l.at.h * small })
+        let (x, y) = (l.at.x + 0.35 * l.at.w * small, l.at.y - slide - 0.5 * l.at.h * small)
         let look = ui.Style {
             bg: .Some(raised(c)), border: .Some(c.sage(if c.is_dark { 6 } else { 5 })), border_w: 1.0, radius: 10.0
             clip_children: true, overlay: true, blocks_input: l.open, transition: .Snap
@@ -460,7 +473,7 @@ priv fn list_keys(mut v: ui.View<Msg>, l: Choices) {
     let none = ui.Mods {}
     outside_keys(mut v)
     v.key(.Escape, none, .Prefs(.Shut(true)))
-    for shift in [false, true] { v.key(.Tab, ui.Mods { shift }, .Prefs(.Shut(true))) }
+    for back in [false, true] { v.key(.Tab, ui.Mods { shift: back }, .Prefs(.Leave(back))) }
     v.key(ui.KeyIn.Enter, none, .Prefs(.Pick(l.hot, true)))
     v.key(.Space, none, .Prefs(.Pick(l.hot, true)))
     v.key(.Up, none, .Prefs(.At(std.num.max(l.hot, 1) - 1, true)))
@@ -469,13 +482,8 @@ priv fn list_keys(mut v: ui.View<Msg>, l: Choices) {
     v.key(.PageUp, none, .Prefs(.At(0, true)))
     v.key(.End, none, .Prefs(.At(n - 1, true)))
     v.key(.PageDown, none, .Prefs(.At(n - 1, true)))
-    // The next name that starts with the letter: the first binding of a key is the one that counts.
-    // shortcut: one letter at a time, where Lilt's list goes by all the letters typed in a row, upgrade when names of a list share their first letter.
-    for k in 1u64..n + 1 {
-        let i = (l.hot + k) % n
-        let ch = l.names[i].byte(0).to_u32()
-        if ch < 128u32 { v.key(.Char { ch: if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch } }, none, .Prefs(.At(i, true))) }
-    }
+    let letters: [(u32, u32)] = [('a', 'z'), ('0', '9')]
+    for (first, last) in letters { for ch in first..last + 1 { v.key(.Char { ch }, none, .Prefs(.Letter(ch))) } }
 }
 
 // ---- Text fields ----
