@@ -17,19 +17,21 @@ pub struct Columns {
     pub number: bool = false
     pub ranked: bool = false
     pub cover: bool = true
-    /// The user's own list the song was found in.
+    /// The list of the user's own that has the song, on the search page.
     pub source: bool = false
     /// The widths of the name and of the album; 0 without a column for the album.
     pub name: f32 = 0.0
     pub album: f32 = 0.0
 }
 
-/// The columns of the page's rows in a window `win_w` wide. The name takes three parts of what is left, the album two.
-pub fn columns(s: State, win_w: f32) -> Columns {
+/// The columns of the page's rows in a window `win_w` wide. The name takes three parts of what is left, the album two. `own`: the songs of the user's
+/// own lists on the tab 综合.
+pub fn columns(s: State, win_w: f32, own: bool = false) -> Columns {
     let ranked = s.page == .Shelf && s.shelf.head.kind is .Board
     let of_album = s.page == .Shelf && s.shelf.head.kind is .Album
-    let source = s.page == .Search && s.find_tab == .Mine
-    let wide = !of_album && (win_w - SIDEBAR_W > 820.0 || s.page == .Search && !source)
+    let source = own || s.page == .Search && s.find_tab == .Mine
+    // Nothing is known of the albums of a server's songs.
+    let wide = !of_album && s.page != .Remote && (win_w - SIDEBAR_W > 820.0 || s.page == .Search && !source)
     let number = ranked || of_album
     let before = (if number { 38.0f32 } else if s.marks.on { 32.0f32 } else { 0.0f32 }) + (if of_album { 0.0f32 } else { 52.0f32 })
     let after = 46.0 + 58.0 + (if source { 170.0f32 } else { 0.0f32 }) + (if wide { 14.0f32 } else { 0.0f32 })
@@ -43,7 +45,9 @@ pub fn row_id(i: u64) -> ui.Id { Area.Page.id().child("list").child("body").chil
 pub fn is_row(s: State, at: ui.Id) -> bool {
     if at.is_none() { return false }
     let p = s.panes[Area.Page.ix()]
-    let (first, end) = rows_shown(table_len(s), TRACK_H, p.y - p.head, p.view)
+    let n = table_len(s)
+    // The few rows of the tab 综合 stand among other things.
+    let (first, end) = if s.page == .Search && s.find_tab == .All { (0u64, n) } else { rows_shown(n, TRACK_H, p.y - p.head, p.view) }
     for i in first..end {
         if row_id(i) == at { return true }
     }
@@ -70,7 +74,7 @@ pub fn play_now(mut s: State, t: Track) needs { playback.Native } {
 }
 
 /// Whether the page's songs can be ticked.
-pub fn can_mark(s: State) -> bool { s.page != .Home && !on_works(s) }
+pub fn can_mark(s: State) -> bool { s.page != .Home && !on_works(s) && (s.page != .Search || s.find_tab == .Songs || s.find_tab == .Mine) }
 
 /// Whether a song can play at all. JOOX gives no link without a login, so its songs need a source that offers them (play_song).
 pub fn can_play(s: State, t: Track) -> bool { t.source != "jx" || !t.path.is_empty() || source_offering(s.sources, "jx", s.play_qualitys) is .Some(_) }
@@ -82,14 +86,22 @@ priv fn row_under(p: Pane, n: u64, y: f32) -> Option<u64> {
     if i < n { .Some(i) } else { .None }
 }
 
-/// A page of songs: `head` stands over the rows and scrolls away with them, `foot` follows them.
-pub fn track_page(s: State, mut v: ui.View<Msg>, c: Palette, head: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
-    let view = v.vp().h - STRIP_H - BAR_H
+/// A page of songs: `head` stands over the rows and scrolls away with them, `foot` follows them. What stays in its place over it all is `above` points high.
+pub fn track_page(s: State, mut v: ui.View<Msg>, c: Palette, head: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> (), above: f32 = 0.0) {
+    track_area(s, mut v, c, |mut v: ui.View<Msg>, _y: f32| -> () {
+        v.col("head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 0.0, specified: true } }) { mut v => head(mut v) }
+    }, foot, above)
+}
+
+/// The same for a page whose head is a long list itself: `head` draws the part "head", whose end is where the songs begin (learn), and is told how
+/// far the page is scrolled.
+pub fn track_area(s: State, mut v: ui.View<Msg>, c: Palette, head: |mut ui.View<Msg>, f32| -> (), foot: |mut ui.View<Msg>| -> (), above: f32 = 0.0) {
+    let view = v.vp().h - STRIP_H - BAR_H - above
     let p = s.panes[Area.Page.ix()]
     with_songs(s, |songs: [Track]| -> () {
         let n = songs.len()
         scroll_area(s, mut v, c, .Page, view, |y| row_under(p, n, y), |i, x, y| Option<Msg>.Some(.RowMenu(.Page, i, x, y))) { mut v, y =>
-            v.col("head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 0.0, specified: true } }) { mut v => head(mut v) }
+            head(mut v, y)
             // Until the head's height is known, all the rows are drawn that it could leave in sight.
             if p.head < 0.0 { track_rows(s, mut v, c, songs, y - 432.0, view + 432.0) } else { track_rows(s, mut v, c, songs, y - p.head, view) }
             foot(mut v)
@@ -167,10 +179,12 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
     // The heart must stay while the keyboard is on it: Tab would start anew from a control that is gone.
     let shown = ring || s.ring == me.child("love").child("love-in").child("heart") || hot && p.rested
     let ground = if live { if held || ring { c.green(5) } else if hot { c.green(4) } else { c.green(3) } } else if held || ring { c.hover } else if hot { pill_ground(c) } else { c.bg }
-    let fill = if ticked { ground.over_srgb(c.accent, 0.1) } else { ground }
+    // The song a page was opened for lights up for a moment (learn_find).
+    let lit = lit_share(s, tr.id, v.now_ns)
+    let fill = ground.over_srgb(c.accent, if ticked { 0.1 } else { 0.0 }).over_srgb(c.accent, 0.16 * lit)
     let look = v.style(ui.Style {
         // The pill shows through a row that has no fill of its own.
-        bg: if live || held || ring || ticked { .Some(fill) } else { .None }
+        bg: if live || held || ring || ticked || lit > 0.0 { .Some(fill) } else { .None }
         radius: 10.0
         opacity: if plays { 1.0 } else if !s.marks.on { 0.42 } else if ticked { 0.88 } else { 0.62 }
         transition: .Snap
@@ -207,9 +221,7 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
                 if !tr.album.is_empty() { link(mut v, "album-link", tr.album.clone(), 12.5, cols.album, c.muted, c.text, if is_platform(tr.source) { .Some(.Open(album_of(tr))) } else { .None }) }
             }
         }
-        if cols.source {
-            v.text_box("source", found_in(s, tr), .Fixed { pt: 156.0 }, .Fixed { pt: 18.0 }, v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.muted) }))
-        }
+        if cols.source { v.row("source", ui.Box { w: .Fixed { pt: 156.0 }, h: .Hug, justify: .End }) { mut v => source_pill(s, mut v, c, i) } }
         v.row("love", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
             let loved = s.loves(tr)
             if s.marks.on {
@@ -289,25 +301,27 @@ pub fn past_link(mut s: State, scene: ui.Scene<Msg>) {
     s.layers.past = .Some(!(a.x < b.x && a.y < b.y + b.h && b.y < a.y + a.h))
 }
 
+/// The singers of a song in one line, joined as Lilt joins them. Where none are known, the line says where the song is.
+pub fn singers_line(tr: Track, lang: Lang) -> str {
+    if !tr.singer.is_empty() || is_platform(tr.source) { return std.text.join(singers_of(tr), ", ") }
+    if tr.source == "webdav" { Page.Remote.title(lang) } else { t(lang, "本地文件", "Local file") }
+}
+
 /// The singers of a song, each a link to its page, on a line of `w` points. What does not fit is left out.
 priv fn singer_links(mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, rest: ui.Color, lit: ui.Color, lang: Lang) {
     let face = font(size, ui.FACE_REGULAR)
-    if !is_platform(tr.source) {
-        return words(mut v, "singer", if tr.singer.is_empty() { t(lang, "本地文件", "Local file") } else { tr.singer.clone() }, size, ui.FACE_REGULAR, rest)
-    }
-    let comma = v.measure_text("、", face)
+    if !is_platform(tr.source) { return words(mut v, "singer", singers_line(tr, lang), size, ui.FACE_REGULAR, rest) }
+    let comma = v.measure_text(", ", face)
     v.row("singers", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         let left = w
         let names = singers_of(tr)
         for k in 0..names.len() {
-            if left < 24.0 { break }
             let name = names[k].clone()
-            link(mut v, "singer-$k", name.clone(), size, left, rest, lit, .Some(.Open(Head { kind: .Artist, id: "", name: name.clone() })))
-            left -= std.f32.ceil(v.measure_text(name, face)) + 1.0
-            if k + 1 < names.len() && left > comma {
-                v.text("comma-$k", "、", v.style(ui.Style { font: face, color: .Some(rest) }))
-                left -= comma
-            }
+            let (gap, wide) = (if k > 0 { comma } else { 0.0 }, std.f32.ceil(v.measure_text(name, face)) + 1.0)
+            if left < gap + std.num.min(wide, 24.0) { break }
+            if k > 0 { v.text("comma-$k", ", ", v.style(ui.Style { font: face, color: .Some(rest) })) }
+            link(mut v, "singer-$k", name.clone(), size, left - gap, rest, lit, .Some(.Open(Head { kind: .Artist, id: "", name: name.clone() })))
+            left -= gap + wide
         }
     }
 }
@@ -317,13 +331,18 @@ pub fn album_of(tr: Track) -> Head {
     Head { kind: .Album, id: if tr.source == "tx" { tr.album_id.clone() } else { "" }, name: tr.album.clone(), by: tr.singer.clone(), pic: tr.img.clone() }
 }
 
-/// The list of the user's that a song is in: the liked songs, or the first of the playlists.
-priv fn found_in(s: State, tr: Track) -> str {
-    if s.loves(tr) { return t(s.lang, "我喜欢", "Liked songs") }
-    for l in s.mine {
-        if has_id(l.tracks, tr.id) { return l.name.clone() }
+/// The list of the user's that the song of row `i` is in, and in how many more it is. A press opens the list at the song.
+priv fn source_pill(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
+    let .Some(at) = place_of(s, i) else { return }
+    let name = place_name(s, at)
+    let label = if at.n > 1 { t(s.lang, "$name 等 ${at.n} 个歌单", "$name and ${at.n - 1} more") } else { name }
+    let face = font(12.0, ui.FACE_REGULAR)
+    let w = std.num.min(std.f32.ceil(v.measure_text(label, face)) + 19.0, 156.0)
+    v.row("pill", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(ui.Style { bg: .Some(c.hover), radius: 12.0 }) }) { mut v =>
+        press(s, mut v, .Find(.Home(i)))
+        v.describe(0u8, label)
+        words(mut v, "label", label, 12.0, ui.FACE_REGULAR, c.muted)
     }
-    ""
 }
 
 /// A song's picture in the window, if it is there. That of the song playing may have been found since the list of this row came (keep_cover).

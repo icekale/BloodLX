@@ -67,9 +67,9 @@ test "the download queue takes a platform song once, in order, and never JOOX's 
     let local = lxsdk.Song { platform: "", songmid: "L", name: "l", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
     assert queue_download(mut s, track_of_song(a.clone())) && queue_download(mut s, track_of_song(b))
     assert !queue_download(mut s, track_of_song(a)) && !queue_download(mut s, track_of_song(jx)) && !queue_download(mut s, track_of_song(local))
-    assert s.downloads.len() == 2 && s.downloads[0].name == "a" && s.downloads[1].name == "b"
+    assert s.downloads.len() == 2 && s.downloads[0].track.name == "a" && s.downloads[1].track.name == "b"
     provide { playback.Native } {
-        update(mut s, .StopDownloads)
+        update(mut s, .Local(.Task(.CancelAll)))
         assert s.downloads.is_empty()
     }
 }
@@ -91,8 +91,9 @@ test "download all puts a list's songs in line, tries each, and says why one fai
         let s = State { page: .Shelf, shelf: Shelf { songs: Paged { list: tracks_of_songs([tx.clone(), other, jx]) } } }
         download_songs(mut s, table_list(s))
         assert s.downloads.len() == 2 && s.layers.toasts[0].words == "已加入 2 首下载，跳过 1 首无法下载"
-        assert !next_download(mut s)
-        assert s.downloads.is_empty() && s.job == 0 && !s.saving
+        assert !next_download(mut s) && s.job == 0 && !s.saving
+        // They stay in the line, each with the reason, and can be tried again.
+        assert s.downloads.len() == 2 && s.downloads[1].state is .Failed && s.downloads[1].why == s.layers.toasts[1].words
         // Both failed for the same reason, which is said once.
         assert s.layers.toasts.len() == 2 && s.layers.toasts[1].words.starts_with("下载失败：没有启用的音源提供咪咕")
         let none = State { page: .Home }
@@ -104,7 +105,7 @@ test "download all puts a list's songs in line, tries each, and says why one fai
         assert !next_download(mut busy) && busy.downloads.len() == 1 && busy.job == 3
         assert busy.layers.toasts[0].words == "开始下载"
         busy.job = 0
-        assert !next_download(mut busy) && busy.downloads.is_empty()
+        assert !next_download(mut busy) && busy.downloads[0].state is .Failed
         assert busy.layers.toasts[1].words == "下载失败：没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
     }
 }
@@ -116,7 +117,7 @@ test "a local row downloads nothing, and a Kuwo song without a numeric id says s
         download_songs(mut s, [s.library[0].clone()])
         assert !next_download(mut s) && s.downloads.is_empty() && !s.saving && s.job == 0
         let song = lxsdk.Song { platform: "kw", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let hit = State { downloads: [track_of_song(song)] }
+        let hit = State { downloads: [Task { track: track_of_song(song) }] }
         assert !next_download(mut hit) && !hit.saving && hit.job == 0
         assert hit.problem.is_empty() && hit.layers.toasts[0].words == "下载失败：这首歌没有酷我的歌曲 ID。"
     }
@@ -193,7 +194,7 @@ test "with no source imported, a Kuwo hit downloads through Kuwo's own link, wit
                 provide { std.sys.Env.Test } {
                     std.sys.Env.TestControl.set("HOME", t.path())
                     let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-                    let s = State { downloads: [track_of_song(song)], play_qualitys: ["flac", "320k"] }
+                    let s = State { downloads: [Task { track: track_of_song(song) }], play_qualitys: ["flac", "320k"] }
                     assert next_download(mut s) && s.job == 18
                     let rounds: u64 = 0
                     while !poll_sources(mut s) && rounds < 17000 {
@@ -248,7 +249,7 @@ test "5sing and JOOX are searched by BloodLX, each has a chip and a label, and o
 test "a 5sing hit with no numeric song id says so, and a JOOX play says it has no link" {
     provide { lxsdk.Native } {
         let fs = lxsdk.Song { platform: "fs", songmid: "MUSIC_1", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let hit = State { downloads: [track_of_song(fs)] }
+        let hit = State { downloads: [Task { track: track_of_song(fs) }] }
         assert !next_download(mut hit) && hit.job == 0
         assert hit.problem.is_empty() && hit.layers.toasts[0].words == "下载失败：这首歌没有 5sing 的歌曲 ID。"
         let jx = lxsdk.Song { platform: "jx", songmid: "x", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
@@ -283,7 +284,7 @@ test "5sing and JOOX search live, and a 5sing hit downloads through 5sing's own 
                         assert !s.net.find.songs.list.is_empty() && s.net.find.songs.list[0].source == platform && !s.net.find.songs.has_more()
                     }
                     let song = lxsdk.Song { platform: "fs", songmid: "3529943|yc", name: "5sing probe", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "3529943", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-                    let s = State { downloads: [track_of_song(song)], play_qualitys: ["320k"] }
+                    let s = State { downloads: [Task { track: track_of_song(song) }], play_qualitys: ["320k"] }
                     assert next_download(mut s) && s.job == 20
                     let rounds: u64 = 0
                     while !poll_sources(mut s) && rounds < 17000 {
@@ -467,7 +468,7 @@ test "NetEase, Kugou and QQ Music songs download through their own links with no
                     let songs = [builtin_song("wy", "1330348068", "", "wy probe"), builtin_song("kg", "x", "48c685f679ffc7cf08b8a8341ca9db44", "kg probe"), builtin_song("tx", "0023kJ2p0xKlZt", "", "tx probe")]
                     for song in songs {
                         let dest = std.path.join(std.path.join(std.path.join(t.path(), "Music"), "BloodLX"), "${song.name}.mp3")
-                        let s = State { downloads: [track_of_song(song.clone())], play_qualitys: ["128k"] }
+                        let s = State { downloads: [Task { track: track_of_song(song.clone()) }], play_qualitys: ["128k"] }
                         assert next_download(mut s) && s.job == 27
                         let rounds: u64 = 0
                         while !poll_sources(mut s) && rounds < 17000 {

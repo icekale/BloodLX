@@ -29,6 +29,8 @@ pub struct Layers {
     pub quiet_met: bool = false
     /// The control that has the keyboard.
     pub focused: ui.Id = ui.Id.none()
+    /// The one that had it before a popover opened.
+    pub opener: ui.Id = ui.Id.none()
     /// A surface has got the keyboard (`past`), with Shift held or not; the last one that did; and the Tab the window sends on from it, or Shift and Tab.
     pub past: Option<bool> = .None
     pub bare: ui.Id = ui.Id.none()
@@ -70,7 +72,11 @@ pub fn take_layer(mut s: State, msg: LayerMsg) needs { playback.Native } {
             open_question(mut s, what)
         }
         .Name(name) => s.layers.dialog.name = name.clone()
-        .Yes => confirm(mut s)
+        .Yes => {
+            confirm(mut s)
+            // A list may have another name now, or be gone.
+            match_mine(mut s)
+        }
         .Shut => shut(mut s)
         .Walk(back) => tab_round(mut s, back)
         .Past(back) => s.layers.past = .Some(back)
@@ -335,6 +341,7 @@ pub enum Ask {
     /// Whether to take the songs (`Layers.songs`) out of where they are (`Layers.from`).
     TakeOut
     ClearRecent
+    ClearLocal
 }
 
 /// The question that is open, or was last: its words stay while it fades.
@@ -388,6 +395,11 @@ pub fn open_question(mut s: State, what: Ask) {
             let words = t(l, "确定清空最近播放的全部记录吗？清空后无法恢复。", "Clear all your recently played songs? You can't get them back.")
             Dialog { title: t(l, "清空最近播放", "Clear recently played"), words, yes: t(l, "确认清空", "Clear"), red: true }
         }
+        .ClearLocal => {
+            let words = if s.music_dir.is_empty() { t(l, "仅清空列表，保留磁盘原文件。", "Only the list is cleared. The files stay on the disk.") }
+                else { t(l, "仅清空列表，保留磁盘原文件；音乐文件夹也不再读取。", "Only the list is cleared, and the music folder isn't read any more. The files stay on the disk.") }
+            Dialog { title: t(l, "清空本地音乐", "Clear local music"), words, yes: t(l, "确认清空", "Clear"), red: true }
+        }
     }
     s.layers.dialog = Dialog { open: true, what, ..d }
     s.layers.menu = .None
@@ -430,6 +442,7 @@ priv fn confirm(mut s: State) needs { playback.Native } {
             s.recent = Vec.new()
             s.marks = Marks {}
         }
+        .ClearLocal => clear_library(mut s)
     }
 }
 
@@ -513,6 +526,13 @@ pub fn give_focus(mut s: State, to: ui.Id) {
     s.layers.quiet = if s.layers.keyed { ui.Id.none() } else { to }
     s.layers.quiet_met = false
     s.layers.errands.push(.Focus(to))
+}
+
+/// Closes the popover that is open. The keyboard goes back to the button that opened it.
+pub fn shut_pop(mut s: State) {
+    if s.pop is .None { return }
+    s.pop = .None
+    if !s.layers.opener.is_none() { give_focus(mut s, s.layers.opener) }
 }
 
 /// Who has the keyboard in the last picture, and whether keys brought it there: who gets it back when a menu or a question closes, and which

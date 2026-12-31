@@ -1,0 +1,444 @@
+namespace bloodlx
+
+/// Artists, albums or playlists with the numbers `from` to `to`: al0 with the cover pal0, and so on.
+priv fn some_heads(kind: Kind, key: str, from: u64, to: u64) -> Vec<Head> {
+    let out: Vec<Head> = []
+    for i in from..to { out.push(Head { kind, id: "$key$i", name: "Name $i", pic: "p$key$i" }) }
+    out
+}
+
+/// Songs of the user's own whose names have an x, with the numbers `from` to `to`.
+priv fn own_x(from: u64, to: u64) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for i in from..to { out.push(Track { id: "own$i", name: "x$i", singer: "O", img: "pown$i" }) }
+    out
+}
+
+/// The search page after a search for "x" that found so many songs and albums, and `own` liked songs. The first artist found has that name.
+priv fn after_search(songs: u64, albums: u64, own: u64) -> State {
+    let s = State { page: .Search, lang: .En, loved: own_x(0, own) }
+    search(mut s, "x")
+    let hits: Vec<Track> = []
+    for i in 0..songs { hits.push(Track { id: "kw:$i", name: "S$i", singer: "A", album: "Al", source: "kw", img: "ps$i" }) }
+    s.net.find.songs.take(hits, 1)
+    let artists = some_heads(.Artist, "ar", 0, 60)
+    artists[0].name = "X"
+    s.net.find.artists.take(artists, 1)
+    s.net.find.albums.take(some_heads(.Album, "al", 0, albums), 1)
+    s.net.find.lists.take(some_heads(.List, "l", 0, 60), 1)
+    s
+}
+
+/// The parts of the tab 综合, in one line.
+priv fn parts_line(s: State) -> str {
+    let out: Vec<str> = []
+    for (part, _h) in find_parts(s, WINDOW_W) {
+        out.push(match part {
+            .Strip => "strip"
+            .Songs => "songs"
+            .Foot => "foot"
+            .Nothing => "nothing"
+            .Albums => "albums"
+            .Mine => "mine"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+/// A part of the page's head.
+priv fn head_of_find(path: str) -> ui.Id {
+    let id = ui.key("window").child("root").child("main").child("content").child("find-head").child("find-in")
+    for key in path.split("/") { id = id.child(key) }
+    id
+}
+
+/// Line `i` of the last searches or of the hot ones.
+priv fn past_id(a: Area, i: u64) -> ui.Id { ui.Id.index(a.id().child("list").child("body").child("rows").child("list").child("line"), i) }
+
+priv fn tip_id(i: u64) -> ui.Id { ui.Id.index(ui.key("window").child("tips-at").child("tips").child("list").child("tip"), i) }
+
+/// Where the user is, what was searched for, and the songs of the queue.
+priv fn stands(s: State) -> str {
+    let place = match s.page {
+        .Search => find_name(s.find_tab, .En)
+        .Shelf => "shelf ${s.shelf.head.id}"
+        .Love => "liked"
+        .Mine => "list ${s.mine_open}"
+        _ => "other"
+    }
+    let queue: Vec<str> = []
+    for tr in s.queue.tracks { queue.push(tr.id.clone()) }
+    "$place: ${s.net.find.words} [${std.text.join(queue, " ")}]"
+}
+
+/// How it stands after a press on the control `id`: with the pointer, and with Enter once Tab came to it from the search field. Both must do the same.
+priv fn after_press(s0: State, id: ui.Id) -> State needs { playback.Native } {
+    let ends: Vec<State> = []
+    for keys in [false, true] {
+        // In a high window all of the page is in sight.
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, 1700.0)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = s0.clone()
+        settle_page(mut w, mut sh, mut s)
+        assert w.rect_of(id) is .Some(_)
+        let (x, y) = middle(w, if keys { search_field_id() } else { id })
+        live_click(mut w, mut sh, mut s, x, y)
+        if keys {
+            for _ in 0u64..90 { if w.focused() != id { live_key(mut w, mut sh, mut s, .Tab) } }
+            assert w.focused() == id
+            live_key(mut w, mut sh, mut s, .Enter)
+        }
+        ends.push(s)
+    }
+    assert stands(ends[0]) == stands(ends[1]) && ends[0].platform_id == ends[1].platform_id && ends[0].searches == ends[1].searches
+    ends[1].clone()
+}
+
+test "the tab for everything shows what the answers have: the artist or album of that name, songs, albums and the user's own songs" {
+    let s = State { page: .Search, loved: own_x(0, 5) }
+    search(mut s, "nobody has this")
+    assert parts_line(s) == "songs foot"
+    search(mut s, "x")
+    assert parts_line(s) == "songs foot mine" && all_songs(s).len() == 3
+    let full = after_search(7, 9, 5)
+    assert parts_line(full) == "strip songs albums mine" && songs_in_all(full) == 5 && all_songs(full).len() == 8
+    // An artist of that name comes before an album of that name, whatever the case of the letters.
+    full.net.find.albums.list[3].name = "x"
+    assert found_entity(full) is .Some(h) && h.id == "ar0"
+    full.net.find.artists = Paged { load: .Failed("no net") }
+    assert found_entity(full) is .Some(h2) && h2.id == "al3"
+    full.net.find.albums = Paged { load: .Failed("no net") }
+    assert parts_line(full) == "songs mine"
+    full.net.find.songs = Paged { load: .Failed("no net") }
+    assert parts_line(full) == "songs foot mine"
+    // The platforms stay in their place at the title when the one picked has no songs, as another may have some.
+    let none = after_search(0, 0, 0)
+    assert parts_line(none) == "strip songs nothing"
+}
+
+test "a row of the tab for everything is where the page takes it to be" {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, 1700.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let s = after_search(7, 9, 5)
+    settle_page(mut w, mut sh, mut s)
+    let top = (w.rect_of(square_part("rows")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }).y
+    for i in 0u64..8 {
+        let .Some(r) = w.rect_of(row_id(i)) else { assert false; return }
+        assert std.f32.abs(r.y - top - row_top(s, WINDOW_W, i)) < 0.6
+        assert row_at_y(s, WINDOW_W, r.y - top + 20.0) == .Some(i)
+    }
+    // Between the songs found and the user's own there is no row.
+    assert row_at_y(s, WINDOW_W, row_top(s, WINDOW_W, 4) + TRACK_H + 10.0) is .None && row_at_y(s, WINDOW_W, 5.0) is .None
+}
+
+test "each control of the search page does the same for the pointer and for the keyboard" {
+    provide { playback.Native } {
+        let s = after_search(7, 9, 5)
+        s.out = .Some(playback.Engine.offline(48000)?)
+        for (path, want) in [
+            ("tabs/tab-1", "Songs: x []"), ("tabs/tab-2", "Artists: x []"), ("tabs/tab-3", "Albums: x []"), ("tabs/tab-4", "Playlists: x []"), ("tabs/tab-5", "Mine: x []")
+        ] { assert stands(after_press(s, head_of_find(path))) == want }
+        for (path, want) in [
+            ("rows/list/entity", "shelf ar0: x []"), ("rows/list/songs-title/songs/all", "Songs: x []"), ("rows/list/albums-title/albums/all", "Albums: x []")
+            ("rows/list/albums-row/albums-cards/album-1", "shelf al1: x []"), ("rows/list/mine-title/mine/all", "Mine: x []")
+        ] { assert stands(after_press(s, square_part(path))) == want }
+        // A song found plays, and one of the user's own does so as well; the name of its list leads there.
+        assert stands(after_press(s, row_id(2))) == "All: x [kw:2]" && stands(after_press(s, row_id(6))) == "All: x [own1]"
+        assert stands(after_press(s, row_id(6).child("source").child("pill"))) == "liked: x []"
+        // The platforms stand at the title of the songs, and over the rows of their own tab.
+        assert after_press(s, square_part("rows/list/songs-title/platforms-at/platforms/platform-3")).platform_id == platform_id_at(3)
+        s.find_tab = .Songs
+        let picked = after_press(s, square_part("head/platforms/platform-4"))
+        assert picked.platform_id == platform_id_at(4) && picked.find_tab == .Songs && picked.net.find.songs.list.is_empty()
+        assert after_press(s, head_of_find("tabs/mark")).marks.on
+        for (tab, want) in [(FindTab.Artists, "shelf ar1: x []"), (FindTab.Albums, "shelf al1: x []"), (FindTab.Lists, "shelf l1: x []")] {
+            s.find_tab = tab
+            assert stands(after_press(s, ui.Id.index(ui.Id.index(square_part("cards/grid/row"), 0).child("cell"), 1).child("card"))) == want
+        }
+    }
+}
+
+test "before a search a press searches again for the last words or for the hot ones, and the crosses forget" {
+    provide { playback.Native } {
+        let s = State { page: .Search, lang: .En, searches: ["a", "b", "c"] }
+        s.net.hot.take(["h1", "h2", "h3"], 1)
+        let last = past_id(.Page, 1).child("last")
+        assert stands(after_press(s, last)) == "All: b []" && after_press(s, last).searches == ["b", "a", "c"]
+        assert after_press(s, last.child("forget")).searches == ["a", "c"]
+        assert after_press(s, ui.key("window").child("root").child("main").child("content").child("past-titles").child("last-title").child("forget-all")).searches.is_empty()
+        assert stands(after_press(s, past_id(.Hot, 2).child("hot-row-2"))) == "All: h3 []"
+    }
+}
+
+/// Suggestions for "l": a song, a singer, an album, and words alone.
+priv fn some_tips() -> Vec<lxsdk.Suggestion> {
+    [
+        lxsdk.Suggestion { kind: .Song, name: "Lake", detail: "Al", mid: "m1" }, lxsdk.Suggestion { kind: .Singer, name: "Lee", detail: "", mid: "s1" }
+        lxsdk.Suggestion { kind: .Album, name: "Loud", detail: "Lee", mid: "a1" }, lxsdk.Suggestion { kind: .Text, name: "lullaby", detail: "", mid: "" }
+    ]
+}
+
+test "typing opens the suggestions, the arrows move their light, and Escape closes them and then leaves the field" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = after_search(3, 0, 0)
+        s.loved = [Track { id: "own", name: "Lamp" }]
+        settle_page(mut w, mut sh, mut s)
+        let (x, y) = middle(w, search_field_id())
+        // A press into the field opens them for the words that are there, and typing goes on.
+        live_click(mut w, mut sh, mut s, x, y)
+        assert s.finder.open && w.focused() == search_field_id() && w.rect_of(tip_id(0)) is .Some(_)
+        live(mut w, mut sh, mut s, ui.Input.Commit { text: "y" })
+        assert s.query == "xy" || s.query == "yx"
+        live_key(mut w, mut sh, mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
+        live(mut w, mut sh, mut s, ui.Input.Commit { text: "l" })
+        // The song of the user's own is there at once, and QQ Music is asked only when no key has followed for a moment.
+        assert s.query == "l" && s.net.find.words == "x" && s.finder.open && tip_count(s) == 2
+        let older = s.finder.run - 1
+        update(mut s, .Find(.Rest(older)))
+        need(mut s)
+        assert !s.net.wants.contains(.Tips("l"))
+        update(mut s, .Find(.Rest(s.finder.run)))
+        need(mut s)
+        assert s.net.wants.contains(.Tips("l"))
+        // The own song that is lit stays lit as the others come in above it.
+        live_key(mut w, mut sh, mut s, .Down)
+        assert s.finder.row == 1
+        tips_here(mut s, some_tips(), "l")
+        assert tip_count(s) == 6 && s.finder.row == 5
+        live_key(mut w, mut sh, mut s, .Down)
+        assert s.finder.row == 5 && w.rect_of(tip_id(5)) is .Some(_)
+        for want in [4u64, 3, 2, 1, 0, 0] {
+            live_key(mut w, mut sh, mut s, .Up)
+            assert s.finder.row == want
+        }
+        let (tx, ty) = middle(w, tip_id(3))
+        live(mut w, mut sh, mut s, ui.Input.Move { x: tx, y: ty })
+        assert s.finder.row == 3
+        // The page's own keys do nothing while the field has the keyboard.
+        live_key(mut w, mut sh, mut s, .Escape)
+        assert !s.finder.open && w.focused() == search_field_id() && s.query == "l" && w.rect_of(tip_id(0)) is .None
+        live_key(mut w, mut sh, mut s, .Down)
+        assert s.finder.open && s.finder.row == 0 && tip_count(s) == 6
+        live_key(mut w, mut sh, mut s, .Escape)
+        live_key(mut w, mut sh, mut s, .Escape)
+        assert w.focused().is_none() && s.query == "x"
+    }
+}
+
+test "a suggestion taken searches or opens its page, for the pointer and for the keyboard, and closes the list" {
+    provide { playback.Native } {
+        for (row, want) in [
+            (0u64, "All: l []"), (1u64, "Songs: Lake []"), (2u64, "shelf s1: x []"), (3u64, "shelf a1: x []"), (4u64, "All: lullaby []"), (5u64, "liked: x []")
+        ] {
+            for keys in [false, true] {
+                let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+                w.prefer(ui.MotionPref.Instant)
+                let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+                let s = after_search(3, 0, 0)
+                s.loved = [Track { id: "own", name: "Lamp" }]
+                settle_page(mut w, mut sh, mut s)
+                let (x, y) = middle(w, search_field_id())
+                live_click(mut w, mut sh, mut s, x, y)
+                live_key(mut w, mut sh, mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
+                live(mut w, mut sh, mut s, ui.Input.Commit { text: "l" })
+                assert s.query == "l"
+                tips_here(mut s, some_tips(), "l")
+                lay_out(mut w, mut sh, s)
+                if keys {
+                    for _ in 0..row { live_key(mut w, mut sh, mut s, .Down) }
+                    live_key(mut w, mut sh, mut s, .Enter)
+                } else {
+                    let (tx, ty) = middle(w, tip_id(row))
+                    live_click(mut w, mut sh, mut s, tx, ty)
+                }
+                assert stands(s) == want && !s.finder.open && w.focused() != search_field_id() && w.rect_of(tip_id(0)) is .None
+                // What was typed is among the last searches; of a song and of words the suggestion's own name.
+                assert s.searches[0] == if row == 1 { "Lake" } else if row == 4 { "lullaby" } else { "l" }
+            }
+        }
+    }
+}
+
+test "the suggestions never cover what was searched already, and a late answer brings nothing back" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = after_search(3, 0, 0)
+        settle_page(mut w, mut sh, mut s)
+        let (x, y) = middle(w, search_field_id())
+        live_click(mut w, mut sh, mut s, x, y)
+        live(mut w, mut sh, mut s, ui.Input.Commit { text: "l" })
+        update(mut s, .Find(.Rest(s.finder.run)))
+        let asked: Want = .Tips(s.query.clone())
+        assert useful(s, asked)
+        live_key(mut w, mut sh, mut s, .Enter)
+        assert !s.finder.open && !useful(s, asked) && w.rect_of(tip_id(0)) is .None
+        // They go with the keyboard as well: a press on a tab takes it out of the field.
+        live_click(mut w, mut sh, mut s, x, y)
+        assert s.finder.open
+        let (tx, ty) = middle(w, head_of_find("tabs/tab-4"))
+        live_click(mut w, mut sh, mut s, tx, ty)
+        assert !s.finder.open && w.rect_of(tip_id(0)) is .None
+        // The cross empties the field and leaves the keyboard in it.
+        let (cx, cy) = middle(w, head_of_find("field/wipe-at/wipe"))
+        live_click(mut w, mut sh, mut s, cx, cy)
+        assert s.query.is_empty() && nothing_searched(s) && w.focused() == search_field_id() && !s.finder.open
+    }
+}
+
+test "what comes for older words, or for a platform that is no longer picked, is for nobody" {
+    let s = after_search(3, 3, 0)
+    s.platform_id = "kw"
+    let old: Vec<Want> = [.Songs("kw", "x", 1), .Songs("kw", "x", 2), .Artists("x", 2), .Albums("x", 1), .Lists("x", 1)]
+    for w in old { assert useful(s, w) }
+    search(mut s, "new")
+    for w in old { assert !useful(s, w) }
+    assert s.net.find.songs.list.is_empty() && s.net.find.albums.list.is_empty() && s.net.find.songs.load == .None
+    search(mut s, "x")
+    pick_platform(mut s, "tx")
+    assert !useful(s, .Songs("kw", "x", 1)) && useful(s, .Songs("tx", "x", 1)) && useful(s, .Albums("x", 1))
+}
+
+test "the song chosen from the suggestions stands first among the songs found, once" {
+    let pin = Track { id: "tx:m1", name: "Lake", singer: "Al", source: "tx" }
+    // The platform's own entry of it takes its place, as it knows more of it.
+    let list: Vec<Track> = [Track { id: "kw:1", name: "Other" }, Track { id: "kw:2", name: "Lake", singer: "Al" }, Track { id: "kw:3", name: "Third" }]
+    pin_first(mut list, pin)
+    assert ids_of(list.view_of()) == "kw:2 kw:1 kw:3"
+    let without_it: Vec<Track> = [Track { id: "kw:1", name: "Other" }]
+    pin_first(mut without_it, pin)
+    assert ids_of(without_it.view_of()) == "tx:m1 kw:1"
+}
+
+test "the covers wanted are those the search page draws, on each tab and wherever it is scrolled to" {
+    for (width, height) in [(1174.0f32, 856.0f32), (880.0f32, 580.0f32)] {
+        for tab in FIND_TABS {
+            let s = after_search(90, 60, 80)
+            pick_tab(mut s, tab)
+            let w: ui.Scene<Msg> = ui.Scene.new(width, height)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            for y in [0.0f32, 300.0, 1700.0, s.panes[0].most] {
+                s.panes[0].y = std.num.min(y, s.panes[0].most)
+                s.panes[0].visit += 1
+                settle_page(mut w, mut sh, mut s)
+                let wants = covers_shown(s, ui.Size { w: width, h: height })
+                let .Some(view) = w.rect_of(Area.Page.id()) else { assert false; return }
+                let seen = 0u64
+                for (id, cover) in covers_drawn(s, width) {
+                    let .Some(r) = w.rect_of(id) else { continue }
+                    if r.y + r.h <= view.y || r.y >= view.y + view.h { continue }
+                    seen += 1
+                    assert wants.contains(cover)
+                }
+                assert seen >= 2 && wants.len() < 90
+            }
+        }
+    }
+}
+
+/// The rows and cards of the tab that is open, which show only near the place in sight, and their covers.
+priv fn covers_drawn(s: State, width: f32) -> Vec<(ui.Id, Wanted)> {
+    let out: Vec<(ui.Id, Wanted)> = []
+    let songs = table_list(s)
+    for i in 0..songs.len() { out.push((row_id(i), Wanted { img: songs[i].img.clone(), size: .Row })) }
+    if s.find_tab == .All {
+        out.push((square_part("rows/list/entity"), Wanted { img: "par0", size: .Card }))
+        for i in 0u64..8 { out.push((square_part("rows/list/albums-row/albums-cards/album-$i"), Wanted { img: "pal$i", size: .Card })) }
+    }
+    let heads = if s.find_tab == .Artists { s.net.find.artists.list } else if s.find_tab == .Albums { s.net.find.albums.list } else if s.find_tab == .Lists { s.net.find.lists.list } else { [] }
+    let cols = found_grid(s.find_tab, width, heads.len()).cols
+    for i in 0..heads.len() { out.push((ui.Id.index(ui.Id.index(square_part("cards/grid/row"), i / cols).child("cell"), i), Wanted { img: heads[i].pic.clone(), size: .Card })) }
+    out
+}
+
+test "a song of the user's own leads to its list, which has it in its middle and lights it up for a moment" {
+    provide { playback.Native } {
+        for (list, at, want) in [(0u64, 70u64, "liked: far []"), (1u64, 40u64, "list 0: far []"), (2u64, 0u64, "list 1: far []"), (2u64, 99u64, "list 1: far []")] {
+            let s = State { page: .Search, find_tab: .Mine, loved: own_x(0, 100), mine: [UserList { name: "A", tracks: own_x(100, 200) }, UserList { name: "B", tracks: own_x(200, 300) }] }
+            if list == 0 { s.loved[at].name = "far" } else { s.mine[list - 1].tracks[at].name = "far" }
+            search(mut s, "far")
+            let id = s.finder.mine[0].id.clone()
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            w.prefer(ui.MotionPref.Instant)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            let (x, y) = middle(w, row_id(0).child("source").child("pill"))
+            live_click(mut w, mut sh, mut s, x, y)
+            settle_page(mut w, mut sh, mut s)
+            assert stands(s) == want && table_track(s, at) is .Some(tr) && tr.id == id && s.panes[0].slow
+            let .Some(r) = w.rect_of(row_id(at)) else { assert false; return }
+            let .Some(view) = w.rect_of(Area.Page.id()) else { assert false; return }
+            let off = r.y + r.h / 2.0 - view.y - view.h / 2.0
+            // A song near the list's top or end cannot come to the middle.
+            assert if at == 0 { off < 0.0 && s.panes[0].y == 0.0 } else if at == 99 { off > 0.0 && pane_ends(s.panes[0]) } else { std.f32.abs(off) < 1.0 }
+            assert lit_share(s, id, 5) == 1.0 && lit_share(s, "own1", 5) == 0.0
+            find_tick(mut s, 1_000_000_000)
+            assert lit_share(s, id, 1_750_000_000) == 0.5
+            find_tick(mut s, 2_600_000_000)
+            assert s.finder.lit_at == 0 && lit_share(s, id, 2_600_000_000) == 0.0 && s.finder.jump.is_empty()
+        }
+    }
+}
+
+test "Ctrl+F shows the search page with all of the field marked, so that typing begins anew" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = after_search(3, 0, 0)
+        s.page = .Home
+        settle_page(mut w, mut sh, mut s)
+        live_key(mut w, mut sh, mut s, .Char { ch: 'f' }, ui.Mods { cmd: true })
+        assert s.page == .Search && w.focused() == search_field_id() && s.query == "x"
+        live(mut w, mut sh, mut s, ui.Input.Commit { text: "new" })
+        assert s.query == "new" && s.net.find.words == "x"
+    }
+}
+
+test "each tab asks for its next page near its end, and again for what did not come" {
+    provide { playback.Native } {
+        for (tab, want) in [(FindTab.Songs, Want.Songs("kw", "x", 2)), (.Artists, .Artists("x", 2)), (.Albums, .Albums("x", 2)), (.Lists, .Lists("x", 2))] {
+            let s = after_search(30, 30, 0)
+            s.platform_id = "kw"
+            pick_tab(mut s, tab)
+            for _ in 0..2 { need_more(mut s) }
+            assert s.net.wants == [want.clone()]
+            // A later page that failed says so at the foot of what is there, and the button there asks again.
+            s.net.wants = Vec.new()
+            s.net.find.songs.load = .Failed("no net")
+            s.net.find.artists.load = .Failed("no net")
+            s.net.find.albums.load = .Failed("no net")
+            s.net.find.lists.load = .Failed("no net")
+            need_more(mut s)
+            assert s.net.wants.is_empty()
+            let again = after_press(s, square_part(if tab == .Songs { "foot/again" } else { "cards/foot/again" }))
+            need(mut again)
+            need_more(mut again)
+            assert again.net.wants.contains(want)
+        }
+        // The tab for everything has the first of each kind, and no more.
+        let all = after_search(30, 30, 0)
+        need_more(mut all)
+        assert all.net.wants.is_empty()
+    }
+}
+
+test "each tab is as far down as it was left, and a search begins at the top" {
+    let s = after_search(30, 30, 0)
+    s.panes[0].y = 120.0
+    pick_tab(mut s, .Albums)
+    assert s.panes[0].y == 0.0
+    s.panes[0].y = 340.0
+    s.marks.on = true
+    pick_tab(mut s, .All)
+    assert s.panes[0].y == 120.0 && !s.marks.on
+    pick_tab(mut s, .Albums)
+    assert s.panes[0].y == 340.0
+    search_for(mut s, "y")
+    assert s.find_tab == .All && s.panes[0].y == 0.0 && s.finder.ys == [0.0f32; 6]
+}

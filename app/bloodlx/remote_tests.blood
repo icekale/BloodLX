@@ -63,28 +63,63 @@ test "a folder waits in line behind the request that runs, once, and an answer c
     let s = State { page: .Remote, webdav: Webdav { url: "http://example.com:8384/" }, job: 5 }
     need(mut s)
     need(mut s)
-    assert s.remote_load == .Coming && s.remote.is_empty() && s.net.wants == [Want.Folder("/")] && s.job == 5
+    assert s.remote.load == .Coming && s.remote.folders.is_empty() && s.net.wants == [Want.Folder("/")] && s.job == 5
     open_folder(mut s, "/a/")
     assert !useful(s, .Folder("/")) && useful(s, .Folder("/a/"))
     // Without an address there is nothing to ask.
     let none = State { page: .Remote }
     need(mut none)
     open_folder(mut none, "/")
-    assert none.remote_load == .None && none.net.wants.is_empty()
+    assert none.remote.load == .None && none.net.wants.is_empty()
 }
 
-test "a folder's answer shows its folders and songs from the top, and one that is no folder says so and can be asked again" {
+test "a folder's answer shows its folders and songs, and one that is no folder says so and can be asked again" {
     let xml = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/m/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/m/b/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/m/a.mp3</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>"
     let s = State { page: .Remote, webdav: Webdav { url: "http://example.com/m/" } }
     need(mut s)
-    s.panes[0].y = 90.0
     folder_arrived(mut s, "/m/", xml)
-    assert s.remote_load == .Here && s.remote_path == "/m/" && s.remote.len() == 2 && s.panes[0].y == 0.0
+    assert s.remote.load == .Here && s.remote.path == "/m/" && s.remote.folders.len() == 1 && s.remote.folders[0].href == "/m/b/"
     let songs = table_list(s)
-    assert songs.len() == 1 && songs[0].id == "webdav:/m/a.mp3" && songs[0].source == "webdav"
+    assert songs.len() == 1 && songs[0].id == "webdav:/m/a.mp3" && songs[0].name == "a" && songs[0].source == "webdav"
+    // Read again, the folder keeps its rows and its place until the answer is here.
+    s.panes[0].y = 90.0
+    open_folder(mut s, "/m/")
+    assert s.remote.load == .Coming && table_list(s).len() == 1 && s.panes[0].y == 90.0
+    // Another one begins empty and at the top.
     open_folder(mut s, "/m/b/")
+    assert table_list(s).is_empty() && s.remote.folders.is_empty() && s.panes[0].y == 0.0
     folder_arrived(mut s, "/m/b/", "<html>login</html>")
-    assert s.remote_load is .Failed(_) && s.remote_path == "/m/"
+    assert s.remote.load is .Failed(_) && s.remote.path == "/m/b/"
     again(mut s)
-    assert s.remote_load == .Coming && s.net.wants.contains(.Folder("/m/b/"))
+    assert s.remote.load == .Coming && s.net.wants.contains(.Folder("/m/b/"))
+}
+
+test "a server that is not there or refuses is told in words, not in numbers" {
+    let s = State { lang: .En, remote: Remote { path: "/m/" } }
+    let refused = "The server refused access. Check the login in the settings"
+    for (why, words) in [
+        ("curl exit 7", "Can't reach the server. Check its address and your network"),
+        ("WebDAV HTTP 401", refused.clone()),
+        ("WebDAV HTTP 403", refused),
+        ("WebDAV HTTP 404", "The server has no such folder"),
+        ("WebDAV HTTP 502", "The server answered with an error: HTTP 502"),
+        ("No answer came", "No answer came"),
+    ] {
+        folder_failed(mut s, why)
+        assert s.remote.load == .Failed(words.clone()) && s.remote.path == "/m/"
+    }
+}
+
+/// The names and paths on the way to the folder at `path`, in one line.
+priv fn way_words(url: str, path: str) -> str {
+    let out: Vec<str> = Vec.new()
+    for (name, at) in way_to(State { webdav: Webdav { url: url.clone() }, remote: Remote { path: path.clone() } }) { out.push("$name $at") }
+    std.text.join(out, ", ")
+}
+
+test "the way to a folder names each one from the server down to it, without the login" {
+    assert way_words("http://nas:5005/", "") == "nas:5005 /"
+    assert way_words("http://nas:5005/", "/") == "nas:5005 /"
+    assert way_words("http://nas/dav/", "/dav") == "nas /dav/"
+    assert way_words("https://me@nas/dav", "/dav/Pop%20Rock/1999/") == "nas /dav, Pop Rock /dav/Pop%20Rock/, 1999 /dav/Pop%20Rock/1999/"
 }

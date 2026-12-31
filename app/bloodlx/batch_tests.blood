@@ -191,20 +191,24 @@ test "Ctrl+A ticks every song and Escape ends the selection, before it closes an
     }
 }
 
-test "deleting downloads takes their files, words and covers off the disk and the songs off the list" {
+test "deleting downloads takes their files, words and covers off the disk and the songs off the lists and the queue" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-erase")?
         defer std.r#test.TempDir.close_quiet(move t)
         for name in ["a.mp3", "a.lrc", "a.jpg", "b.mp3"] { std.sys.write_text(std.path.join(t.path(), name), "x")? }
         let files: Vec<Track> = Vec.new()
         for id in ["a", "b", "c"] { files.push(Track { id: id.clone(), name: id.clone(), path: std.path.join(t.path(), "$id.mp3") }) }
-        let s = State { lang: .En, library: files.clone() }
+        let s = State { lang: .En, library: files.clone(), queue: Queue { tracks: [files[0].clone(), files[1].clone(), files[0].clone()], at: .Some(2) } }
         // The file of the third one is gone already: it only leaves the list. What will not go stays in it: here a folder that holds something.
         let stuck = Track { id: "d", name: "d", path: t.path() }
         s.library.push(stuck.clone())
+        s.local.saved = s.library.clone()
+        s.replay_wait = .Some(2)
         s.layers = Layers { songs: [files[0].clone(), files[2].clone(), stuck.clone()], many: true }
         erase_files(mut s)
-        assert s.library.len() == 2 && s.library[0].id == "b" && s.library[1].id == "d" && toasts_said(s) == "Deleted 2 songs; can't delete 1"
+        assert ids_of(s.library) == "b d" && ids_of(s.local.saved) == "b d" && s.local.stale && toasts_said(s) == "Deleted 2 songs; can't delete 1"
+        // The song the queue is at stays there, as it still plays; while it is on its way, it is waited for at its new place.
+        assert ids_of(s.queue.tracks) == "b a" && s.queue.at == .Some(1) && s.replay_wait == .Some(1)
         s.layers = Layers { songs: [stuck.clone(), stuck.clone()], many: true }
         erase_files(mut s)
         assert s.library.len() == 2 && toasts_said(s) == "Can't be deleted"

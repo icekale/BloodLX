@@ -1,0 +1,157 @@
+/// The page 网盘: the folders and songs of the WebDAV server that the settings name (remote.blood). Lilt has no such page; this one is put together
+/// from the parts and the measures of its other ones.
+namespace bloodlx
+
+/// The room on either side of a folder's name in the way, the longest such name, and what the arrow between two takes.
+priv const CRUMB_PAD: f32 = 6.0
+priv const CRUMB_MAX: f32 = 220.0
+priv const CRUMB_ARROW: f32 = 16.0
+/// What the "…" takes that stands for the folders left out, with its arrow.
+priv const CRUMB_MORE: f32 = 42.0
+
+/// The name of the folder shown, at the end of the way to it.
+pub fn here_id(s: State) -> ui.Id { Area.Page.id().child("list").child("body").child("head").child("way").child("crumb-${way_to(s).len() - 1}") }
+
+/// How many folders after the first are left out of the way, which take `wide` points each, so that the others and a "…" fit into `room`.
+pub fn folders_cut(wide: [f32], room: f32) -> u64 {
+    let used: f32 = 0.0
+    for w in wide { used += w }
+    if used <= room { return 0 }
+    used += CRUMB_MORE
+    let n: u64 = 0
+    while used > room && n + 2 < wide.len() {
+        n += 1
+        used -= wide[n]
+    }
+    n
+}
+
+/// The way from the server down to the folder shown. Each name leads to its folder, and the last reads it again. The "…" leads to the last of the
+/// folders it stands for.
+priv fn way_line(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let way = way_to(s)
+    let room = v.vp().w - SIDEBAR_W - 1.0 - 2.0 * (PAGE_PAD - CRUMB_PAD)
+    let wide: Vec<f32> = Vec.new()
+    for i in 0..way.len() {
+        let here = i + 1 == way.len()
+        let w = std.f32.ceil(v.measure_text(way[i].0, crumb_font(here))) + 1.0 + 2.0 * CRUMB_PAD
+        wide.push(if here { w } else { std.num.min(w, CRUMB_MAX) } + if i > 0 { CRUMB_ARROW } else { 0.0 })
+    }
+    let out = folders_cut(wide, room)
+    let pad = ui.Insets { left: PAGE_PAD - CRUMB_PAD, top: 14.0, right: PAGE_PAD - CRUMB_PAD, bottom: 6.0, specified: true }
+    v.row("way", ui.Box { w: .Fill, h: .Hug, align: .Center, pad }) { mut v =>
+        let left = room
+        for i in 0..way.len() {
+            if i > 0 && i < out { continue }
+            let more = i > 0 && i == out
+            let w = std.num.min(if more { CRUMB_MORE } else { wide[i] }, left)
+            left -= w
+            if i > 0 {
+                let box = ui.Box { w: .Fixed { pt: CRUMB_ARROW }, h: .Hug, justify: .Center }
+                v.row("arrow-$i", box) { mut v => draw_icon(mut v, c, "icon", .Forward, 12.0, c.faint) }
+            }
+            crumb(s, mut v, c, "crumb-$i", way[i].0, if more { "…" } else { way[i].0 }, way[i].1, w - if i > 0 { CRUMB_ARROW } else { 0.0 }, i + 1 == way.len())
+        }
+    }
+}
+
+priv fn crumb_font(here: bool) -> ui.Font { font(13.0, if here { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) }
+
+priv fn crumb(s: State, mut v: ui.View<Msg>, c: Palette, key: str, name: str, word: str, path: str, w: f32, here: bool) {
+    let k = warmth(mut v, key)
+    let look = v.style(ui.Style { bg: .Some(c.bg.mix_srgb(c.hover, k)), radius: 999.0, transition: .Snap })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(CRUMB_PAD, 0.0), style: look }) { mut v =>
+        press(s, mut v, .Remote(.Open(path.clone())))
+        v.describe(0u8, name)
+        let ink = if here { c.text } else { c.muted.mix_srgb(c.text, k) }
+        v.text_box("word", word, .Fill, .Fixed { pt: 17.3 }, v.style(ui.Style { font: crumb_font(here), color: .Some(ink) }))
+    }
+}
+
+/// The folders in the one shown, as rows like those of the songs, which follow them. Only those in sight are drawn.
+priv fn folder_rows(s: State, mut v: ui.View<Msg>, c: Palette, y: f32, view: f32) {
+    let n = s.remote.folders.len()
+    if n == 0 { return }
+    let high = n.to_f32() * TRACK_H
+    let head = s.panes[Area.Page.ix()].head
+    // They end the head. Until its height is known, all the rows are drawn that it could leave in sight.
+    let (first, end) = if head < 0.0 { rows_shown(n, TRACK_H, y - 432.0, view + 432.0) } else { rows_shown(n, TRACK_H, y - (head - high), view) }
+    v.col("folders", ui.Box { w: .Fill, h: .Fixed { pt: high }, pad: ui.Insets.xy(ROW_OUT, 0.0) }) { mut v =>
+        if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * TRACK_H }) }
+        for i in first..end { folder_row(s, mut v, c, "folder-$i", s.remote.folders[i]) }
+    }
+}
+
+priv fn folder_row(s: State, mut v: ui.View<Msg>, c: Palette, key: str, e: RemoteEntry) {
+    let held = s.pressed == v.scope_id().child(key)
+    let k = warmth(mut v, key)
+    let look = v.style(ui.Style { bg: .Some(if held { c.hover } else { c.bg.mix_srgb(pill_ground(c), k) }), radius: 10.0, transition: .Snap })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TRACK_H }, gap: 14.0, align: .Center, pad: ui.Insets.xy(ROW_IN, 0.0), style: look }) { mut v =>
+        press(s, mut v, .Remote(.Open(e.href.clone())))
+        // The songs have a box to tick here.
+        if s.marks.on { v.spacer("no-box", .Fixed { pt: 18.0 }, .Fixed { pt: 1.0 }) }
+        let box = v.style(ui.Style { bg: .Some(c.hover), radius: 6.0 })
+        v.row("cover", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: box }) { mut v =>
+            draw_icon(mut v, c, "icon", .Folder, 18.0, c.muted)
+        }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            words(mut v, "name", e.name, 14.0, ui.FACE_MEDIUM, c.text)
+            words(mut v, "kind", t(s.lang, "文件夹", "Folder"), 12.5, ui.FACE_REGULAR, c.muted)
+        }
+        draw_icon(mut v, c, "open", .Forward, 14.0, c.faint)
+    }
+}
+
+/// The line under the title: what the folder holds.
+priv fn remote_line(s: State) -> str {
+    let l = s.lang
+    let (d, n) = (s.remote.folders.len(), s.remote.songs.len())
+    if !configured(s.webdav) { return "" }
+    if s.remote.load is .Failed(_) { return t(l, "读取失败", "Couldn't load") }
+    if s.remote.load != .Here && d + n == 0 { return t(l, "正在加载…", "Loading…") }
+    let songs = t(l, "$n 首歌曲", songs_of(n, l))
+    if d == 0 { return songs }
+    let folders = t(l, "$d 个文件夹", if d == 1 { "1 folder" } else { "$d folders" })
+    if n == 0 { folders } else { "$folders · $songs" }
+}
+
+/// What stands in the place of the rows while there are none.
+priv fn remote_foot(s: State, mut v: ui.View<Msg>, c: Palette, view: f32) {
+    let l = s.lang
+    if !configured(s.webdav) {
+        v.col("set-up", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 64.0) }) { mut v =>
+            let line = t(l, "填写 WebDAV 服务器的地址，就能播放那里的歌曲", "Enter the address of a WebDAV server to play the songs on it")
+            v.text("set-up-words", line, v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) }))
+            button(s, mut v, c, "to-settings", t(l, "去设置", "Open settings"), false, .Remote(.SetUp))
+        }
+        return
+    }
+    if s.remote.load is .Failed(why) { return failed_here(s, mut v, c, why, .Again) }
+    if !s.remote.folders.is_empty() || !s.remote.songs.is_empty() { return }
+    if s.remote.load != .Here { return track_bones(s, mut v, c, view) }
+    nothing_here(mut v, c, t(l, "这个文件夹里没有可以播放的歌曲", "No songs to play in this folder"))
+}
+
+pub fn remote_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let l = s.lang
+    let view = v.vp().h - STRIP_H - BAR_H
+    let ready = configured(s.webdav)
+    track_area(s, mut v, c, |mut v: ui.View<Msg>, y: f32| -> () {
+        v.col("head", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let pad = ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 0.0, specified: true }
+            v.col("top", ui.Box { w: .Fill, h: .Hug, pad }) { mut v =>
+                heading(mut v, c, "", Page.Remote.title(l), remote_line(s))
+                if ready {
+                    let pills = song_pills(s)
+                    let again = Msg.Remote(.Open(s.remote.path.clone()))
+                    pills.push(Pill { key: "reload", icon: .Reload, label: t(l, "刷新", "Refresh"), on: s.remote.load != .Coming, msg: again })
+                    pill_lines(s, mut v, c, pills)
+                }
+            }
+            if ready {
+                way_line(s, mut v, c)
+                folder_rows(s, mut v, c, y, view)
+            }
+        }
+    }, |mut v: ui.View<Msg>| -> () { remote_foot(s, mut v, c, view - std.num.max(s.panes[Area.Page.ix()].head, 0.0)) })
+}

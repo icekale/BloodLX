@@ -127,7 +127,7 @@ pub fn take_out(mut s: State) {
             if s.layers.many { t(l, "已从歌单移除 $n 首", "Removed ${songs_of(n, l)} from the playlist") } else { "" }
         }
         .Local => {
-            s.library = all_but(s.library, ids)
+            forget_files(mut s, ids)
             if n == 1 { t(l, "已从列表移除", "Removed from the list") } else { t(l, "已从列表移除 $n 首", "Removed ${songs_of(n, l)} from the list") }
         }
         .Saved => {
@@ -141,6 +141,14 @@ pub fn take_out(mut s: State) {
     s.config_dirty = true
 }
 
+/// Takes songs off the music on this computer.
+priv fn forget_files(mut s: State, ids: Set<str>) {
+    s.local.opened = all_but(s.local.opened, ids)
+    s.library = all_but(s.library, ids)
+    s.local.sized = 0
+    s.local.bytes = 0
+}
+
 priv fn all_but(list: Vec<Track>, ids: Set<str>) -> Vec<Track> {
     let kept: Vec<Track> = Vec.new()
     for track in list { if !ids.contains(track.id) { kept.push(track.clone()) } }
@@ -148,6 +156,7 @@ priv fn all_but(list: Vec<Track>, ids: Set<str>) -> Vec<Track> {
 }
 
 /// Deletes the files of downloaded songs, with the words and the cover saved beside each. A file that is gone already counts as deleted, as in Lilt.
+/// The songs leave the queue too, but for the one it is at.
 pub fn erase_files(mut s: State) needs { std.sys.Fs } {
     let l = s.lang
     let ids: Set<str> = Set.new()
@@ -157,7 +166,15 @@ pub fn erase_files(mut s: State) needs { std.sys.Fs } {
         let lrc = lrc_path(track.path)
         for ext in ["lrc", "jpg", "png"] { let _ = (try std.sys.Fs.remove("${lrc[0..lrc.len() - 3]}$ext")).is_ok() }
     }
-    s.library = all_but(s.library, ids)
+    forget_files(mut s, ids)
+    s.local.saved = all_but(s.local.saved, ids)
+    s.local.stale = true
+    let (was, i) = (s.queue.at, s.queue.tracks.len())
+    while i > 0 {
+        i -= 1
+        if ids.contains(s.queue.tracks[i].id) && s.queue.at != .Some(i) { s.queue.remove(i) }
+    }
+    follow(mut s, was)
     let (n, left) = (ids.len(), s.layers.songs.len() - ids.len())
     if n == 0 { return say(mut s, t(l, "删除失败", "Can't be deleted")) }
     let done = if s.layers.many { t(l, "已删除 $n 首下载", "Deleted ${songs_of(n, l)}") } else { t(l, "已删除下载", "Download deleted") }
