@@ -58,11 +58,16 @@ test "each page asks for what it lacks once, and for nothing that is on its way,
     }
 }
 
-test "the page of a card asks for its songs, an artist's for the albums too, and one known by its name alone looks that up first" {
+test "the page of a card asks for its songs, and one known by its name alone looks that up first" {
+    // An artist that has to be looked up first has no albums to show before that.
     let s = State { page: .Home }
-    open_head(mut s, Head { kind: .Artist, id: "m1", name: "A" })
+    open_head(mut s, Head { kind: .Artist, id: "", name: "A" })
+    s.shelf.tab = .Albums
     for _ in 0..2 { need(mut s) }
-    assert s.net.wants == [Want.Shelf(.Artist, "m1", 1), Want.Works("m1", 1)]
+    assert s.net.wants == [Want.Named(.Artist, "A", "")] && page_waits(s)
+    named_arrived(mut s, [Head { kind: .Artist, id: "m1", name: "A" }], "A", "")
+    for _ in 0..2 { need(mut s) }
+    assert s.net.wants == [Want.Named(.Artist, "A", ""), Want.Shelf(.Artist, "m1", 1), Want.Works("m1", 1)]
     let b = State { page: .Local }
     open_head(mut b, Head { kind: .Album, id: "", name: "范特西", by: "周杰伦" })
     for _ in 0..2 { need(mut b) }
@@ -160,10 +165,12 @@ test "the end of a page asks for the next one, once, and not while its length is
     need(mut s)
     assert s.net.square.list.is_empty() && s.net.wants.contains(.Square("9", 1)) && !useful(s, .Square("", 2))
     let a = State { page: .Shelf, shelf: Shelf { head: Head { kind: .Artist, id: "m", name: "A" }, songs: Paged { list: numbered(0, 30), page: 1, load: .Here }, albums: Paged { list: [Head { kind: .Album, id: "b", name: "B" }], page: 1, load: .Here } } }
-    need_more(mut a)
-    a.shelf.on_albums = true
-    need_more(mut a)
-    assert a.net.wants == [Want.Shelf(.Artist, "m", 2), Want.Works("m", 2)]
+    a.shelf.newest.take(numbered(0, 30), 1)
+    for tab in [ArtistTab.Hot, .Newest, .Albums] {
+        a.shelf.tab = tab
+        for _ in 0..2 { need_more(mut a) }
+    }
+    assert a.net.wants == [Want.Shelf(.Artist, "m", 2), Want.Newest("m", 2), Want.Works("m", 2)]
 }
 
 test "the songs of the day are the same all day, others the next day, and each is there once" {

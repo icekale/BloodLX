@@ -35,27 +35,32 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
-/// Asks for the picture of the song on screen, when it has none of its own and none is kept for it yet: from the address its list gave, else by its
-/// id where its platform has pictures, else by a search, whose first matching song poll_cover then asks for its picture. False when nothing started,
-/// and the next message tries again.
+/// The song that plays, when its cover is to be looked for online: it has none that can be shown (cover_of), and was not looked for in this run.
+/// A WebDAV song's name stays on the server.
+/// shortcut: a failed request counts as looked for, so the song is not tried again before the next run, upgrade when retries back off.
+priv fn coverless(s: State) -> Option<Track> {
+    let .Some(tr) = s.queue.current() else { return .None }
+    let (key, img) = (song_key(tr), cover_of(tr))
+    let never = key.is_empty() || tr.source == "webdav" || s.cover_looked.contains(key)
+    if never || !img.is_empty() && !pic_failed(s.pics, img) { .None } else { .Some(tr) }
+}
+
+/// Whether the cover of the song that plays may still come from there.
+pub fn cover_comes(s: State) -> bool { coverless(s) is .Some(_) }
+
+/// Asks for the address of that cover: by the song's id where its platform has pictures, else by a search, whose first matching song has it or is
+/// asked for it in turn (poll_cover). False when nothing started, and the next message tries again.
 /// shortcut: the search is the file's name, as the lyric's is, so a file named "singer - name" rarely matches, upgrade when the tags are read.
 pub fn begin_online_cover(mut s: State) -> bool needs { lxsdk.Native } {
-    let path = playing_path(s)
-    if path.is_empty() || s.cover is .Some(_) || s.job != 0 || s.online_covers.contains(path.clone()) { return false }
-    let track = match s.queue.current() {
-        .Some(t) => t
-        .None => return false
-    }
-    // A WebDAV song's name stays on the server, so no picture is searched for it.
-    if track.source == "webdav" { return false }
-    let own = has_extras(track.source)
-    let platform = if own { track.source.clone() } else { lookup_platform(s) }
-    let step: u64 = if !track.img.is_empty() { 7 } else if own { 6 } else { 5 }
-    let began = if step == 7 { lxsdk.begin_image(track.img) } else if step == 6 { lxsdk.begin_picture(song_of_track(track)) } else { lxsdk.begin_search(platform, track.name) }
+    if s.job != 0 { return false }
+    let .Some(tr) = coverless(s) else { return false }
+    let own = has_extras(tr.source)
+    let platform = if own { tr.source.clone() } else { lookup_platform(s) }
+    let began = if own { lxsdk.begin_picture(song_of_track(tr)) } else { lxsdk.begin_search(platform, tr.name) }
     if !began { return false }
-    s.job = step
+    s.job = if own { 6 } else { 5 }
     s.job_platform = platform
-    s.cover_job = path
+    s.cover_job = song_key(tr)
     true
 }
 
@@ -109,31 +114,19 @@ priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
-/// The reply to the background request for a song's picture, in three steps: the search (job 5) gives the first hit that matches the
-/// song, the hit's picture address (job 6) gives the picture's bytes (job 7), and those are kept for the song. Each step starts the
-/// next when its answer has come. A step that fails or has no match keeps no picture for the song. True when there is nothing left to
-/// wait for.
-/// shortcut: a failed step keeps no picture for the song for the session, so the song is not tried again, upgrade when retries back off.
-/// shortcut: a picture costs three requests, search, address and bytes, where the lyric costs two, upgrade when the SDK bundle returns the bytes with the address.
+/// The reply to the request for a cover's address: the hits of the search (job 5), or the address (job 6). True when there is nothing left to wait for.
 priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
-    let path = s.cover_job.clone()
-    let bytes: Vec<u8> = Vec.new()
+    let key = s.cover_job.clone()
+    let img = ""
     if s.job == 5 {
         match lxsdk.poll(s.job_platform) {
             .Pending => return false
-            .Songs { list } => {
-                let (name, singer) = match track_at(s.queue.tracks, path.clone()) {
-                    .Some(t) => (t.name.clone(), t.singer.clone())
-                    .None => ("", "")
-                }
-                match first_match(name, singer, list) {
-                    .Some(i) => {
-                        if lxsdk.begin_picture(list[i].clone()) {
-                            s.job = 6
-                            return false
-                        }
-                    }
-                    .None => {}
+            .Songs { list } => if track_at(s.queue.tracks, key) is .Some(tr) && first_match(tr.name, tr.singer, list) is .Some(i) {
+                img = list[i].img.clone()
+                // Not every platform's hits bring it.
+                if img.is_empty() && lxsdk.begin_picture(list[i].clone()) {
+                    s.job = 6
+                    return false
                 }
             }
             _ => {}
@@ -141,20 +134,33 @@ priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
     } else {
         match lxsdk.poll_text() {
             .Pending => return false
-            .Text { text } => {
-                if s.job == 6 {
-                    if !text.is_empty() && lxsdk.begin_image(text) {
-                        s.job = 7
-                        return false
-                    }
-                } else {
-                    bytes = lxsdk.hex_bytes(text)
-                }
-            }
+            .Text { text } => img = text
             .Failed { message } => {}
         }
     }
-    s.online_covers.insert(path, bytes)
     s.job = 0
+    keep_cover(mut s, key, img)
     true
+}
+
+/// Gives the song `key` the address found for its cover, in every list that has it; the user's own lists are saved with it. "" when none was found.
+/// shortcut: a picture put beside a song on this computer later does not take its place, upgrade when that is asked for.
+pub fn keep_cover(mut s: State, key: str, img: str) {
+    let _ = s.cover_looked.insert(key.clone())
+    if img.is_empty() { return }
+    give_cover(mut s.queue.tracks, key, img)
+    give_cover(mut s.loved, key, img)
+    give_cover(mut s.recent, key, img)
+    for k in 0..s.mine.len() { give_cover(mut s.mine[k].tracks, key, img) }
+    give_cover(mut s.library, key, img)
+    give_cover(mut s.shelf.songs.list, key, img)
+    give_cover(mut s.net.find.songs.list, key, img)
+    give_cover(mut s.finder.mine, key, img)
+    s.config_dirty = true
+}
+
+priv fn give_cover(mut list: Vec<Track>, key: str, img: str) {
+    for i in 0..list.len() {
+        if song_key(list[i]) == key { list[i].img = img.clone() }
+    }
 }
