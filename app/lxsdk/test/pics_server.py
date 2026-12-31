@@ -31,6 +31,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 now -= 1
         if path == "/slow":
             time.sleep(3)
+        if path == "/hang":
+            time.sleep(60)
         if path == "/gone":
             return self.send(404, b"not here")
         if path == "/large":

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks the picture job of qjs_lx.c against a server on this computer: many pictures at once, pictures that fail without harm to the
-# others, addresses that try to be more than an address, curls too old for the options, a stop, and a request of the SDK's job beside
-# a batch. Prints one line per failed check, then a summary.
+# others, addresses that try to be more than an address, curls too old for the options, a server that never answers, a stop, and a request
+# of the SDK's job beside a batch. Prints one line per failed check, then a summary.
 # usage: test/pics_check.sh   (run from app/lxsdk, after: clang -std=c17 -O2 -Ivendor/include -Inative -o /tmp/pics_tool test/pics_tool.c native/*.c vendor/lib/libqjs.a -lm -lpthread)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -74,6 +74,13 @@ check "$(at_once)" one "a curl before 7.66 loads one after the other"
 # A folder that is not there: the batch ends, and nothing is written.
 "$tool" get "$dir/none" "$at/pic/x" x
 check "$(test -e "$dir/none" && echo made || echo absent)" absent "no folder, no file"
+
+# A server that takes the request and never answers it does not hold up the next batch for long.
+mkdir "$dir/hang"
+SECONDS=0
+"$tool" get "$dir/hang" "$at/hang" hang "$at/pic/x" x
+under $((SECONDS * 1000)) 9000 "a batch with a picture that never comes"
+check "$(ls "$dir/hang")" x "a picture that never comes leaves no file"
 
 # A stop returns at once and ends the batch, though the server still holds one answer back; that one did not hold up the next.
 mkdir "$dir/stop"
