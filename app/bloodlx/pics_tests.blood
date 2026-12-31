@@ -206,6 +206,51 @@ test "room for a cover is made by the one not wanted for longest, and never by o
     assert pic_to_drop(big, 2_822_400) == .Some(row(1))
 }
 
+test "a full window drops covers the page does not show, for one it does, for the playing song's and for the wall's" {
+    provide { ui.WindowHost } {
+        provide { std.sys.Host } {
+            let t = std.r#test.TempDir.with_prefix("bloodlx-pics-full")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let sh = ui.Window.open(200.0, 200.0, "pics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+            defer sh.close()
+            let host = sh.host_handle()
+            let dot = image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] }
+            let pic: Option<image.Image> = .Some(dot.clone())
+            // The song that plays has its cover beside it, and the wall is open.
+            std.sys.Fs.write(std.path.join(t.path(), "cover.png"), image.png_encode(dot)?)?
+            let s = start_state("")
+            s.queue = Queue { tracks: [Track { id: "local:a", name: "a", path: std.path.join(t.path(), "a.mp3") }], at: .Some(0) }
+            s.now_open = true
+            s.now_tab = WALL_TAB
+
+            let _ = pics_want(mut s.pics, [row(1), row(2), row(3), row(4)], 0)
+            for n in 1u64..5 { hold(mut s.pics, row(n), (upload_picture(host, pic) ?? ui.ImageId.none()).raw, 4) }
+            let others: u64 = 0
+            while upload_picture(host, pic) is .Some(_) { others += 1 }
+            assert others == 252
+
+            let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+            defer got.release()
+            let list = pics_want(mut s.pics, [row(4), row(5)], 0)
+            assert pics_ask(mut s.pics, list, false).len() == 1
+            let _ = got.try_send(PicGot { key: row(5), pic: pic.clone() })
+            pics_take(mut s.pics, got, 0, host)
+            assert !picture_of(s.pics, row(5).img, .Row).is_none()
+            refresh_cover(mut s, host)
+            assert s.cover is .Some(_)
+            assert refresh_wall(mut s, host) && s.wall_pics.len() == 1
+
+            // Rows 1 to 3 are gone. What the page shows stays, so the next one finds no room.
+            let next = pics_want(mut s.pics, [row(4), row(5), row(6)], 0)
+            assert pics_ask(mut s.pics, next, false).len() == 1
+            let _ = got.try_send(PicGot { key: row(6), pic: pic })
+            pics_take(mut s.pics, got, 0, host)
+            assert picture_of(s.pics, row(6).img, .Row).is_none()
+            assert !picture_of(s.pics, row(4).img, .Row).is_none() && !picture_of(s.pics, row(5).img, .Row).is_none()
+        }
+    }
+}
+
 test "the thread gives a cover cut to its middle square and as small as it is shown, and none for a file that is missing or cut short" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-pics")?

@@ -257,6 +257,24 @@ priv fn pic_to_drop(p: Pics, bytes: u64) -> Option<Wanted> {
     if count < PICS_HELD && total <= PICS_BYTES { .None } else { oldest }
 }
 
+/// Lets the window go of the cover pic_to_drop names. False when it names none.
+priv fn drop_pic(mut p: Pics, bytes: u64, host: u64) -> bool needs { ui.WindowHost } {
+    let .Some(old) = pic_to_drop(p, bytes) else { return false }
+    if p.held.remove(old) is .Some(e) {
+        if e.step is .Ready(id, _) { release_picture(host, id) }
+    }
+    true
+}
+
+/// Uploads a picture as upload_picture does. The wall alone may hold 200 of the window's 256: in a full window the covers the page does not show go,
+/// one after the other, until it takes this picture.
+pub fn pics_upload(mut p: Pics, host: u64, pic: Option<image.Image>) -> Option<ui.ImageId> needs { ui.WindowHost } {
+    let id = upload_picture(host, pic)
+    // There is never room for that many bytes, so a cover goes though the store itself is not full.
+    while id is .None && pic is .Some(_) && drop_pic(mut p, PICS_BYTES + 1, host) { id = upload_picture(host, pic) }
+    id
+}
+
 /// Takes the pictures the thread has ready into the window, for some milliseconds at most: the graphics card is waited for at each.
 priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u64) needs { std.sys.Clock, ui.WindowHost } {
     let start = std.time.Timer.start()
@@ -279,12 +297,8 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
                     .None => false
                 }
                 if shown {
-                    while pic_to_drop(p, bytes) is .Some(old) {
-                        if p.held.remove(old) is .Some(e) {
-                            if e.step is .Ready(id, _) { release_picture(host, id) }
-                        }
-                    }
-                    step = match upload_picture(host, .Some(pic)) {
+                    while drop_pic(mut p, bytes, host) {}
+                    step = match pics_upload(mut p, host, .Some(pic)) {
                         .Some(id) => .Ready(id, bytes)
                         .None => .Failed(now + PIC_AGAIN_NS)
                     }
