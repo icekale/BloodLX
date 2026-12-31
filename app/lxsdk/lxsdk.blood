@@ -155,29 +155,50 @@ pub fn text_of(v: std.json.Value, key: str) -> str {
     }
 }
 
-/// The qualities of a song, from its types field, joined with spaces.
-priv fn tiers_of(v: std.json.Value) -> str {
-    let names: Vec<str> = Vec.new()
-    let types = match try v.get("types") {
-        .Ok(t) => t
-        .Err(_) => return ""
-    }
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try types.at(i) {
-            .Ok(t) => {
-                names.push(text_of(t, "type"))
-                i += 1
-            }
-            .Err(_) => more = false
+/// The field `key` of an object; null when it has none.
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+
+/// The entries of an array; none when `v` is not one.
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..v.len() {
+        match try v.at(i) {
+            .Ok(item) => out.push(item)
+            .Err(_) => {}
         }
     }
-    let out = ""
-    for n in names {
-        out = if out.is_empty() { n.clone() } else { "${out} ${n}" }
+    out
+}
+
+/// The texts of an array; entries that are none are left out.
+priv fn strings_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in items(v) {
+        match item.as_str() {
+            .Some(s) => out.push(s)
+            .None => {}
+        }
     }
     out
+}
+
+/// Whether an entry has a name and an id, which is its field `id`.
+priv fn named(item: std.json.Value, id: str) -> bool {
+    !text_of(item, id).is_empty() && !text_of(item, "name").is_empty()
+}
+
+/// The named entries of an answer's `list`, each read by `read`. An empty list is a page past the last one, or a search that found nothing;
+/// no list, or one without a usable entry, fails with `none`.
+priv fn list_in<T>(answer: str, id: str, none: str, read: std.json.Value -> T) -> Vec<T> fails { Error } {
+    let list = field(value_of(answer)?, "list")
+    let out = [read(item) for item in items(list) if named(item, id)]
+    if !list.is_array() || (out.is_empty() && list.len() > 0) { fail Error.Failed { message: none.clone() } }
+    out
+}
+
+/// The qualities of a song, from its types field, joined with spaces.
+priv fn tiers_of(v: std.json.Value) -> str {
+    std.text.join([text_of(t, "type") for t in items(field(v, "types"))], " ")
 }
 
 /// One song of a search answer, as the UI shows it.
@@ -203,19 +224,7 @@ priv fn song_of(platform: str, v: std.json.Value) -> Song {
 
 /// The songs in the `list` of a search answer.
 priv fn songs_from(platform: str, list: std.json.Value) -> Vec<Song> {
-    let songs: Vec<Song> = Vec.new()
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try list.at(i) {
-            .Ok(item) => {
-                songs.push(song_of(platform, item))
-                i += 1
-            }
-            .Err(_) => more = false
-        }
-    }
-    songs
+    [song_of(platform, item) for item in items(list)]
 }
 
 /// The request for a method of an SDK module; `args` are its arguments as JSON, with commas between them.
@@ -371,10 +380,20 @@ pub fn poll(platform: str) -> Reply needs { Native } {
     }
 }
 
-/// One board of QQ Music's leaderboards: the id its songs are asked by, and its name.
+/// One of a chart's first songs, as its card shows it.
+pub struct BoardSong {
+    pub name: str
+    pub singer: str
+}
+
+/// One board of QQ Music's leaderboards: the id its songs are asked by and its name, and for its card the address of its picture, how often it
+/// is updated (每日更新) and its first three songs. LX's own list, which stands in when QQ does not answer, has ids and names only.
 pub struct Board {
     pub bangid: str
     pub name: str
+    pub img: str = ""
+    pub update: str = ""
+    pub songs: Vec<BoardSong> = Vec.new()
 }
 
 /// What the background request for the board list has come to: still running, the boards, or the reason it failed.
@@ -384,36 +403,23 @@ pub enum BoardsReply {
     Failed { message: str }
 }
 
-/// The request for QQ Music's board list, from the leaderboard module of its SDK.
-priv fn boards_request() -> str {
-    "{\"module\":\"tx.leaderboard\",\"method\":\"getBoards\",\"args\":[]}"
-}
-
-/// The request for the songs of one board, its first page.
-priv fn board_request(bangid: str) -> str {
-    let args = "[${json_string(bangid)},1]"
-    "{\"module\":\"tx.leaderboard\",\"method\":\"getList\",\"args\":${args}}"
-}
-
 /// Starts the board list in the background. False when another request is still running.
 pub fn begin_boards() -> bool needs { Native } {
-    host_start(boards_request())
+    host_start(request("tx.pages", "boards", ""))
 }
 
-/// Starts the songs of a board in the background, by its id. False when another request is still running.
+/// Starts the songs of a board in the background, its first page, by its id. False when another request is still running.
 pub fn begin_board(bangid: str) -> bool needs { Native } {
-    host_start(board_request(bangid))
+    host_start(request("tx.leaderboard", "getList", "${json_string(bangid)},1"))
 }
 
-/// The boards of a board list answer, or the reason it failed.
+/// The boards of a board list answer, or the reason it failed. Board 201 is left out: its entries are videos.
 pub fn boards_of(answer: str) -> BoardsReply {
-    match try value_of(answer) {
-        .Ok(value) => match try value.get("list") {
-            .Ok(list) => {
-                let boards = boards_from(list)
-                if boards.is_empty() { BoardsReply.Failed { message: "榜单没有列表。" } } else { BoardsReply.Boards { list: boards } }
-            }
-            .Err(_) => BoardsReply.Failed { message: "榜单没有列表。" }
+    let none = "榜单没有列表。"
+    match try list_in(answer, "bangid", none, read_board) {
+        .Ok(list) => {
+            list.retain(|b| b.bangid != "201")
+            if list.is_empty() { BoardsReply.Failed { message: none } } else { BoardsReply.Boards { list } }
         }
         .Err(err) => match err {
             Error.Failed { message } => BoardsReply.Failed { message }
@@ -429,23 +435,10 @@ pub fn poll_boards() -> BoardsReply needs { Native } {
     boards_of(Native.sdk_take().to_str() ?? "")
 }
 
-/// The boards in the `list` of a board list answer.
-priv fn boards_from(list: std.json.Value) -> Vec<Board> {
-    let boards: Vec<Board> = Vec.new()
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try list.at(i) {
-            .Ok(item) => {
-                let bangid = text_of(item.clone(), "bangid")
-                let name = text_of(item, "name")
-                if !bangid.is_empty() && !name.is_empty() { boards.push(Board { bangid: bangid, name: name }) }
-                i += 1
-            }
-            .Err(_) => more = false
-        }
-    }
-    boards
+priv fn read_board(v: std.json.Value) -> Board {
+    let songs = [BoardSong { name: text_of(s, "name"), singer: text_of(s, "singer") } for s in items(field(v, "songs")) if !text_of(s, "name").is_empty()]
+    songs.truncate(3)
+    Board { bangid: text_of(v, "bangid"), name: text_of(v, "name").replace("巅峰榜·", ""), img: text_of(v, "img"), update: text_of(v, "update"), songs }
 }
 
 /// The songs of a board's answer, or the reason it failed. Unlike `poll`, an answer without a `list` is a failure, not lyrics, and an
@@ -627,26 +620,7 @@ priv fn platform_at(i: u64) -> str {
 
 /// The qualities of a platform's object in a handshake: its `qualitys` array, as text.
 pub fn qualitys_of(p: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    let q = match try p.get("qualitys") {
-        .Ok(v) => v
-        .Err(_) => return out
-    }
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try q.at(i) {
-            .Ok(item) => {
-                match item.as_str() {
-                    .Some(s) => out.push(s)
-                    .None => {}
-                }
-                i += 1
-            }
-            .Err(_) => more = false
-        }
-    }
-    out
+    strings_of(field(p, "qualitys"))
 }
 
 /// What a source's handshake says, read from the envelope of its answer. A source is refused when it did not register its request handler,
