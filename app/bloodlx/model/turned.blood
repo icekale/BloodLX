@@ -1,0 +1,125 @@
+/// What the card of the day (daily.blood) needs of its covers: their colours, and copies of them turned step by step, as pkg/ui cannot turn a picture.
+/// The thread of pics.blood makes both. The main colour is ported from Lilt (internal/app/artwork.go, dominantColor), and the light on the sleeve's
+/// gloss from its internal/app/ui_daily.go; see NOTICE.
+namespace bloodlx
+
+/// The colours of a cover; red, green and blue go from 0 to 1.
+pub struct Tones {
+    /// Its most vivid colour that covers much of it.
+    pub tint: [f32; 3]
+    /// The cover blurred, BLUR_PX across (backdrop.blood).
+    pub soft: Vec<[f32; 3]>
+}
+
+/// A colour's hue in degrees, its strength and its lightness: the way back is `hsv` of cards.blood.
+priv fn hue_of(c: [f32; 3]) -> [f32; 3] {
+    let most = c[0].max(c[1]).max(c[2])
+    let d = most - c[0].min(c[1]).min(c[2])
+    if d <= 0.0 { return [0.0, 0.0, most] }
+    let h = if most == c[0] { (c[1] - c[2]) / d } else if most == c[1] { (c[2] - c[0]) / d + 2.0 } else { (c[0] - c[1]) / d + 4.0 }
+    [60.0 * (if h < 0.0 { h + 6.0 } else { h }), d / most, most]
+}
+
+/// The colours of a cover; None for one without pixels.
+pub fn tones_of(cover: image.Image) -> Option<Tones> {
+    let few = match try image.resize(cover, 24, 24) {
+        .Ok(pic) => pic
+        .Err(_) => return .None
+    }
+    let small = match try image.resize(cover, BLUR_PX.to_u32(), BLUR_PX.to_u32()) {
+        .Ok(pic) => pic
+        .Err(_) => return .None
+    }
+    // The vivid pixels vote for one of 18 hues, the stronger ones with more weight; the winner's mean is the colour.
+    let votes: [f32; 18] = [0.0; 18]
+    let sums: [[f32; 3]; 18] = [[0.0, 0.0, 0.0]; 18]
+    let grey: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..24 * 24 {
+        let c: [f32; 3] = [few.pixels[i * 4].to_f32() / 255.0, few.pixels[i * 4 + 1].to_f32() / 255.0, few.pixels[i * 4 + 2].to_f32() / 255.0]
+        for k in 0u64..3 { grey[k] += c[k] / 576.0 }
+        let of = hue_of(c)
+        if of[1] < 0.15 || of[2] < 0.15 { continue }
+        let at = (of[0] / 20.0).to_u64() % 18
+        let w = of[1] * of[1] * of[2]
+        votes[at] += w
+        for k in 0u64..3 { sums[at][k] += c[k] * w }
+    }
+    let best: u64 = 0
+    for k in 1u64..18 { if votes[k] > votes[best] { best = k } }
+    let (sum, n) = (sums[best], votes[best])
+    .Some(Tones { tint: if n < 2.0 { grey } else { [sum[0] / n, sum[1] / n, sum[2] / n] }, soft: blur_cover(small) })
+}
+
+/// A cover of the card of the day that stands turned: the sleeve in front, the two behind it, and the label of the record.
+@derive(Copy, Eq, Hash)
+pub enum Turn { Sleeve, Behind, Far, Label }
+
+/// How a cover is turned. Its width, the radius of its corners, and the width of the square that one pose lies in are in points; then come the degrees
+/// of the first pose, those from one to the next, and how many there are.
+@derive(Copy)
+priv struct Poses { side: f32, r: f32, cell: f32, from: f32, step: f32, n: u64 }
+
+/// The poses go a little past the ends, as the spring that moves the covers does. The label's are a sixtieth of a second apart at a record's speed.
+priv fn poses_of(t: Turn) -> Poses {
+    match t {
+        .Sleeve => Poses { side: 156.0, r: 12.0, cell: 164.0, from: 0.0, step: -0.4, n: 7 }
+        .Behind => Poses { side: 138.0, r: 10.0, cell: 159.0, from: -5.0, step: -0.5, n: 10 }
+        .Far => Poses { side: 120.0, r: 10.0, cell: 153.0, from: -10.0, step: -0.75, n: 13 }
+        .Label => Poses { side: 52.56, r: 26.28, cell: 54.0, from: 0.0, step: 360.0 / 108.0, n: 108 }
+    }
+}
+
+/// The colour of a picture at x, y in its pixels, between them too; its edge goes on outside.
+priv fn pixel_at(pic: image.Image, x: f32, y: f32) -> [f32; 3] {
+    let last = pic.w.to_u64() - 1
+    let across = (x - 0.5).clamp(0.0, last.to_f32())
+    let down = (y - 0.5).clamp(0.0, last.to_f32())
+    let (col, row) = (across.to_u64(), down.to_u64())
+    let (right, below) = (std.num.min<u64>(col + 1, last) * 4, std.num.min<u64>(row + 1, last) * (last + 1) * 4)
+    let (left, above) = (col * 4, row * (last + 1) * 4)
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0u64..3 {
+        let top = f32.lerp(pic.pixels[above + left + c].to_f32(), pic.pixels[above + right + c].to_f32(), across.fract())
+        let foot = f32.lerp(pic.pixels[below + left + c].to_f32(), pic.pixels[below + right + c].to_f32(), across.fract())
+        out[c] = f32.lerp(top, foot, down.fract())
+    }
+    out
+}
+
+/// The poses of a square cover, one under the other, two pixels to a point: the window shows one of them at a time.
+pub fn turned_of(cover: image.Image, t: Turn) -> image.Image {
+    let p = poses_of(t)
+    let cell = (2.0 * p.cell).to_u64()
+    let (half, round) = (p.side, 2.0 * p.r)
+    let scale = cover.w.to_f32() / (2.0 * p.side)
+    let pixels: Vec<u8> = Vec.with_capacity(cell * cell * p.n * 4)
+    for n in 0..p.n {
+        let (sin, cos) = std.f32.sin_cos((p.from + p.step * n.to_f32()) * TAU / 360.0)
+        for row in 0..cell {
+            for col in 0..cell {
+                let (dx, dy) = (col.to_f32() + 0.5 - p.cell, row.to_f32() + 0.5 - p.cell)
+                // Where that is on the cover before it was turned, from its middle, and how far it lies outside the edge.
+                let (x, y) = (dx * cos + dy * sin, dy * cos - dx * sin)
+                let (ox, oy) = (std.f32.abs(x) - half + round, std.f32.abs(y) - half + round)
+                let off = ox.max(0.0).hypot(oy.max(0.0)) + ox.max(oy).min(0.0) - round
+                // The window mixes an edge pixel with its neighbours, so the colours go on a little outside.
+                if off > 2.0 {
+                    for _ in 0u64..4 { pixels.push(0) }
+                    continue
+                }
+                let c = pixel_at(cover, (x + half) * scale, (y + half) * scale)
+                if t is .Sleeve {
+                    // The light falls from the upper left, 145 degrees round, and the sleeve has a bright edge a point wide.
+                    let along = (x * 0.5735764 + y * 0.8191520) / (2.0 * half * 1.3927285) + 0.5
+                    let shine = 0.22 * (1.0 - along / 0.42).max(0.0)
+                    let shade = 0.18 * ((along - 0.7) / 0.3).clamp(0.0, 1.0)
+                    let edge = 0.14 * (off + 2.5).clamp(0.0, 1.0)
+                    for k in 0u64..3 { c[k] = f32.lerp(f32.lerp(c[k], 255.0, shine) * (1.0 - shade), 255.0, edge) }
+                }
+                for k in 0u64..3 { pixels.push((c[k] + 0.5).clamp(0.0, 255.0).to_u8()) }
+                pixels.push(((0.5 - off).clamp(0.0, 1.0) * 255.0 + 0.5).to_u8())
+            }
+        }
+    }
+    image.Image { w: cell.to_u32(), h: (cell * p.n).to_u32(), pixels: pixels }
+}

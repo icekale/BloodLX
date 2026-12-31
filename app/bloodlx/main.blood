@@ -196,6 +196,8 @@ pub enum Msg {
     Prefs(PrefsMsg)
     /// What lies over the page: toasts, questions, menus and the bars of batch selection (layers.blood).
     Layer(LayerMsg)
+    /// The card of the day (daily.blood).
+    Daily(DailyMsg)
 }
 
 /// A list the user made: its name, and its songs in the order added.
@@ -376,6 +378,8 @@ pub struct State {
     /// Whether the sidebar's playlists are folded away, and the row of the sidebar lit last (side_row_of).
     pub lists_shut: bool = false
     pub side_row: u64 = 0
+    /// What moves on the card of the day (daily.blood).
+    pub daily: Daily = Daily {}
     /// Whether the next Beat is on its way.
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
@@ -407,6 +411,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             count_marks(mut s)
         }
         .Layer(m) => take_layer(mut s, m)
+        .Daily(m) => take_daily(mut s, m)
         .Open(h) => open_head(mut s, h)
         .PlayHead(h) => play_head(mut s, h)
         .RowMenu(a, i, x, y) => row_menu(mut s, a, i, x, y)
@@ -1579,16 +1584,18 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     run_errands(mut st, mut c, host)
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
-        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Prefs(.Over(_, _, _)) => {}
-        .Layer(.Hold(_)) | .Layer(.ToastOver(_)) => {}
+        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) => {}
+        .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) | .Prefs(.Over(_, _, _)) => {}
         _ => {
             st.hint.shown = false
             st.hint.run += 1
         }
     }
     if side_row_of(st) is .Some(i) { st.side_row = i }
-    // The wave of the progress bar moves with every picture. A window that is hidden draws none, and this keeps its loop from spinning.
-    if st.playing && !st.beating {
+    if msg == .Beat { st.daily.step(std.sys.Clock.now(), st.playing && day_ours(st)) }
+    // The wave of the progress bar moves with every picture, and so does the card of the day. A window that is hidden draws none, and this keeps its
+    // loop from spinning.
+    if (st.playing || st.daily.moves()) && !st.beating {
         st.beating = true
         c.after(std.time.millis(16), .Beat)
     }
@@ -1616,6 +1623,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let ring = s.ring
     let came = ring != was && !ring.is_none()
     let at = scene.rect_of(ring)
+    // A card that is gone with its page does not say that the pointer has left it.
+    if s.daily.on is .Some(card) && scene.rect_of(card) is .None { s.daily.on = .None }
     for a in [Area.Page, Area.Side, Area.Queue] {
         let .Some(view) = scene.rect_of(a.id()) else { continue }
         let list = a.id().child("list").child("body")
