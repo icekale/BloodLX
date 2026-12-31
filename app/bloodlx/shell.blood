@@ -270,7 +270,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
             }
             v.col("center", ui.Box { w: .Fixed { pt: mid }, h: .Hug, align: .Center }) { mut v =>
                 // The bar lies 4 points into the buttons' foot.
-                v.row("controls-at", ui.Box { w: .Hug, h: .Fixed { pt: 34.5 } }) { mut v => transport(s, mut v, c) }
+                v.row("controls-at", ui.Box { w: .Hug, h: .Fixed { pt: 34.5 }, align: .Start }) { mut v => transport(s, mut v, c) }
                 v.row("seek", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, gap: 10.0, align: .Center }) { mut v =>
                     let small = font(10.5, ui.FACE_REGULAR)
                     let (at, looked) = bar_time(s)
@@ -293,8 +293,8 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
                 bar_button(s, mut v, c, "queue-btn", t(s.lang, "播放列表", "Queue"), if open { .QueueOn } else { .Queue }, 18.0, 32.0, if open { c.accent } else { c.muted }, open, .ShowQueue(at, most))
                 let label = t(s.lang, "音量", "Volume")
                 let icon = if s.volume <= 0.0 { Icon.Mute } else if s.volume < 0.4 { Icon.VolumeLow } else { Icon.Volume }
-                round_button(s, mut v, c, "volume", label, 32.0, s.pop is .Volume, .Pop(.Volume)) { mut v, _k =>
-                    draw_icon(mut v, c, "icon", icon, 18.0, quiet)
+                round_button(s, mut v, c, "volume", label, 32.0, s.pop is .Volume, .Pop(.Volume)) { mut v, k =>
+                    draw_icon(mut v, c, "icon", icon, 18.0, quiet.mix_srgb(c.text, k))
                 }
                 v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                     match e.kind {
@@ -325,8 +325,7 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
     let under = if say.is_empty() { by_width(s, mut v, tr, 12.0) } else { v.measure_text(say, small) }
     // The words take what they need, up to what the cover and the heart leave them.
     let w = std.num.min(std.f32.ceil(std.num.max(v.measure_text(tr.name, title), under)) + 1.0, side - 60.0 - 36.0)
-    let hot = v.hover_within(v.scope_id().child("now-open"))
-    let k = v.spring("now-hot", if hot { 1.0 } else { 0.0 }, over(0.16))
+    let k = warmth(mut v, "now-open", s.ring == v.scope_id().child("now-open"), over(0.16))
     v.row("now-open", ui.Box { w: .Hug, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
         press(s, mut v, .ToggleNow)
         v.describe(0u8, t(s.lang, "打开正在播放", "Open now playing"))
@@ -352,15 +351,17 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
     if !say.is_empty() && under > w { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, say) }) }
     let .Some(i) = s.queue.at else { return }
     let loved = s.loves(tr)
-    round_button(s, mut v, c, "now-heart", if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }, 32.0, false, .Love(i)) { mut v, _k =>
+    let label = if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
+    round_button(s, mut v, c, "now-heart", label, 32.0, false, .Love(i)) { mut v, _k =>
         sparks(s, mut v, 16.0, over(0.14), c.red(9))
         draw_icon(mut v, c, "icon", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.red(9) } else { c.muted })
     }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
 }
 
 /// The five buttons in the bar's middle: shuffle, the song before, play, the song after, repeat.
 priv fn transport(s: State, mut v: ui.View<Msg>, c: Palette) {
-    v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center, justify: .Center }) { mut v =>
+    v.row("controls", ui.Box { w: .Hug, h: .Fixed { pt: 38.5 }, gap: 9.0, align: .Center, justify: .Center }) { mut v =>
         let mixed = s.queue.shuffle
         bar_button(s, mut v, c, "shuffle", t(s.lang, "随机播放", "Shuffle"), .BarShuffle, 11.0, 32.0, if mixed { c.accent } else { c.muted }, false, .SetShuffle(!mixed))
         bar_button(s, mut v, c, "prev", t(s.lang, "上一首", "Previous"), .Prev, 15.3, 32.0, c.text, false, .Prev)
@@ -389,10 +390,10 @@ pub fn play_icons(s: State, mut v: ui.View<Msg>, c: Palette, size: f32) {
     let k = v.spring("toggle-k", if sounds(s) { 1.0 } else { 0.0 }, motion.Token { enter: spring, exit: spring })
     v.stack("toggle-icons", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
         for i in 0u64..2u64 {
-            let near = if i == 0 { 1.0 - k } else { k }
+            let near = clamp01(if i == 0 { 1.0 - k } else { k })
             if near <= 0.01 { continue }
             v.row_at("toggle-icon", i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                draw_icon(mut v, c, "icon", if i == 0 { .Play } else { .Pause }, size * (0.4 + 0.6 * near), c.text.with_alpha(clamp01(near)))
+                draw_icon(mut v, c, "icon", if i == 0 { .Play } else { .Pause }, size * (0.4 + 0.6 * near), c.text.with_alpha(near))
             }
         }
     }

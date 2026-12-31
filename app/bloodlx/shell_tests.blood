@@ -128,12 +128,12 @@ test "Back closes the play page first, then the opened playlist" {
     }
 }
 
-test "a hint shows only for the button the pointer came to last, and goes with the pointer" {
+test "a hint shows only for the button the pointer came to last, and the next one within a moment does not wait" {
     provide { playback.Native } {
         let s = State {}
-        update(mut s, .Hint("Next", 10.0, 20.0, 32.0, 32.0))
+        update(mut s, .Hint("Next", 10.0, 20.0, 32.0, 32.0, false))
         let first = s.hint.run
-        update(mut s, .Hint("Queue", 90.0, 20.0, 32.0, 32.0))
+        update(mut s, .Hint("Queue", 90.0, 20.0, 32.0, 32.0, false))
         // The first button's wait ends, but the pointer has gone on.
         update(mut s, .HintShow(first))
         assert !s.hint.shown
@@ -141,6 +141,52 @@ test "a hint shows only for the button the pointer came to last, and goes with t
         assert s.hint.shown && s.hint.words == "Queue" && s.hint.at.x == 90.0
         update(mut s, .HintOff)
         assert !s.hint.shown
+        let moment = s.hint.run
+        update(mut s, .Hint("Next", 10.0, 20.0, 32.0, 32.0, false))
+        assert s.hint.shown
+        // That moment's end is of no account once another button has its hint; without one it is, and shows nothing.
+        update(mut s, .HintShow(moment))
+        assert s.hint.shown
+        update(mut s, .HintOff)
+        update(mut s, .HintShow(s.hint.run))
+        assert !s.hint.shown
+        update(mut s, .Hint("Queue", 90.0, 20.0, 32.0, 32.0, false))
+        assert !s.hint.shown
+    }
+}
+
+test "the hint of a button shows at once when Tab comes to it, goes with the keyboard, and stays away after a press" {
+    provide { playback.Native } {
+        let s = State { page: .Recent, queue: Queue { tracks: many_songs(3), at: .Some(1) }, lang: .En }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        for _ in 0u64..40 {
+            if s.hint.words == "Shuffle" { break }
+            send(mut w, mut s, ui.Input.Key { key: .Tab })
+            settle_page(mut w, mut sh, mut s)
+        }
+        let row = bar_id().child("center").child("controls-at").child("controls")
+        assert s.ring == row.child("shuffle") && s.hint.shown && s.hint.keyed && w.rect_of(s.ring) == .Some(s.hint.at)
+        send(mut w, mut s, ui.Input.Key { key: .Tab })
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == row.child("prev") && s.hint.shown && s.hint.words == "Previous"
+        // The pointer on another button takes it over, and the keyboard going on does not take it away.
+        let .Some(r) = w.rect_of(row.child("next")) else { assert false; return }
+        send(mut w, mut s, ui.Input.Move { x: r.x + 9.0, y: r.y + 9.0 })
+        assert s.hint.shown && s.hint.words == "Next" && !s.hint.keyed
+        settle_page(mut w, mut sh, mut s)
+        send(mut w, mut s, ui.Input.Key { key: .Tab })
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == row.child("toggle") && s.hint.words == "Play" && s.hint.keyed
+        // Pressed, the button says something else, and the hint does not come back for it.
+        s.hint.shown = false
+        s.playing = true
+        settle_page(mut w, mut sh, mut s)
+        assert !s.hint.shown
+        send(mut w, mut s, ui.Input.Key { key: .Tab })
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == row.child("next")
     }
 }
 
