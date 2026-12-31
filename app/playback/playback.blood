@@ -130,6 +130,32 @@ priv fn is_aac(name: Vec<u8>) -> bool needs { Native } {
     ftyp || adts
 }
 
+/// The bits of a sample in the song at `path` when its file keeps all of the sound it was made from (FLAC, WAV or AIFF, told by its first
+/// bytes), 0 for any other file.
+/// shortcut: a FLAC file with an ID3 tag before its first byte counts as one that has lost sound, upgrade when such files turn up.
+pub fn lossless_bits(path: str) -> u32 needs { Native } {
+    let head: [u8; 36] = [0; 36]
+    let got: u64 = 0
+    if Native.file_read(std.bytes.of_str(path), mut head, mut got) != 0 { return 0 }
+    kept_bits(head[0..got])
+}
+
+/// `lossless_bits` of a file that starts with `head`. The first chunk of a WAV or AIFF file says the bits; another chunk there means 16.
+priv fn kept_bits(head: [u8]) -> u32 {
+    if head.len() < 36 { return 0 }
+    let bits = if tag_at(head, 0, "fLaC") {
+        ((head[20] & 1).to_u32() << 4 | (head[21] >> 4).to_u32()) + 1
+    } else if tag_at(head, 0, "RIFF") && tag_at(head, 8, "WAVE") {
+        if tag_at(head, 12, "fmt ") { head[34].to_u32() } else { 16 }
+    } else if tag_at(head, 0, "FORM") && tag_at(head, 8, "AIFF") {
+        if tag_at(head, 12, "COMM") { head[27].to_u32() } else { 16 }
+    } else { 0 }
+    // Fewer bits are those of ADPCM and the like, which lose sound.
+    if bits < 16 { 0 } else { bits }
+}
+
+priv fn tag_at(head: [u8], i: u64, tag: str) -> bool { head[i..i + 4] == std.bytes.of_str(tag) }
+
 /// The whole file at `name`, read by the native side: this package takes no host access of its own.
 priv fn file_bytes(name: Vec<u8>) -> Vec<u8> needs { Native } fails { Error } {
     let size: u64 = 0
