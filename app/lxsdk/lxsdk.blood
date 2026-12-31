@@ -624,6 +624,59 @@ priv fn tags_from(list: std.json.Value) -> Vec<Tag> {
     [Tag { id: text_of(t, "id"), name: text_of(t, "name") } for t in items(list) if named(t, "id")]
 }
 
+/// Starts a platform's hot words in the background: kw, tx, kg, mg and wy have some. False when another request is still running.
+pub fn begin_hot_words(platform: str) -> bool needs { Native } {
+    host_start(request("search.words", "hot", json_string(platform)))
+}
+
+/// The hot words of an answer, or the reason it failed.
+pub fn hot_words_of(answer: str) -> Answer<Vec<str>> { answered(try hot_words_in(answer)) }
+
+/// What the background request for hot words has come to.
+pub fn poll_hot_words() -> Answer<Vec<str>> needs { Native } { polled(hot_words_of) }
+
+priv fn hot_words_in(answer: str) -> Vec<str> fails { Error } {
+    let words = strings_of(field(value_of(answer)?, "list"))
+    words.retain(|w| !w.is_empty())
+    if words.is_empty() { fail Error.Failed { message: "没有热搜词。" } }
+    words
+}
+
+/// What a suggestion names: a song, a singer, an album, or only words to search for.
+pub enum SuggestionKind {
+    Song
+    Singer
+    Album
+    Text
+}
+
+/// One suggestion for what is being typed: what it names, its name, and beside it the singers of a song or an album ("" for the others).
+/// On QQ Music `mid` is the id begin_artist and begin_album take; "" elsewhere.
+pub struct Suggestion {
+    pub kind: SuggestionKind
+    pub name: str
+    pub detail: str
+    pub mid: str
+}
+
+/// Starts a platform's suggestions for the text typed so far in the background: kw, tx, kg, mg and wy have some. False when another request
+/// is still running.
+pub fn begin_suggestions(platform: str, typed: str) -> bool needs { Native } {
+    host_start(request("search.words", "suggest", "${json_string(platform)},${json_string(typed)}"))
+}
+
+/// The suggestions of an answer, none when the platform knows none, or the reason it failed.
+pub fn suggestions_of(answer: str) -> Answer<Vec<Suggestion>> { answered(try list_in(answer, "kind", "没有搜索建议。", read_suggestion)) }
+
+/// What the background request for suggestions has come to.
+pub fn poll_suggestions() -> Answer<Vec<Suggestion>> needs { Native } { polled(suggestions_of) }
+
+priv fn read_suggestion(v: std.json.Value) -> Suggestion {
+    let named_kind = text_of(v, "kind")
+    let kind = if named_kind == "song" { SuggestionKind.Song } else if named_kind == "singer" { SuggestionKind.Singer } else if named_kind == "album" { SuggestionKind.Album } else { SuggestionKind.Text }
+    Suggestion { kind, name: text_of(v, "name"), detail: text_of(v, "detail"), mid: text_of(v, "mid") }
+}
+
 /// A count as text; "" for 0, which QQ also gives for a count it does not know.
 priv fn count_of(v: std.json.Value, key: str) -> str {
     let count = text_of(v, key)

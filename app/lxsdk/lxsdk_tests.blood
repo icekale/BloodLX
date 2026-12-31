@@ -463,6 +463,17 @@ test "the tags of song lists come in their groups beside the hot ones, and the g
     assert ready(list_tags_of(r#"{"ok":true,"value":{"groups":[{"name":"热门","list":[{"id":3317,"name":"官方歌单"}]}]}}"#))?.hot.is_empty()
 }
 
+test "hot words are plain words, and a suggestion says what it names" {
+    let words = ready(hot_words_of(r#"{"ok":true,"value":{"source":"tx","list":["2026年度听歌报告",null,"","周杰伦 摇滚圣徒"]}}"#))?
+    assert words.len() == 2 && words[1] == "周杰伦 摇滚圣徒"
+    let list = ready(suggestions_of(r#"{"ok":true,"value":{"list":[{"kind":"song","name":"七里香","detail":"周杰伦","mid":"004Z8Ihr0JIu5s"},{"kind":"singer","name":"周杰伦战队","detail":"","mid":"00203xA13apUJN"},{"kind":"album","name":"十一月的萧邦","detail":"周杰伦","mid":"0024bjiL2aocxT"},{"kind":"text","name":"周杰伦 晴天"}]}}"#))?
+    assert list.len() == 4
+    assert list[0].kind is .Song && list[0].name == "七里香" && list[0].detail == "周杰伦" && list[0].mid == "004Z8Ihr0JIu5s"
+    assert list[1].kind is .Singer && list[2].kind is .Album
+    assert list[3].kind is .Text && list[3].detail.is_empty() && list[3].mid.is_empty()
+    assert ready(suggestions_of(r#"{"ok":true,"value":{"list":[]}}"#))?.is_empty()
+}
+
 /// The message of an answer that failed; "" for any other.
 priv fn failure<T>(answer: Answer<T>) -> str {
     match answer {
@@ -477,8 +488,32 @@ test "an answer without its list, or with nothing usable in it, fails with the r
         assert boards_of(answer) is .Failed(m) && m == "榜单没有列表。"
         assert lists_of(answer) is .Failed(m) && m == "歌单没有列表。"
         assert failure(list_tags_of(answer)) == "没有歌单标签。"
+        assert failure(hot_words_of(answer)) == "没有热搜词。"
+        assert failure(suggestions_of(answer)) == "没有搜索建议。"
         if !value.contains("[null") {
             assert failure(list_detail_of(answer)) == "没有歌曲列表。"
+        }
+    }
+    assert failure(hot_words_of("")) == "the SDK's answer is not JSON"
+}
+
+/// The answer of the background request once it has come. The next one waits a second: QQ refuses a caller that asks too often.
+priv fn wait_answer() -> str needs { Native, std.sys.Clock } {
+    std.time.sleep(std.time.millis(1000))
+    while Native.sdk_poll() != 1 { std.time.sleep(std.time.millis(20)) }
+    Native.sdk_take().to_str() ?? ""
+}
+
+// Live: every platform once.
+@tag("sdk-engine")
+@timeout(ms: 60000)
+test "every platform has hot words, and suggestions for what is typed" {
+    provide { std.sys.Host, Native } {
+        for platform in ["kw", "tx", "kg", "mg", "wy"] {
+            assert begin_hot_words(platform)
+            assert !ready(hot_words_of(wait_answer()))?.is_empty()
+            assert begin_suggestions(platform, "周杰")
+            assert !ready(suggestions_of(wait_answer()))?.is_empty()
         }
     }
 }
