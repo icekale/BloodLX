@@ -1,71 +1,288 @@
-/// The wall tab of the play page: the queue as a wall of its covers, after mygo-music's wall (internal/app/ui_wall.go). The songs fill
-/// rows of as many covers as the pane has columns, in queue order from the top left, and the pane scrolls down. The song playing is
-/// ringed, lifted and shadowed; a click on a cover plays its song. The layout and the pictures' loading are in model/wall.blood. See NOTICE.
+/// The wall of covers: the queue as a wall under the song that plays, over the controls. The pointer pulls it every way, and thrown it glides on; a click
+/// on a cover plays its song, a right press opens its menu. While the music plays the rows sway. How the covers lie is in model/wall.blood.
+/// It looks and moves as Lilt's does (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_wall.go.
 namespace bloodlx
 
-/// The lift of the song playing: mygo-music's spring of 400 ms with a bounce of 0.2 (ui_wall.go:607-609).
-pub const WALL_LIFT: motion.Token = motion.Token { enter: motion.Spring { duration: 0.4, bounce: 0.2 }, exit: motion.Spring { duration: 0.4, bounce: 0.2 } }
+/// How the wall lies in its pane, as the pointer moves it.
+pub struct Wall {
+    /// Where its first cover's corner rests or is on its way to; None until the wall has been seen, when the song that plays is in the middle.
+    pub at: Option<WallAt> = .None
+    pub glides: bool = false
+    pub hand: Option<WallHand> = .None
+    /// Where the pointer is in the pane.
+    pub over: Option<WallAt> = .None
+}
 
-/// The wall's pane under the tabs: the queue's covers in rows, or the words that there are no songs.
-// shortcut: the covers do not fade into a frost under the song, as mygo-music's wall does (ui_wall.go:121-141), since the wall sits under the tabs with no song above it, upgrade when the wall fills the play page under the song.
-// shortcut: the wall has no foot with a scrubber and transport, as mygo-music's wall has (ui_wall.go:651-664), since the controls stay in the player bar, upgrade when the wall fills the play page under the song.
-priv fn wall_pane(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let n = wall_count(s.queue.tracks.len())
-    if n == 0 {
-        let st = v.style(ui.Style { font: font(15.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-        v.text("now-wall-none", t(s.lang, "还没有待播放的歌曲。", "No songs queued."), st)
-    } else {
-        let cols = wall_cols(n, WALL_W)
-        let rows = wall_rows(n, cols)
-        // shortcut: the wall scrolls down only, with no drag, trackpad pan or glide after a throw, where mygo-music moves it both ways (ui_wall.go:347-356, 440-446), since Blood's v.scroll is a vertical column, upgrade when the pane scrolls both ways and takes a drag.
-        // shortcut: the rows do not sway while the song plays, as mygo-music's rows do (ui_wall.go:399-424, 515-537), upgrade when the wall can run a timer for each row.
-        // shortcut: the wall does not bring the song playing to its middle when a song starts, as mygo-music does (ui_wall.go:305-334), upgrade when the scroll can be set to a row.
-        v.scroll("now-wall", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("now-wall-rows", ui.Box { w: .Fill, gap: WALL_GAP, align: .Center, pad: ui.Insets { left: 0.0, top: WALL_TOP, right: 0.0, bottom: WALL_TOP, specified: true } }) { mut v =>
-                // Every row is as wide as the wall, so a short last row keeps the first column's place, and the wall is centred across the pane.
-                for r in 0..rows {
-                    v.row("now-wall-row-$r", ui.Box { w: .Fixed { pt: wall_span(cols) }, h: .Fixed { pt: WALL_TILE }, gap: WALL_GAP }) { mut v =>
-                        for k in 0..cols {
-                            let i = wall_at(r, k, cols)
-                            if i < n { wall_tile(s, mut v, c, i) }
+/// The pointer that holds the wall: how it goes across and down, and whether it has come so far that the press is no click any more.
+@derive(Copy)
+pub struct WallHand {
+    pub x: Held
+    pub y: Held
+    pub far: bool = false
+}
+
+/// What the pointer does with the wall, in places of its pane.
+@derive(Eq)
+pub enum WallMsg {
+    /// It is there, or has left.
+    Over(Option<WallAt>)
+    /// It goes down on the wall that lies at the first place, itself at the second, at that time; it moves; and it is let go, over that cover or none. At the
+    /// time 0 it was taken away.
+    Hold(WallAt, WallAt, u64)
+    Move(WallAt, u64)
+    Drop(WallPlan, Option<u64>, u64)
+    /// The wheel has turned the wall there.
+    To(WallAt)
+}
+
+pub fn move_wall(mut s: State, move msg: WallMsg) needs { playback.Native } {
+    match msg {
+        .Over(at) => s.now.wall.over = at
+        .Hold(shown, at, now) => s.now.wall = Wall {
+            at: .Some(shown), over: .Some(at), hand: .Some(WallHand { x: Held { from: at.x, at_ns: now }, y: Held { from: at.y, at_ns: now } })
+        }
+        .Move(at, now) => {
+            let .Some(h) = s.now.wall.hand else { return }
+            let (x, y) = (h.x.moved(at.x - h.x.from, now), h.y.moved(at.y - h.y.from, now))
+            s.now.wall.hand = .Some(WallHand { x, y, far: h.far || x.by.hypot(y.by) >= 3.0 })
+            s.now.wall.over = .Some(at)
+        }
+        .Drop(p, tile, now) => {
+            let (.Some(h), .Some(at)) = (s.now.wall.hand, s.now.wall.at) else { return }
+            s.now.wall.hand = .None
+            if !h.far {
+                s.now.wall.at = .Some(p.hold(at))
+                let order = wall_order(s.queue)
+                let i = if tile is .Some(k) && k < order.len() { order[k] } else { return }
+                if s.queue.at != .Some(i) && can_play(s, s.queue.tracks[i]) { update(mut s, .PlayAt(i)) }
+                return
+            }
+            s.now.wall.glides = true
+            // Taken away it goes back to where it was.
+            if now < h.x.at_ns { return }
+            let to = pulled(p, at, h)
+            s.now.wall.at = .Some(p.hold(WallAt { x: to.x + 0.499 * h.x.pace(now), y: to.y + 0.499 * h.y.pace(now) }))
+        }
+        .To(at) => s.now.wall = Wall { at: .Some(at), over: s.now.wall.over }
+    }
+}
+
+/// Where a wall taken at `at` lies under the hand that pulls it: past its ends it goes with it less and less.
+priv fn pulled(p: WallPlan, at: WallAt, h: WallHand) -> WallAt {
+    if !h.far { return at }
+    WallAt { x: rubber(at.x + h.x.by, p.low.x, p.high.x, p.w), y: rubber(at.y + h.y.by, p.low.y, p.high.y, p.h) }
+}
+
+/// The song of each cover, by its place in the queue. The wall keeps the order the songs were given in, so shuffle does not move the covers.
+priv fn wall_order(q: Queue) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(q.tracks.len(), 0)
+    for i in 0..out.len() { out[if q.home.is_empty() { i } else { q.home[i] }] = i }
+    out
+}
+
+/// Where the wall rests or glides to. A song that starts out of sight is brought to the middle, and so is the one that plays as the wall opens.
+pub fn wall_rest(s: State, p: WallPlan) -> WallAt {
+    let i = s.queue.given_at() ?? 0
+    match s.now.wall.at {
+        .Some(at) if !s.now.fresh || p.shows(i, p.hold(at)) => p.hold(at)
+        _ => p.centre(i)
+    }
+}
+
+/// The songs of the wall whose covers a window of `win` points shows, and after them those one cover further on all sides.
+/// shortcut: the store holds no more than PICS_HELD of them, so in a window of 4K at 100 % and a queue of 300 songs the last ones show a note; upgrade when
+/// pkg/ui holds more than 256 pictures.
+pub fn wall_songs(s: State, win: ui.Size) -> Vec<u64> {
+    let p = wall_in(s, win.w, win.h)
+    let at = match (s.now.wall.hand, s.now.wall.at) { (.Some(h), .Some(at)) => pulled(p, at, h), _ => wall_rest(s, p) }
+    let (top, foot, left, right) = p.sight(at)
+    let order = wall_order(s.queue)
+    let out: Vec<u64> = Vec.new()
+    for more in [0u64, 1] {
+        for row in top.saturating_sub(more)..std.num.min(foot + more, p.rows) {
+            for col in left.saturating_sub(more)..std.num.min(right + more, p.cols) {
+                if row * p.cols + col < p.n { out.push(order[row * p.cols + col]) }
+            }
+        }
+    }
+    out
+}
+
+// ---- Where the parts lie ----
+
+/// The top of the song, and how high it is in a window `h` points high. The wall begins under its last 36 points.
+priv const WALL_TOP: f32 = 52.0
+priv fn wall_head(h: f32) -> f32 { std.num.clamp(0.36 * h, 200.0, 320.0) }
+priv fn wall_y(h: f32) -> f32 { WALL_TOP + wall_head(h) - WALL_FROST / 2.0 }
+
+/// How the covers lie in a window of that size.
+pub fn wall_in(s: State, w: f32, h: f32) -> WallPlan { wall_plan(s.queue.tracks.len(), w, h - wall_y(h)) }
+
+// ---- The pane ----
+
+pub fn wall_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
+    let p = wall_in(s, z.w, z.h)
+    let top = z.h - p.h
+    part(mut v, z, 2, "wall", 0.0, top, p.w, p.h) { mut v => covers(s, mut v, p, z.h) }
+    // shortcut: Lilt blurs what goes by under the frost and the controls, here it only fades into the backdrop, under the controls more than Lilt's 0.7;
+    // upgrade when pkg/ui blurs what lies under a box.
+    veil(s, mut v, z, "wall-frost", top, WALL_FROST, |t| 1.0 - f32.smoothstep(0.1, 0.85, t))
+    veil(s, mut v, z, "wall-foot", z.h - WALL_FOOT, WALL_FOOT, |t| 0.85 * f32.smoothstep(0.0, 0.9, t))
+    wall_song(s, mut v, z)
+    wall_bar(s, mut v, z)
+}
+
+/// The backdrop once more, over the covers from `top` down for `high` points, as strong as `seen` says for each height, 0 to 1.
+priv fn veil(s: State, mut v: ui.View<Msg>, z: NowSheet, key: str, top: f32, high: f32, seen: |f32| -> f32) {
+    let ys: Vec<f32> = Vec.new()
+    for i in 0..(high / 8.0).to_u64() + 1 { ys.push(8.0 * i.to_f32()) }
+    // A pixel whose middle lay just on the common edge of two pieces of the net would show as a line: here none does at any of Windows' scales.
+    let off: f32 = 0.07
+    part(mut v, z, 2, key, off, top.floor() + off, z.w, high) { mut v =>
+        colour_net(mut v, z.w, 30, ys, |x, y| s.now.flow.at(x, (top + high * y) / z.h).with_alpha(black(seen(y)).a), 0.0)
+    }
+}
+
+/// The covers, in a window `high` points high. The pane takes the pointer for all of them, as they move under it.
+priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32) {
+    let w = s.now.wall
+    let rest = wall_rest(s, p)
+    let (to, how) = match (w.hand, w.at) { (.Some(h), .Some(at)) => (pulled(p, at, h), HAND), _ => (rest, over(0.8)) }
+    // In a window of another size, and for another queue, it does not glide but lies where it belongs.
+    let name = "${p.n}-${p.w}-${p.h}"
+    let at = if w.hand is .Some(_) || w.glides { WallAt { x: v.spring("wall-x-$name", to.x, how), y: v.spring("wall-y-$name", to.y, how) } } else { rest }
+    let (now, sway) = (v.now_ns, v.spring("wall-sway", if sounds(s) { 1.0 } else { 0.0 }, over(7.0)))
+    let pulls = w.hand is .Some(h) && h.far
+    let hot = match w.over {
+        .Some(o) if !pulls => p.pick(at, o, now, sway)
+        _ => Option<u64>.None
+    }
+    v.row("covers", ui.Box { w: .Fill, h: .Fill, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        // A padding cannot be negative, so the rows hang in a reel that reaches past the pane by more than a cover on every side.
+        let more: f32 = 200.0
+        let order = wall_order(s.queue)
+        v.col("covers-reel", ui.Box { w: .Fixed { pt: p.w + 2.0 * more }, h: .Fill, justify: .Center }) { mut v =>
+            v.stack("covers-in", ui.Box { w: .Fill, h: .Fixed { pt: p.h + 2.0 * more } }) { mut v =>
+                let (top, foot, left, right) = p.sight(at)
+                for row in top..foot {
+                    let (x, y) = (at.x + left.to_f32() * WALL_PITCH + sway * wall_sway(row, now), at.y + row.to_f32() * WALL_PITCH)
+                    v.row_at("covers-row", row, ui.Box { w: .Hug, h: .Hug, gap: WALL_PITCH - WALL_TILE, pad: at_point(more + x, more + y) }) { mut v =>
+                        for col in left..right {
+                            let i = row * p.cols + col
+                            if i < p.n { wall_cover(s, mut v, i, order[i], hot == .Some(i), w.hand is .Some(_)) }
                         }
                     }
                 }
             }
         }
     }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        let to = WallAt { x: e.x, y: e.y }
+        match e.kind {
+            .Down { button, .. } if button is .Right => match p.pick(at, to, now, sway) { .Some(i) => .Send(.RowMenu(.Now, wall_order(s.queue)[i], e.rect.x + e.x, e.rect.y + e.y)), .None => .Pass }
+            .Down { button, .. } if button is .Left && p.has(at, to) => .Send(.Now(.Wall(.Hold(at, to, e.time_ns))))
+            .Move if w.hand is .Some(_) => .Send(.Now(.Wall(.Move(to, e.time_ns))))
+            .Move if s.now.held is .None => if w.over == .Some(to) { .Pass } else { .Send(.Now(.Wall(.Over(.Some(to))))) }
+            .Up { button } if button is .Left && w.hand is .Some(_) => .Send(.Now(.Wall(.Drop(p, p.pick(at, to, now, sway), e.time_ns))))
+            .Cancel if w.hand is .Some(_) => .Send(.Now(.Wall(.Drop(p, .None, 0))))
+            .Leave if w.over is .Some(_) => .Send(.Now(.Wall(.Over(.None))))
+            .Wheel { dx, dy, precise } => {
+                let k = if precise { 1.0 } else { NOTCH }
+                .Send(.Now(.Wall(.To(p.hold(WallAt { x: at.x - k * dx, y: at.y - k * dy })))))
+            }
+            // Beside the covers the pointer pulls the page.
+            _ => holds(s, e, .Page, high)
+        }
+    })
 }
 
-/// The cover of the i-th song: its picture, or the placeholder note while it has none. The song playing is ringed, lifted and shadowed as
-/// mygo-music marks it (ui_wall.go:598-618, 640-645); a click plays the song.
-// shortcut: a click on the song playing starts it again, where mygo-music ignores the click (ui_wall.go:471), upgrade when a click on the song playing is meant to do nothing.
-// shortcut: a click on a song whose file is gone tries to play it and reports a problem, where mygo-music skips a track flagged Unavailable (ui_wall.go:471), upgrade when the queue flags a song it cannot play.
-// shortcut: a song whose file is gone is not dimmed, where mygo-music shows it at 40% opacity (ui_wall.go:621-623), upgrade when the queue flags a song it cannot play.
-// shortcut: the playing cover's shadow has no spread, where mygo-music's is -8 (ui_wall.go:615), upgrade when ui shadows take a spread.
-// shortcut: a cover does not lift under the pointer or dip when pressed, and shows no name and singer on hover, as mygo-music's does (ui_wall.go:600-605, 626-639), upgrade when a cover can take a hover state.
-// shortcut: a cover has no song menu or name label, as mygo-music's has (ui_wall.go:620), upgrade when BloodLX has a song menu and a cover can carry a label.
-priv fn wall_tile(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
-    let on = wall_marked(i, s.queue.at)
-    let lift = v.spring("now-wall-lift-$i", if on { 1.08 } else { 1.0 }, WALL_LIFT)
-    let ring: Option<ui.Color> = if on { .Some(c.text.with_alpha(0.9)) } else { .None }
-    let tile = v.style(ui.Style {
-        bg: .Some(c.hover), radius: WALL_R, clip_children: true,
-        border: ring, border_w: if on { 2.0 } else { 0.0 },
-        scale: lift, anchor_x: 0.5, anchor_y: 0.5,
-        shadow_blur: 30.0, shadow_dy: 14.0, shadow_alpha: if on { 0.6 } else { 0.0 },
-    })
-    let pic = s.wall_pics.lookup(s.queue.tracks[i].path.clone())
-    let title = s.queue.tracks[i].name.clone()
-    v.row("now-wall-$i", ui.Box { w: .Fixed { pt: WALL_TILE }, h: .Fixed { pt: WALL_TILE }, align: .Center, justify: .Center, style: tile }) { mut v =>
-        v.on_click(.PlayAt(i))
-        v.describe(0u8, t(s.lang, "播放 ${title}", "Play ${title}"))
-        match pic {
-            .Some(id) => {
-                v.image("now-wall-cover-$i", ui.Size { w: WALL_TILE, h: WALL_TILE }, id)
-                // The tile's button owns the name, so its picture is not announced again.
-                v.decorative()
+/// Cover `k` of the wall, of the song at `i` in the queue. The one that plays stands out; the one under the pointer says what it is.
+priv fn wall_cover(s: State, mut v: ui.View<Msg>, k: u64, i: u64, hot: bool, down: bool) {
+    let .Some(tr) = s.queue.tracks.get_cloned(i) else { return }
+    let on = s.queue.at == .Some(i)
+    let lift = v.spring("cover-lift-$k", if on { 1.08 } else if !hot { 1.0 } else if down { 0.96 } else { 1.04 }, springy(0.4, 0.2))
+    let own = picture_of(s.pics, cover_of(tr), .Tile)
+    let pic = if own.is_none() { song_pic(s, tr, on) } else { Option.Some(own) }
+    let look = v.style(ui.Style { scale: lift, anchor_x: 0.5, anchor_y: 0.5, opacity: if can_play(s, tr) { 1.0 } else { 0.4 }, transition: .Snap })
+    v.stack_at("cover", k, ui.Box { w: .Fixed { pt: WALL_TILE }, h: .Fixed { pt: WALL_TILE }, style: look }) { mut v =>
+        v.describe_image(tr.name)
+        if on { cast(mut v, "shade", 14.0, 30.0, 8.0, 12.0, 0.6) }
+        art(mut v, palette(s.is_dark), "art", pic, WALL_TILE, 12.0)
+        if hot { caption(mut v, tr) }
+        if on { v.rect("ring", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.9)), border_w: 2.0, radius: 12.0 }) }) }
+    }
+}
+
+/// The song's name over its singers at the foot of its cover, on black that comes up from there.
+priv fn caption(mut v: ui.View<Msg>, tr: Track) {
+    v.stack("caption", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { radius: 12.0, clip_children: true }) }) { mut v =>
+        let ys: [f32; 8] = [0.0, 16.0, 32.0, 48.0, 64.0, 80.0, 96.0, WALL_TILE]
+        colour_net(mut v, WALL_TILE, 1, ys, |_x, y| black(0.78 * y), 0.0)
+        v.col("caption-in", ui.Box { w: .Fill, h: .Fill, gap: 1.0, justify: .End, pad: ui.Insets.all(8.0) }) { mut v =>
+            line_of_text(mut v, "name", tr.name.clone(), 12.0, ui.FACE_BOLD, rgb(WHITE))
+            if !tr.singer.is_empty() { line_of_text(mut v, "by", tr.singer.clone(), 10.5, ui.FACE_REGULAR, ui.Color.srgb(255u8, 255u8, 255u8, 0.7)) }
+        }
+    }
+}
+
+// ---- The song over the wall, and the controls under it ----
+
+/// The line that is sung at `pos` and the one after it, "" for none.
+pub fn sung_lines(all: [LrcLine], pos: u64) -> (str, str) {
+    let now: str = ""
+    for l in all {
+        if !is_sung(l) { continue }
+        if l.start > pos { return (now, l.text.clone()) }
+        now = l.text.clone()
+    }
+    (now, "")
+}
+
+/// The song that plays: its cover, its name with its heart and its menu, its singers and album, and the line that is sung over the next one.
+priv fn wall_song(s: State, mut v: ui.View<Msg>, z: NowSheet) {
+    let (.Some(tr), .Some(i)) = (s.queue.current(), s.queue.at) else { return }
+    let high = wall_head(z.h)
+    let side = high - 48.0
+    let room = std.num.min(440.0, z.w - side - 180.0)
+    let left = (z.w + side + 36.0 - room) / 2.0
+    now_cover(s, mut v, z, left - side - 36.0, WALL_TOP + 24.0, side, 16.0, 0.92, false, 24.0, 50.0)
+    let c = now_inks(s, z, left + room / 2.0, WALL_TOP + high / 2.0)
+    part(mut v, z, 1, "now-title", left, WALL_TOP, room + 8.0, high) { mut v =>
+        let (now, next) = sung_lines(s.lrc, s.position_ms)
+        let rows = lines(mut v, now, font(17.0, ui.FACE_BOLD), room, 2).len()
+        let top = (high - 95.6 - 20.4 * rows.to_f32()) / 2.0
+        let wide = std.num.min(v.measure_text(tr.name, font(26.0, ui.FACE_BOLD)) + 2.0, room - 80.0)
+        v.col("now-title-row", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: at_point(0.0, top) }) { mut v =>
+            v.row("now-name-row", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.col("now-words", ui.Box { w: .Fixed { pt: wide }, h: .Hug }) { mut v => line_of_text(mut v, "now-name", tr.name.clone(), 26.0, ui.FACE_BOLD, c.text) }
+                now_heart(s, mut v, c, tr, i, 20.0, 0.7)
+                more_button(s, mut v, c, i, 20.0, 0.7, left + wide + 52.0, WALL_TOP + top + 36.0)
             }
-            .None => draw_icon(mut v, c, "now-wall-icon-$i", .Note, WALL_TILE * 0.3, c.faint)
+            by_line(s, mut v, c, tr, true, room, 14.0, 0.6)
+            v.col("now-line-at", ui.Box { w: .Fill, h: .Hug, pad: at_point(0.0, 14.0) }) { mut v =>
+                text_block(mut v, "now-line", now, room, 2, 20.4, 17.0, ui.FACE_BOLD, pale(c, 0.85))
+            }
+            line_of_text(mut v, "next-line", next, 14.0, ui.FACE_SEMIBOLD, pale(c, 0.38))
+        }
+    }
+}
+
+/// The controls at the foot: the bar over the buttons, between how far the song is and how long it still goes on.
+priv fn wall_bar(s: State, mut v: ui.View<Msg>, z: NowSheet) {
+    let (top, room) = (z.h - 91.5, z.w - 96.0)
+    let c = now_inks(s, z, z.w / 2.0, top + 30.0)
+    part(mut v, z, 3, "now-bar", 48.0, top, room, 14.0) { mut v => seek_bar(s, mut v, c, "now-seek", room, 14.0, firm(c, 0.9), pale(c, 0.18)) }
+    part(mut v, z, 3, "now-buttons", z.w / 2.0 - 108.1, top + 24.0, 216.2, 43.5) { mut v => now_transport(s, mut v, c, 22.0) }
+    let side = (room - 28.0 - 216.2) / 2.0
+    let (at, looked) = bar_time(s)
+    for (key, x, text, align, seen) in [
+        ("now-time", 48.0f32, clock(at), ui.TextAlign.Left, if looked { 0.9f32 } else { 0.5f32 })
+        ("now-end", z.w - 48.0 - side, progress_end(at, song_length(s), true), ui.TextAlign.Right, 0.5)
+    ] {
+        part(mut v, z, 3, key, x, top + 24.0, side, 43.5) { mut v =>
+            v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.text_box("time", text, .Fill, .Fixed { pt: 20.0 }, v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, align), color: .Some(pale(c, seen)) }))
+            }
         }
     }
 }

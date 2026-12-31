@@ -47,6 +47,9 @@ priv fn draw_at(mut w: ui.Scene<Msg>, mut sh: ui.Window, s: State, now: u64) {
     lay_out(mut w, mut sh, s)
 }
 
+/// The window the tests draw the page in.
+priv fn test_win() -> ui.Size { ui.Size { w: WINDOW_W, h: WINDOW_H } }
+
 /// Draws the window with the pointer in the middle of the page, which brings the page's header up.
 priv fn wake_header(mut w: ui.Scene<Msg>, mut sh: ui.Window, mut s: State) needs { playback.Native } {
     draw_at(mut w, mut sh, s, 0)
@@ -289,7 +292,7 @@ test "a new song starts its lyrics anew with the first picture that shows it, an
         assert s.now.fresh && s.now.song == "t0"
         // Another message before the picture does not make the song an old one.
         now_tick(mut s, 0, 5_010_000_000)
-        assert s.now.fresh && now_shown(mut s) && !s.now.fresh && !now_shown(mut s)
+        assert s.now.fresh && now_shown(mut s, test_win()) && !s.now.fresh && !now_shown(mut s, test_win())
         s.now.browse = .Some(30.0)
         now_tick(mut s, 0, 5_020_000_000)
         assert !s.now.fresh && s.now.browse == .Some(30.0)
@@ -310,7 +313,7 @@ test "the cover goes aside with the pointer and shows the next song, whose cover
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         now_tick(mut s, 0, 0)
-        assert s.now.turn.way == 0.0 && now_shown(mut s)
+        assert s.now.turn.way == 0.0 && now_shown(mut s, test_win())
         draw_at(mut w, mut sh, s, 0)
         let box = now_id().child("now-cover-at").child("now-cover")
         let reel = box.child("now-cover-reel")
@@ -330,7 +333,7 @@ test "the cover goes aside with the pointer and shows the next song, whose cover
         draw_at(mut w, mut sh, s, 310)
         let (.Some(old), .Some(new)) = (w.rect_of(gone), w.rect_of(face)) else { assert false; return }
         // It comes in from beside the page, a little smaller.
-        assert near(old.x, at.x - 200.0, 3.0) && near(new.x, at.x + 1.54 * at.w, 0.5) && near(new.w, 0.92 * at.w, 0.1) && now_shown(mut s)
+        assert near(old.x, at.x - 200.0, 3.0) && near(new.x, at.x + 1.54 * at.w, 0.5) && near(new.w, 0.92 * at.w, 0.1) && now_shown(mut s, test_win())
         for t in [320u64, 400] { draw_at(mut w, mut sh, s, t) }
         let (.Some(old), .Some(new)) = (w.rect_of(gone), w.rect_of(face)) else { assert false; return }
         assert old.x < at.x - 210.0 && new.x < at.x + 1.4 * at.w
@@ -416,6 +419,133 @@ test "the longest lines of the stage stay within what Windows draws in one pictu
             s.position_ms = 400 + 317 * n
             draw_at(mut w, mut sh, s, 20 * n)
             assert sh.core.fb.quads.len() < 4096u64 && sh.core.fb.tris.len() < 4096u64 && sh.core.fb.strokes.len() < 4096u64
+        }
+    }
+}
+
+/// The middle of cover `i` in the window, with the wall at rest.
+priv fn on_cover(s: State, i: u64) -> (f32, f32) {
+    let p = wall_in(s, WINDOW_W, WINDOW_H)
+    let at = wall_rest(s, p)
+    (at.x + (i % p.cols).to_f32() * WALL_PITCH + WALL_TILE / 2.0, WINDOW_H - p.h + at.y + (i / p.cols).to_f32() * WALL_PITCH + WALL_TILE / 2.0)
+}
+
+test "a click on a cover of the wall plays its song, a pull does not, and beside the covers the pointer pulls the page" {
+    provide { playback.Native } {
+        let s = page_state(.Wall, 10)
+        let (w, sh) = fresh_page(mut s)
+        for (i, to, plays) in [(1u64, 0.0f32, 1u64), (3, 40.0, 1), (9, 2.0, 9), (9, 0.0, 9)] {
+            let (x, y) = on_cover(s, i)
+            send(mut w, mut s, ui.Input.Down { x, y })
+            assert s.now.wall.hand is .Some(_)
+            send(mut w, mut s, ui.Input.Move { x: x + to, y })
+            send(mut w, mut s, ui.Input.Up { x: x + to, y })
+            assert s.queue.at == .Some(plays) && s.now.wall.hand is .None && s.now.held is .None
+        }
+        // A song nobody offers stays where it is.
+        s.queue.tracks[2] = Track { id: "x", name: "X", source: "jx" }
+        let (x, y) = on_cover(s, 2)
+        send(mut w, mut s, ui.Input.Down { x, y })
+        send(mut w, mut s, ui.Input.Up { x, y })
+        assert s.queue.at == .Some(9)
+        assert press_sends(s, x, y) == "other" && press_sends(s, 40.0, y) == "pull" && press_sends(s, x, 100.0) == "pull"
+        // Shuffle mixes what comes next, but no cover moves.
+        let rest = wall_rest(s, wall_in(s, WINDOW_W, WINDOW_H))
+        s.queue.set_shuffle(true)
+        for i in [7u64, 4, 0] {
+            let (x, y) = on_cover(s, i)
+            send(mut w, mut s, ui.Input.Down { x, y })
+            send(mut w, mut s, ui.Input.Up { x, y })
+            assert s.queue.given_at() == .Some(i) && wall_rest(s, wall_in(s, WINDOW_W, WINDOW_H)) == rest
+        }
+        // A notch of the wheel is 99 points.
+        let long = page_state(.Wall, 40)
+        let (w, sh) = fresh_page(mut long)
+        send(mut w, mut long, ui.Input.Wheel { x, y, dx: 24.0, dy: 24.0 })
+        assert long.now.wall.at == .Some(WallAt { x: 48.0 - 99.0, y: 72.0 - 99.0 }) && !long.now.wall.glides
+        send(mut w, mut long, ui.Input.Wheel { x, y, dy: 240.0 })
+        assert long.now.wall.at is .Some(at) && at.x == 48.0 - 99.0 && at.y == wall_in(long, WINDOW_W, WINDOW_H).low.y
+    }
+}
+
+/// Pulls the wall from where it is by `dx`, `dy` in steps of 10 ms over `took` ms, rests for `rest` ms and lets go over a cover.
+priv fn pull_wall(mut s: State, dx: f32, dy: f32, took: u64, rest: u64) needs { playback.Native } {
+    let p = wall_in(s, WINDOW_W, WINDOW_H)
+    let (from, at) = (wall_rest(s, p), 1_000_000_000u64)
+    update(mut s, .Now(.Wall(.Hold(from, WallAt { x: 500.0, y: 200.0 }, at))))
+    for n in 0..took / 10 {
+        let k = (n + 1).to_f32() * 10.0 / took.to_f32()
+        update(mut s, .Now(.Wall(.Move(WallAt { x: 500.0 + k * dx, y: 200.0 + k * dy }, at + (n + 1) * 10_000_000))))
+    }
+    update(mut s, .Now(.Wall(.Drop(p, .Some(5), at + (took + rest) * 1_000_000))))
+}
+
+test "the wall goes with the pointer, glides on when it is thrown and back when it is taken away, no further than its ends" {
+    provide { playback.Native } {
+        let s = page_state(.Wall, 40)
+        let p = wall_in(s, WINDOW_W, WINDOW_H)
+        s.queue.at = .Some(14)
+        // From the middle for the fifth cover of the second row.
+        for (dx, dy, took, rest, x, y) in [
+            (-50.0f32, -30.0f32, 500u64, 150u64, -20.0f32, 9.6f32)
+            (-50.0, 0.0, 500, 0, -69.9, 39.6)
+            (-60.0, -60.0, 50, 0, p.low.x, p.low.y)
+            (900.0, 900.0, 900, 150, 48.0, 72.0)
+        ] {
+            s.now.wall = Wall {}
+            pull_wall(mut s, dx, dy, took, rest)
+            let .Some(at) = s.now.wall.at else { assert false; return }
+            assert near(at.x, x, 0.2) && near(at.y, y, 0.2)
+            assert s.now.wall.glides && s.now.wall.hand is .None && s.queue.at == .Some(14)
+        }
+        s.now.wall = Wall {}
+        update(mut s, .Now(.Wall(.Hold(p.centre(14), WallAt { x: 500.0, y: 200.0 }, 5))))
+        update(mut s, .Now(.Wall(.Move(WallAt { x: 300.0, y: 200.0 }, 6))))
+        update(mut s, .Now(.Wall(.Drop(p, .None, 0))))
+        assert s.now.wall.at == .Some(p.centre(14)) && s.now.wall.glides && s.now.wall.hand is .None
+    }
+}
+
+test "the wall opens with the song that plays in its middle, brings one there that starts out of sight, and forgets its place when it is left" {
+    provide { playback.Native, ui.WindowHost } {
+        let s = page_state(.Wall, 100)
+        let p = wall_in(s, WINDOW_W, WINDOW_H)
+        for (song, middle) in [(40u64, 40u64), (41, 40), (90, 90), (20, 20)] {
+            s.queue.at = .Some(song)
+            now_tick(mut s, 0, 1_000)
+            let _ = now_shown(mut s, test_win())
+            assert s.now.wall.at == .Some(p.centre(middle))
+        }
+        update(mut s, .Now(.Pane(.Queue)))
+        assert s.now.wall.at is .None
+        update(mut s, .Now(.Pane(.Wall)))
+        update(mut s, .Now(.Wall(.To(p.high))))
+        for _i in 0u64..2 { toggle_now(mut s) }
+        assert s.now_open && s.now.wall.at is .None
+    }
+}
+
+test "over the wall stand the line that is sung and the one after it" {
+    let all = page_lines()
+    assert sung_lines(all, 50) == ("", "Morning light over the harbor wall")
+    assert sung_lines(all, 300) == ("Small boats wake and slip their ropes", "Gulls are counting out the tide")
+    assert sung_lines(all, 9000) == ("Every window hums a little song", "") && sung_lines([], 0) == ("", "")
+}
+
+test "Tab goes to the links, the heart, the menu and the buttons of every pane, and a ring shows it there" {
+    provide { playback.Native } {
+        // Two singers, the album, heart, menu, five buttons and the speaker. The stage does not name the album, and it and the wall have no speaker.
+        for (pane, n) in [(NowPane.Lyrics, 11u64), (.Stage, 9), (.Queue, 11), (.Wall, 10)] {
+            let s = page_state(pane, 3)
+            s.queue.tracks[0] = Track { id: "t", name: "T", singer: "A、B", album: "C", source: "kw" }
+            let (w, sh) = fresh_page(mut s)
+            let seen: Vec<ui.Id> = Vec.new()
+            for _i in 0u64..40 {
+                send(mut w, mut s, ui.Input.Key { key: .Tab })
+                let at = w.focused()
+                if now_ringed(at) && !seen.contains(at) { seen.push(at) }
+            }
+            assert seen.len() == n
         }
     }
 }
