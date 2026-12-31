@@ -13,6 +13,54 @@ test "the sidebar's rows stand 38 points apart, with the playlists' title betwee
     assert side_rows(s) == 6 && side_row_at(s, side_top(8)) == .None
 }
 
+test "of thousands of playlists the sidebar draws those in sight, and scrolls as far as all of them go" {
+    provide { playback.Native } {
+        let lists: Vec<UserList> = Vec.new()
+        for i in 0u64..2000u64 { lists.push(UserList { name: "L$i" }) }
+        let s = State { mine: lists }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        let p = s.panes[Area.Side.ix()]
+        assert p.most == side_top(2006) + NAV_H - p.view
+        let rows = Area.Side.id().child("list").child("body").child("side-rows").child("side-list")
+        assert w.rect_of(rows.child("mine-nav-0")) is .Some(_) && w.rect_of(rows.child("mine-nav-1500")) is .None
+        s.panes[Area.Side.ix()].take(.To(side_top(1507)))
+        // It jumps there, and does not glide.
+        s.panes[Area.Side.ix()].visit += 1
+        settle_page(mut w, mut sh, mut s)
+        let (Option.Some(r), Option.Some(area)) = (w.rect_of(rows.child("mine-nav-1500")), w.rect_of(Area.Side.id())) else { assert false; return }
+        assert near(r.y, area.y, 0.1) && w.rect_of(rows.child("mine-nav-0")) is .None
+        assert side_row_at(s, side_top(1507) + 10.0) == .Some(1507)
+    }
+}
+
+test "Tab brings the sidebar's pill to a row and no ring round it, and a ring as round as the control to the title over the playlists" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { page: .Love, mine: [UserList { name: "A" }], queue: Queue { tracks: many_songs(4), at: .Some(0) } }
+        lay_out(mut w, mut sh, s)
+        let rows = Area.Side.id().child("list").child("body").child("side-rows").child("side-list")
+        tab_to(mut w, mut sh, mut s, rows.child("nav-排行榜"))
+        let side = s.panes[Area.Side.ix()]
+        assert side.hot && side.row == 2 && s.ring_at is .None
+        tab_to(mut w, mut sh, mut s, rows.child("lists-title").child("lists-fold"))
+        assert !s.panes[Area.Side.ix()].hot && s.ring_at is .Some(_) && s.ring_round == 9.0
+        tab_to(mut w, mut sh, mut s, rows.child("mine-nav-0"))
+        // The pointer takes the pill along, and the row the keyboard is on does not take it back.
+        assert s.panes[Area.Side.ix()].row == 7
+        s.panes[Area.Side.ix()].take(.Over(1))
+        tab_to(mut w, mut sh, mut s, ui.key("window").child("root").child("sidebar").child("settings").child("nav-设置"))
+        let left = s.panes[Area.Side.ix()]
+        assert left.hot && left.row == 1 && s.ring_at is .None
+        tab_to(mut w, mut sh, mut s, bar_id().child("now").child("now-open"))
+        assert s.ring_at is .None
+        tab_to(mut w, mut sh, mut s, bar_id().child("extra").child("volume"))
+        assert s.ring_at is .Some(_) && s.ring_round == 19.0
+    }
+}
+
 test "the sidebar lights the row of the page that shows" {
     let s = State { page: .Local, mine: [UserList { name: "A" }, UserList { name: "B" }], mine_open: 1 }
     assert side_row_of(s) == .Some(4)
@@ -31,9 +79,10 @@ test "the sidebar lights the row of the page that shows" {
     assert side_row_of(s) == .Some(1)
 }
 
-test "the bar's middle part keeps its centre and gives way first in a narrow window" {
-    assert bar_parts(1174.0) == (440.0f32, 210.5f32)
-    assert bar_parts(WIN_MIN_W) == (300.0f32, 133.5f32)
+test "the bar's middle part stands in its centre while what plays has its room, and gives way last to the two buttons" {
+    assert bar_parts(1174.0) == (210.5f32, 440.0f32, 210.5f32)
+    assert bar_parts(1000.0) == (150.0f32, 440.0f32, 97.0f32)
+    assert bar_parts(WIN_MIN_W) == (150.0f32, 349.0f32, 68.0f32)
 }
 
 test "the queue over the bar goes along with the song that plays, as far as it must" {
@@ -128,12 +177,12 @@ test "Back closes the play page first, then the opened playlist" {
     }
 }
 
-test "a hint shows only for the button the pointer came to last, and goes with the pointer" {
+test "a hint shows only for the button the pointer came to last, and the next one within a moment does not wait" {
     provide { playback.Native } {
         let s = State {}
-        update(mut s, .Hint("Next", 10.0, 20.0, 32.0, 32.0))
+        update(mut s, .Hint("Next", 10.0, 20.0, 32.0, 32.0, false))
         let first = s.hint.run
-        update(mut s, .Hint("Queue", 90.0, 20.0, 32.0, 32.0))
+        update(mut s, .Hint("Queue", 90.0, 20.0, 32.0, 32.0, false))
         // The first button's wait ends, but the pointer has gone on.
         update(mut s, .HintShow(first))
         assert !s.hint.shown
@@ -141,6 +190,52 @@ test "a hint shows only for the button the pointer came to last, and goes with t
         assert s.hint.shown && s.hint.words == "Queue" && s.hint.at.x == 90.0
         update(mut s, .HintOff)
         assert !s.hint.shown
+        let moment = s.hint.run
+        update(mut s, .Hint("Next", 10.0, 20.0, 32.0, 32.0, false))
+        assert s.hint.shown
+        // That moment's end is of no account once another button has its hint; without one it is, and shows nothing.
+        update(mut s, .HintShow(moment))
+        assert s.hint.shown
+        update(mut s, .HintOff)
+        update(mut s, .HintShow(s.hint.run))
+        assert !s.hint.shown
+        update(mut s, .Hint("Queue", 90.0, 20.0, 32.0, 32.0, false))
+        assert !s.hint.shown
+    }
+}
+
+test "the hint of a button shows at once when Tab comes to it, goes with the keyboard, and stays away after a press" {
+    provide { playback.Native } {
+        let s = State { page: .Recent, queue: Queue { tracks: many_songs(3), at: .Some(1) }, lang: .En }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        for _ in 0u64..40 {
+            if s.hint.words == "Shuffle" { break }
+            send(mut w, mut s, ui.Input.Key { key: .Tab })
+            settle_page(mut w, mut sh, mut s)
+        }
+        let row = bar_id().child("center").child("controls-at").child("controls")
+        assert s.ring == row.child("shuffle") && s.hint.shown && s.hint.keyed && w.rect_of(s.ring) == .Some(s.hint.at)
+        send(mut w, mut s, ui.Input.Key { key: .Tab })
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == row.child("prev") && s.hint.shown && s.hint.words == "Previous"
+        // The pointer on another button takes it over, and the keyboard going on does not take it away.
+        let .Some(r) = w.rect_of(row.child("next")) else { assert false; return }
+        send(mut w, mut s, ui.Input.Move { x: r.x + 9.0, y: r.y + 9.0 })
+        assert s.hint.shown && s.hint.words == "Next" && !s.hint.keyed
+        settle_page(mut w, mut sh, mut s)
+        send(mut w, mut s, ui.Input.Key { key: .Tab })
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == row.child("toggle") && s.hint.words == "Play" && s.hint.keyed
+        // Pressed, the button says something else, and the hint does not come back for it.
+        s.hint.shown = false
+        s.playing = true
+        settle_page(mut w, mut sh, mut s)
+        assert !s.hint.shown
+        send(mut w, mut s, ui.Input.Key { key: .Tab })
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == row.child("next")
     }
 }
 

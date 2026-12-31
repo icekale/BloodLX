@@ -82,10 +82,26 @@ pub fn side_rows(s: State) -> u64 { SIDE_N + if s.lists_shut { 0u64 } else { s.m
 
 /// The row at `y` down that part; none between two rows and on the playlists' title.
 pub fn side_row_at(s: State, y: f32) -> Option<u64> {
-    for i in 0..side_rows(s) {
-        if y >= side_top(i) && y < side_top(i) + NAV_H { return .Some(i) }
-    }
-    .None
+    let i = (std.num.max(if y < side_top(SIDE_N) { y } else { y - LISTS_H }, 0.0) / (NAV_H + NAV_GAP)).to_u64()
+    if i < side_rows(s) && y >= side_top(i) && y < side_top(i) + NAV_H { .Some(i) } else { .None }
+}
+
+/// The row that the control `at` is; none for those of the playlists' title and for what stands elsewhere.
+pub fn side_row_in(s: State, scene: ui.Scene<Msg>, at: ui.Id) -> Option<u64> {
+    let list = Area.Side.id().child("list").child("body")
+    let (Option.Some(r), Option.Some(body)) = (scene.rect_of(at), scene.rect_of(list)) else { return .None }
+    if stands_in(scene, at, list) { side_row_at(s, r.y + r.h / 2.0 - body.y) } else { .None }
+}
+
+/// Whether a control of the window's frame shows by its own look that the keyboard is on it, and not by a ring: a row of the sidebar, the settings'
+/// entry, what plays, and the slider of the volume.
+pub fn own_look(s: State, scene: ui.Scene<Msg>, at: ui.Id) -> bool {
+    let window = ui.key("window")
+    let root = window.child("root")
+    at == root.child("sidebar").child("settings").child("nav-设置")
+        || at == root.child("main").child("bar").child("bar-row").child("now").child("now-open")
+        || at == window.child("volume-pop").child("volume-place").child("volume-box").child("volume-slider")
+        || side_row_in(s, scene, at) is .Some(_)
 }
 
 /// The row that belongs to what the window shows, or to the page that was opened from. None for the settings, whose entry stands apart.
@@ -116,11 +132,12 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
     let look = v.style(ui.Style { bg: ground, pad: ui.Insets { left: 8.0, top: 14.0 + title_bar_inset(), right: 8.0, bottom: 14.0, specified: true } })
     let view = v.height() - 28.0 - title_bar_inset() - NAV_H - NAV_GAP
     v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: NAV_GAP, style: look }) { mut v =>
-        scroll_area(s, mut v, c, .Side, view, |y| side_row_at(s, y), |_i, _x, _y| Option<Msg>.None) { mut v, _y =>
-            side_rows_view(s, mut v, c)
+        scroll_area(s, mut v, c, .Side, view, |y| side_row_at(s, y), |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+            side_rows_view(s, mut v, c, y, view)
         }
         let on = root_page(s).0 == .Settings
-        let hot = v.hover_within(v.scope_id().child("settings").child("nav-设置"))
+        let entry = v.scope_id().child("settings").child("nav-设置")
+        let hot = v.hover_within(entry) || s.ring == entry
         v.stack("settings", ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
             glide_pill(mut v, "settings-hover", hot && !on, 0.0, NAV_H, 8.0, side_fill(s, c, false), 0.08, 0.2)
             glide_pill(mut v, "settings-lit", on, 0.0, NAV_H, 8.0, side_fill(s, c, true), 0.15, 0.2)
@@ -137,7 +154,8 @@ priv fn side_fill(s: State, c: Palette, lit: bool) -> ui.Color {
     if see_through(s) { c.ink(c.side, 1.0).with_alpha(k + 0.005) } else { c.ink(side_ground(s, c), k) }
 }
 
-priv fn side_rows_view(s: State, mut v: ui.View<Msg>, c: Palette) {
+/// The rows, `view` points of them from `y` on. Only the playlists in sight are drawn, as there may be thousands.
+priv fn side_rows_view(s: State, mut v: ui.View<Msg>, c: Palette, y: f32, view: f32) {
     let p = s.panes[Area.Side.ix()]
     let lit = side_row_of(s)
     // The lit row's pill fades out where it stood when another part of the window takes the light.
@@ -145,15 +163,15 @@ priv fn side_rows_view(s: State, mut v: ui.View<Msg>, c: Palette) {
         .Some(i) => i
         .None => s.side_row
     }
-    v.stack("side-rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+    v.stack("side-rows", ui.Box { w: .Fill, h: .Fixed { pt: side_top(side_rows(s)) - NAV_GAP }, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         glide_pill(mut v, "side-lit", lit is .Some(_), side_top(lit_at), NAV_H, 8.0, side_fill(s, c, true), 0.15, 0.208)
-        glide_pill(mut v, "side-hover", p.hot && lit != .Some(p.row), side_top(p.row), NAV_H, 8.0, side_fill(s, c, false), 0.08, 0.208)
+        glide_pill(mut v, "side-hover-${p.leap}", p.hot && lit != .Some(p.row), side_top(p.row), NAV_H, 8.0, side_fill(s, c, false), 0.08, 0.208, p.hot)
         v.col("side-list", ui.Box { w: .Fill, h: .Hug, gap: NAV_GAP }) { mut v =>
             for i in 0..SIDE_N { nav(s, mut v, c, SIDE_PAGES[i], lit == .Some(i), p.hot && p.row == i) }
             lists_title(s, mut v, c)
-            if !s.lists_shut {
-                for i in SIDE_N..side_rows(s) { list_nav(s, mut v, c, i - SIDE_N, lit == .Some(i), p.hot && p.row == i) }
-            }
+            let (first, end) = rows_shown(side_rows(s) - SIDE_N, NAV_H + NAV_GAP, y - side_top(SIDE_N), view)
+            if first > 0 { v.spacer("lists-above", .Fill, .Fixed { pt: first.to_f32() * (NAV_H + NAV_GAP) - NAV_GAP }) }
+            for i in first..end { list_nav(s, mut v, c, i, lit == .Some(SIDE_N + i), p.hot && p.row == SIDE_N + i) }
         }
     }
 }
@@ -165,7 +183,7 @@ priv fn nav_ink(mut v: ui.View<Msg>, c: Palette, key: str, awake: bool) -> ui.Co
 
 priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page, lit: bool, hot: bool) {
     let key = p.title(.Zh)
-    let ink = nav_ink(mut v, c, key, lit || hot)
+    let ink = nav_ink(mut v, c, key, lit || hot || s.ring == v.scope_id().child("nav-$key"))
     v.row("nav-$key", ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         press(s, mut v, if p is .Local { .Local(.Open) } else { .Go(p) })
         let n = if p is .Local { s.downloads.len() } else { 0 }
@@ -174,8 +192,8 @@ priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page, lit: bool, hot: 
         draw_icon(mut v, c, "nav-icon-$key", p.icon(lit), 18.0, if lit { c.accent } else { ink })
         words(mut v, "nav-label-$key", name, 13.5, ui.FACE_MEDIUM, ink)
         if n > 0 {
-            let ground = if lit || hot { side_fill(s, c, lit) } else { c.side }
-            nav_badge(mut v, c, "$n", if s.glass { c.accent.with_alpha(0.14) } else { ground.over_srgb(c.accent, 0.14) })
+            let ground = if lit || hot { side_fill(s, c, lit) } else { side_ground(s, c) }
+            nav_badge(mut v, c, "$n", if see_through(s) { c.accent.with_alpha(0.14) } else { ground.over_srgb(c.accent, 0.14) })
         }
     }
 }
@@ -194,14 +212,15 @@ priv fn nav_badge(mut v: ui.View<Msg>, c: Palette, n: str, bg: ui.Color) {
 priv fn lists_title(s: State, mut v: ui.View<Msg>, c: Palette) {
     let shut = s.lists_shut
     v.row("lists-title", ui.Box { w: .Fill, h: .Fixed { pt: LISTS_H - NAV_GAP }, align: .Center, pad: ui.Insets { left: 6.0, top: 18.0, right: 4.0, bottom: 6.0, specified: true } }) { mut v =>
-        let ink = c.faint.mix_srgb(c.text, warmth(mut v, "lists-fold"))
-        v.row("lists-fold", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        let ink = c.faint.mix_srgb(c.text, warmth(mut v, "lists-fold", s.ring == v.scope_id().child("lists-fold"), over(0.12)))
+        v.row("lists-fold", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 6.0 }) }) { mut v =>
             press(s, mut v, .FoldLists)
             v.describe(0u8, if shut { t(s.lang, "展开歌单", "Show playlists") } else { t(s.lang, "收起歌单", "Hide playlists") })
             words(mut v, "lists-word", t(s.lang, "我的歌单", "My playlists"), 11.5, ui.FACE_SEMIBOLD, ink)
             draw_icon(mut v, c, "lists-arrow", if shut { .Forward } else { .Down }, 12.0, ink)
         }
-        let look = v.style(ui.Style { hover_bg: .Some(c.sage(3)), pressed_bg: .Some(c.sage(4)), radius: 6.0, animate: true })
+        let ground = c.sage(3).with_alpha(warmth(mut v, "mine-new", false, SNAPPY))
+        let look = v.style(ui.Style { bg: .Some(ground), radius: 6.0, scale: squeeze(s, mut v, "mine-new", 0.88, SNAPPY), transition: .Snap })
         v.row("mine-new", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
             press(s, mut v, .Layer(.Ask(.NewList)))
             v.describe(0u8, t(s.lang, "新建歌单", "New playlist"))
@@ -212,8 +231,8 @@ priv fn lists_title(s: State, mut v: ui.View<Msg>, c: Palette) {
 
 /// A playlist in the sidebar: the liked songs at place 0, then the user's lists.
 priv fn list_nav(s: State, mut v: ui.View<Msg>, c: Palette, k: u64, lit: bool, hot: bool) {
-    let ink = nav_ink(mut v, c, "mine-$k", lit || hot)
     let key = if k == 0 { "nav-我喜欢" } else { "mine-nav-${k - 1}" }
+    let ink = nav_ink(mut v, c, "mine-$k", lit || hot || s.ring == v.scope_id().child(key))
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
         press(s, mut v, if k == 0 { .Go(.Love) } else { .OpenList(k - 1) })
         if k == 0 {
@@ -245,16 +264,18 @@ priv fn strip(s: State, mut v: ui.View<Msg>, c: Palette, under: f32) {
 
 // ---- The player bar ----
 
-/// The bar's three parts in a window `w` points wide: the middle one's width, and the width of each side. The middle keeps the bar's centre.
-pub fn bar_parts(w: f32) -> (f32, f32) {
-    let room = w - SIDEBAR_W - 1.0 - 40.0
-    let mid = std.num.clamp(room - 340.0, 300.0, 440.0)
-    (mid, (room - 40.0 - mid) / 2.0)
+/// How wide the bar's three parts are in a window `w` points wide, as in Lilt: what plays has at least 150 points and the two buttons their 68, the
+/// middle one takes what is left, and it stands in the bar's centre as long as there is room for that.
+pub fn bar_parts(w: f32) -> (f32, f32, f32) {
+    let room = w - SIDEBAR_W - 1.0 - 80.0
+    let mid = std.num.clamp(room - 150.0 - 68.0, 300.0, 440.0)
+    let side = std.num.max((room - mid) / 2.0, 150.0)
+    (side, mid, room - side - mid)
 }
 
 /// `flying`: the cover is on the play page, or on its way there or back, so this one is hidden. `under`: how far the page shows through the bar.
 priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, under: f32) {
-    let (mid, side) = bar_parts(v.width())
+    let (side, mid, rest) = bar_parts(v.width())
     let quiet = c.bg.over_srgb(c.text, 0.75)
     v.stack("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR_H } }) { mut v =>
         frosted(s, mut v, true, under)
@@ -264,7 +285,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, unde
             }
             v.col("center", ui.Box { w: .Fixed { pt: mid }, h: .Hug, align: .Center }) { mut v =>
                 // The bar lies 4 points into the buttons' foot.
-                v.row("controls-at", ui.Box { w: .Hug, h: .Fixed { pt: 34.5 } }) { mut v => transport(s, mut v, c) }
+                v.row("controls-at", ui.Box { w: .Hug, h: .Fixed { pt: 34.5 }, align: .Start }) { mut v => transport(s, mut v, c) }
                 v.row("seek", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, gap: 10.0, align: .Center }) { mut v =>
                     let small = font(10.5, ui.FACE_REGULAR)
                     let (at, looked) = bar_time(s)
@@ -277,7 +298,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, unde
                     }
                 }
             }
-            v.row("extra", ui.Box { w: .Fixed { pt: side }, h: .Fill, gap: 4.0, align: .Center, justify: .End }) { mut v =>
+            v.row("extra", ui.Box { w: .Fixed { pt: rest }, h: .Fill, gap: 4.0, align: .Center, justify: .End }) { mut v =>
                 let open = s.pop is .Queue
                 let (view, most) = queue_span(s, v.vp().h)
                 let at = match s.queue.at {
@@ -287,8 +308,8 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, unde
                 bar_button(s, mut v, c, "queue-btn", t(s.lang, "播放列表", "Queue"), if open { .QueueOn } else { .Queue }, 18.0, 32.0, if open { c.accent } else { c.muted }, open, .ShowQueue(at, most))
                 let label = t(s.lang, "音量", "Volume")
                 let icon = if s.volume <= 0.0 { Icon.Mute } else if s.volume < 0.4 { Icon.VolumeLow } else { Icon.Volume }
-                round_button(s, mut v, c, "volume", label, 32.0, s.pop is .Volume, .Pop(.Volume)) { mut v, _k =>
-                    draw_icon(mut v, c, "icon", icon, 18.0, quiet)
+                round_button(s, mut v, c, "volume", label, 32.0, s.pop is .Volume, .Pop(.Volume)) { mut v, k =>
+                    draw_icon(mut v, c, "icon", icon, 18.0, quiet.mix_srgb(c.text, k))
                 }
                 v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                     match e.kind {
@@ -319,8 +340,7 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
     let under = if say.is_empty() { by_width(s, mut v, tr, 12.0) } else { v.measure_text(say, small) }
     // The words take what they need, up to what the cover and the heart leave them.
     let w = std.num.min(std.f32.ceil(std.num.max(v.measure_text(tr.name, title), under)) + 1.0, side - 60.0 - 36.0)
-    let hot = v.hover_within(v.scope_id().child("now-open"))
-    let k = v.spring("now-hot", if hot { 1.0 } else { 0.0 }, over(0.16))
+    let k = warmth(mut v, "now-open", s.ring == v.scope_id().child("now-open"), over(0.16))
     v.row("now-open", ui.Box { w: .Hug, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
         press(s, mut v, .ToggleNow)
         v.describe(0u8, t(s.lang, "打开正在播放", "Open now playing"))
@@ -346,15 +366,17 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
     if !say.is_empty() && under > w { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, say) }) }
     let .Some(i) = s.queue.at else { return }
     let loved = s.loves(tr)
-    round_button(s, mut v, c, "now-heart", if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }, 32.0, false, .Love(i)) { mut v, _k =>
+    let label = if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
+    round_button(s, mut v, c, "now-heart", label, 32.0, false, .Love(i)) { mut v, _k =>
         sparks(s, mut v, 16.0, over(0.14), c.red(9))
         draw_icon(mut v, c, "icon", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.red(9) } else { c.muted })
     }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
 }
 
 /// The five buttons in the bar's middle: shuffle, the song before, play, the song after, repeat.
 priv fn transport(s: State, mut v: ui.View<Msg>, c: Palette) {
-    v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center, justify: .Center }) { mut v =>
+    v.row("controls", ui.Box { w: .Hug, h: .Fixed { pt: 38.5 }, gap: 9.0, align: .Center, justify: .Center }) { mut v =>
         let mixed = s.queue.shuffle
         bar_button(s, mut v, c, "shuffle", t(s.lang, "随机播放", "Shuffle"), .BarShuffle, 11.0, 32.0, if mixed { c.accent } else { c.muted }, false, .SetShuffle(!mixed))
         bar_button(s, mut v, c, "prev", t(s.lang, "上一首", "Previous"), .Prev, 15.3, 32.0, c.text, false, .Prev)
@@ -383,10 +405,10 @@ pub fn play_icons(s: State, mut v: ui.View<Msg>, c: Palette, size: f32) {
     let k = v.spring("toggle-k", if sounds(s) { 1.0 } else { 0.0 }, motion.Token { enter: spring, exit: spring })
     v.stack("toggle-icons", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
         for i in 0u64..2u64 {
-            let near = if i == 0 { 1.0 - k } else { k }
+            let near = clamp01(if i == 0 { 1.0 - k } else { k })
             if near <= 0.01 { continue }
             v.row_at("toggle-icon", i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                draw_icon(mut v, c, "icon", if i == 0 { .Play } else { .Pause }, size * (0.4 + 0.6 * near), c.text.with_alpha(clamp01(near)))
+                draw_icon(mut v, c, "icon", if i == 0 { .Play } else { .Pause }, size * (0.4 + 0.6 * near), c.text.with_alpha(near))
             }
         }
     }

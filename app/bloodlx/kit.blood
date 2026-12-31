@@ -250,14 +250,17 @@ priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32,
 }
 
 /// The pill behind the rows of a list. It comes up under the row at `top`, and when that changes it glides there in `glide` seconds. Draw it
-/// before the rows, in one stack with them. In a list of several columns `left` is where the row begins, and `w` how wide it is.
+/// before the rows, in one stack with them. A row with a ground of its own hides it, but while it `stays` there the next row's comes out from it.
+/// In a list of several columns `left` is where the row begins, and `w` how wide it is.
 pub fn glide_pill(
-    mut v: ui.View<Msg>, name: str, shown: bool, top: f32, h: f32, r: f32, fill: ui.Color, fade: f32, glide: f32, left: f32 = 0.0, w: ui.Sizing = .Fill
+    mut v: ui.View<Msg>, name: str, shown: bool, top: f32, h: f32, r: f32, fill: ui.Color, fade: f32, glide: f32,
+    stays: bool = false, left: f32 = 0.0, w: ui.Sizing = .Fill
 ) {
     let k = v.spring("${name}-k", if shown { 1.0 } else { 0.0 }, over(fade))
     // Once it is gone its place is forgotten, so the next time it comes up where it is wanted.
-    if k <= 0.01 { return }
+    if k <= 0.01 && !stays { return }
     let (x, y) = (v.spring("${name}-x", left, over(glide)), v.spring("${name}-y", top, over(glide)))
+    if k <= 0.01 { return }
     let look = v.style(ui.Style { bg: .Some(fill), radius: r, opacity: k, transition: .Snap })
     v.col("${name}-at", ui.Box { w: .Fill, h: .Hug, pad: sides(x, y, 0.0, 0.0) }) { mut v =>
         v.rect(name, ui.Box { w, h: .Fixed { pt: h }, style: look })
@@ -358,15 +361,21 @@ pub fn press(s: State, mut v: ui.View<Msg>, move msg: Msg) {
 /// (`learn_focus`).
 pub fn past(e: ui.InputEvent) -> ui.Reply<Msg> { if e.kind is .Focus { .Send(.Layer(.Past(e.mods.shift))) } else { .Pass } }
 
-/// The ring round the control Tab has come to, which has nearly square corners round the word of a link. A song row shows it by its own ground, and the
-/// controls of fields.blood in their own ways.
+/// How round the corners of the ring round a control are: as its own, with 3 points more. A card has none itself, but its cover does.
+pub fn ring_round(scene: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    let (Option.Some(i), Option.Some(at)) = (scene.slab.v.decl.find(id), scene.rect_of(id)) else { return 3.0 }
+    let own = scene.slab.v.decl.style_of(i.to_u64()).radius
+    3.0 + if own > 0.0 { std.num.min(own, at.h / 2.0) } else if at.h > 44.0 { 10.0 } else { 0.0 }
+}
+
+/// The ring round the control Tab has come to. A song row shows it by its own ground, and the controls of fields.blood in their own ways.
 pub fn ring_box(s: State, mut v: ui.View<Msg>, c: Palette) {
     let .Some(at) = s.ring_at else { return }
     let flat = v.style(ui.Style { overlay: true, blocks_input: false })
     let look = v.style(ui.Style {
         border: .Some(if c.is_dark { c.bg.over_srgb(rgb(0x60a5fau32), 0.6) } else { c.bg.over_srgb(rgb(0x2563ebu32), 0.55) })
         border_w: 2.0
-        radius: if at.h < 20.0 { 3.0 } else if at.h <= 44.0 { at.h / 2.0 + 3.0 } else { 13.0 }
+        radius: s.ring_round
         overlay: true
         blocks_input: false
         transition: .Snap
@@ -376,10 +385,15 @@ pub fn ring_box(s: State, mut v: ui.View<Msg>, c: Palette) {
     }
 }
 
-/// Whether the pointer is on the control `key` of this part, as a number that runs between 0 and 1.
-priv fn warmth(mut v: ui.View<Msg>, key: str) -> f32 {
-    let hot = v.hover_within(v.scope_id().child(key))
-    v.spring("${key}-hot", if hot { 1.0 } else { 0.0 }, over(0.14))
+/// Whether the pointer is on the control `key` of this part, as a number that runs between 0 and 1. An `awake` one looks as if it were.
+priv fn warmth(mut v: ui.View<Msg>, key: str, awake: bool = false, how: motion.Token = WARM) -> f32 {
+    let hot = awake || v.hover_within(v.scope_id().child(key))
+    clamp01(v.spring("${key}-hot", if hot { 1.0 } else { 0.0 }, how))
+}
+
+priv const WARM: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.14, bounce: 0.0 }
+    exit: motion.Spring { duration: 0.14, bounce: 0.0 }
 }
 
 /// Lilt's own spring, for what answers a press.
@@ -395,10 +409,10 @@ priv fn squeeze(s: State, mut v: ui.View<Msg>, key: str, to: f32, how: motion.To
     if s.popped.at > 1 && s.popped.of == me { size * heart_size(s.popped.age(v.now_ns), s.popped.loved, heart_lag(how)) } else { size }
 }
 
-/// A round button of the player bar, `side` points wide. An `on` button keeps the look it has under the pointer. `label` is its name for a screen
-/// reader. `icon` draws what is on it, and is told how far the button has the look it has under the pointer, 0 to 1.
+/// A round button of the player bar, `side` points wide. An `on` button keeps the look it has under the pointer, which the keyboard gives it too. `label`
+/// is its name for a screen reader. `icon` draws what is on it, and is told how far the button has that look, 0 to 1.
 pub fn round_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, side: f32, on: bool, move msg: Msg, icon: |mut ui.View<Msg>, f32| -> ()) {
-    let k = if on { 1.0 } else { warmth(mut v, key) }
+    let k = warmth(mut v, key, on || s.ring == v.scope_id().child(key))
     let (hover, pushed) = if c.is_dark { (0.1f32, 0.15f32) } else { (0.07f32, 0.11f32) }
     let scale = squeeze(s, mut v, key, 0.97, over(0.14))
     let look = v.style(ui.Style { bg: .Some(film(c, hover * k)), pressed_bg: .Some(film(c, pushed)), radius: 999.0, scale, transition: .Snap })
@@ -433,7 +447,7 @@ pub fn pill_of(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option
         .Quiet => (c.hover, c.hover.mix_srgb(c.sage(5), 0.2))
         .Danger => (c.red(9), if c.is_dark { rgb(0xc04347u32) } else { rgb(0xe4676au32) })
     }
-    let warm = warmth(mut v, key)
+    let warm = warmth(mut v, key, false, SNAPPY)
     // Half of it is the page's own ground while it is off.
     let bg = if on { rest.mix_srgb(hover, warm) } else { rest.mix_srgb(c.bg, 0.5) }
     let ink = (if tone == .Quiet { c.text } else { c.on_accent }).mix_srgb(bg, if on { 0.0 } else { 0.5 })
@@ -448,7 +462,7 @@ pub fn pill_of(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option
 
 /// An icon alone that answers a press: on a circle 16 points wider than itself, which shows under the pointer.
 pub fn icon_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, size: f32, ink: ui.Color, move msg: Msg) {
-    let bg = c.sage(3).with_alpha(warmth(mut v, key))
+    let bg = c.sage(3).with_alpha(warmth(mut v, key, false, SNAPPY))
     let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.88, SNAPPY), transition: .Snap })
     v.row(key, ui.Box { w: .Fixed { pt: size + 16.0 }, h: .Fixed { pt: size + 16.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
         press(s, mut v, move msg)
@@ -529,21 +543,29 @@ pub fn heart(s: State, mut v: ui.View<Msg>, c: Palette, key: str, size: f32, lov
 
 // ---- Hints ----
 
-/// The hint of a button: its words come up beside it once the pointer has rested on it for a while.
+/// The hint of a button: its words come up beside it once the pointer has rested on it for a while, and at once when Tab comes to it (learn).
 pub struct Hint {
     pub words: str = ""
     /// The button's place in the window.
     pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Whether the keyboard has come to the button, and not the pointer.
+    pub keyed: bool = false
     pub shown: bool = false
+    /// Whether one was shown a moment ago: the next one does not wait.
+    pub warm: bool = false
     /// Counts the buttons the pointer came to, so an old wait does not show a new hint.
     pub run: u64 = 0
 }
 
-/// What a button with the hint `label` answers as the pointer comes and goes.
+/// What a button with the hint `label` answers as the pointer and the keyboard come and go.
 pub fn hint_reply(s: State, e: ui.InputEvent, label: str) -> ui.Reply<Msg> {
+    let r = e.rect
     match e.kind {
-        .Move => if s.hint.words == label { .Pass } else { .Send(.Hint(label.clone(), e.rect.x, e.rect.y, e.rect.w, e.rect.h)) }
-        .Leave => .Send(.HintOff)
+        // After a press it stays away until the pointer has left, even where the button says something else then.
+        .Move | .Focus if s.hint.at == r && !s.hint.keyed && (s.hint.words == label || !s.hint.shown) => .Pass
+        .Move | .Focus => .Send(.Hint(label.clone(), r.x, r.y, r.w, r.h, e.kind is .Focus))
+        .Leave if !s.hint.keyed => .Send(.HintOff)
+        .Blur if s.hint.keyed => .Send(.HintOff)
         _ => .Pass
     }
 }
