@@ -1,0 +1,83 @@
+namespace bloodlx
+
+/// The page of `n` charts, each with a picture of its own.
+priv fn charted(n: u64) -> State {
+    let list: Vec<lxsdk.Board> = []
+    for i in 0..n { list.push(lxsdk.Board { bangid: "b$i", name: "B$i", img: "p$i", update: "daily" }) }
+    let s = State { page: .Charts, lang: .En }
+    s.net.boards.take(list, 1)
+    s
+}
+
+/// The card of a chart on its page `win_w` points wide.
+priv fn chart_id(i: u64, win_w: f32) -> ui.Id {
+    let page = Area.Page.id().child("list").child("body").child("charts")
+    let cols = card_columns(win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD, CHART_MIN)
+    let boards = board_columns(win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD)
+    if i < 4 { return page.child("boards").child("row").index(i / boards).child("cell").index(i).child("card") }
+    page.child("others").child("row").index((i - 4) / cols).child("cell").index(i - 4).child("card")
+}
+
+test "the page of the charts asks for the cover of each card that shows, wherever it is scrolled to" {
+    for (w, h) in [(WINDOW_W, WINDOW_H), (WIN_MIN_W, WIN_MIN_H)] {
+        for y in [0.0f32, 260.0, 900.0, 2000.0] {
+            let s = charted(60)
+            let scene: ui.Scene<Msg> = ui.Scene.new(w, h)
+            scene.prefer(ui.MotionPref.Instant)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut scene, mut sh, mut s)
+            s.panes[0].y = y
+            lay_out(mut scene, mut sh, s)
+            let wants = covers_shown(s, ui.Size { w, h })
+            let seen: u64 = 0
+            for i in 0u64..60 {
+                let .Some(at) = scene.rect_of(chart_id(i, w)) else { continue }
+                if at.y + at.h <= STRIP_H || at.y >= h - BAR_H { continue }
+                seen += 1
+                assert wants.contains(Wanted { img: "p$i", size: .Card })
+            }
+            assert seen >= 4 && wants.len() < 45
+        }
+    }
+}
+
+test "a chart opens from its card by the pointer and by the keyboard, and Back returns to the same place of the page" {
+    provide { playback.Native } {
+        let s = charted(60)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, chart_id(2, WINDOW_W))
+        assert s.page == .Shelf && s.shelf.head == Head { kind: .Board, id: "b2", name: "B2", pic: "p2", date: "daily" }
+        update(mut s, .Back)
+        s.panes[0].y = 900.0
+        lay_out(mut w, mut sh, s)
+        let card = chart_id(17, WINDOW_W)
+        assert w.rect_of(card) is .Some(_)
+        click_id(mut w, mut s, card)
+        assert s.page == .Shelf && s.shelf.head.id == "b17"
+        update(mut s, .Back)
+        assert s.page == .Charts && s.panes[0].y == 900.0
+        lay_out(mut w, mut sh, s)
+        for _ in 0u64..80 {
+            if w.focused() == card { break }
+            send(mut w, mut s, .Key { key: .Tab, mods: ui.Mods {} })
+            settle_page(mut w, mut sh, mut s)
+        }
+        send(mut w, mut s, .Key { key: .Enter, mods: ui.Mods {} })
+        assert s.page == .Shelf && s.shelf.head.id == "b17"
+    }
+}
+
+test "charts that did not come are asked for again by the page's one button" {
+    provide { playback.Native } {
+        let s = State { page: .Charts, lang: .En }
+        s.net.boards.load = .Failed("x")
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, Area.Page.id().child("list").child("body").child("alone").child("failed").child("again"))
+        need(mut s)
+        assert s.net.boards.load == .Coming && s.net.wants == [Want.Boards]
+    }
+}
