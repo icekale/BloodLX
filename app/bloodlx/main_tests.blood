@@ -110,7 +110,7 @@ test "pages switch" {
     }
 }
 
-test "a row picked stays on its page, and a page change clears the pick and the open menu" {
+test "a row picked stays on its page, and a page change clears the pick" {
     provide { playback.Native } {
         let s = with_two()?
         s.page = .Local
@@ -118,12 +118,8 @@ test "a row picked stays on its page, and a page change clears the pick and the 
         assert s.sel == .Some(1)
         update(mut s, .SelectRow(5))
         assert s.sel == .Some(1)
-        update(mut s, .OpenMenu(1))
-        assert s.menu == .Some(1) && s.sel == .Some(1)
-        update(mut s, .CloseMenu)
-        assert s.menu == .None && s.sel == .Some(1)
         update(mut s, .Go(.Settings))
-        assert s.sel == .None && s.menu == .None
+        assert s.sel == .None
     }
 }
 
@@ -345,34 +341,6 @@ test "a self-test's download is deleted, whether or not it decodes" {
             }
         }
         assert !std.sys.Fs.exists(file)?
-    }
-}
-
-test "a new list takes the first number no list has" {
-    assert new_list_name(Vec.new(), .Zh) == "列表 1"
-    let lists: Vec<UserList> = [UserList { name: "列表 2" }, UserList { name: "列表 3" }]
-    assert new_list_name(lists, .Zh) == "列表 4"
-}
-
-test "a song joins a list once, a row taken out leaves the others, and a second delete press removes the open list" {
-    provide { std.sys.Host } {
-        let s = start_state("")
-        s.mine = [UserList { name: "甲" }, UserList { name: "乙" }]
-        s.adding = .Some(Track { id: "a", name: "A" })
-        add_to_list(mut s, 1)
-        s.adding = .Some(Track { id: "a", name: "A" })
-        add_to_list(mut s, 1)
-        s.adding = .Some(Track { id: "b", name: "B" })
-        add_to_list(mut s, 1)
-        assert s.mine[1].tracks.len() == 2 && s.mine[0].tracks.is_empty() && s.adding == .None
-        s.page = .Mine
-        s.mine_open = 1
-        remove_row(mut s, 0)
-        assert s.mine[1].tracks.len() == 1 && s.mine[1].tracks[0].id == "b"
-        delete_list(mut s)
-        assert s.mine.len() == 2 && s.mine_armed
-        delete_list(mut s)
-        assert s.mine.len() == 1 && s.mine[0].name == "甲" && s.page == .Local
     }
 }
 
@@ -682,16 +650,16 @@ priv fn key_sends_from(s0: State, in_field: bool, key: ui.KeyIn) -> str {
             .PlayHit(i) => "hit $i"
             .PlayAt(i) => "play $i"
             .PlayShelf(i) => "list $i"
-            .PlayNext(i) => "next $i"
-            .RemoveRow(i) => "remove $i"
             .Love(i) => "love $i"
             .LoveShelf(i) => "shelf $i"
-            .OpenMenu(i) => "menu $i"
-            .MenuPick(k) => "pick $k"
-            .CloseMenu => "close"
-            .AddTo(i) => "add $i"
-            .AddCancel => "cancel"
-            .PickerPick(k) => "picker $k"
+            .RowMenu(_, i, _, _) => "menu $i"
+            .Layer(.Shut) => "shut"
+            .Layer(.Yes) => "yes"
+            .Layer(.Menu(_)) => "walk"
+            .Layer(.Ask(_)) => "ask"
+            .Mark(.All) => "all"
+            .Mark(.End) => "end"
+            .Back => "back"
             .Submit => "submit"
             _ => "other"
         }
@@ -791,6 +759,7 @@ priv fn hit_songs(n: u64) -> Vec<lxsdk.Song> {
 }
 /// Draws the window once for `s`, as it does after a message, so the rows it shows are built.
 priv fn lay_out(mut w: ui.Scene<Msg>, mut sh: ui.Window, s: State) {
+    w.invalidate()
     let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
 }
 
@@ -829,7 +798,6 @@ test "each page's song table fills what is left of the window, under its own chr
             State { page: .Love, loved: songs.clone() }
             State { page: .Recent, recent: songs.clone() }
             State { page: .Mine, mine: [UserList { name: "L", tracks: songs.clone() }] }
-            State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, mine: [UserList { name: "L", tracks: songs.clone() }], adding: Option<Track>.Some(songs[0].clone()) }
             State { page: .Search, hits: hit_songs(30), note: "找到 30 首。" }
         ]
         for s in pages {
@@ -908,36 +876,6 @@ test "L likes the selected row and M opens its menu, and neither acts with no ro
     assert key_sends_from(now, false, .Char { ch: 'l' }) == ""
 }
 
-test "a song's menu takes the arrows for its highlight, Enter presses the item it is on, and Escape closes it" {
-    let open = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1) }
-    assert key_sends_from(open.clone(), false, .Down) == "pick 1"
-    assert key_sends_from(open.clone(), false, .Up) == ""
-    assert key_sends_from(open.clone(), false, .Enter) == "list 1"
-    assert key_sends_from(open.clone(), false, .Escape) == "close"
-    // With the menu open, the window's keys are off, so Space does not play.
-    assert key_sends_from(open.clone(), false, .Space) == ""
-    assert key_sends_from(open, false, .Char { ch: 'l' }) == ""
-    let on_next = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1), menu_pick: 1 }
-    assert key_sends_from(on_next.clone(), false, .Enter) == "next 1"
-    assert key_sends_from(on_next.clone(), false, .Up) == "pick 0"
-    assert key_sends_from(on_next, false, .Down) == "pick 2"
-    let on_like = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, sel: .Some(1), menu: .Some(1), menu_pick: 3 }
-    assert key_sends_from(on_like.clone(), false, .Down) == ""
-    assert key_sends_from(on_like, false, .Enter) == "shelf 1"
-    // On a playlist the menu also moves the song and takes it out; the removal is its last item.
-    let on_list = State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }], sel: .Some(1), menu: .Some(1), menu_pick: 6 }
-    assert key_sends_from(on_list.clone(), false, .Enter) == "remove 1"
-    assert key_sends_from(on_list, false, .Down) == ""
-}
-
-test "a search hit's menu closes when its Play is pressed" {
-    provide { playback.Native } {
-        let s = State { page: .Search, hits: hit_songs(3), sel: .Some(1), menu: .Some(1) }
-        update(mut s, .PlayHit(1))
-        assert s.menu == .None
-    }
-}
-
 test "the progress bar and the volume slider have the names a screen reader says" {
     provide { playback.Native } {
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
@@ -951,39 +889,6 @@ test "the progress bar and the volume slider have the names a screen reader says
         let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
         let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw)
         assert w2.a11y.speak(ui.Id.root().child("window").child("volume-pop").child("volume-place").child("volume-box").child("volume-slider")).contains("Volume")
-    }
-}
-
-test "an open list picker takes the arrows and Enter for its lists, Escape cancels it, and the table's keys wait" {
-    let songs = many_songs(3)
-    let lists: Vec<UserList> = [UserList { name: "甲" }, UserList { name: "乙" }]
-    let open = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()) }
-    assert key_sends_from(open.clone(), false, .Down) == "picker 1"
-    assert key_sends_from(open.clone(), false, .Up) == ""
-    assert key_sends_from(open.clone(), false, .Enter) == "add 0"
-    assert key_sends_from(open.clone(), false, .Escape) == "cancel"
-    assert key_sends_from(open.clone(), false, .Space) == "toggle"
-    // The table's keys wait while the picker is open: L and M do nothing.
-    assert key_sends_from(open.clone(), false, .Char { ch: 'l' }) == ""
-    assert key_sends_from(open, false, .Char { ch: 'm' }) == ""
-    let last = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, sel: .Some(1), mine: lists.clone(), adding: Option<Track>.Some(songs[1].clone()), picker_pick: 1 }
-    assert key_sends_from(last.clone(), false, .Down) == ""
-    assert key_sends_from(last.clone(), false, .Up) == "picker 0"
-    assert key_sends_from(last, false, .Enter) == "add 1"
-    // With no list made there is nothing to pick: Enter adds nothing, and Escape still cancels.
-    let none = State { library: songs.clone() , queue: Queue { tracks: songs.clone() }, sel: .Some(1), adding: Option<Track>.Some(songs[1].clone()) }
-    assert key_sends_from(none.clone(), false, .Enter) == ""
-    assert key_sends_from(none, false, .Escape) == "cancel"
-}
-
-test "a list picker opens on its first list, and PickerPick moves its pick" {
-    provide { playback.Native } {
-        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) }, mine: [UserList { name: "甲" }, UserList { name: "乙" }], picker_pick: 1 }
-        update(mut s, .AddRow(1))
-        let picking = s.adding is .Some(_)
-        assert picking && s.picker_pick == 0
-        update(mut s, .PickerPick(1))
-        assert s.picker_pick == 1
     }
 }
 
@@ -1085,18 +990,6 @@ test "a song's length reads m:ss, and text with no colon counts as 0" {
     assert interval_ms_of("0:05") == 5000u64
     assert interval_ms_of("") == 0u64
     assert interval_ms_of("3min") == 0u64
-}
-
-test "play next puts a copy of the row after the song playing, and says so on the status line" {
-    provide { playback.Native } {
-        let s = State { library: many_songs(3) , queue: Queue { tracks: many_songs(3) } }
-        s.queue.play_at(0)
-        update(mut s, .PlayNext(2))
-        assert s.queue.tracks.len() == 4u64
-        assert s.queue.tracks[1].id == "t2"
-        assert s.queue.at == .Some(0)
-        assert !s.problem.is_empty()
-    }
 }
 
 test "a playlist's rows swap with the row beside them, and only a playlist has rows to swap" {

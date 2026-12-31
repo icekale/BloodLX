@@ -1,0 +1,655 @@
+/// The menus of a song, of the songs ticked, and of a playlist: what they hold, how they are drawn and walked through, and what an entry does.
+/// They hold what Lilt's do, and look as Lilt draws them on Windows 11 (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its
+/// internal/app/ui_songmenu.go, selection.go and internal/windows/menudraw.go.
+namespace bloodlx
+
+/// Where the songs of a menu are listed: it says what they can be taken out of.
+@derive(Copy, Eq)
+pub enum MenuFrom {
+    /// A page of the network's songs: hits, a chart, an album.
+    Net
+    Love
+    Recent
+    /// A playlist of the user's, by its place in `mine`.
+    Mine(u64)
+    /// The songs on this computer, and those BloodLX downloaded.
+    Local
+    Saved
+    /// The queue, and the song's place in it.
+    Queue(u64)
+}
+
+/// The songs of the page that is shown.
+pub fn from_page(s: State) -> MenuFrom {
+    match s.page {
+        .Love => .Love
+        .Recent => .Recent
+        .Mine => .Mine(s.mine_open)
+        .Local => .Local
+        _ => .Net
+    }
+}
+
+/// What an entry, or a button of the bars, does with the songs (`Layers.songs`).
+@derive(Copy, Eq)
+pub enum Act {
+    /// They become the queue and play, or play after the song playing.
+    PlayNow
+    Next
+    Download
+    CopyName
+    CopyBoth
+    /// The page of the song's singer of this number, and of its album.
+    Artist(u64)
+    Album
+    /// They go into a new playlist, or into the one at this place.
+    NewList
+    AddTo(u64)
+    Love
+    /// They go out of the page, or the song out of the queue.
+    TakeOut
+    Drop
+    /// The song's file is shown in its folder.
+    Reveal
+    /// The playlist at this place gets another name, or goes.
+    Rename(u64)
+    DeleteList(u64)
+}
+
+pub struct Entry {
+    /// "" makes it the line between two groups.
+    pub words: str = ""
+    pub act: Option<Act> = .None
+    /// Whether it can be chosen now.
+    pub on: bool = true
+    /// The entries of its submenu.
+    pub more: Vec<Entry> = Vec.new()
+}
+
+pub struct Menu {
+    /// What it opens at: the pointer, which has no size, or a button.
+    pub at: ui.Rect
+    pub entries: Vec<Entry>
+    /// The entry that is lit, and the one whose submenu is open.
+    pub lit: Option<u64> = .None
+    pub open: Option<u64> = .None
+    /// The entry of the submenu that is lit, and the first one shown of a submenu too long for the window.
+    pub sub: Option<u64> = .None
+    pub first: u64 = 0
+    /// The wait after which the submenu of the lit entry opens, or another one closes.
+    pub wait: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum MenuKey { Up, Down, Left, Right, Home, End, Enter, Escape }
+
+@derive(Copy, Eq)
+pub enum MenuMsg {
+    /// The pointer came to an entry of the menu, or of its submenu, or to none; it has rested there; or the wheel turned on a long submenu, of
+    /// which so many entries fit.
+    Over(Option<u64>)
+    OverSub(Option<u64>)
+    Rested(u64)
+    Roll(bool, u64)
+    /// A key, with how many entries of the submenu fit.
+    Key(MenuKey, u64)
+    /// An entry with a submenu was pressed, or one that does something.
+    Open(u64)
+    Do(Act)
+}
+
+// ---- What they hold ----
+
+priv fn entry(words: str, act: Act, on: bool = true) -> Entry { Entry { words: words.clone(), act: .Some(act), on } }
+
+/// The groups one after another, with a line between two.
+priv fn joined(groups: Vec<Vec<Entry>>) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new()
+    for g in groups {
+        if g.is_empty() { continue }
+        if !out.is_empty() { out.push(Entry {}) }
+        for e in g { out.push(e.clone()) }
+    }
+    out
+}
+
+/// The singers of a song one by one. QQ Music, LX and the search join their names with "、", JOOX and Soda with " / ".
+pub fn singers_of(singer: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in singer.replace(" / ", "、").split("、") {
+        if !part.trim().is_empty() { out.push(part.trim().clone()) }
+    }
+    out
+}
+
+/// Whether a song plays: JOOX gives no link of its own, so its songs need a source.
+pub fn can_play(s: State, track: Track) -> bool {
+    track.source != "jx" || source_offering(s.sources, "jx", s.play_qualitys) is .Some(_)
+}
+
+/// 「添加到歌单」 with a new playlist and the user's own, but not the one the songs are in.
+priv fn list_entries(s: State) -> Vec<Entry> {
+    let own: Vec<Entry> = Vec.new()
+    for k in 0..s.mine.len() {
+        if s.layers.from != .Mine(k) { own.push(entry(s.mine[k].name, .AddTo(k))) }
+    }
+    joined([[entry(t(s.lang, "新建歌单…", "New playlist…"), .NewList)], own])
+}
+
+/// The menu of one song.
+priv fn song_entries(s: State) -> Vec<Entry> {
+    let l = s.lang
+    let track = s.layers.songs[0].clone()
+    let from = s.layers.from
+    let here = track.source == "local"
+    let play: Vec<Entry> = [entry(t(l, "下一首播放", "Play next"), .Next, can_play(s, track))]
+    if can_download(track.source) { play.push(entry(t(l, "下载歌曲", "Download"), .Download)) }
+    let copy: Vec<Entry> = [entry(t(l, "复制歌名", "Copy name"), .CopyName), entry(t(l, "复制歌名和歌手", "Copy name and artist"), .CopyBoth)]
+    let about: Vec<Entry> = Vec.new()
+    let singers = singers_of(track.singer)
+    let look = t(l, "查看歌手", "Go to artist")
+    if singers.len() == 1 {
+        about.push(entry(look, .Artist(0)))
+    } else if singers.len() > 1 {
+        let more: Vec<Entry> = Vec.new()
+        for i in 0..singers.len() { more.push(entry(singers[i], .Artist(i))) }
+        about.push(Entry { words: look, more })
+    }
+    if !track.album.trim().is_empty() { about.push(entry(t(l, "查看专辑", "Go to album"), .Album)) }
+    let lists: Vec<Entry> = [Entry { words: t(l, "添加到歌单", "Add to playlist"), more: list_entries(s) }]
+    if from is .Mine(_) { lists.push(entry(t(l, "从歌单中移除", "Remove from this playlist"), .TakeOut)) }
+    let file: Vec<Entry> = Vec.new()
+    if here { file.push(entry(t(l, "打开文件所在位置", "Show in folder"), .Reveal, !track.path.is_empty())) }
+    if from is .Local { file.push(entry(t(l, "从列表移除", "Remove from the list"), .TakeOut)) }
+    if from is .Saved { file.push(entry(t(l, "删除下载", "Delete download"), .TakeOut)) }
+    let queue: Vec<Entry> = Vec.new()
+    if from is .Queue(_) { queue.push(entry(t(l, "移除歌曲", "Remove from the queue"), .Drop)) }
+    joined([play, copy, about, lists, file, queue])
+}
+
+/// The menu of the songs ticked.
+priv fn many_entries(s: State) -> Vec<Entry> {
+    let l = s.lang
+    let from = s.layers.from
+    let n = tally_of(s, s.layers.songs)
+    let play: Vec<Entry> = [entry(t(l, "立即播放所选", "Play selected now"), .PlayNow, n.plays > 0), entry(t(l, "下一首播放", "Play next"), .Next, n.plays > 0)]
+    if offers(from, .Download) { play.push(entry(t(l, "下载", "Download"), .Download, n.online > 0)) }
+    let lists: Vec<Entry> = Vec.new()
+    if offers(from, .NewList) { lists.push(Entry { words: t(l, "添加到歌单", "Add to playlist"), more: list_entries(s) }) }
+    if offers(from, .Love) { lists.push(entry(t(l, "喜欢", "Like"), .Love, n.unloved > 0)) }
+    let out: Vec<Entry> = Vec.new()
+    if removal_of(from, n.all, l) is .Some(r) { out.push(entry(r.title, .TakeOut)) }
+    joined([play, lists, out])
+}
+
+// ---- How they open ----
+
+/// Opens the menu of songs pressed at `x`, `y` in the window: of the one song, or of all that are ticked.
+pub fn open_song_menu(mut s: State, move songs: Vec<Track>, from: MenuFrom, x: f32, y: f32) {
+    if songs.is_empty() { return }
+    s.layers.many = songs.len() > 1 || s.marks.on && !(from is .Queue(_)) && s.marks.ids.contains(songs[0].id)
+    s.layers.from = from
+    s.layers.songs = songs
+    let entries = if s.layers.many { many_entries(s) } else { song_entries(s) }
+    open_menu(mut s, ui.Rect { x, y, w: 0.0, h: 0.0 }, entries)
+}
+
+/// Opens the menu of the user's playlist at `k`.
+pub fn open_list_menu(mut s: State, k: u64, x: f32, y: f32) {
+    if k >= s.mine.len() { return }
+    let entries = joined([[entry(t(s.lang, "重命名…", "Rename…"), .Rename(k))], [entry(t(s.lang, "删除歌单…", "Delete playlist…"), .DeleteList(k))]])
+    s.layers.songs = Vec.new()
+    s.layers.many = false
+    open_menu(mut s, ui.Rect { x, y, w: 0.0, h: 0.0 }, entries)
+}
+
+/// The playlists the bar's button offers for the songs ticked, at the button.
+pub fn open_lists(mut s: State, at: ui.Rect) { open_menu(mut s, at, list_entries(s)) }
+
+priv fn open_menu(mut s: State, at: ui.Rect, move entries: Vec<Entry>) {
+    s.layers.menu = .Some(Menu { at, entries })
+    s.layers.errands.push(.Focus(menu_id(false)))
+}
+
+/// A right press on row `i` of a part of the window. On the page a ticked row stands for all that are ticked.
+pub fn row_menu(mut s: State, area: Area, i: u64, x: f32, y: f32) {
+    match area {
+        .Side => open_list_menu(mut s, i, x, y)
+        .Queue => if s.queue.tracks.get_cloned(i) is .Some(track) { open_song_menu(mut s, [track], .Queue(i), x, y) }
+        .Page => {
+            let .Some(track) = table_track(s, i) else { return }
+            let songs: Vec<Track> = if s.marks.on && s.marks.ids.contains(track.id) { marked(s) } else { [track] }
+            open_song_menu(mut s, songs, from_page(s), x, y)
+        }
+    }
+}
+
+/// Whether an event on a button opens its menu: the press itself, as on Windows, or a key.
+pub fn opens_menu(e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button, .. } => button is .Left
+        .Key { key, .. } => key is .Enter || key is .Space || key is .Down || key is .Up
+        _ => false
+    }
+}
+
+// ---- The pointer and the keys ----
+
+/// The next entry from `at`, round at the ends. A line between two groups is passed over; an entry that is off is not, as on Windows.
+pub fn step_entry(list: Vec<Entry>, at: Option<u64>, back: bool) -> Option<u64> {
+    let n = list.len()
+    let i = at ?? if back { 0 } else { std.num.max(n, 1) - 1 }
+    for _ in 0..n {
+        i = if back { (i + n - 1) % n } else { (i + 1) % n }
+        if !list[i].words.is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+/// The entry `y` points down a menu, none on a line between two groups.
+pub fn entry_at(list: Vec<Entry>, y: f32) -> Option<u64> {
+    let top = MENU_EDGE
+    for i in 0..list.len() {
+        let foot = top + entry_h(list[i])
+        if y >= top && y < foot { return if list[i].words.is_empty() { .None } else { .Some(i) } }
+        top = foot
+    }
+    .None
+}
+
+pub fn take_menu(mut s: State, msg: MenuMsg) needs { playback.Native } {
+    let .Some(m) = s.layers.menu.clone() else { return }
+    match msg {
+        .Over(row) => {
+            s.layers.keyed = false
+            // On its way into the submenu the pointer leaves the entry that opened it, which stays lit.
+            m.lit = if row is .None { m.open } else { row }
+            m.sub = .None
+            s.layers.waits += 1
+            m.wait = s.layers.waits
+            if m.lit != m.open { s.layers.errands.push(.After(SUBMENU_MS, .Menu(.Rested(m.wait)))) }
+        }
+        .OverSub(row) => {
+            s.layers.keyed = false
+            m.lit = m.open
+            m.sub = row
+            m.wait = 0
+        }
+        .Rested(wait) => if wait == m.wait {
+            let lit = m.lit
+            m.unfold(lit)
+        }
+        .Roll(back, fit) => {
+            let n = m.more().len()
+            m.first = if back { m.first - std.num.min(m.first, 1) } else { std.num.min(m.first + 1, n - std.num.min(fit, n)) }
+        }
+        .Open(i) => m.unfold(.Some(i))
+        .Do(act) => {
+            shut(mut s)
+            do_act(mut s, act)
+            return
+        }
+        .Key(key, fit) => {
+            s.layers.keyed = true
+            if key is .Escape && m.open is .None { return shut(mut s) }
+            if key is .Enter && m.chosen() is .Some(act) {
+                shut(mut s)
+                do_act(mut s, act)
+                return
+            }
+            m.press(key, fit)
+            let row = if m.sub is .Some(i) { ui.Id.index(menu_id(true).child("row"), i) } else { ui.Id.index(menu_id(false).child("row"), m.lit ?? 0) }
+            s.layers.errands.push(.Focus(row))
+        }
+    }
+    s.layers.menu = .Some(m)
+}
+
+/// The entries of the open submenu.
+priv fn Menu.more(m: Menu) -> Vec<Entry> {
+    let .Some(i) = m.open else { return Vec.new() }
+    m.entries[i].more.clone()
+}
+
+/// Opens the submenu of the entry `i`, if it has one, and closes any other.
+priv fn Menu.unfold(mut m: Menu, i: Option<u64>) {
+    m.lit = i
+    m.open = if i is .Some(k) && !m.entries[k].more.is_empty() { i } else { .None }
+    m.sub = .None
+    m.first = 0
+    m.wait = 0
+}
+
+/// What Enter does: the lit entry's action, unless it is off or opens a submenu.
+priv fn Menu.chosen(m: Menu) -> Option<Act> {
+    let list = if m.sub is .Some(_) { m.more() } else { m.entries.clone() }
+    let .Some(i) = (if m.sub is .Some(_) { m.sub } else { m.lit }) else { return .None }
+    if list[i].on { list[i].act } else { .None }
+}
+
+/// A key that walks. `fit` entries of the submenu are shown at a time.
+priv fn Menu.press(mut m: Menu, key: MenuKey, fit: u64) {
+    let end = key is .Home || key is .End
+    let back = key is .Up || key is .End
+    match key {
+        .Up | .Down | .Home | .End => if m.sub is .Some(_) {
+            m.sub = step_entry(m.more(), if end { .None } else { m.sub }, back)
+            let at = m.sub ?? 0
+            if at < m.first { m.first = at }
+            if at >= m.first + fit { m.first = at + 1 - fit }
+        } else {
+            let from: Option<u64> = if end { .None } else { m.lit }
+            m.unfold(.None)
+            m.lit = step_entry(m.entries, from, back)
+        }
+        .Right | .Enter => if m.sub is .None && m.lit is .Some(i) && !m.entries[i].more.is_empty() {
+            m.unfold(.Some(i))
+            m.sub = step_entry(m.more(), .None, false)
+        }
+        .Left | .Escape => if m.open is .Some(i) { m.lit = .Some(i); m.open = .None; m.sub = .None }
+    }
+}
+
+// ---- How they look ----
+
+/// The pointer rests this long on an entry before its submenu opens, as on Windows.
+const SUBMENU_MS: u64 = 400
+const MENU_ITEM_H: f32 = 32.0
+const MENU_LINE_H: f32 = 9.0
+/// The outline, and the room above the first entry and below the last.
+const MENU_EDGE: f32 = 3.0
+/// A menu leaves this much of the window free, and a strip that says more follows is this high.
+const MENU_OFF: f32 = 4.0
+const MENU_STRIP: f32 = 16.0
+
+priv fn entry_h(e: Entry) -> f32 { if e.words.is_empty() { MENU_LINE_H } else { MENU_ITEM_H } }
+
+pub fn menu_h(list: Vec<Entry>) -> f32 {
+    let h = 2.0 * MENU_EDGE
+    for e in list { h += entry_h(e) }
+    h
+}
+
+/// The panel of the menu, or of its submenu.
+pub fn menu_id(sub: bool) -> ui.Id {
+    ui.key("window").child("menu").child(if sub { "more" } else { "main" }).child("box").child("panel")
+}
+
+/// Where a menu of `w` by `h` opens at a button or the pointer: under it, or over it where there is no room; from its left edge on, or, at the
+/// pointer, up to it.
+pub fn menu_place(at: ui.Rect, w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
+    let x = if at.x + w <= win_w - MENU_OFF || at.w > 0.0 { at.x } else { at.x - w }
+    let y = if at.y + at.h + h <= win_h - MENU_OFF { at.y + at.h } else { at.y - h }
+    (std.num.max(std.num.min(x, win_w - MENU_OFF - w), MENU_OFF), std.num.max(std.num.min(y, win_h - MENU_OFF - h), MENU_OFF))
+}
+
+/// Where the submenu of the entry at `top` opens, beside the menu at `x` that is `wide`: to the right, or to the left where there is no room, its
+/// first entry level with that one, and higher where it would leave the window.
+pub fn submenu_place(x: f32, wide: f32, top: f32, w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
+    let right = x + wide - 2.0
+    let left = if right + w <= win_w - MENU_OFF { right } else { x - w + 2.0 }
+    (std.num.max(left, MENU_OFF), std.num.max(std.num.min(top - MENU_EDGE, win_h - MENU_OFF - h), MENU_OFF))
+}
+
+/// The open menu with its submenu. A press beside it closes it, with either button.
+pub fn menu_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
+    // It fades in, and goes at once.
+    let k = v.spring("menu-k", if s.layers.menu is .Some(_) { 1.0 } else { 0.0 }, over(0.12))
+    let .Some(m) = s.layers.menu else { return }
+    let vp = v.vp()
+    let (w, h) = (menu_w(mut v, m.entries, vp.w), menu_h(m.entries))
+    let (x, y) = menu_place(m.at, w, h, vp.w, vp.h)
+    let more = m.more()
+    // A submenu too long for the window shows some of its entries, between two strips.
+    let most = vp.h - 2.0 * MENU_OFF
+    let long = menu_h(more) > most
+    let fit = if long { ((most - 2.0 * MENU_EDGE - 2.0 * MENU_STRIP) / MENU_ITEM_H).to_u64() } else { more.len() }
+    let over_all = v.style(ui.Style { opacity: std.num.max(clamp01(k), 0.01), overlay: true, blocks_input: true, transition: .Snap })
+    v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: over_all }) { mut v =>
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { if e.kind is .Down { .. } { .Send(.Layer(.Shut)) } else { .Pass } })
+        v.decorative()
+        let plain = ui.Mods {}
+        let keys: [(ui.KeyIn, MenuKey)] = [
+            (.Up, .Up), (.Down, .Down), (.Left, .Left), (.Right, .Right), (.Home, .Home), (.End, .End), (.Enter, .Enter), (.Escape, .Escape),
+        ]
+        for (key, to) in keys { v.key(key, plain, .Layer(.Menu(.Key(to, fit)))) }
+        v.key(.Tab, plain, .Stay)
+        v.key(.Tab, ui.Mods { shift: true }, .Stay)
+        v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
+        menu_panel(mut v, c, "main", m.entries, 0, m.entries.len(), m.lit, m.open, false, x, y, w)
+        if m.open is .Some(i) {
+            let top = y + MENU_EDGE
+            for e in m.entries.slice(0, i) { top += entry_h(e) }
+            let wide = menu_w(mut v, more, vp.w)
+            let high = if long { 2.0 * MENU_EDGE + 2.0 * MENU_STRIP + fit.to_f32() * MENU_ITEM_H } else { menu_h(more) }
+            let (sx, sy) = submenu_place(x, w, top, wide, high, vp.w, vp.h)
+            let first = std.num.min(m.first, more.len() - fit)
+            menu_panel(mut v, c, "more", more, first, first + fit, m.sub, .None, long, sx, sy, wide)
+        }
+    }
+}
+
+/// As wide as its longest entry needs, and no wider than the window.
+priv fn menu_w(mut v: ui.View<Msg>, list: Vec<Entry>, win_w: f32) -> f32 {
+    let widest: f32 = 0.0
+    for e in list {
+        let w = v.measure_text(e.words, font(14.0, ui.FACE_REGULAR)) + if e.more.is_empty() { 0.0 } else { 36.0 }
+        widest = std.num.max(widest, w)
+    }
+    std.num.clamp(std.f32.ceil(widest) + 32.0, 96.0, win_w - 2.0 * MENU_OFF)
+}
+
+/// One panel, with the entries `first` to `end` of a list. `long` when it is a part of a longer list.
+priv fn menu_panel(
+    mut v: ui.View<Msg>, c: Palette, key: str, list: Vec<Entry>, first: u64, end: u64, lit: Option<u64>, open: Option<u64>, long: bool,
+    x: f32, y: f32, w: f32,
+) {
+    let shown = list.slice(first, end)
+    let sub = key == "more"
+    let head = if long { MENU_STRIP } else { 0.0 }
+    let h = menu_h(shown) + 2.0 * head
+    let text = rgb(if c.is_dark { 0xffffffu32 } else { 0x1a1a1au32 })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.stack("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            soft_shadow(mut v, "shadow", 8.0, 16.0, 2.0, if c.is_dark { 0.26 } else { 0.14 })
+            let (fill, rim) = if c.is_dark { (rgb(0x2c2c2cu32), rgb(0x414141u32)) } else { (rgb(0xf9f9f9u32), rgb(0xe0e0e0u32)) }
+            let look = v.style(ui.Style { bg: .Some(fill), border: .Some(rim), border_w: 1.0, radius: 8.0, overlay: true, blocks_input: true })
+            v.col("panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(1.0, MENU_EDGE), style: look }) { mut v =>
+                if long { strip_mark(mut v, c, "less", first > 0, true, text) }
+                for i in first..end {
+                    let e = list[i].clone()
+                    if e.words.is_empty() {
+                        v.row_at("line", i, ui.Box { w: .Fill, h: .Fixed { pt: MENU_LINE_H }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                            let line = v.style(ui.Style { bg: .Some(rgb(if c.is_dark { 0x3d3d3du32 } else { 0xeaeaeau32 })) })
+                            v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+                        }
+                        continue
+                    }
+                    menu_row(mut v, c, i, e, lit == .Some(i) || open == .Some(i), open == .Some(i), text)
+                }
+                if long { strip_mark(mut v, c, "further", end < list.len(), false, text) }
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Move => {
+                        let row = match entry_at(shown, e.y - head) {
+                            .Some(i) => Option<u64>.Some(first + i)
+                            .None => Option<u64>.None
+                        }
+                        if row == lit { .Pass } else { .Send(.Layer(.Menu(if sub { .OverSub(row) } else { .Over(row) }))) }
+                    }
+                    .Leave => if lit == open && !sub { .Pass } else { .Send(.Layer(.Menu(if sub { .OverSub(.None) } else { .Over(.None) }))) }
+                    .Wheel { dy, .. } if long && dy != 0.0 => .Send(.Layer(.Menu(.Roll(dy < 0.0, end - first))))
+                    .Down { .. } => .Take
+                    _ => .Pass
+                }
+            })
+        }
+    }
+}
+
+/// One entry: lit under the pointer or the keyboard, and while its submenu is open.
+priv fn menu_row(mut v: ui.View<Msg>, c: Palette, i: u64, e: Entry, lit: bool, open: bool, text: ui.Color) {
+    let ink = if e.on { text } else { rgb(if c.is_dark { 0x787878u32 } else { 0x9f9f9fu32 }) }
+    let fill = v.style(ui.Style { bg: if lit { .Some(rgb(if c.is_dark { 0x383838u32 } else { 0xf0f0f0u32 })) } else { .None }, radius: 4.0 })
+    v.row_at("row", i, ui.Box { w: .Fill, h: .Fixed { pt: MENU_ITEM_H }, pad: ui.Insets.xy(3.0, 2.0) }) { mut v =>
+        if !e.more.is_empty() {
+            v.on_click(.Layer(.Menu(.Open(i))))
+        } else if e.on && e.act is .Some(act) {
+            v.on_click(.Layer(.Menu(.Do(act))))
+        }
+        v.describe(if !e.on { ui.DISABLED } else if open { ui.EXPANDED } else { 0u8 }, e.words)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: fill }) { mut v =>
+            words(mut v, "words", e.words, 14.0, ui.FACE_REGULAR, ink)
+            if !e.more.is_empty() { draw_icon(mut v, c, "more", .Forward, 12.0, ink) }
+        }
+    }
+}
+
+/// The strip at an end of a long submenu, with an arrow when more follows there.
+priv fn strip_mark(mut v: ui.View<Msg>, c: Palette, key: str, shown: bool, up: bool, ink: ui.Color) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: MENU_STRIP }, align: .Center, justify: .Center }) { mut v =>
+        if shown { draw_icon(mut v, c, "arrow", if up { .Up } else { .Down }, 10.0, ink) }
+    }
+}
+
+// ---- What an entry does ----
+
+/// Does it with the songs of `Layers.songs`. What was done to the songs ticked ends their selection; a question about them does not yet.
+pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
+    let l = s.lang
+    let songs = s.layers.songs.clone()
+    if s.layers.many && !(act is .TakeOut) { s.marks = Marks {} }
+    match act {
+        .PlayNow => {
+            let list = that_play(s, songs)
+            if list.is_empty() { return }
+            s.queue.tracks = list
+            s.queue.at = .Some(0)
+            start_current(mut s)
+        }
+        .Next => {
+            let list = that_play(s, songs)
+            let left = songs.len() - list.len()
+            // Each goes right after the song playing, so the last one goes first.
+            for i in 0..list.len() { s.queue.play_next(list[list.len() - 1 - i].clone()) }
+            s.config_dirty = true
+            if !s.layers.many { return say(mut s, t(l, "已设为下一首播放", "Plays next")) }
+            let done = t(l, "已添加 ${list.len()} 首到下一首播放", "${songs_of(list.len(), l)} will play next")
+            say(mut s, if left == 0 { done } else { t(l, "$done，跳过 $left 首不可播放", "$done; $left can't be played") })
+        }
+        .Download => download_songs(mut s, songs)
+        .CopyName => s.layers.errands.push(.Copy(songs[0].name.clone()))
+        .CopyBoth => {
+            let by = std.text.join(singers_of(songs[0].singer), ", ")
+            s.layers.errands.push(.Copy(if by.is_empty() { songs[0].name.clone() } else { "${songs[0].name} - $by" }))
+        }
+        .Artist(i) => if singers_of(songs[0].singer).get_cloned(i) is .Some(name) {
+            s.layers.errands.push(.Send(.Open(Head { kind: .Artist, id: "", name })))
+        }
+        .Album => {
+            // Only QQ Music's albums are known by the id a song has.
+            let id = if songs[0].source == "tx" { songs[0].album_id.clone() } else { "" }
+            s.layers.errands.push(.Send(.Open(Head { kind: .Album, id, name: songs[0].album.clone(), by: songs[0].singer.clone() })))
+        }
+        .NewList => ask(mut s, .NewList)
+        .AddTo(k) => add_songs(mut s, k)
+        .Love => {
+            let n = 0u64
+            for track in songs {
+                if !s.loves(track.clone()) {
+                    toggle_loved(mut s, track.clone())
+                    n += 1
+                }
+            }
+            s.config_dirty = true
+            say(mut s, if n == 0 { t(l, "所选歌曲均已喜欢", "You already like them all") } else { t(l, "已喜欢 $n 首歌曲", "You like ${songs_of(n, l)} more") })
+        }
+        .TakeOut => if s.layers.many { ask(mut s, .TakeOut) } else { take_out(mut s) }
+        .Drop => if s.layers.from is .Queue(i) { drop_queued(mut s, i) }
+        .Reveal => s.layers.errands.push(.Show(songs[0].path.clone()))
+        .Rename(k) => ask(mut s, .Rename(k))
+        .DeleteList(k) => ask(mut s, .DeleteList(k))
+    }
+}
+
+priv fn that_play(s: State, songs: Vec<Track>) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for track in songs { if can_play(s, track) { out.push(track.clone()) } }
+    out
+}
+
+/// Puts songs into the download queue and says how many: one that waits there already is not put in twice.
+pub fn download_songs(mut s: State, songs: Vec<Track>) {
+    let l = s.lang
+    let (added, waits, here, other) = (0u64, 0u64, 0u64, 0u64)
+    for track in songs {
+        if track.source == "local" { here += 1 }
+        else if !can_download(track.source) { other += 1 }
+        else if queue_download(mut s, song_of_track(track), s.page) { added += 1 }
+        else { waits += 1 }
+    }
+    if added > 0 { s.layers.errands.push(.Fetch) }
+    if songs.len() == 1 && added == 1 { return say(mut s, t(l, "开始下载", "Downloading")) }
+    if !s.layers.many && songs.len() == 1 { return }
+    let left: Vec<str> = Vec.new()
+    if waits > 0 { left.push(t(l, "$waits 首已在队列", "$waits already waiting")) }
+    if other > 0 { left.push(t(l, "$other 首无法下载", "$other can't be downloaded")) }
+    if here > 0 { left.push(t(l, "$here 首本地歌曲", "$here on this computer")) }
+    let why = std.text.join(left, t(l, "、", ", "))
+    let done = if added == 0 { t(l, "未加入下载", "Nothing to download") } else { t(l, "已加入 $added 首下载", "Downloading ${songs_of(added, l)}") }
+    say(mut s, if left.is_empty() { done } else { t(l, "$done，跳过 $why", "$done; $why") })
+}
+
+/// Adds the songs to the user's playlist at `k`, without those it has.
+pub fn add_songs(mut s: State, k: u64) {
+    if k >= s.mine.len() || s.layers.songs.is_empty() { return }
+    let l = s.lang
+    let n = 0u64
+    let list = s.mine[k].tracks.clone()
+    let ids: Set<str> = Set.new()
+    for track in list { let _ = ids.insert(track.id.clone()) }
+    for track in s.layers.songs {
+        if ids.insert(track.id.clone()) {
+            list.push(track.clone())
+            n += 1
+        }
+    }
+    s.mine[k].tracks = list
+    s.config_dirty = true
+    let done = if s.layers.many { t(l, "已添加 $n 首到歌单", "Added ${songs_of(n, l)} to the playlist") } else { t(l, "已添加到歌单", "Added to the playlist") }
+    say(mut s, if n == 0 { t(l, "歌曲已在歌单中", "Already in the playlist") } else { done })
+}
+
+/// Takes the song at place `i` out of the queue. When it was the song playing the one after it plays, and with none left the play page closes.
+priv fn drop_queued(mut s: State, i: u64) needs { playback.Native } {
+    let current = s.queue.at == .Some(i)
+    let plays = s.playing || coming(s) is .Some(_)
+    s.queue.remove(i)
+    s.config_dirty = true
+    if !current { return }
+    if plays && s.queue.at is .Some(_) { return start_current(mut s) }
+    leave_play(mut s)
+    unload(mut s)
+    s.playing = false
+    if s.queue.at is .None {
+        s.now_open = false
+        s.pop = .None
+    }
+}
+
+/// Deletes the user's playlist at `k`; its page is left when it was open.
+pub fn delete_list(mut s: State, k: u64) needs { playback.Native } {
+    if k >= s.mine.len() { return }
+    let kept: Vec<UserList> = Vec.new()
+    for i in 0..s.mine.len() { if i != k { kept.push(s.mine[i].clone()) } }
+    s.mine = kept
+    if s.page == .Mine && s.mine_open == k {
+        update(mut s, .Go(.Discover))
+        // The window loop loads what that page shows.
+        s.layers.errands.push(.Send(.Go(.Discover)))
+    }
+    if s.mine_open > k { s.mine_open -= 1 }
+    say(mut s, t(s.lang, "已删除歌单", "Playlist deleted"))
+}

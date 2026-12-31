@@ -31,13 +31,15 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         // Drawn last, over the page and the bar, so the cover flies across both.
         if flying { cover_flight(s, mut v, c, morph) }
+        batch_bars(s, mut v, c)
         match s.pop {
             .Volume => volume_pop(s, mut v, c)
             .Queue => queue_pop(s, mut v, c)
             .None => {}
         }
-        // A song's menu lies over all of it, as a dialog does.
-        if s.menu is .Some(i) { song_menu(s, i, mut v, c) }
+        menu_layer(s, mut v, c)
+        dialog_layer(s, mut v, c)
+        toast_layer(s, mut v, c)
         hint_box(s, mut v, c)
     }
 }
@@ -77,6 +79,9 @@ pub fn side_row_at(s: State, y: f32) -> Option<u64> {
     .None
 }
 
+/// A right press on a row there: a playlist has a menu.
+priv fn side_menu(i: u64, x: f32, y: f32) -> Option<Msg> { if i > SIDE_N { .Some(.RowMenu(.Side, i - SIDE_N - 1, x, y)) } else { .None } }
+
 /// The row that belongs to what the window shows. None for the settings, whose entry stands apart, and while the play page lies over the pages.
 pub fn side_row_of(s: State) -> Option<u64> {
     if s.now_open { return .None }
@@ -97,7 +102,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
     let look = v.style(ui.Style { bg: .Some(c.side), pad: ui.Insets { left: 8.0, top: 14.0 + title_bar_inset(), right: 8.0, bottom: 14.0, specified: true } })
     let view = v.height() - 28.0 - title_bar_inset() - NAV_H - NAV_GAP
     v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: NAV_GAP, style: look }) { mut v =>
-        scroll_area(s, mut v, c, .Side, view, |y| side_row_at(s, y), |_i, _x, _y| Option<Msg>.None) { mut v, _y =>
+        scroll_area(s, mut v, c, .Side, view, |y| side_row_at(s, y), side_menu) { mut v, _y =>
             side_rows_view(s, mut v, c)
         }
         let on = s.page == .Settings && !s.now_open
@@ -157,17 +162,24 @@ priv fn lists_title(s: State, mut v: ui.View<Msg>, c: Palette) {
     let shut = s.lists_shut
     v.row("lists-title", ui.Box { w: .Fill, h: .Fixed { pt: LISTS_H - NAV_GAP }, align: .Center, pad: ui.Insets { left: 6.0, top: 18.0, right: 4.0, bottom: 6.0, specified: true } }) { mut v =>
         let ink = c.faint.mix_srgb(c.text, warmth(mut v, "lists-fold"))
-        v.row("lists-fold", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.stack("lists-fold", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.on_click(.FoldLists)
             v.describe(0u8, if shut { t(s.lang, "展开歌单", "Show playlists") } else { t(s.lang, "收起歌单", "Hide playlists") })
-            words(mut v, "lists-word", t(s.lang, "我的歌单", "My playlists"), 11.5, ui.FACE_SEMIBOLD, ink)
-            draw_icon(mut v, c, "lists-arrow", if shut { .Forward } else { .Down }, 12.0, ink)
+            v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                words(mut v, "lists-word", t(s.lang, "我的歌单", "My playlists"), 11.5, ui.FACE_SEMIBOLD, ink)
+                draw_icon(mut v, c, "lists-arrow", if shut { .Forward } else { .Down }, 12.0, ink)
+            }
+            // The row is as wide as the pages' rows; its own margins and the plus take 36.
+            if s.layers.ring == v.scope_id() { ring(mut v, c, SIDEBAR_W - 28.0 - 36.0, 26.0, 6.0) }
         }
         let look = v.style(ui.Style { hover_bg: .Some(c.sage(3)), pressed_bg: .Some(c.sage(4)), radius: 6.0, animate: true })
-        v.row("mine-new", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
-            v.on_click(.NewList)
+        v.stack("mine-new", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: look }) { mut v =>
+            v.on_click(.Layer(.Ask(.NewList)))
             v.describe(0u8, t(s.lang, "新建歌单", "New playlist"))
-            draw_icon(mut v, c, "mine-new-plus", .Plus, 13.0, c.faint)
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, c, "mine-new-plus", .Plus, 13.0, c.faint)
+            }
+            if s.layers.ring == v.scope_id() { ring(mut v, c, 26.0, 26.0, 6.0) }
         }
     }
 }
@@ -441,7 +453,7 @@ priv fn queue_pop(s: State, mut v: ui.View<Msg>, c: Palette) {
                     v.text("queue-title", t(s.lang, "播放列表", "Queue"), v.style(ui.Style { font: font(15.0, ui.FACE_BOLD), color: .Some(c.text) }))
                     v.text("queue-count", "$n", v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) }))
                 }
-                scroll_area(s, mut v, c, .Queue, view, |y| queue_row_at(n, y), |_i, _x, _y| Option.None) { mut v, y =>
+                scroll_area(s, mut v, c, .Queue, view, |y| queue_row_at(n, y), |i, x, y| Option<Msg>.Some(.RowMenu(.Queue, i, x, y))) { mut v, y =>
                     queue_rows(s, mut v, c, y - 4.0, view)
                 }
             }

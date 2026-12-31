@@ -74,6 +74,13 @@ test "the download queue takes a platform song once, in order, and never JOOX's 
     }
 }
 
+/// Downloads the song of row `i` as its menu does. False when nothing started.
+priv fn begin_download(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    let .Some(track) = table_track(s, i) else { return false }
+    download_songs(mut s, [track])
+    next_download(mut s)
+}
+
 @tag("sdk-engine")
 test "download all queues a board's songs, tries each, and says how many were saved; a queue waits behind a running request" {
     provide { lxsdk.Native } {
@@ -90,21 +97,11 @@ test "download all queues a board's songs, tries each, and says how many were sa
         // While another request runs, the song waits in the queue, and the window's poll starts it later.
         let busy = State { page: .Search, hits: [tx], job: 3 }
         assert !begin_download(mut busy, 0) && busy.downloads.len() == 1 && busy.job == 3
-        assert busy.note == "已加入下载队列（1 首），当前请求结束后开始。"
+        assert busy.layers.toasts[0].words == "开始下载"
         busy.job = 0
         assert !next_download(mut busy) && busy.downloads.is_empty()
         assert busy.note == "没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
-    }
-}
-
-test "a platform song's menu has Download after Like, a local song's has none, and Download closes the menu" {
-    let hits = State { page: .Search, hits: hit_songs(3), sel: .Some(1), menu: .Some(1) }
-    let items = menu_items(hits, 1)
-    assert items.len() == 5 && items[4] == .Download
-    assert !menu_items(State { queue: Queue { tracks: many_songs(3) } }, 1).contains(.Download)
-    provide { playback.Native } {
-        update(mut hits, .Download(1))
-        assert hits.menu == .None
+        assert busy.layers.toasts[1].words == "下载失败：${busy.note}"
     }
 }
 
@@ -166,13 +163,13 @@ test "a downloaded web page is not saved as a song, and an MP3 is" {
                 let s = State { page: .Love, play_page: .Love, play_hit: .Some(song.clone()), saving: true, job: 10, download_tried: 1, download_dir: dir.clone() }
                 assert add_and_play(mut s, page.clone())
                 assert s.job == 0 && !s.saving && s.download_ok == 0 && !std.sys.Fs.exists(page)? && !std.sys.Fs.exists(dir)?
-                // The liked songs' page has no line of its own, so the player bar says it.
-                assert s.problem.starts_with("下载失败（保存）：") && s.problem.contains("不是音乐文件")
+                // The page may be left by now, so a toast says it.
+                assert s.problem.is_empty() && s.layers.toasts[0].words.starts_with("下载失败（保存）：下载到的不是音乐文件")
                 let mp3 = std.path.join(t.path(), "dl-mp3")
                 std.sys.Fs.write(mp3, std.sys.Fs.read("app/playback/testdata/tone.mp3")?)?
                 let ok = State { page: .Search, play_page: .Search, play_hit: .Some(song), saving: true, job: 10, download_dir: dir.clone() }
                 assert add_and_play(mut ok, mp3)
-                assert ok.download_ok == 1 && std.sys.Fs.exists(std.path.join(dir, "晴天.mp3"))?
+                assert ok.download_ok == 1 && std.sys.Fs.exists(std.path.join(dir, "晴天.mp3"))? && ok.layers.toasts[0].words == "下载完成"
             }
         }
     }
@@ -239,8 +236,7 @@ test "5sing and JOOX are searched by BloodLX, each has a chip and a label, and o
     assert is_platform("fs") && is_platform("jx")
     let jx = lxsdk.Song { platform: "jx", songmid: "x", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
     let fs = lxsdk.Song { platform: "fs", songmid: "1|yc", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "1", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-    assert !menu_items(State { page: .Search, hits: [jx], sel: .Some(0), menu: .Some(0) }, 0).contains(.Download)
-    assert menu_items(State { page: .Search, hits: [fs], sel: .Some(0), menu: .Some(0) }, 0).contains(.Download)
+    assert !can_download(jx.platform) && can_download(fs.platform)
 }
 
 @tag("sdk-engine")
@@ -326,7 +322,7 @@ test "Soda Music has the eighth chip and a label, and its songs have Download" {
     assert platform_id_at(7) == "qs" && platform_label("qs", .En) == "Soda Music"
     assert is_platform("qs") && !is_site_platform("qs")
     let qs = lxsdk.Song { platform: "qs", songmid: "7654496187366426641", name: "x", singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-    assert menu_items(State { page: .Search, hits: [qs], sel: .Some(0), menu: .Some(0) }, 0).contains(.Download)
+    assert can_download(qs.platform)
 }
 
 test "Soda's search-all answer gives only its tracks, without repeats, through an unsigned request" {
