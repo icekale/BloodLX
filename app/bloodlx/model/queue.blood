@@ -2,39 +2,101 @@
 namespace bloodlx
 
 @derive(Copy, Eq)
-pub enum PlayMode {
-    /// After the last song, the first.
-    ListLoop
+pub enum Repeat {
+    /// After the last song the play stops.
+    Off
+    /// After the last song comes the first.
+    All
     /// The same song again when it ends; next and previous still move.
-    SingleLoop
-    Random
-    /// Through the list once: after the last song, the play stops.
-    Sequence
-}
-
-pub fn PlayMode.label(m: PlayMode, lang: Lang) -> str {
-    match m {
-        .ListLoop => t(lang, "列表循环", "Repeat all")
-        .SingleLoop => t(lang, "单曲循环", "Repeat one")
-        .Random => t(lang, "随机播放", "Shuffle")
-        .Sequence => t(lang, "顺序播放", "In order")
-    }
+    One
 }
 
 pub struct Queue {
+    /// The songs in the order they play in.
     pub tracks: Vec<Track> = []
     /// The place of the song playing, if any.
     pub at: Option<u64> = .None
-    pub mode: PlayMode = .ListLoop
+    pub shuffle: bool = false
+    /// While shuffle is on, the place each song has in the list it was mixed from; else empty.
+    pub home: Vec<u64> = []
+    pub repeat: Repeat = .Off
     /// State of the random order; any nonzero value. main sets it from the system at each start.
     pub seed: u64 = 0x9e3779b97f4a7c15
-    /// The ids of the songs put in to play next, which the random order takes first. Not kept across runs.
-    pub soon: Set<str> = Set.new()
 }
 
 pub fn Queue.current(q: Queue) -> Option<Track> {
     let .Some(i) = q.at else { return .None }
     q.tracks.get_cloned(i)
+}
+
+/// Takes `songs` as the queue, standing at song `i` of them. With shuffle on that one comes first and the others are mixed behind it.
+pub fn Queue.start(mut q: Queue, move songs: Vec<Track>, i: u64) {
+    q.at = if i < songs.len() { .Some(i) } else { .None }
+    q.tracks = songs
+    q.home = Vec.new()
+    if q.shuffle { q.mix() }
+}
+
+/// Shuffle on mixes the songs behind the one playing, which comes first; off puts them back in their order. The song playing stays the same.
+pub fn Queue.set_shuffle(mut q: Queue, on: bool) {
+    if q.shuffle == on { return }
+    q.shuffle = on
+    if on { return q.mix() }
+    let (songs, at) = (q.given(), q.given_at())
+    q.tracks = songs
+    q.at = at
+    q.home = Vec.new()
+}
+
+/// Takes a saved mixed order up again: `home` as it was saved with the songs. One that does not fit them is made anew.
+pub fn Queue.resume(mut q: Queue, move home: Vec<u64>) {
+    let n = q.tracks.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let fits = home.len() == n
+    for i in home {
+        if i >= n || seen[i] { fits = false; break }
+        seen[i] = true
+    }
+    if fits { q.home = home } else { q.mix() }
+}
+
+priv fn Queue.mix(mut q: Queue) {
+    let n = q.tracks.len()
+    q.home = Vec.new()
+    for i in 0..n { q.home.push(i) }
+    let from: u64 = 0
+    if q.at is .Some(i) {
+        q.tracks.swap(0, i)
+        q.home.swap(0, i)
+        q.at = .Some(0)
+        from = 1
+    }
+    for k in from..n {
+        q.seed = xorshift(q.seed)
+        let j = k + q.seed % (n - k)
+        q.tracks.swap(k, j)
+        q.home.swap(k, j)
+    }
+}
+
+/// The songs in the order they were given in.
+pub fn Queue.given(q: Queue) -> Vec<Track> {
+    let out = q.tracks.clone()
+    for i in 0..q.home.len() { out[q.home[i]] = q.tracks[i].clone() }
+    out
+}
+
+/// The place of the song playing in the order they were given in.
+pub fn Queue.given_at(q: Queue) -> Option<u64> {
+    let .Some(i) = q.at else { return .None }
+    .Some(if q.home.is_empty() { i } else { q.home[i] })
+}
+
+/// Whether these are the songs of the queue, in the order they were given in.
+pub fn Queue.holds(q: Queue, songs: Vec<Track>) -> bool {
+    if songs.len() != q.tracks.len() { return false }
+    for i in 0..songs.len() { if songs[if q.home.is_empty() { i } else { q.home[i] }].id != q.tracks[i].id { return false } }
+    true
 }
 
 /// Plays the song at `i`; out of range leaves the queue as it is.
@@ -43,73 +105,51 @@ pub fn Queue.play_at(mut q: Queue, i: u64) -> Option<u64> {
     q.at
 }
 
-/// Puts songs after the one playing, so they play next; with nothing playing, first. SingleLoop still repeats the song that ended, as in Lilt.
+/// Puts songs after the one playing, so they play next; with nothing playing, first. In the order given they are then the last while shuffle is on.
 pub fn Queue.play_next(mut q: Queue, list: Vec<Track>) {
     let cut = if q.at is .Some(i) { i + 1 } else { 0 }
-    let out = q.tracks.slice(0, cut)
-    for t in list {
-        let _ = q.soon.insert(t.id.clone())
-        out.push(t.clone())
-    }
-    for i in cut..q.tracks.len() { out.push(q.tracks[i].clone()) }
-    q.tracks = out
+    let n = q.tracks.len()
+    let tracks = q.tracks.slice(0, cut)
+    for t in list { tracks.push(t.clone()) }
+    for i in cut..n { tracks.push(q.tracks[i].clone()) }
+    q.tracks = tracks
+    if !q.shuffle { return }
+    let home = q.home.slice(0, cut)
+    for k in 0..list.len() { home.push(n + k) }
+    for i in cut..n { home.push(q.home[i]) }
+    q.home = home
 }
 
 /// Takes the song at `i` out. When it is the one playing, the song after it takes its place, or the first one after the last.
 pub fn Queue.remove(mut q: Queue, i: u64) {
-    if i >= q.tracks.len() { return }
-    let out: Vec<Track> = Vec.new()
-    for k in 0..q.tracks.len() { if k != i { out.push(q.tracks[k].clone()) } }
-    let n = out.len()
-    q.tracks = out
+    if q.tracks.try_remove(i) is .None { return }
+    if q.home.try_remove(i) is .Some(gone) {
+        for k in 0..q.home.len() { if q.home[k] > gone { q.home[k] -= 1 } }
+    }
+    let n = q.tracks.len()
     let .Some(at) = q.at else { return }
     q.at = if n == 0 { .None } else if i < at { .Some(at - 1) } else { .Some(at % n) }
 }
 
-/// The next song; with none playing, the first one, or any one at random. `ended` is true when the last one played to its end, false when
-/// the person asked.
+/// The next song; with none playing, the first one. `ended` is true when the last one played to its end, false when the person asked: then the
+/// first song follows the last whatever `repeat` says.
 pub fn Queue.next(mut q: Queue, ended: bool) -> Option<u64> {
     let n = q.tracks.len()
-    if n == 0 {
-        q.at = .None
-        return .None
+    let i = match q.at {
+        .Some(at) => if ended && q.repeat == .One { at } else { at + 1 }
+        .None => 0
     }
-    let j = if q.at is .Some(i) {
-        match q.mode {
-            .SingleLoop => if ended { i } else { (i + 1) % n }
-            .ListLoop => (i + 1) % n
-            .Random => if i + 1 < n && q.soon.contains(q.tracks[i + 1].id) { i + 1 } else { q.random_other(i, n) }
-            .Sequence => if i + 1 < n { i + 1 } else { return .None }
-        }
-    } else if q.mode != .Random || q.soon.contains(q.tracks[0].id) {
-        0
-    } else {
-        q.seed = xorshift(q.seed)
-        q.seed % n
-    }
-    let _ = q.soon.remove(q.tracks[j].id)
-    q.at = .Some(j)
+    if ended && q.repeat == .Off && i >= n { return .None }
+    q.at = if n == 0 { .None } else { .Some(i % n) }
     q.at
 }
 
-/// The song before; random goes back in list order, as there is no history yet.
+/// The song before, and before the first the last.
 pub fn Queue.prev(mut q: Queue) -> Option<u64> {
     let n = q.tracks.len()
-    if n == 0 {
-        q.at = .None
-        return .None
-    }
     let i = q.at ?? 0
-    q.at = .Some(if i == 0 { n - 1 } else { i - 1 })
+    q.at = if n == 0 { .None } else { .Some(if i == 0 { n - 1 } else { i - 1 }) }
     q.at
-}
-
-/// A place other than `i` when there is one.
-priv fn Queue.random_other(mut q: Queue, i: u64, n: u64) -> u64 {
-    if n < 2 { return 0 }
-    q.seed = xorshift(q.seed)
-    let j = q.seed % (n - 1)
-    if j >= i { j + 1 } else { j }
 }
 
 @overflow(wrap)

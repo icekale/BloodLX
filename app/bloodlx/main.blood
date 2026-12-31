@@ -88,7 +88,8 @@ pub enum Msg {
     OpenSources
     /// Settings: the start page picked, the play mode picked, and the move on after a song that will not play switched.
     SetStartPage(u64)
-    SetMode(PlayMode)
+    SetShuffle(bool)
+    SetRepeat(Repeat)
     ToggleNextOnError
     /// Settings: the WebDAV address, login and password typed.
     WebdavUrl(str)
@@ -366,6 +367,8 @@ pub struct State {
     pub hint: Hint = Hint {}
     pub reading: Reading = Reading {}
     pub pop: Pop = .None
+    /// The place in the queue its popover last went along with.
+    pub queue_row: Option<u64> = .None
     /// Whether the sidebar's playlists are folded away, and the row of the sidebar lit last (side_row_of).
     pub lists_shut: bool = false
     pub side_row: u64 = 0
@@ -411,14 +414,13 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .PlayHead(h) => play_head(mut s, h)
         .RowMenu(a, i, x, y) => row_menu(mut s, a, i, x, y)
         .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
-        .PlayAll => play_list(mut s, table_list(s))
+        .PlayAll => {
+            s.queue.set_shuffle(false)
+            play_list(mut s, table_list(s))
+        }
         .Shuffle => {
-            let songs = table_list(s)
-            if songs.is_empty() { return no_song(mut s) }
-            s.queue.tracks = songs
-            s.queue.mode = .Random
-            s.queue.at = .None
-            if s.queue.next(false) is .Some(_) { start_current(mut s) }
+            s.queue.set_shuffle(true)
+            play_list(mut s, table_list(s))
         }
         .Toggle => {
             if loaded(s) {
@@ -432,10 +434,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Next => {
             if s.queue.next(false) is .Some(_) {
                 start_current(mut s)
-            } else if s.queue.tracks.is_empty() {
-                no_song(mut s)
             } else {
-                s.problem = t(s.lang, "已是最后一首。", "This is the last song.")
+                no_song(mut s)
             }
         }
         .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
@@ -445,8 +445,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             if !can_play(s, track) { return }
             // A song found is played now, and the queue goes on after it.
             if s.page == .Search { return play_now(mut s, track) }
-            s.queue.tracks = table_list(s)
-            s.queue.at = .Some(i)
+            s.queue.start(table_list(s), i)
             start_current(mut s)
         }
         .LoveShelf(i) => if table_track(s, i) is .Some(t) { press_heart(mut s, t) }
@@ -555,7 +554,12 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         }
         .Prefs(m) => update_prefs(mut s, m)
         .SetStartPage(k) => s.start_page = k
-        .SetMode(m) => s.queue.mode = m
+        .SetShuffle(on) => {
+            let was = s.queue.at
+            s.queue.set_shuffle(on)
+            follow(mut s, was)
+        }
+        .SetRepeat(r) => s.queue.repeat = r
         .ToggleNextOnError => s.next_on_error = !s.next_on_error
         .Now(msg) => update_now(mut s, msg.clone())
         .Scrub(r) => s.scrub = .Some(ratio_ms(s, r))
@@ -596,9 +600,16 @@ priv fn no_song(mut s: State) {
 /// Makes `songs` the queue and plays the first one.
 pub fn play_list(mut s: State, songs: Vec<Track>) needs { playback.Native } {
     if songs.is_empty() { return no_song(mut s) }
-    s.queue.tracks = songs.clone()
-    if s.queue.mode == .Random { s.queue.mode = .ListLoop }
-    if s.queue.play_at(0) is .Some(_) { start_current(mut s) }
+    let first: u64 = 0
+    for i in 0..songs.len() { if can_play(s, songs[i]) { first = i; break } }
+    s.queue.start(songs.clone(), first)
+    start_current(mut s)
+}
+
+/// The queue's current song stood at `was` and has moved. When it is still on its way, it is waited for at its new place.
+pub fn follow(mut s: State, was: Option<u64>) {
+    if s.replay is .Some(_) && s.replay == was { s.replay = s.queue.at }
+    if s.replay_wait is .Some(_) && s.replay_wait == was { s.replay_wait = s.queue.at }
 }
 
 /// The WebDAV login or address changed: the listing shown is from the old server, so the remote page reads the root again when it opens. An
@@ -1182,7 +1193,7 @@ pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
 
 /// Without a folder to scan, the library is the saved queue, so the local page shows the songs it showed before.
 pub fn library_at_start(mut s: State) {
-    if s.library.is_empty() && s.music_dir.is_empty() { s.library = s.queue.tracks.clone() }
+    if s.library.is_empty() && s.music_dir.is_empty() { s.library = s.queue.given() }
 }
 
 /// The saved music folder's songs become the library; the saved queue stays. A folder that cannot be opened keeps the library and says so.
@@ -1340,7 +1351,7 @@ priv fn dialog_paths(mut s: State, picked: Option<Vec<str>>) -> Vec<str> {
 /// Reads the music folder into the library at once, so a change shows without a restart. With no folder set, the library is the queue again.
 priv fn rescan_music_dir(mut s: State) needs { std.sys.Fs } {
     if s.music_dir.is_empty() {
-        s.library = s.queue.tracks.clone()
+        s.library = s.queue.given()
         return
     }
     load_music_dir(mut s)
@@ -1641,7 +1652,12 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
                 p.visit += 1
             }
         }
-        // The queue of the play page goes along with the song that plays, as far as it must.
+        // The queue goes along with the song that plays, as far as it must.
+        if a is .Queue && s.queue_row != s.queue.at {
+            s.queue_row = s.queue.at
+            if s.queue.at is .Some(i) { p.take(.To(songs_reveal(p.y, i, view.h, 4.0))) }
+            news = true
+        }
         if a is .Now && s.now.reveal && s.queue.at is .Some(i) && scene.rect_of(now_id()) is .Some(r) {
             s.now.reveal = false
             p.take(.To(songs_reveal(p.y, i, view.h, now_places(r.w, r.h).head())))
@@ -1670,7 +1686,6 @@ pub fn main() -> u8 {
     // A failure here shows later, when a save cannot be written.
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
     s.sources = provide { std.sys.Host } { load_saved() }
-    provide { std.sys.Host } { load_config(config_file(), mut s) }
     // Without a seed of its own, each run shuffles in the same order.
     let random = provide { std.sys.Host } { try std.sys.Random.bytes(8) }
     if random is .Ok(bytes) {
@@ -1679,6 +1694,7 @@ pub fn main() -> u8 {
         for b in bytes { seed = (seed << 8) | b.to_u64() }
         s.queue.seed = seed | 1
     }
+    provide { std.sys.Host } { load_config(config_file(), mut s) }
     library_at_start(mut s)
     // A folder given on the command line is the library, as before; the saved music folder only fills in when there is none.
     if dir.is_empty() && !s.music_dir.is_empty() { provide { std.sys.Host } { load_music_dir(mut s) } }

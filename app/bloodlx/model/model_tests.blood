@@ -8,17 +8,36 @@ priv fn three() -> Queue {
     ] }
 }
 
-test "list loop wraps to the first song" {
+/// `n` songs named by their places, "0" and up.
+priv fn line_up(n: u64) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for i in 0..n { out.push(Track { id: "$i", name: "song $i" }) }
+    out
+}
+
+priv fn order_of(q: Queue) -> str {
+    let out: Vec<str> = Vec.new()
+    for i in 0..q.tracks.len() { out.push(q.tracks[i].id.clone()) }
+    std.text.join(out, "")
+}
+
+test "the songs play through once and stop, and next goes round" {
     let q = three()
+    assert q.next(false) == .Some(0) && q.next(true) == .Some(1) && q.next(true) == .Some(2)
+    assert q.next(true) is .None && q.at == .Some(2)
     assert q.next(false) == .Some(0)
-    assert q.next(false) == .Some(1)
-    assert q.next(true) == .Some(2)
+}
+
+test "with repeat for all the first song follows the last" {
+    let q = three()
+    q.repeat = .All
+    q.play_at(2)
     assert q.next(true) == .Some(0)
 }
 
-test "single loop repeats only when the song ended" {
+test "repeat for one plays the song again only when it ended" {
     let q = three()
-    q.mode = .SingleLoop
+    q.repeat = .One
     q.play_at(1)
     assert q.next(true) == .Some(1)
     assert q.next(false) == .Some(2)
@@ -31,29 +50,74 @@ test "prev wraps to the last song" {
     assert q.prev() == .Some(1)
 }
 
-test "random never repeats the current song" (seed: u64) {
-    let q = three()
-    q.mode = .Random
-    q.seed = seed + 1
-    q.play_at(0)
-    for _ in 0..50 {
-        let before = q.at ?? 99
-        let after = q.next(false) ?? 99
-        assert after < 3
-        assert after != before
-    }
+test "shuffle mixes the songs behind the one that plays, and off puts them back in order" (seed: u64) {
+    let q = Queue { tracks: line_up(6), at: .Some(3), seed: seed | 1 }
+    q.set_shuffle(true)
+    assert q.shuffle && q.at == .Some(0) && q.tracks[0].id == "3"
+    let mixed = order_of(q)
+    for i in 0u64..6 { assert mixed.contains("$i") }
+    // Next and previous go along the mixed order.
+    assert q.next(false) == .Some(1) && q.prev() == .Some(0) && q.next(true) == .Some(1)
+    let on = q.tracks[1].id.clone()
+    q.set_shuffle(true)
+    assert order_of(q) == mixed
+    q.set_shuffle(false)
+    assert !q.shuffle && order_of(q) == "012345" && q.tracks[q.at ?? 99].id == on
 }
 
-test "shuffle does not always start at the first song" {
-    let first: Vec<u64> = Vec.new()
+test "every song can come next in a mixed order, and first when none plays" {
+    let seconds: Vec<str> = []
+    let firsts: Vec<str> = []
     for seed in 1u64..200u64 {
-        let q = three()
-        q.mode = .Random
-        q.seed = seed
-        first.push(q.next(false) ?? 99)
+        let q = Queue { tracks: line_up(4), at: .Some(0), seed }
+        q.set_shuffle(true)
+        seconds.push(q.tracks[1].id.clone())
+        let r = Queue { tracks: line_up(4), seed }
+        r.set_shuffle(true)
+        assert r.at is .None && r.next(false) == .Some(0)
+        firsts.push(r.tracks[0].id.clone())
     }
-    for i in 0u64..3u64 { assert first.contains(i) }
-    assert !first.contains(99)
+    for id in ["1", "2", "3"] { assert seconds.contains(id) && firsts.contains(id) }
+    assert !seconds.contains("0") && firsts.contains("0")
+    let none = Queue {}
+    none.set_shuffle(true)
+    none.set_shuffle(false)
+    assert none.tracks.is_empty() && none.at is .None
+}
+
+test "songs given to a mixed queue start with the one asked for" {
+    let q = Queue { tracks: line_up(2), at: .Some(1), shuffle: true, home: [1, 0] }
+    q.start(line_up(5), 4)
+    assert q.at == .Some(0) && q.tracks[0].id == "4" && q.tracks.len() == 5
+    assert q.holds(line_up(5)) && q.given_at() == .Some(4)
+    q.set_shuffle(false)
+    assert order_of(q) == "01234" && q.at == .Some(4)
+    q.start(line_up(3), 1)
+    assert order_of(q) == "012" && q.at == .Some(1) && q.holds(line_up(3)) && !q.holds(line_up(2))
+}
+
+test "songs put into a mixed order come next, one after another, and are the last of the list; one taken out leaves the others as they were" {
+    let q = Queue { tracks: line_up(4), at: .Some(1) }
+    q.set_shuffle(true)
+    q.play_next([Track { id: "x", name: "X" }, Track { id: "y", name: "Y" }])
+    assert q.tracks[1].id == "x" && q.tracks[2].id == "y" && q.at == .Some(0)
+    for i in 0..q.tracks.len() { if q.tracks[i].id == "0" { q.remove(i); break } }
+    q.set_shuffle(false)
+    assert order_of(q) == "123xy" && q.at == .Some(0)
+}
+
+test "a saved mixed order is taken up again, and one that does not fit the songs is made anew" {
+    let q = Queue { tracks: line_up(4), at: .Some(2), shuffle: true }
+    q.resume([3, 1, 0, 2])
+    assert order_of(q) == "0123" && q.at == .Some(2)
+    q.set_shuffle(false)
+    assert order_of(q) == "2130" && q.at == .Some(0)
+    let homes: [Vec<u64>; 4] = [Vec.new(), [0, 1, 2], [0, 1, 2, 2], [0, 1, 2, 4]]
+    for home in homes {
+        let r = Queue { tracks: line_up(4), at: .Some(2), shuffle: true }
+        r.resume(home.clone())
+        assert r.at == .Some(0) && r.tracks[0].id == "2" && r.holds(line_up(4))
+    }
 }
 
 test "empty queue plays nothing" {
@@ -89,32 +153,6 @@ test "play next goes after the song playing, first with nothing playing, and las
     assert s.current() == .Some(Track { id: "c", name: "C" })
 }
 
-test "songs put in to play next come one after another in every mode, also in random" {
-    for (mode, at) in [(PlayMode.ListLoop, Option<u64>.Some(4)), (.Random, .Some(4)), (.Random, .None), (.Sequence, .Some(4))] {
-        for seed in 1u64..9 {
-            let q = Queue { mode, seed, at, tracks: many_songs(20) }
-            q.play_next([Track { id: "x", name: "X" }, Track { id: "y", name: "Y" }])
-            for id in ["x", "y"] {
-                q.next(true)
-                assert q.current() is .Some(t) && t.id == id
-            }
-            // Each was next once, also when the order turns to random later.
-            assert q.soon.is_empty()
-        }
-    }
-    // Random goes on as before after them, and does not take them for the next ones again.
-    let places: Set<u64> = Set.new()
-    for seed in 1u64..9 {
-        let q = Queue { mode: .Random, seed, tracks: many_songs(20), at: .Some(4) }
-        q.play_next([Track { id: "x", name: "X" }])
-        q.next(true)
-        q.at = .Some(4)
-        q.next(true)
-        let _ = places.insert(q.at ?? 0)
-    }
-    assert places.len() > 2
-}
-
 test "a song taken out leaves the one playing where it is, and when it is that one the next takes its place" {
     let q = three()
     q.play_at(1)
@@ -130,17 +168,6 @@ test "a song taken out leaves the one playing where it is, and when it is that o
     assert end.at == .Some(0) && end.tracks[0].id == "a"
     end.remove(0)
     assert end.at is .None && end.tracks.is_empty()
-}
-
-test "sequence plays on through the list and stops after the last song" {
-    let q = three()
-    q.mode = .Sequence
-    q.at = .Some(0)
-    assert q.next(true) == .Some(1)
-    assert q.next(true) == .Some(2)
-    assert q.next(true) is .None
-    assert q.next(false) is .None
-    assert q.at == .Some(2)
 }
 
 test "interval formats as m:ss" {
