@@ -5,8 +5,6 @@ namespace bloodlx
 
 /// What the settings page and the controls of fields.blood remember while the window is open. Nothing of it is saved.
 pub struct Prefs {
-    /// The control that shows it has the focus: one the keyboard came to, or the text field being written in (learn_focus).
-    pub focus: ui.Id = ui.Id.none()
     /// The select whose list a press has shut: it has the focus back, and shows it only once the focus has moved.
     pub calm: ui.Id = ui.Id.none()
     /// The control whose part the pointer is on, which part, and whether it is held down.
@@ -122,41 +120,27 @@ priv fn shut_list(mut s: State, by_key: bool) {
     s.prefs.calm = if by_key { ui.Id.none() } else { s.prefs.list.of }
 }
 
-/// What `learn` finds out for the controls: which one shows that it has the focus. True when that changes the picture. A control of the page
-/// that is out of view, or close to its edge, is brought into view.
-pub fn learn_focus(mut s: State, scene: ui.Scene<Msg>) -> bool {
+/// The control that shows it has the focus: the one Tab has come to, or the text field being written in.
+pub fn shown_focus(mut s: State, scene: ui.Scene<Msg>) -> ui.Id {
     let at = if scene.focus_visible() { scene.focused() } else { ui.Id.none() }
-    if at != ui.Id.none() && at != s.prefs.calm { s.prefs.calm = ui.Id.none() }
-    let shown = if at == s.prefs.calm { ui.Id.none() } else { at }
-    let news = shown != s.prefs.focus
-    s.prefs.focus = shown
-    // The list of a page is one item, as high as the page, which the Tab key stops at too: only what is in it is brought into view.
-    let page = Area.Page.id().child("list").child("body")
-    let .Some(view) = scene.rect_of(Area.Page.id()) else { return news }
-    let .Some(body) = scene.rect_of(page) else { return news }
-    let p = s.panes[Area.Page.ix()]
-    let to = p.y
-    if !s.prefs.to_group.is_empty() && scene.rect_of(groups_id().child(s.prefs.to_group)) is .Some(r) {
-        s.prefs.to_group = ""
-        to = r.y - body.y
-    }
-    if news && lies_in(scene, shown, page) && scene.rect_of(shown) is .Some(r) {
-        to = std.num.min(std.num.max(p.y, r.y + r.h - body.y + REVEAL - view.h), std.num.max(r.y - body.y - REVEAL, 0.0))
-    }
-    if to == p.y { return news }
-    p.take(.To(to))
-    s.panes[Area.Page.ix()] = p
-    true
+    if !at.is_none() && at != s.prefs.calm { s.prefs.calm = ui.Id.none() }
+    if at == s.prefs.calm { ui.Id.none() } else { at }
 }
 
-/// The room between a control that was brought into view and the edge: a bit more than the longest way from one control to the next, as the Tab
-/// key goes only to what shows.
-priv const REVEAL: f32 = 164.0
+/// The room that `learn` leaves between a control Tab has come to and the page's edge: a bit more than the longest way from one control of the
+/// settings to the next, as Tab goes only to what shows.
+pub const REVEAL: f32 = 164.0
 
-/// Whether the node `id` lies in the node `area`.
-priv fn lies_in(scene: ui.Scene<Msg>, id: ui.Id, area: ui.Id) -> bool {
-    let d = scene.slab.v.decl
-    d.find(id) is .Some(i) && d.find(area) is .Some(a) && i > a && i < d.end[a.to_u64()]
+/// Brings the group that was asked for to the top of the page, once it is known where it lies. True when it did.
+pub fn find_group(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    if s.prefs.to_group.is_empty() { return false }
+    let .Some(r) = scene.rect_of(groups_id().child(s.prefs.to_group)) else { return false }
+    let .Some(body) = scene.rect_of(Area.Page.id().child("list").child("body")) else { return false }
+    s.prefs.to_group = ""
+    let p = s.panes[Area.Page.ix()]
+    p.take(.To(r.y - body.y))
+    s.panes[Area.Page.ix()] = p
+    true
 }
 
 // ---- The password ----
@@ -207,27 +191,23 @@ priv fn groups_id() -> ui.Id { Area.Page.id().child("list").child("body").child(
 /// The settings page.
 pub fn settings_page(s: State, mut v: ui.View<Msg>, c: Palette) {
     let view = v.height() - STRIP_H - BAR_H
-    v.key(.PageDown, ui.Mods {}, .Pane(.Page, .By(0.9 * view)))
-    v.key(.PageUp, ui.Mods {}, .Pane(.Page, .By(-0.9 * view)))
-    v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, _y =>
-            let (left, wide) = column(mut v)
-            v.col("settings", ui.Box { w: .Fill, h: .Hug, pad: sides(left, PAGE_TOP, 0.0, 48.0) }) { mut v =>
-                v.col("column", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.text_box("title", Page.title(.Settings, s.lang), .Fill, .Fixed { pt: 40.0 }, v.style(inked(30.0, ui.FACE_BOLD, c.title)))
-                    v.describe_heading()
-                    v.spacer("title-gap", .Fill, .Fixed { pt: 10.0 })
-                    look_settings(s, mut v, c)
-                    play_settings(s, mut v, c)
-                    eq_settings(s, mut v, c)
-                    lyric_settings(s, mut v, c)
-                    source_settings(s, mut v, c)
-                    storage_settings(s, mut v, c)
-                    webdav_settings(s, mut v, c)
-                    about_settings(s, mut v, c)
-                    // Last, as Tab finds nothing in it: further up it would be too high to reach what comes after it (REVEAL).
-                    key_settings(s, mut v, c)
-                }
+    scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, _y =>
+        let (left, wide) = column(mut v)
+        v.col("settings", ui.Box { w: .Fill, h: .Hug, pad: sides(left, PAGE_TOP, 0.0, 48.0) }) { mut v =>
+            v.col("column", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 8.0 }) { mut v =>
+                v.text_box("title", Page.title(.Settings, s.lang), .Fill, .Fixed { pt: 40.0 }, v.style(inked(30.0, ui.FACE_BOLD, c.title)))
+                v.describe_heading()
+                v.spacer("title-gap", .Fill, .Fixed { pt: 10.0 })
+                look_settings(s, mut v, c)
+                play_settings(s, mut v, c)
+                eq_settings(s, mut v, c)
+                lyric_settings(s, mut v, c)
+                source_settings(s, mut v, c)
+                storage_settings(s, mut v, c)
+                webdav_settings(s, mut v, c)
+                about_settings(s, mut v, c)
+                // Last, as Tab finds nothing in it: further up it would be too high to reach what comes after it (REVEAL).
+                key_settings(s, mut v, c)
             }
         }
     }
@@ -264,10 +244,10 @@ priv fn place(mut v: ui.View<Msg>, c: Palette, k: u64, on: bool) {
 /// Two arrows that move the line `name` of a list one place up or down. An arrow with nowhere to go leaves its room, so that the lines stay even.
 priv fn movers(s: State, mut v: ui.View<Msg>, c: Palette, name: str, up: Option<Msg>, down: Option<Msg>) {
     v.row("up-slot", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
-        if up is .Some(msg) { small_button(s, mut v, c, "up", t(s.lang, "上移 $name", "Move $name up"), .Up, msg.clone()) }
+        if up is .Some(msg) { icon_button(s, mut v, c, "up", t(s.lang, "上移 $name", "Move $name up"), .Up, 14.0, c.muted, msg.clone()) }
     }
     v.row("down-slot", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
-        if down is .Some(msg) { small_button(s, mut v, c, "down", t(s.lang, "下移 $name", "Move $name down"), .Down, msg.clone()) }
+        if down is .Some(msg) { icon_button(s, mut v, c, "down", t(s.lang, "下移 $name", "Move $name down"), .Down, 14.0, c.muted, msg.clone()) }
     }
 }
 
@@ -519,7 +499,7 @@ priv fn source_line(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
         v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
         let down: Option<Msg> = if i + 1 < s.sources.len() { .Some(.SourceDown(i)) } else { .None }
         movers(s, mut v, c, src.name, if i > 0 { .Some(.SourceUp(i)) } else { .None }, down)
-        small_button(s, mut v, c, "delete", t(s.lang, "删除 ${src.name}", "Delete ${src.name}"), .Trash, .DeleteSource(i))
+        icon_button(s, mut v, c, "delete", t(s.lang, "删除 ${src.name}", "Delete ${src.name}"), .Trash, 14.0, c.muted, .DeleteSource(i))
         v.spacer("gap-2", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
         toggle(s, mut v, "switch", t(s.lang, "启用 ${src.name}", "Enable ${src.name}"), src.enabled, .ToggleSource(i))
     }
@@ -604,7 +584,7 @@ priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         let sideways = t(s.lang, "$cmd + ← 和 → 也行", "$cmd + ← and → do it too")
         key_row(mut v, c, 1, t(s.lang, "上一首、下一首", "Previous, next"), sideways, ["[", "]"])
         key_row(mut v, c, 2, t(s.lang, "快退、快进 5 秒", "Back, forward 5 seconds"), "", ["←", "→"])
-        let alone = t(s.lang, "没有列表的页面上，只按箭头也行", "The arrows alone do it on a page without a list")
+        let alone = t(s.lang, "播放页上只按箭头也行", "The arrows alone do it on the play page")
         key_row(mut v, c, 3, t(s.lang, "音量加、减 5%", "Volume up, down 5%"), alone, [cmd.clone(), "+", "↑", "↓"])
         key_row(mut v, c, 4, t(s.lang, "喜欢正在播放的歌", "Like the song that plays"), "", [cmd.clone(), "+", "D"])
         key_row(mut v, c, 5, t(s.lang, "搜索", "Search"), "", [cmd.clone(), "+", "F"])
@@ -613,9 +593,12 @@ priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         key_row(mut v, c, 7, t(s.lang, "返回上一页", "Back to the previous page"), "", [cmd.clone(), "+", "["])
         key_row(mut v, c, 8, t(s.lang, "新建歌单", "New playlist"), "", [cmd.clone(), "+", "N"])
         key_row(mut v, c, 9, t(s.lang, "打开设置", "Open the settings"), "", [cmd.clone(), "+", ","])
-        key_row(mut v, c, 10, t(s.lang, "选中列表的上一行、下一行", "Select the row above, below"), "", ["↑", "↓"])
-        key_row(mut v, c, 11, t(s.lang, "播放、喜欢选中的歌，打开它的菜单", "Play, like the selected song, open its menu"), "", ["Enter", "L", "M"])
-        key_row(mut v, c, 12, t(s.lang, "在歌单里上移、下移选中的歌", "Move the selected song up, down in a playlist"), "", [alt.clone(), "+", "↑", "↓"])
+        let far = t(s.lang, "PgUp、PgDn 滚一屏，Home、End 到头和到尾", "PgUp and PgDn go a screen, Home and End to its ends")
+        key_row(mut v, c, 10, t(s.lang, "滚动页面", "Scroll the page"), far, ["↑", "↓"])
+        key_row(mut v, c, 11, t(s.lang, "选中页面上全部歌曲", "Select all songs of the page"), t(s.lang, "Esc 退出多选", "Esc ends it"), [cmd.clone(), "+", "A"])
+        let first = t(s.lang, "先按 Tab 走到它", "Go to it with Tab first")
+        key_row(mut v, c, 12, t(s.lang, "播放一首歌，打开它的菜单", "Play a song, open its menu"), first, ["Enter", "M"])
+        key_row(mut v, c, 13, t(s.lang, "在歌单里上移、下移一首歌", "Move a song up, down in a playlist"), first, [alt.clone(), "+", "↑", "↓"])
     }
 }
 

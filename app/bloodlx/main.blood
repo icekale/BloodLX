@@ -172,7 +172,7 @@ pub enum Msg {
     PickFiles
     OpenGiven
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
-    MoveRow(u64, u64, f32)
+    MoveRow(u64, u64)
     DeleteList
     /// Remote: a folder opened by its row, or the folder above the open one.
     OpenRemote(u64)
@@ -194,17 +194,13 @@ pub enum Msg {
     MoveWindow
     /// The sidebar's playlists fold away, or come back.
     FoldLists
-    /// The table: a row selected by a click, or by the arrows with the offset that brings it into view (SelectAt); the wheel's points and
-    /// the largest offset it can take (TableScroll); a row's "…" menu opened, or closed; and the search field focused (Ctrl or ⌘ F).
-    SelectRow(u64)
-    SelectAt(u64, f32)
-    TableScroll(f32, f32)
     /// The queue pane's wheel: the points it moves by, and the largest offset it can take (QueueScroll).
     QueueScroll(f32, f32)
+    /// A row's menu opened, or closed, and the item of it the keyboard is on, counted from the top (↑ and ↓).
     OpenMenu(u64)
     CloseMenu
-    /// The item of the open song menu the keyboard is on, counted from the top (↑ and ↓).
     MenuPick(u64)
+    /// The search page, with the focus in its field (Ctrl or ⌘ F).
     FocusSearch
     /// A card pressed: its playlist, chart, album or artist opens; or its play button: the songs are asked for and played.
     Open(Head)
@@ -408,18 +404,14 @@ pub struct State {
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
     pub pressed: ui.Id = ui.Id.none()
-    /// The row of the song table selected by a click or the arrows, and the row whose "…" menu is open. Not kept across runs.
-    pub sel: Option<u64> = .None
+    /// The control the keyboard is on (learn), none after a click, and the place in the window of the ring round it.
+    pub ring: ui.Id = ui.Id.none()
+    pub ring_at: Option<ui.Rect> = .None
     /// The songs ticked on the page. Not kept across runs.
     pub marks: Marks = Marks {}
-    /// The row last clicked and when (second_click). Not kept across runs.
-    pub clicked: Option<u64> = .None
-    pub clicked_ns: u64 = 0
+    /// The row whose menu is open, and the item the keyboard is on, counted from the top. Not kept across runs.
     pub menu: Option<u64> = .None
-    /// The item of the open song menu the keyboard is on, counted from the top. Not kept across runs.
     pub menu_pick: u64 = 0
-    /// How far the song table is scrolled, in points from its first row. Not kept across runs.
-    pub table_y: f32 = 0.0
     /// How far the queue pane is scrolled, in points from the song playing on. Not kept across runs.
     pub queue_y: f32 = 0.0
 }
@@ -438,7 +430,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Mark(m) => take_mark(mut s, m)
         .Open(h) => open_head(mut s, h)
         .PlayHead(h) => play_head(mut s, h)
-        .RowMenu(_, _, _, _) => {}
+        .RowMenu(a, i, _, _) => if a is .Page { update(mut s, .OpenMenu(i)) }
         .PlayAt(i) => {
             s.menu = .None
             if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
@@ -477,6 +469,11 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         }
         .PlayShelf(i) => {
             s.menu = .None
+            // A song found is played now, and the queue goes on after it.
+            if s.page == .Search {
+                if table_track(s, i) is .Some(t) { play_now(mut s, t) }
+                return
+            }
             let list = table_list(s)
             if i < list.len() {
                 s.queue.tracks = list
@@ -534,26 +531,15 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         // The window moves in the window loop, which holds it.
         .MoveWindow => {}
         .FoldLists => s.lists_shut = !s.lists_shut
-        .SelectRow(i) => {
-            if i < table_len(s) { s.sel = .Some(i) }
-        }
-        .SelectAt(i, y) => {
-            if i < table_len(s) {
-                s.sel = .Some(i)
-                s.table_y = y
-            }
-        }
-        .TableScroll(dy, most) => s.table_y = std.num.clamp(s.table_y + dy, 0.0, most)
         .QueueScroll(dy, most) => s.queue_y = std.num.clamp(s.queue_y + dy, 0.0, most)
         .OpenMenu(i) => {
             s.menu = .Some(i)
-            s.sel = .Some(i)
             s.menu_pick = 0
         }
         .CloseMenu => s.menu = .None
         .MenuPick(k) => s.menu_pick = k
         // The focus moves in the window loop, which holds the commands.
-        .FocusSearch => {}
+        .FocusSearch => if s.page == .Search { s.now_open = false } else { update(mut s, .Go(.Search)) }
         .NowTab(t) => s.now_tab = t
         .StageStyle(k) => s.stage_style = k
         .Wall => s.wall_timer = false
@@ -643,12 +629,9 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
                 s.problem = t(s.lang, "已加入下一首。", "Added to play next.")
             }
         }
-        .MoveRow(from, to, y) => {
+        .MoveRow(from, to) => {
             s.menu = .None
-            if move_row(mut s, from, to) {
-                s.sel = .Some(to)
-                s.table_y = y
-            }
+            if move_row(mut s, from, to) { reveal(mut s, to) }
         }
         .DeleteList => delete_list(mut s)
     }
@@ -906,18 +889,14 @@ pub const MEDIA_PREV: u32 = 3
 /// No key has this id: it is posted to wake the window's loop, once at start and when paths come in from outside.
 pub const WAKE: u32 = 4
 
-/// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, and ↑ and ↓ move the volume 5%.
-/// With a song table shown, ↑ and ↓ move its selection instead, Enter plays the selected row, L likes it, and M opens its "…" menu.
-/// While that menu is open, its own keys take ↑, ↓, Enter and Escape (`song_menu`), and the window's keys are off.
+/// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓, Page Up, Page Down, Home and
+/// End scroll the page, and on the play page ↑ and ↓ move the volume 5%. Ctrl+A ticks all songs of the page, and Escape ends the ticking.
+/// While a song's menu is open, its own keys take ↑, ↓, Enter and Escape (`song_menu`), and the window's keys are off.
 /// Ctrl (⌘ on macOS) with ↑ or ↓ moves the volume, with ← or → goes to the song before or after, with L opens or closes the play page, with D
 /// likes the song playing, with N makes a playlist, with F goes to the search field, with , to the settings, and with [ back.
 /// The media keys (registered in `main`) play or pause, skip on and skip back, with the window hidden too.
-/// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut.
-/// Space presses a control of the settings that has the focus (on_press).
-/// shortcut: a focused button elsewhere gets Space only after the window's keys, so Space plays or pauses there (Enter still presses it);
-/// upgrade when they are to answer as Lilt's do.
-/// shortcut: while a row is selected, Enter plays the row before a focused button gets it, so a focused button takes Enter only with no row selected;
-/// upgrade when the toolkit lets a focused control keep Enter first.
+/// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut. A
+/// control Tab has come to takes Space and Enter (press).
 priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     let plain = ui.Mods {}
     let cmd = ui.Mods { cmd: true }
@@ -926,13 +905,8 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(.Char { ch: ']' }, plain, .Next)
     v.key(.Left, plain, .SeekBy(-5000))
     v.key(.Right, plain, .SeekBy(5000))
-    // A song table takes the arrows for its selection; with none shown, they move the volume. A song's menu takes its own keys
-    // in its overlay (`song_menu`), since the window's keys sit behind its backdrop. An open list picker takes the arrows and Enter
-    // for its lists, and Escape cancels it, so the table's keys wait while it is open.
-    let rows = table_rows(s)
-    let win_h = v.vp().h
-    let picking = s.adding is .Some(_)
-    if rows > 0 && picking {
+    if s.adding is .Some(_) {
+        // An open list picker takes the arrows and Enter for its lists, and Escape cancels it.
         let last = s.mine.len()
         if last > 0 {
             if s.picker_pick > 0 { v.key(.Up, plain, .PickerPick(s.picker_pick - 1)) }
@@ -940,34 +914,20 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
             v.key(ui.KeyIn.Enter, plain, .AddTo(s.picker_pick))
         }
         v.key(.Escape, plain, .AddCancel)
-    } else if rows > 0 {
-        let up = match s.sel {
-            .Some(i) => { if i > 0 { i - 1 } else { 0u64 } }
-            .None => rows - 1
-        }
-        let down = match s.sel {
-            .Some(i) => { if i + 1 < rows { i + 1 } else { i } }
-            .None => 0u64
-        }
-        v.key(.Up, plain, .SelectAt(up, reveal_y(s, win_h, up)))
-        v.key(.Down, plain, .SelectAt(down, reveal_y(s, win_h, down)))
-        if s.sel is .Some(i) {
-            v.key(ui.KeyIn.Enter, plain, .PlayShelf(i))
-            // L likes the selected row and M opens its menu, as its heart and "…" do.
-            v.key(.Char { ch: 'l' }, plain, like_msg(s, i))
-            v.key(.Char { ch: 'm' }, plain, .OpenMenu(i))
-        }
-        // On a playlist, Alt+↑/↓ moves the selected row one place, and the table follows it.
-        let alt = ui.Mods { opt: true }
-        if s.page == .Mine {
-            if s.sel is .Some(i) {
-                if i > 0 { v.key(.Up, alt, .MoveRow(i, i - 1, reveal_y(s, win_h, i - 1))) }
-                if i + 1 < rows { v.key(.Down, alt, .MoveRow(i, i + 1, reveal_y(s, win_h, i + 1))) }
-            }
-        }
-    } else {
+    } else if s.now_open {
         v.key(.Up, plain, .VolumeBy(0.05))
         v.key(.Down, plain, .VolumeBy(-0.05))
+    } else {
+        let p = s.panes[Area.Page.ix()]
+        let screen = std.num.max(p.view - 40.0, p.view / 2.0)
+        v.key(.Up, plain, .Pane(.Page, .By(-40.0)))
+        v.key(.Down, plain, .Pane(.Page, .By(40.0)))
+        v.key(.PageUp, plain, .Pane(.Page, .By(0.0 - screen)))
+        v.key(.PageDown, plain, .Pane(.Page, .By(screen)))
+        v.key(.Home, plain, .Pane(.Page, .To(0.0)))
+        v.key(.End, plain, .Pane(.Page, .To(p.most)))
+        if can_mark(s) && table_len(s) > 0 { v.key(.Char { ch: 'a' }, cmd, .Mark(.All)) }
+        if s.marks.on { v.key(.Escape, plain, .Mark(.End)) }
     }
     v.key(.Up, cmd, .VolumeBy(0.05))
     v.key(.Down, cmd, .VolumeBy(-0.05))
@@ -985,26 +945,6 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
     v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
-}
-
-/// The rows of the song table that the arrows and Enter act on: none on another page, on the full-screen page, or while a song's menu is open.
-priv fn table_rows(s: State) -> u64 {
-    let shown = s.page == .Local || s.page == .Love || s.page == .Recent || s.page == .Mine || s.page == .Search || s.page == .Shelf || s.page == .Remote
-    let open = s.menu is .Some(_)
-    if shown && !s.now_open && !open { table_len(s) } else { 0u64 }
-}
-
-/// Whether the click on row `i` at `now` (nanoseconds) is the second one within half a second: a double click, which plays the song.
-pub fn second_click(mut s: State, i: u64, now: u64) -> bool {
-    let twice = s.clicked == .Some(i) && now - s.clicked_ns < 500_000_000
-    s.clicked = if twice { .None } else { .Some(i) }
-    s.clicked_ns = now
-    twice
-}
-
-/// What a row's heart sends: the like in the page's own list.
-priv fn like_msg(s: State, i: u64) -> Msg {
-    .LoveShelf(i)
 }
 
 /// The items of a song's menu, from the top: the moves and the removal are on a playlist only.
@@ -1059,16 +999,16 @@ priv fn menu_label(s: State, i: u64, item: MenuItem) -> str {
     }
 }
 
-/// The message a menu item sends for row `i`, as its button does; a move reveals the row it moves to in a table `win_h` tall.
-priv fn menu_msg(s: State, i: u64, item: MenuItem, win_h: f32) -> Msg {
+/// The message a menu item sends for row `i`.
+priv fn menu_msg(i: u64, item: MenuItem) -> Msg {
     match item {
         .Play => .PlayShelf(i)
         .Next => .PlayNext(i)
         .Add => .AddRow(i)
-        .Like => like_msg(s, i)
+        .Like => .LoveShelf(i)
         .Download => .Download(i)
-        .Up => .MoveRow(i, i - 1, reveal_y(s, win_h, i - 1))
-        .Down => .MoveRow(i, i + 1, reveal_y(s, win_h, i + 1))
+        .Up => .MoveRow(i, i - 1)
+        .Down => .MoveRow(i, i + 1)
         .Remove => .RemoveRow(i)
     }
 }
@@ -1226,93 +1166,42 @@ pub fn toggle_loved(mut s: State, t: Track) {
     if s.loves(t.clone()) { s.loved = without(s.loved.clone(), t.id.clone()) } else { s.loved.push(t.clone()) }
 }
 
-/// The songs the rows of the page show; a row played makes them the queue.
+/// Runs `body` over the songs the rows of the page show, which are not copied for it.
+pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
+    match s.page {
+        .Home => body(s.net.heard.list.view_of())
+        .Search => if s.find_tab == .Mine { body(found_mine(s).view_of()) } else { body(s.net.find.songs.list.view_of()) }
+        .Shelf => body(s.shelf.songs.list.view_of())
+        .Local => body(s.library.view_of())
+        .Remote => body(remote_songs(s).view_of())
+        .Love => body(s.loved.view_of())
+        .Recent => body(s.recent.view_of())
+        .Mine => if s.mine_open < s.mine.len() { body(s.mine[s.mine_open].tracks.view_of()) } else { body([]) }
+        .Charts | .Square | .Settings => body([])
+    }
+}
+
+/// The songs of the page's rows; a row played makes them the queue.
 pub fn table_list(s: State) -> Vec<Track> {
-    match s.page {
-        .Home => s.net.heard.list.clone()
-        .Search => if s.find_tab == .Mine { found_mine(s) } else { s.net.find.songs.list.clone() }
-        .Shelf => s.shelf.songs.list.clone()
-        .Local => s.library.clone()
-        .Remote => remote_songs(s)
-        .Love => s.loved.clone()
-        .Recent => s.recent.clone()
-        .Mine => match s.mine.get_cloned(s.mine_open) {
-            .Some(l) => l.tracks
-            .None => Vec.new()
-        }
-        .Charts | .Square | .Settings => Vec.new()
-    }
+    with_songs(s, |songs: [Track]| -> Vec<Track> {
+        let out: Vec<Track> = Vec.new()
+        for t in songs { out.push(t.clone()) }
+        out
+    })
 }
 
-/// How many songs the table shows, counted without copying them.
-pub fn table_len(s: State) -> u64 {
-    match s.page {
-        .Home => s.net.heard.list.len()
-        .Search => if s.find_tab == .Mine { found_mine(s).len() } else { s.net.find.songs.list.len() }
-        .Shelf => s.shelf.songs.list.len()
-        .Local => s.library.len()
-        .Remote => remote_songs(s).len()
-        .Love => s.loved.len()
-        .Recent => s.recent.len()
-        .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.len() } else { 0u64 }
-        .Charts | .Square | .Settings => 0u64
-    }
-}
+/// How many songs the page's rows show.
+pub fn table_len(s: State) -> u64 { with_songs(s, |songs: [Track]| -> u64 { songs.len() }) }
 
-/// The song in row `i` of the table, copied alone, so a long table costs only the rows it draws; None past its end.
+/// The song in row `i` of the page, copied alone; None past its end.
 pub fn table_track(s: State, i: u64) -> Option<Track> {
-    match s.page {
-        .Home => s.net.heard.list.get_cloned(i)
-        .Search => if s.find_tab == .Mine { found_mine(s).get_cloned(i) } else { s.net.find.songs.list.get_cloned(i) }
-        .Shelf => s.shelf.songs.list.get_cloned(i)
-        .Local => s.library.get_cloned(i)
-        .Remote => remote_songs(s).get_cloned(i)
-        .Love => s.loved.get_cloned(i)
-        .Recent => s.recent.get_cloned(i)
-        .Mine => if s.mine_open < s.mine.len() { s.mine[s.mine_open].tracks.get_cloned(i) } else { .None }
-        .Charts | .Square | .Settings => .None
-    }
+    with_songs(s, |songs: [Track]| -> Option<Track> { if i < songs.len() { .Some(songs[i].clone()) } else { .None } })
 }
 
 /// The height of the list the picker's lists scroll in: a row of 32 pt each, at most 160 pt.
 priv fn picker_list_h(s: State) -> f32 {
     let rows = s.mine.len().to_f32() * 32.0
     if rows > 160.0 { 160.0 } else { rows }
-}
-
-/// The picker's height while it is open, measured to within a point: its title row (about 25 pt), a gap, the lists' box, and the 12 pt
-/// under them. With no list, the hint line (16 pt) and its gap stand in for the box.
-priv fn picker_h(s: State) -> f32 {
-    let none = if s.mine.is_empty() { 24.0 } else { 0.0 }
-    25.0 + 8.0 + picker_list_h(s) + 12.0 + none
-}
-
-/// The song table's height: the window less the strip, the player bar, and the page above the table. That is the top bar, the gap,
-/// the page's actions (a list's are 56 pt, the search's are its chips and note, SEARCH_TOP_H, the others' 50),
-/// the picker while it is open, and the column titles.
-/// shortcut: the page's chrome is counted here, not read back from the layout; a page that changes its chrome must change this too,
-/// and the layout test checks each page.
-priv fn table_view_h(s: State, win_h: f32) -> f32 {
-    let actions = if s.page == .Mine { 56.0 } else if s.page == .Search { SEARCH_TOP_H } else { 50.0 }
-    let picker = if s.adding is .Some(_) { picker_h(s) } else { 0.0 }
-    let above = PAGE_TOP + TOP_H + PAGE_GAP + actions + picker + HEAD_H
-    std.num.max(win_h - STRIP_H - BAR_H - above, ROW_H)
-}
-
-/// The table's visible height and how far its rows can scroll (0 when they all fit).
-priv fn table_span(s: State, win_h: f32) -> (f32, f32) {
-    let view = table_view_h(s, win_h)
-    let most = table_len(s).to_f32() * ROW_H - view
-    (view, std.num.max(most, 0.0))
-}
-
-/// The offset that brings row `i` into view with the least scrolling: unchanged when it shows already.
-priv fn reveal_y(s: State, win_h: f32, i: u64) -> f32 {
-    let (view, most) = table_span(s, win_h)
-    let top = std.num.clamp(s.table_y, 0.0, most)
-    let row = i.to_f32() * ROW_H
-    let y = if row < top { row } else if row + ROW_H > top + view { row + ROW_H - view } else { top }
-    std.num.clamp(y, 0.0, most)
 }
 
 /// The name for a new list: 列表 N, with N the first number from the count on that no list has.
@@ -1512,76 +1401,61 @@ pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sy
 }
 
 priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    if s.page == .Settings { return settings_page(s, mut v, c) }
-    let pane = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 0.0, specified: true } })
-    v.col("page", ui.Box { w: .Fill, h: .Fill, style: pane }) { mut v =>
-        page_top(s, mut v, c)
-        v.spacer("page-top-gap", .Fill, .Fixed { pt: PAGE_GAP })
+    v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         match s.page {
-            .Local => {
-                if s.library.is_empty() { empty(s, mut v, c) } else { list_page(s, mut v, c) }
-            }
-            .Remote => {
-                remote_page(s, mut v, c)
-            }
-            .Search => {
-                search_page(s, mut v, c)
-            }
             .Home | .Charts | .Square => cards_page(s, mut v, c)
-            .Shelf => shelf_page(s, mut v, c)
-            .Settings => {}
-            .Love => {
-                if s.loved.is_empty() {
-                    placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it."))
-                } else {
-                    table_actions(s, mut v, c, true, false)
-                    track_table(s, mut v, c)
-                }
-            }
-            .Recent => {
-                if s.recent.is_empty() {
-                    placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet."))
-                } else {
-                    table_actions(s, mut v, c, true, false)
-                    track_table(s, mut v, c)
-                }
-            }
-            .Mine => mine_page(s, mut v, c)
+            .Settings => settings_page(s, mut v, c)
+            _ => track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () { page_head(s, mut v, c) }, |mut v: ui.View<Msg>| -> () { page_foot(s, mut v, c) })
         }
     }
 }
 
-/// The page's top bar: its title and what it holds on the left, and the search field on the right, which searches on Enter or its button.
-priv fn page_top(s: State, mut v: ui.View<Msg>, c: Palette) {
+/// What stands over the songs of a page.
+priv fn page_head(s: State, mut v: ui.View<Msg>, c: Palette) {
+    page_top(s, mut v, c)
+    match s.page {
+        .Search => search_top(s, mut v, c)
+        .Remote => remote_top(s, mut v, c)
+        .Mine => mine_actions(s, mut v, c)
+        .Local => if !s.library.is_empty() { table_actions(s, mut v, c, false, true) }
+        _ => if table_len(s) > 0 { table_actions(s, mut v, c, true, false) }
+    }
+    if s.adding is .Some(t) { picker(s, t, mut v, c) }
+}
+
+/// What follows the songs of a page, or stands in their place while there are none.
+priv fn page_foot(s: State, mut v: ui.View<Msg>, c: Palette) {
+    if table_len(s) > 0 {
+        return match s.page {
+            .Shelf => load_line(s, mut v, c, s.shelf.songs.load)
+            .Search => load_line(s, mut v, c, s.net.find.songs.load)
+            _ => {}
+        }
+    }
+    match s.page {
+        .Local => empty(s, mut v, c)
+        .Shelf => load_line(s, mut v, c, s.shelf.songs.load)
+        .Search => if s.net.find.songs.load == .Here { placeholder(mut v, c, t(s.lang, "没有找到。", "No results.")) } else { load_line(s, mut v, c, s.net.find.songs.load) }
+        .Remote => remote_foot(s, mut v, c)
+        .Love => placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it."))
+        .Recent => placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet."))
+        .Mine => placeholder(mut v, c, t(s.lang, "列表还是空的。在别的页面右键点歌曲，选「加入歌单」。", "This playlist is empty. Right-click a song on another page and choose “Add to playlist”."))
+        .Home | .Charts | .Square | .Settings => {}
+    }
+}
+
+/// The page's title, and what it holds.
+pub fn page_top(s: State, mut v: ui.View<Msg>, c: Palette) {
     let title = v.style(ui.Style { font: font(22.0, ui.FACE_BOLD), color: .Some(c.text) })
     let sub = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let pill = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(13.0, 0.0) })
-    let pill_text = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    v.row("topbar", ui.Box { h: .Fixed { pt: TOP_H }, gap: 12.0, align: .Center }) { mut v =>
-        v.col("topbar-text", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-            v.text("page-title", title_of(s), title)
-            v.text("page-sub", subtitle_of(s), sub)
-        }
-        // The field's label is the hint it shows while it is empty.
-        v.field("search-field", t(s.lang, "搜索歌曲", "Search songs"), s.query.clone(), ui.FieldSpec { w: .Fixed { pt: SEARCH_W } }, |move q: str| -> Msg { .Query(q) })
-        keep_arrows(mut v)
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Submit)
-        v.row("search-go", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, style: pill }) { mut v =>
-            v.on_click(.Submit)
-            v.text("search-go-label", t(s.lang, "搜索", "Search"), pill_text)
-        }
+    v.col("page-top", ui.Box { w: .Fill, h: .Fixed { pt: TOP_H + PAGE_GAP }, gap: 4.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.text("page-title", title_of(s), title)
+        v.text("page-sub", subtitle_of(s), sub)
     }
 }
 
-/// The search field of the top bar, which Ctrl+F focuses. The path is the one the window gives the top bar.
-pub fn search_field_id() -> ui.Id {
-    ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("topbar").child("search-field")
-}
-
-/// The song table's list, at the path the window gives it on a library page.
-pub fn tracks_id() -> ui.Id {
-    ui.Id.root().child("window").child("root").child("main").child("content").child("page").child("tracks")
-}
+/// The search page's field, which Ctrl+F focuses.
+pub fn search_field_id() -> ui.Id { Area.Page.id().child("list").child("body").child("head").child("search-row").child("search-field") }
 
 /// The line under a page's title: what the page holds.
 priv fn subtitle_of(s: State) -> str {
@@ -1649,8 +1523,8 @@ priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
     v.text("placeholder", words, st)
 }
 
-/// A user list's page: its play-all and delete buttons, then its songs. A row's "…" menu takes a song out of the list.
-priv fn mine_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+/// The actions of one of the user's lists: play it, download it, delete it.
+priv fn mine_actions(s: State, mut v: ui.View<Msg>, c: Palette) {
     let accent = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
     let on_accent = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
     let btn = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
@@ -1671,11 +1545,6 @@ priv fn mine_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.on_click(.DeleteList)
             v.text("mine-delete-label", if armed { t(s.lang, "再点一次，删除这个列表", "Tap again to delete this playlist") } else { t(s.lang, "删除列表", "Delete playlist") }, ink)
         }
-    }
-    if empty {
-        placeholder(mut v, c, t(s.lang, "列表还是空的。在别的页面点歌曲右边的「⋯」，选「加入歌单」。", "This playlist is empty. Open the “…” on a song on another page and choose “Add to playlist”."))
-    } else {
-        track_table(s, mut v, c)
     }
 }
 
@@ -1713,7 +1582,7 @@ priv fn picker(s: State, song: Track, mut v: ui.View<Msg>, c: Palette) {
 priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
     let big = v.style(ui.Style { font: font(15.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
     let small = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    v.col("empty", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+    v.col("empty", ui.Box { h: .Fixed { pt: 360.0 }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
         draw_icon(mut v, c, "empty-icon", .Note, 40.0, c.faint)
         v.text("empty-title", t(s.lang, "还没有本地音乐", "No local music yet"), big)
         if has_dialogs() {
@@ -1728,12 +1597,6 @@ priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.text("empty-hint", t(s.lang, "启动时传入文件或文件夹：bloodlx <路径>", "Pass files or a folder at start: bloodlx <path>"), small)
         }
     }
-}
-
-/// The local page: play all and shuffle over the queue, then its songs.
-priv fn list_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    table_actions(s, mut v, c, false, true)
-    track_table(s, mut v, c)
 }
 
 /// The actions over a song table: play all, and shuffle where the table is the queue.
@@ -1761,22 +1624,6 @@ priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, sh
     }
 }
 
-/// The column titles of a song table, over its rows: the same row as the table's, so a table that is loading keeps its place.
-priv fn track_head(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let head = v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.faint) })
-    let head_time = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Right), color: .Some(c.faint) })
-    // The titles share the rows' gap and left padding, so each sits over its column.
-    v.row("track-head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: ROW_GAP, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        v.text_box("head-no", "#", .Fixed { pt: NO_COL }, .Hug, head)
-        v.spacer("head-cover", .Fixed { pt: ROW_COVER }, .Fixed { pt: 1.0 })
-        v.text_box("head-name", t(s.lang, "标题", "Title"), .Fill, .Hug, head)
-        v.text_box("head-format", t(s.lang, "格式", "Format"), .Fixed { pt: FORMAT_COL }, .Hug, head)
-        v.text_box("head-time", t(s.lang, "时长", "Time"), .Fixed { pt: TIME_COL }, .Hug, head_time)
-        v.spacer("head-love", .Fixed { pt: LOVE_COL }, .Fixed { pt: 1.0 })
-        v.spacer("head-more", .Fixed { pt: MORE_COL }, .Fixed { pt: 1.0 })
-    }
-}
-
 /// `n` placeholder rows of `h` points, `gap` apart, while a request runs: a cover block and two bars where a song's name and singer go.
 /// shortcut: the bars stay still, and the grids (the boards, the recommended lists) keep their text while loading, upgrade when a grid needs placeholders too.
 priv fn skeleton_rows(mut v: ui.View<Msg>, c: Palette, n: u64, h: f32, gap: f32) {
@@ -1785,7 +1632,7 @@ priv fn skeleton_rows(mut v: ui.View<Msg>, c: Palette, n: u64, h: f32, gap: f32)
     v.col("skeleton", ui.Box { w: .Fill, gap: gap }) { mut v =>
         for i in 0..n {
             v.row("skel-$i", ui.Box { h: .Fixed { pt: h }, gap: 12.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-                v.rect("skel-cover-$i", ui.Box { w: .Fixed { pt: ROW_COVER }, h: .Fixed { pt: ROW_COVER }, style: block })
+                v.rect("skel-cover-$i", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, style: block })
                 v.col("skel-text-$i", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                     v.rect("skel-name-$i", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 12.0 }, style: bar })
                     v.rect("skel-sub-$i", ui.Box { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 10.0 }, style: bar })
@@ -1793,93 +1640,6 @@ priv fn skeleton_rows(mut v: ui.View<Msg>, c: Palette, n: u64, h: f32, gap: f32)
             }
         }
     }
-}
-
-/// A table of songs. A click selects a row; its number, or a double click on the row, plays the song (play_row),
-/// its heart likes it, and its "…" opens the song's menu. Only the rows in the window are built, and the wheel moves the window (TableScroll).
-priv fn track_table(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let shelf = s.page != .Local
-    let no = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.faint) })
-    let dim = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let time = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.faint) })
-    // Faint text is too dim on the selected fill, so the playing row's time is muted.
-    let time_on = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.muted) })
-    let cover = v.style(ui.Style { bg: .Some(c.hover), radius: 6.0 })
-    let dot = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0 })
-    if s.adding is .Some(t) { picker(s, t, mut v, c) }
-    track_head(s, mut v, c)
-    // The list lays its rows from `first` at `top`, so the rows through the window (and a row or two past its edge) are the only ones built.
-    let n = table_len(s)
-    let win_h = v.vp().h
-    let (_, most) = table_span(s, win_h)
-    let top = std.num.clamp(s.table_y, 0.0, most)
-    let first = (top / ROW_H).to_u64()
-    let end = std.num.min(n, first + (win_h / ROW_H).to_u64() + 3)
-    let at = ui.ListAt { first: first, end: end, anchor: first, top: first.to_f32() * ROW_H - top, sticky: Option<ui.Sticky>.None, count: n }
-    v.list("tracks", ui.Box { h: .Fill }, at) { mut v =>
-        let playing = match s.queue.current() {
-            .Some(cur) => cur.id
-            .None => ""
-        }
-        for i in first..end {
-            let .Some(tr) = table_track(s, i) else { continue }
-            let on = if shelf { tr.id == playing } else { s.queue.at == .Some(i) }
-            let picked = s.sel == .Some(i)
-            let loved = s.loves(tr)
-            let row = v.style(ui.Style {
-                pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }
-                radius: 8.0
-                bg: if picked { .Some(c.press) } else { .None }
-                hover_bg: .Some(if picked { c.press } else { c.hover })
-            })
-            let name = v.style(ui.Style { font: font(14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(c.text) })
-            let singer = if tr.singer.is_empty() { t(s.lang, "本地文件", "Local file") } else { tr.singer.clone() }
-            let sub = if tr.album.is_empty() { singer.clone() } else { "${singer} · ${tr.album}" }
-            let fmt_text = if tr.source == "local" { tag_label(tr.path.clone(), s.lang) } else { "" }
-            v.row("row-$i", ui.Box { h: .Fixed { pt: ROW_H }, gap: ROW_GAP, align: .Center, style: row }) { mut v =>
-                v.on_click(.SelectRow(i))
-                // The number plays the song: a dot where it is the one playing, an arrow where the row is selected.
-                v.row("no-$i", ui.Box { w: .Fixed { pt: NO_COL }, align: .Center }) { mut v =>
-                    v.on_click(.PlayShelf(i))
-                    v.describe(0u8, t(s.lang, "播放 ${tr.name}", "Play ${tr.name}"))
-                    if on {
-                        v.rect("dot-$i", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
-                    } else if picked {
-                        draw_icon(mut v, c, "play-icon-$i", .Play, 14.0, c.text)
-                    } else {
-                        v.text("no-text-$i", "${i + 1}", no)
-                    }
-                }
-                // shortcut: each row keeps the placeholder, as only the song that plays has its picture in the window, where mygo-music shows each song's picture; upgrade when every row can hold its picture.
-                v.row("cover-$i", ui.Box { w: .Fixed { pt: ROW_COVER }, h: .Fixed { pt: ROW_COVER }, align: .Center, justify: .Center, style: cover }) { mut v =>
-                    draw_icon(mut v, c, "cover-icon-$i", .Note, 18.0, c.faint)
-                }
-                v.col("name-col-$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                    v.text("name-$i", tr.name.clone(), name)
-                    v.text("sub-$i", sub, dim)
-                }
-                v.text_box("format-$i", fmt_text, .Fixed { pt: FORMAT_COL }, .Hug, dim)
-                v.text_box("time-$i", format_interval(tr.interval_ms), .Fixed { pt: TIME_COL }, .Hug, if on { time_on } else { time })
-                v.row("love-$i", ui.Box { w: .Fixed { pt: LOVE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.on_click(like_msg(s, i))
-                    v.describe(0u8, if loved { t(s.lang, "取消喜欢 ${tr.name}", "Unlike ${tr.name}") } else { t(s.lang, "喜欢 ${tr.name}", "Like ${tr.name}") })
-                    draw_icon(mut v, c, "love-icon-$i", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.accent } else { c.faint })
-                }
-                v.row("more-$i", ui.Box { w: .Fixed { pt: MORE_COL }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.on_click(.OpenMenu(i))
-                    v.describe(0u8, t(s.lang, "打开 ${tr.name} 的菜单", "Open the menu for ${tr.name}"))
-                    draw_icon(mut v, c, "more-icon-$i", .More, 16.0, c.muted)
-                }
-            }
-        }
-    }
-    // The wheel moves the window by its points; the table stops them at its first and last row. Clicks and keys pass on.
-    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
-        match e.kind {
-            .Wheel { dx: _, dy, precise: _ } => .Send(.TableScroll(dy, most))
-            _ => .Pass
-        }
-    })
 }
 
 /// A song's menu, opened by its "…": play, add to a list, like or unlike, and on a list take it out. A click outside the card, or Escape,
@@ -1898,14 +1658,13 @@ priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
         let item_text = v.style(ui.Style { font: font(14.0, ui.FACE_REGULAR), color: .Some(c.text) })
         let items = menu_items(s, i)
         let pick = std.num.min(s.menu_pick, items.len() - 1)
-        let win_h = v.vp().h
         v.stack("song-menu", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
             // The menu's keys are its own, since the window's sit behind its backdrop: ↑ and ↓ move the highlight, Enter presses the item
             // it is on, and Escape closes the menu.
             let plain = ui.Mods {}
             if pick > 0 { v.key(.Up, plain, .MenuPick(pick - 1)) }
             if pick + 1 < items.len() { v.key(.Down, plain, .MenuPick(pick + 1)) }
-            v.key(ui.KeyIn.Enter, plain, menu_msg(s, i, items[pick], win_h))
+            v.key(ui.KeyIn.Enter, plain, menu_msg(i, items[pick]))
             v.key(.Escape, plain, .CloseMenu)
             v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
             v.rect("menu-backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
@@ -1918,7 +1677,7 @@ priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
                         let item = items[k]
                         let st = if k == pick { item_on } else { item_row }
                         v.row("menu-$k", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: st }) { mut v =>
-                            v.on_click(menu_msg(s, i, item, win_h))
+                            v.on_click(menu_msg(i, item))
                             v.text("menu-$k-label", menu_label(s, i, item), item_text)
                         }
                     }
@@ -1975,7 +1734,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     let c = cmds
     // A select's list that goes gives the focus back to its select.
     if sent is .Prefs(p) && (p is .Pick(_, _) || p is .Shut(_)) { c.focus(st.prefs.list.of) }
-    let msg: Msg = if sent is .SelectRow(i) && second_click(mut st, i, std.sys.Clock.now()) { .PlayShelf(i) } else { taken(mut st, sent) }
+    let msg = taken(mut st, sent)
     let was = st.playing
     let ticked = match msg.clone() {
         .Tick(_) => true
@@ -2020,10 +1779,18 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             c.after(std.time.millis(600), .HintShow(st.hint.run))
         }
         .FocusSearch => {
-            // The field is on the page, so the play page over it closes. The settings have none: they give way to the search page.
-            st.now_open = false
-            if st.page == .Settings { update(mut st, .Go(.Search)) }
+            update(mut st, .FocusSearch)
             c.focus(search_field_id())
+        }
+        .Pane(a, .Over(row)) => {
+            update(mut st, .Pane(a, .Over(row)))
+            c.after(std.time.millis(120), .Pane(a, .Rest(st.panes[a.ix()].run)))
+        }
+        .MoveRow(from, to) => {
+            // The keyboard stays on the song it moves.
+            let on_it = st.ring == row_id(from)
+            update(mut st, .MoveRow(from, to))
+            if on_it { c.focus(row_id(to)) }
         }
         .Import => {
             let _ = begin_import(mut st)
@@ -2068,7 +1835,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
-        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Prefs(.Over(_, _, _)) => {}
+        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Prefs(.Over(_, _, _)) => {}
         _ => {
             st.hint.shown = false
             st.hint.run += 1
@@ -2089,23 +1856,50 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     c
 }
 
-/// What only the window knows between two pictures: the control that is held down, and how far the parts scroll. True when that changes the picture.
+/// What only the window knows between two pictures: the control that is held down, the one Tab has come to, and how the parts that scroll lie.
+/// True when that changes the picture.
 pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    let news = scene.pressed() != s.pressed
+    let ring = shown_focus(mut s, scene)
+    let came = ring != s.ring && !ring.is_none()
+    let news = scene.pressed() != s.pressed || ring != s.ring
     s.pressed = scene.pressed()
+    s.ring = ring
+    let at = scene.rect_of(ring)
     for a in [Area.Page, Area.Side, Area.Queue] {
-        let at = a.id()
-        let .Some(view) = scene.rect_of(at) else { continue }
-        let .Some(body) = scene.rect_of(at.child("list").child("body")) else { continue }
+        let .Some(view) = scene.rect_of(a.id()) else { continue }
+        let list = a.id().child("list").child("body")
+        let .Some(body) = scene.rect_of(list) else { continue }
+        let p = s.panes[a.ix()]
         let most = std.num.max(body.h - view.h, 0.0)
-        if std.f32.abs(most - s.panes[a.ix()].most) > 0.5 {
-            let p = s.panes[a.ix()]
+        let head = match scene.rect_of(list.child("head")) {
+            .Some(h) => h.y + h.h - body.y
+            .None => 0.0
+        }
+        if std.f32.abs(most - p.most) > 0.5 || std.f32.abs(head - p.head) > 0.5 || std.f32.abs(view.h - p.view) > 0.5 {
+            p.view = view.h
+            p.head = head
             p.take(.Fits(most))
-            s.panes[a.ix()] = p
             news = true
         }
+        // Tab came to a control near the part's edge, or half behind it: the part jumps until the one after it shows too, as Tab finds only what
+        // shows. It does not glide there, so a Tab held down does not run ahead of it.
+        if came && (if s.pop is .Queue { a is .Queue } else { s.pop is .None }) && at is .Some(r) && r.x >= view.x && r.x < view.x + view.w && r.h < view.h / 3.0 {
+            // How far the next control is off: on the settings it is far, elsewhere as far as this one is high.
+            let room = if a is .Page && s.page == .Settings { REVEAL } else { r.h }
+            let by = std.num.min(std.num.max(r.y + r.h + room - view.y - view.h, 0.0), r.y - room - view.y)
+            if by != 0.0 && r.y + r.h > view.y && r.y < view.y + view.h {
+                p.take(.To(view.y - body.y + by))
+                p.visit += 1
+            }
+        }
+        s.panes[a.ix()] = p
     }
-    learn_focus(mut s, scene) || news
+    let ring_at = if !is_row(s, ring) && wants_ring(scene, ring) { at } else { Option<ui.Rect>.None }
+    if ring_at != s.ring_at {
+        s.ring_at = ring_at
+        news = true
+    }
+    find_group(mut s, scene) || news
 }
 
 pub fn main() -> u8 {

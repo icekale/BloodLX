@@ -49,7 +49,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/settings.png` | 设置页的开头：外观组，和播放与音质组的前几行 |
 | `/tmp/bloodlx-shots/shot/settings-eq.png` | 设置页滚到「均衡器」：十段滑块和「全部归零」；下面是歌词组和音源组的开头 |
 | `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页滚到「网盘」：地址、账号和密码三个输入框，密码只显示为圆点（示例地址和假账号，不是真实的）；下面是应用与更新组 |
-| `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页滚到「快捷键」：每行是说明和按键，十三行中的最后一行在窗口下面 |
+| `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页滚到「快捷键」：每行是说明和按键，十四行中看得到前十一行 |
 | `/tmp/bloodlx-shots/shot/sources.png` | 设置页滚到「音源」：三个示例音源（示例名字），每行有版本、平台、文件、上次失败的原因、上移下移、删除和开关；下面是默认搜索平台 |
 | `/tmp/bloodlx-shots/shot/sources-import.png` | 同上，导入中：六步停在第 3 步「确认」，示例音源 D 等待安装 |
 | `/tmp/bloodlx-shots/shot/sources-result.png` | 同上，导入结束：六步停在第 6 步「结果」 |
@@ -70,7 +70,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/narrow-charts.png` | 排行榜页 |
 | `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的开头：外观组 |
 | `/tmp/bloodlx-shots/shot/narrow-settings-en.png` | 同上，English |
-| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 设置页滚到「快捷键」，看得到前八行 |
+| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 设置页滚到「快捷键」，看得到前七行 |
 | `/tmp/bloodlx-shots/shot/narrow-play-lyric.png` | 全屏播放页，歌词：封面缩到 137 点，歌词窗格 380 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-stage.png` | 全屏播放页，舞台：放不下封面，舞台 520 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-up-next.png` | 全屏播放页，待播放 |

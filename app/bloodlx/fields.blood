@@ -65,16 +65,14 @@ pub fn setting(mut v: ui.View<Msg>, c: Palette, key: str, label: str, about: str
 /// The ring of the segments, the switches, the setting buttons and the selects.
 priv const RING: u32 = 0x30a46cu32
 
-/// Lilt's ring, 1 point off the control whose stack it is drawn in, `w` by `h` with corners `r`: only while the keyboard is on it.
-pub fn ring(s: State, mut v: ui.View<Msg>, w: f32, h: f32, r: f32, ink: ui.Color) {
-    if s.prefs.focus == v.scope_id() { ring_at(mut v, 0.0, w, h, r, ink) }
-}
-
-/// The ring round a box `x` points into the stack.
-priv fn ring_at(mut v: ui.View<Msg>, x: f32, w: f32, h: f32, r: f32, ink: ui.Color) {
+/// Lilt's ring, 1 point off a box of the control whose stack is open: `w` by `h` with corners `r`, at `x` and `y`. It shows while the keyboard is
+/// on the control. Its node is there all the time and says that the control has a ring of its own (wants_ring).
+priv fn own_ring(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, r: f32, ink: ui.Color) {
+    let on = s.ring == v.scope_id()
     v.canvas("ring", ui.Size { w: 1.0, h: 1.0 }) { mut cx, _t =>
+        if !on { return }
         let st = ui.canvas.StrokeStyle { width: 2.0, ink }
-        let (left, top, right, foot, q) = (x - 2.0, -2.0f32, x + w + 2.0, h + 2.0, r + 2.0)
+        let (left, top, right, foot, q) = (x - 2.0, y - 2.0, x + w + 2.0, y + h + 2.0, r + 2.0)
         let half: f32 = 3.14159265
         cx.line(ui.canvas.Pt.new(left + q, top), ui.canvas.Pt.new(right - q, top), st)
         cx.line(ui.canvas.Pt.new(left + q, foot), ui.canvas.Pt.new(right - q, foot), st)
@@ -102,20 +100,14 @@ priv fn surface_look(c: Palette, bg: ui.Color, edge: ui.Color) -> ui.Style {
     ui.Style { bg: .Some(bg), border: .Some(edge), border_w: 1.0, radius: 8.0, transition: .Snap, ..shade }
 }
 
-/// The control whose box is open sends `msg` for a press, Enter and Space. Elsewhere Space plays and pauses; on the settings it presses the
-/// control with the focus, as in Lilt.
-priv fn on_press(mut v: ui.View<Msg>, move msg: Msg) {
-    v.on_key(.Space, ui.Mods {}, msg.clone())
-    v.on_click(move msg)
+/// Whether the window draws its ring round `id` while the keyboard is on it (ring_box). A field shows it by its caret and its edge, and others by
+/// a ring of their own. And a part that scrolls or moves the window is no control, though Tab stops there too.
+pub fn wants_ring(scene: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let part = scene.a11y.node(id) is .Some(n) && (n.role is .Group || n.role is .ListItem)
+    !part && scene.field_route(id) is .None && scene.rect_of(id.child("ring")) is .None
 }
 
 // ---- Buttons ----
-
-/// A quiet icon alone, 30 points wide.
-pub fn small_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, move msg: Msg) {
-    icon_button(s, mut v, c, key, label, icon, 14.0, c.muted, msg.clone())
-    v.on_key(.Space, ui.Mods {}, move msg)
-}
 
 /// A button with a word. A `danger` button takes something away for good.
 pub fn button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, danger: bool, move msg: Msg) {
@@ -133,13 +125,13 @@ priv fn word_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: 
     let w = std.num.max(std.f32.ceil(v.measure_text(label, face)) + if link { 43.0 } else { 30.0 }, 80.0)
     let (bg, edge) = surface(c, v.hover_within(id), s.pressed == id, danger)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, style: v.style(surface_look(c, bg, edge)) }) { mut v =>
-        on_press(mut v, move msg)
+        press(s, mut v, move msg)
         v.describe(0u8, label)
         v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
             v.text("label", label, v.style(ui.Style { font: face, color: .Some(if danger { c.danger } else { c.text }) }))
             if link { draw_icon(mut v, c, "icon", .ArrowUpRight, 13.0, c.muted) }
         }
-        ring(s, mut v, w, 32.0, 8.0, rgb(RING))
+        own_ring(s, mut v, 0.0, 0.0, w, 32.0, 8.0, rgb(RING))
     }
 }
 
@@ -151,13 +143,13 @@ pub fn toggle(s: State, mut v: ui.View<Msg>, key: str, label: str, on: bool, mov
     let off = rgb(if s.is_dark { 0x5a5a60u32 } else { 0xbcbcc1u32 })
     let look = v.style(ui.Style { bg: .Some(off.mix_srgb(rgb(RING), k)), radius: 10.0, transition: .Snap })
     v.stack(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, style: look }) { mut v =>
-        on_press(mut v, move msg)
+        press(s, mut v, move msg)
         v.describe(ui.SELECTABLE | if on { ui.CHECKED } else { 0u8 }, label)
         v.row("knob-at", ui.Box { w: .Fill, h: .Fill, pad: sides(2.0 + 16.0 * k, 2.0, 0.0, 2.0) }) { mut v =>
             let knob = ui.Style { bg: .Some(rgb(WHITE_INK)), radius: 8.0, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: black(0.25).a, transition: .Snap }
             v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(knob) })
         }
-        ring(s, mut v, 36.0, 20.0, 10.0, rgb(RING))
+        own_ring(s, mut v, 0.0, 0.0, 36.0, 20.0, 10.0, rgb(RING))
     }
 }
 
@@ -210,7 +202,7 @@ pub fn segments(s: State, mut v: ui.View<Msg>, c: Palette, key: str, labels: Vec
                 }
             }
         }
-        if s.prefs.focus == id { part_at(mut v, "ring-at", 0.0, 3.0) { mut v => ring_at(mut v, 3.0 + on.to_f32() * slot, slot, 26.0, 5.0, rgb(RING)) } }
+        own_ring(s, mut v, 3.0 + on.to_f32() * slot, 3.0, slot, 26.0, 5.0, rgb(RING))
     }
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         let i = std.num.min((std.num.max(e.x - 3.0, 0.0) / slot).to_u64(), n - 1)
@@ -224,7 +216,9 @@ pub fn segments(s: State, mut v: ui.View<Msg>, c: Palette, key: str, labels: Vec
             .Down { button, .. } if button is .Left => .Send(.Prefs(.Over(id, i, true)))
             .Up { button } if button is .Left && inside => .Send(pick(i))
             .Up { .. } | .Cancel => .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
-            .Key { key: k, .. } if k is .Space => .Take
+            .Wheel { dx: _, dy, precise } => .Send(wheel(.Page, dy, precise))
+            // Where only a click left the focus, Space stays the music's (press).
+            .Key { key: k, .. } if k is .Space => if s.ring == id { .Take } else { .Pass }
             .Key { key: k, .. } => {
                 let to = match k {
                     .Right | .Down => (on + 1) % n
@@ -312,7 +306,7 @@ pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, n
             words(mut v, "name", names[on], 13.0, ui.FACE_REGULAR, c.text)
             chevron(mut v, 14.0, c.muted.mix_srgb(c.text, k), k)
         }
-        ring(s, mut v, w, 32.0, 8.0, rgb(RING))
+        own_ring(s, mut v, 0.0, 0.0, w, 32.0, 8.0, rgb(RING))
     }
     // The list is as wide as its longest name.
     let wide = std.num.max(w, 108.0)
@@ -321,7 +315,7 @@ pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, n
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         let by_key = match e.kind {
             .Down { button, .. } if button is .Left => false
-            .Key { key: k, .. } if k is .Enter || k is .Space || k is .Up || k is .Down => true
+            .Key { key: k, .. } if k is .Enter || k is .Up || k is .Down || k is .Space && s.ring == id => true
             // A press that goes on to the list chooses where it ends.
             .Move if open => return match s.prefs.list.under(e.rect.x + e.x, e.rect.y + e.y) {
                 .Some(i) => if i == s.prefs.list.hot { .Pass } else { .Send(.Prefs(.At(i, false))) }
@@ -332,6 +326,7 @@ pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, n
                 .None => .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
             }
             .Up { .. } | .Cancel => return .Send(.Prefs(.Over(ui.Id.none(), 0, false)))
+            .Wheel { dx: _, dy, precise } => return .Send(wheel(.Page, dy, precise))
             _ => return .Pass
         }
         let picks: Vec<Msg> = []
@@ -465,7 +460,7 @@ priv fn list_keys(mut v: ui.View<Msg>, l: Choices) {
 /// The box of a text field, 32 points high, with `right` points free at its end.
 priv fn field_look(s: State, mut v: ui.View<Msg>, c: Palette, id: ui.Id, empty: bool, right: f32) -> ui.FieldSpec {
     let (rest, warm) = if c.is_dark { (0x3f3f46u32, 0x6c6c72u32) } else { (0xd9d9deu32, 0xa9a9adu32) }
-    let edge = if s.prefs.focus == id { 0x30a46cu32 } else if v.hover_within(id) { warm } else { rest }
+    let edge = if s.ring == id { RING } else if v.hover_within(id) { warm } else { rest }
     let ink = rgb(if c.is_dark { 0xf4f4f5u32 } else { 0x18181bu32 })
     // The hint is drawn in the field's own ink, so an empty field has the hint's.
     let shown = if empty { rgb(if c.is_dark { 0xa1a1aau32 } else { 0x71717au32 }) } else { ink }
@@ -490,7 +485,6 @@ pub fn text_field(s: State, mut v: ui.View<Msg>, c: Palette, key: str, hint: str
         if crossed {
             v.row("wipe-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
                 icon_button(s, mut v, c, "wipe", t(s.lang, "清空", "Clear"), .Close, 12.0, c.muted, change(""))
-                v.on_key(.Space, ui.Mods {}, change(""))
             }
         }
     }
@@ -510,8 +504,8 @@ pub fn secret_field(s: State, mut v: ui.View<Msg>, c: Palette, key: str) {
 /// A slider `long` points long, lying or `upright`, at the share `at` of its way. The green runs from the share `from` to the knob. A press, a drag and
 /// the arrow keys, which go by `step`, send `send` with the new share. `label` is its name for a screen reader, with its value.
 pub fn slider(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, long: f32, upright: bool, at: f32, from: f32, step: f32, send: |f32| -> Msg) {
-    let id = v.scope_id().child(key)
     let (w, h) = if upright { (24.0f32, long) } else { (long, 24.0f32) }
+    let knob = slider_pt(at, long, upright)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
             match e.kind {
@@ -525,17 +519,16 @@ pub fn slider(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, l
         v.on_key(.Down, ui.Mods {}, send(less))
         v.on_key(.Right, ui.Mods {}, send(more))
         v.on_key(.Up, ui.Mods {}, send(more))
-        v.on_key(.Space, ui.Mods {}, .Stay)
+        if s.ring == v.scope_id() { v.on_key(.Space, ui.Mods {}, .Stay) }
         v.canvas("line", ui.Size { w, h }) { mut cx, _t =>
             let line = ui.canvas.StrokeStyle { width: 4.0, ink: if c.is_dark { c.sage(5) } else { rgb(0xe5e5e5u32) }, caps: ui.CAP_ROUND }
             cx.line(slider_pt(0.0, long, upright), slider_pt(1.0, long, upright), line)
-            let knob = slider_pt(at, long, upright)
             if at != from { cx.line(slider_pt(from, long, upright), knob, ui.canvas.StrokeStyle { ink: c.accent, ..line }) }
-            if s.prefs.focus == id { cx.arc(knob, 10.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.0, ink: c.accent }) }
             dot(mut cx, knob.x, knob.y + 1.0, 18.0, black(0.1))
             dot(mut cx, knob.x, knob.y + 0.5, 16.8, black(0.14))
             dot(mut cx, knob.x, knob.y, 16.0, rgb(WHITE_INK))
         }
+        own_ring(s, mut v, knob.x - 8.0, knob.y - 8.0, 16.0, 16.0, 8.0, c.accent)
     }
 }
 

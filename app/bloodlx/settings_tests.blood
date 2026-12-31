@@ -46,10 +46,16 @@ priv fn key(mut w: ui.Scene<Msg>, mut s: State, k: ui.KeyIn) needs { playback.Na
 }
 
 /// Presses and lets go `x`, `y` points into the node `id`.
-priv fn press(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, x: f32, y: f32) needs { playback.Native } {
+priv fn press_at(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, x: f32, y: f32) needs { playback.Native } {
     let .Some(r) = w.rect_of(id) else { assert false; return }
     let (at_x, at_y) = (r.x + x, r.y + y)
     for ev in [ui.Input.Move { x: at_x, y: at_y }, ui.Input.Down { x: at_x, y: at_y }, ui.Input.Up { x: at_x, y: at_y }] { send(mut w, mut s, ev) }
+    redraw(mut w, mut s)
+}
+
+/// Puts the focus on `id` as Tab does, so that it shows.
+priv fn tab_to(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) needs { playback.Native } {
+    send(mut w, mut s, ui.Input.Focus { id })
     redraw(mut w, mut s)
 }
 
@@ -67,7 +73,7 @@ priv fn sends(mut w: ui.Scene<Msg>, s: State, evs: [ui.Input]) -> Msg {
     st.prefs.list.picks[0].clone()
 }
 
-test "a press, Enter and Space on a control of the settings send what it says" {
+test "a press, Enter and Space on a control of the settings send what it says, and after a press Space is the music's" {
     let s = all_settings()
     let w = settings_window(mut s, WINDOW_W, WHOLE_H)
     let rows = quality_rows(s.play_qualitys)
@@ -95,13 +101,19 @@ test "a press, Enter and Space on a control of the settings send what it says" {
         ("about/card/version/releases", .Prefs(.OpenSite("/releases")))
         ("about/card/reports/issues", .Prefs(.OpenSite("/issues")))
     ]
-    for (path, msg) in lines {
-        let id = part(path)
-        let .Some(r) = w.rect_of(id) else { assert false; return }
-        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
-        assert sends(mut w, s, [ui.Input.Down { x, y }, ui.Input.Up { x, y }]) == msg
-        assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }]) == msg
-        assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: .Space, mods: ui.Mods {} }]) == msg
+    let (space, enter) = (ui.Input.Key { key: .Space, mods: ui.Mods {} }, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} })
+    provide { playback.Native } {
+        for (path, msg) in lines {
+            let id = part(path)
+            let .Some(r) = w.rect_of(id) else { assert false; return }
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+            assert sends(mut w, s, [ui.Input.Down { x, y }, ui.Input.Up { x, y }]) == msg
+            redraw(mut w, mut s)
+            assert s.ring.is_none() && sends(mut w, s, [space.clone()]) == .Toggle
+            tab_to(mut w, mut s, id)
+            assert s.ring == id && sends(mut w, s, [enter.clone()]) == msg
+            assert sends(mut w, s, [space.clone()]) == msg
+        }
     }
 }
 
@@ -119,9 +131,13 @@ test "segments choose by a press on a slot and by the arrows, Home and End, and 
     for (k, i) in slots {
         assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: k, mods: ui.Mods {} }]) == .SetTheme(theme_at(i))
     }
-    assert sends(mut w, s, [ui.Input.Focus { id }, ui.Input.Key { key: .Space, mods: ui.Mods {} }]) == .Stay
     let x = r.x + r.w - 20.0
     assert sends(mut w, s, [ui.Input.Down { x, y }, ui.Input.Up { x, y: y + 60.0 }]) == .Prefs(.Over(ui.Id.none(), 0, false))
+    // Space does nothing where Tab has come to them, and after a press it is the music's.
+    let space = ui.Input.Key { key: .Space, mods: ui.Mods {} }
+    assert sends(mut w, s, [space.clone()]) == .Toggle
+    provide { playback.Native } { tab_to(mut w, mut s, id) }
+    assert sends(mut w, s, [space]) == .Stay
 }
 
 test "a select opens on a press and on its keys, its light goes by the keys and the letters, and Enter or a press takes a choice" {
@@ -136,7 +152,7 @@ test "a select opens on a press and on its keys, its light goes by the keys and 
             for (keys, i) in ways {
                 let s = all_settings()
                 let w = settings_window(mut s, WINDOW_W, WHOLE_H)
-                send(mut w, mut s, ui.Input.Focus { id })
+                tab_to(mut w, mut s, id)
                 key(mut w, mut s, opener)
                 assert s.prefs.list.open && s.prefs.list.of == id && s.prefs.list.hot == 0
                 for k in keys { key(mut w, mut s, k) }
@@ -147,9 +163,9 @@ test "a select opens on a press and on its keys, its light goes by the keys and 
         }
         let s = all_settings()
         let w = settings_window(mut s, WINDOW_W, WHOLE_H)
-        press(mut w, mut s, id, 20.0, 16.0)
+        press_at(mut w, mut s, id, 20.0, 16.0)
         assert s.prefs.list.open
-        press(mut w, mut s, ui.Id.root().child("window").child("select-pop").child("select-at").child("select-box"), 30.0, 5.0 + 1.5 * CHOICE_PITCH)
+        press_at(mut w, mut s, ui.Id.root().child("window").child("select-pop").child("select-at").child("select-box"), 30.0, 5.0 + 1.5 * CHOICE_PITCH)
         assert !s.prefs.list.open && s.start_page == 1
     }
 }
@@ -180,12 +196,12 @@ test "Escape, Tab and a press beside an open list shut it and take nothing" {
         for way in 0..3 {
             let s = all_settings()
             let w = settings_window(mut s, WINDOW_W, WHOLE_H)
-            press(mut w, mut s, part("look/card/start/pick"), 20.0, 16.0)
+            press_at(mut w, mut s, part("look/card/start/pick"), 20.0, 16.0)
             key(mut w, mut s, .Down)
             assert s.prefs.list.open && s.prefs.list.hot == 1
             if way == 0 { key(mut w, mut s, .Escape) }
             if way == 1 { key(mut w, mut s, .Tab) }
-            if way == 2 { press(mut w, mut s, ui.Id.root().child("window"), 400.0, 40.0) }
+            if way == 2 { press_at(mut w, mut s, ui.Id.root().child("window"), 400.0, 40.0) }
             assert !s.prefs.list.open && s.start_page == 0
         }
     }
@@ -232,9 +248,9 @@ test "a slider goes where it is pressed and by its step with the arrows, and sto
         key(mut w, mut s, .Left)
         assert s.eq[0] == 4.0
         // Its middle changes nothing, its top is the most, and a drag past its foot the least.
-        press(mut w, mut s, band, 12.0, EQ_LONG / 2.0)
+        press_at(mut w, mut s, band, 12.0, EQ_LONG / 2.0)
         assert s.eq[0] == 0.0
-        press(mut w, mut s, band, 12.0, 2.0)
+        press_at(mut w, mut s, band, 12.0, 2.0)
         assert s.eq[0] == EQ_MAX
         key(mut w, mut s, .Right)
         assert s.eq[0] == EQ_MAX
@@ -246,7 +262,7 @@ test "a slider goes where it is pressed and by its step with the arrows, and sto
         send(mut w, mut s, ui.Input.Focus { id: size })
         key(mut w, mut s, .Right)
         assert s.lyric_size == LYRIC_MIN + 1
-        press(mut w, mut s, size, 179.0, 12.0)
+        press_at(mut w, mut s, size, 179.0, 12.0)
         assert s.lyric_size == LYRIC_MAX
     }
 }
@@ -267,7 +283,7 @@ test "a field of the settings sets what is typed in it, its cross empties it, an
         let enter = ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }
         assert sends(mut w, s, [ui.Input.Focus { id: part("sources/card/importing/path/field/text") }, enter.clone()]) == .Import
         assert sends(mut w, s, [ui.Input.Focus { id: part("storage/card/music/ways/field/text") }, enter]) == .ReadMusicDir
-        press(mut w, mut s, part("sources/card/importing/path/field/wipe-at/wipe"), 13.0, 13.0)
+        press_at(mut w, mut s, part("sources/card/importing/path/field/wipe-at/wipe"), 13.0, 13.0)
         assert s.source_path == "" && w.rect_of(part("sources/card/importing/path/field/wipe-at/wipe")) is .None
     }
 }
@@ -330,6 +346,12 @@ test "a caret among the dots stands at the same letter of the password" {
 /// Where the settings page shows, between the strip and the player bar.
 priv fn view_of(w: ui.Scene<Msg>) -> ui.Rect { w.rect_of(Area.Page.id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
 
+/// Whether the focus is on a control of the page.
+priv fn on_page(w: ui.Scene<Msg>) -> bool {
+    let d = w.slab.v.decl
+    d.find(w.focused()) is .Some(i) && d.find(groups_id()) is .Some(a) && i > a && i < d.end[a.to_u64()]
+}
+
 /// Whether the node `id` is wholly in the page's view.
 priv fn in_view(w: ui.Scene<Msg>, id: ui.Id) -> bool {
     let view = view_of(w)
@@ -338,7 +360,7 @@ priv fn in_view(w: ui.Scene<Msg>, id: ui.Id) -> bool {
 
 test "in the smallest window the settings scroll to their end by the wheel, by Page Down and by Tab, which shows each control it comes to" {
     provide { playback.Native } {
-        let end = part("keys/card/key-12")
+        let end = part("keys/card/key-13")
         for way in 0..3 {
             let s = all_settings()
             let w = settings_window(mut s, WIN_MIN_W, WIN_MIN_H)
@@ -355,9 +377,11 @@ test "in the smallest window the settings scroll to their end by the wheel, by P
                     for _ in 0..150 {
                         send(mut w, mut s, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods { shift: shift } })
                         redraw(mut w, mut s)
-                        if !lies_in(w, w.focused(), Area.Page.id().child("list").child("body")) { continue }
+                        // The ring goes round controls, not round the parts of the window that Tab stops at too.
+                        assert s.ring_at is .None || s.ring_at is .Some(r) && r.h < 45.0
+                        if !on_page(w) { continue }
                         seen = seen + 1
-                        assert s.prefs.focus == w.focused() && in_view(w, w.focused())
+                        assert s.ring == w.focused() && in_view(w, w.focused())
                         if w.focused() == part(last) { break }
                     }
                     assert seen >= 49 && w.focused() == part(last)
@@ -370,6 +394,35 @@ test "in the smallest window the settings scroll to their end by the wheel, by P
                 assert s.panes[Area.Page.ix()].y == 0.0
             }
         }
+    }
+}
+
+test "the wheel scrolls the settings with the pointer on any control" {
+    provide { playback.Native } {
+        let paths = [
+            "look/card/theme/pick", "look/card/flow/switch", "look/card/start/pick", "play/card/qualities-room/qualities/quality-0/down-slot/down"
+            "eq/card/head/reset", "eq/card/bands/sliders/band-0/slider", "lyric/card/size/slider", "sources/card/importing/path/field/text"
+            "sources/card/importing/path/field/wipe-at/wipe", "webdav/card/password/room/field"
+        ]
+        for path in paths {
+            let s = all_settings()
+            let w = settings_window(mut s, WIN_MIN_W, WIN_MIN_H)
+            let .Some(r) = w.rect_of(part(path)) else { assert false; return }
+            let p = s.panes[Area.Page.ix()]
+            p.take(.To(std.num.max(r.y - 300.0, 0.0)))
+            s.panes[Area.Page.ix()] = p
+            redraw(mut w, mut s)
+            let .Some(at) = w.rect_of(part(path)) else { assert false; return }
+            let before = s.panes[Area.Page.ix()].y
+            send(mut w, mut s, ui.Input.Wheel { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0, dy: 40.0, precise: true })
+            assert in_view(w, part(path)) && s.panes[Area.Page.ix()].y == before + 40.0
+        }
+        // The page stays where it is under an open list.
+        let s = all_settings()
+        let w = settings_window(mut s, WIN_MIN_W, WIN_MIN_H)
+        press_at(mut w, mut s, part("look/card/start/pick"), 20.0, 16.0)
+        send(mut w, mut s, ui.Input.Wheel { x: 400.0, y: 300.0, dy: 40.0, precise: true })
+        assert s.prefs.list.open && s.panes[Area.Page.ix()].y == 0.0
     }
 }
 
@@ -429,18 +482,18 @@ test "a select shows that it has the focus when a key shut its list, and after a
             let s = all_settings()
             let w = settings_window(mut s, WINDOW_W, WHOLE_H)
             let id = part("look/card/start/pick")
-            press(mut w, mut s, id, 20.0, 16.0)
-            if by_key { key(mut w, mut s, .Escape) } else { press(mut w, mut s, ui.Id.root().child("window"), 400.0, 40.0) }
+            press_at(mut w, mut s, id, 20.0, 16.0)
+            if by_key { key(mut w, mut s, .Escape) } else { press_at(mut w, mut s, ui.Id.root().child("window"), 400.0, 40.0) }
             // What `answer` tells the window to do then.
             send(mut w, mut s, ui.Input.Focus { id: s.prefs.list.of })
             redraw(mut w, mut s)
-            assert w.focused() == id && (s.prefs.focus == id) == by_key
+            assert w.focused() == id && (s.ring == id) == by_key
             // The next one is the arrow down of the first quality: its arrow up has nowhere to go and is not there.
             key(mut w, mut s, .Tab)
-            assert s.prefs.focus == part("play/card/qualities-room/qualities/quality-0/down-slot/down")
+            assert s.ring == part("play/card/qualities-room/qualities/quality-0/down-slot/down")
             send(mut w, mut s, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods { shift: true } })
             redraw(mut w, mut s)
-            assert s.prefs.focus == id
+            assert s.ring == id
         }
     }
 }

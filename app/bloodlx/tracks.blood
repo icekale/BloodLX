@@ -1,0 +1,325 @@
+/// The song rows every page lists its songs with. A pill glides behind them, the cover plays the song, the heart likes it, and a click with Ctrl
+/// or Shift ticks rows. They look and work as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_pages.go,
+/// selection.go and ui_tracklocate.go.
+namespace bloodlx
+
+/// The height of a row.
+pub const TRACK_H: f32 = 54.0
+
+/// The space beside the rows, and inside them: the words of a page begin at PAGE_PAD.
+priv const ROW_OUT: f32 = 28.0
+priv const ROW_IN: f32 = 12.0
+
+/// What stands in a row, which depends on the page and on the window's width.
+@derive(Copy, Eq)
+pub struct Columns {
+    /// The song's number before its name, and in a chart its place, with the first three in green.
+    pub number: bool = false
+    pub ranked: bool = false
+    pub cover: bool = true
+    /// The user's own list the song was found in.
+    pub source: bool = false
+    /// The widths of the name and of the album; 0 without a column for the album.
+    pub name: f32 = 0.0
+    pub album: f32 = 0.0
+}
+
+/// The columns of the page's rows in a window `win_w` wide. The name takes three parts of what is left, the album two.
+pub fn columns(s: State, win_w: f32) -> Columns {
+    let ranked = s.page == .Shelf && s.shelf.head.kind is .Board
+    let of_album = s.page == .Shelf && s.shelf.head.kind is .Album
+    let source = s.page == .Search && s.find_tab == .Mine
+    let wide = !of_album && (win_w - SIDEBAR_W > 820.0 || s.page == .Search && !source)
+    let number = ranked || of_album
+    let before = (if number { 38.0f32 } else if s.marks.on { 32.0f32 } else { 0.0f32 }) + (if of_album { 0.0f32 } else { 52.0f32 })
+    let after = 46.0 + 58.0 + (if source { 170.0f32 } else { 0.0f32 }) + (if wide { 14.0f32 } else { 0.0f32 })
+    let rest = std.num.max(win_w - SIDEBAR_W - 1.0 - 2.0 * (ROW_OUT + ROW_IN) - before - after, 0.0)
+    Columns { number, ranked, cover: !of_album, source, name: if wide { rest * 0.6 } else { rest }, album: if wide { rest * 0.4 } else { 0.0 } }
+}
+
+/// The control of row `i`, and whether `at` is one of the rows that show.
+pub fn row_id(i: u64) -> ui.Id { Area.Page.id().child("list").child("body").child("rows").child("list").child("track").index(i) }
+
+pub fn is_row(s: State, at: ui.Id) -> bool {
+    if at.is_none() { return false }
+    let p = s.panes[Area.Page.ix()]
+    let (first, end) = rows_shown(table_len(s), TRACK_H, p.y - p.head, p.view)
+    for i in first..end {
+        if row_id(i) == at { return true }
+    }
+    false
+}
+
+/// Scrolls the page until row `i` shows.
+pub fn reveal(mut s: State, i: u64) {
+    let p = s.panes[Area.Page.ix()]
+    let top = std.num.max(p.head, 0.0) + i.to_f32() * TRACK_H
+    if top < p.y { p.take(.To(top)) } else if top + TRACK_H > p.y + p.view { p.take(.To(top + TRACK_H - p.view)) }
+    s.panes[Area.Page.ix()] = p
+}
+
+/// Plays `t` now, after the song playing: the queue goes on behind it.
+pub fn play_now(mut s: State, t: Track) needs { playback.Native } {
+    let at = match s.queue.at {
+        .Some(i) => i + 1
+        .None => 0u64
+    }
+    let _ = try s.queue.tracks.insert(std.num.min(at, s.queue.tracks.len()), t.clone())
+    s.queue.at = .Some(std.num.min(at, s.queue.tracks.len() - 1))
+    start_current(mut s)
+}
+
+/// Whether the page's songs can be ticked.
+pub fn can_mark(s: State) -> bool { s.page != .Home }
+
+/// Whether a song can play at all. JOOX's needs a login that BloodLX does not have (play_song).
+pub fn can_play(t: Track) -> bool { t.source != "jx" || !t.path.is_empty() }
+
+/// The row at a place `y` down the page.
+priv fn row_under(p: Pane, n: u64, y: f32) -> Option<u64> {
+    if p.head < 0.0 || y < p.head { return .None }
+    let i = ((y - p.head) / TRACK_H).to_u64()
+    if i < n { .Some(i) } else { .None }
+}
+
+/// A page of songs: `head` stands over the rows and scrolls away with them, `foot` follows them.
+pub fn track_page(s: State, mut v: ui.View<Msg>, c: Palette, head: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
+    let view = v.vp().h - STRIP_H - BAR_H
+    let p = s.panes[Area.Page.ix()]
+    with_songs(s, |songs: [Track]| -> () {
+        let n = songs.len()
+        scroll_area(s, mut v, c, .Page, view, |y| row_under(p, n, y), |i, x, y| Option<Msg>.Some(.RowMenu(.Page, i, x, y))) { mut v, y =>
+            v.col("head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 0.0, specified: true } }) { mut v => head(mut v) }
+            // Until the head's height is known, all the rows are drawn that it could leave in sight.
+            if p.head < 0.0 { track_rows(s, mut v, c, songs, y - 432.0, view + 432.0) } else { track_rows(s, mut v, c, songs, y - p.head, view) }
+            foot(mut v)
+            v.spacer("end", .Fill, .Fixed { pt: 32.0 })
+        }
+        locate_button(s, mut v, c, songs, view)
+    })
+}
+
+/// The rows of `songs` that show between `y` and `y + view`, with the pill behind them.
+pub fn track_rows(s: State, mut v: ui.View<Msg>, c: Palette, songs: [Track], y: f32, view: f32) {
+    let n = songs.len()
+    if n == 0 { return }
+    let p = s.panes[Area.Page.ix()]
+    let cols = columns(s, v.vp().w)
+    let live = match s.queue.current() {
+        .Some(t) => t.id
+        .None => ""
+    }
+    let (first, end) = rows_shown(n, TRACK_H, y, view)
+    let on_live = p.row < n && songs[p.row].id == live
+    v.stack("rows", ui.Box { w: .Fill, h: .Fixed { pt: n.to_f32() * TRACK_H }, pad: ui.Insets.xy(ROW_OUT, 0.0) }) { mut v =>
+        glide_pill(mut v, "hover-${p.leap}", p.hot && !on_live, p.row.to_f32() * TRACK_H, TRACK_H, 10.0, pill_ground(c), 0.06, 0.1656)
+        v.col("list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * TRACK_H }) }
+            for i in first..end { track_row(s, mut v, c, cols, songs[i], i, songs[i].id == live) }
+        }
+    }
+}
+
+/// The pill's colour: much fainter than what is hovered elsewhere.
+priv fn pill_ground(c: Palette) -> ui.Color { if c.is_dark { c.bg.mix_srgb(c.sage(3), 0.52) } else { c.ink(c.bg, 0.0235) } }
+
+/// The song in row `i`; `live` is the one the queue is at.
+priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: Track, i: u64, live: bool) {
+    let p = s.panes[Area.Page.ix()]
+    let me = v.id_at("track", i)
+    let (hot, ring, held) = (p.hot && p.row == i, s.ring == me, s.pressed == me)
+    let ticked = s.marks.ids.contains(tr.id)
+    let plays = can_play(tr)
+    // The heart must stay while the keyboard is on it: Tab would start anew from a control that is gone.
+    let shown = ring || s.ring == me.child("love").child("love-in").child("heart") || hot && p.rested
+    let ground = if live { if held || ring { c.green(5) } else if hot { c.green(4) } else { c.green(3) } } else if held || ring { c.hover } else if hot { pill_ground(c) } else { c.bg }
+    let fill = if ticked { ground.over_srgb(c.accent, 0.1) } else { ground }
+    let look = v.style(ui.Style {
+        // The pill shows through a row that has no fill of its own.
+        bg: if live || held || ring || ticked { .Some(fill) } else { .None }
+        radius: 10.0
+        opacity: if plays { 1.0 } else if !s.marks.on { 0.42 } else if ticked { 0.88 } else { 0.62 }
+        transition: .Snap
+    })
+    let main: Msg = if s.marks.on { .Mark(.Row(i)) } else if live { .Toggle } else { .PlayShelf(i) }
+    v.row_at("track", i, ui.Box { w: .Fill, h: .Fixed { pt: TRACK_H }, gap: 14.0, align: .Center, pad: ui.Insets.xy(ROW_IN, 0.0), style: look }) { mut v =>
+        if plays || s.marks.on { press(s, mut v, main) }
+        if s.page == .Mine && ring {
+            if i > 0 { v.on_key(.Up, ui.Mods { opt: true }, .MoveRow(i, i - 1)) }
+            v.on_key(.Down, ui.Mods { opt: true }, .MoveRow(i, i + 1))
+        }
+        v.describe(0u8, tr.name.clone())
+        if cols.number {
+            v.stack("number", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 20.0 } }) { mut v => row_number(s, mut v, c, cols, i, live, shown && plays, ticked) }
+        } else if s.marks.on {
+            check_box(mut v, c, ticked)
+        }
+        if cols.cover {
+            v.stack("cover", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 } }) { mut v =>
+                art(mut v, c, "art", song_pic(s, tr, live), 38.0, 6.0)
+                if !cols.ranked && !s.marks.on && (live || shown && plays) {
+                    v.row("veil", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(black(0.5)), radius: 6.0 }) }) { mut v =>
+                        if live && s.playing && !shown { playing_bars(s, mut v, 16.0, 14.0, rgb(WHITE)) } else { draw_icon(mut v, c, "icon", if live && s.playing { .Pause } else { .Play }, 15.0, rgb(WHITE)) }
+                    }
+                }
+            }
+        }
+        v.col("words", ui.Box { w: .Fixed { pt: cols.name }, h: .Hug, gap: 3.0 }) { mut v =>
+            words(mut v, "name", tr.name.clone(), 14.0, ui.FACE_MEDIUM, if live { c.live } else { c.text })
+            singer_links(mut v, c, tr, cols.name, s.lang)
+        }
+        if cols.album > 0.0 {
+            v.row("album", ui.Box { w: .Fixed { pt: cols.album }, h: .Hug }) { mut v =>
+                if !tr.album.is_empty() { link(mut v, c, "album-link", tr.album.clone(), cols.album, if is_platform(tr.source) { .Some(.Open(album_of(tr))) } else { .None }) }
+            }
+        }
+        if cols.source {
+            v.text_box("source", found_in(s, tr), .Fixed { pt: 156.0 }, .Fixed { pt: 18.0 }, v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.muted) }))
+        }
+        v.row("love", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+            let loved = s.loves(tr)
+            if s.marks.on {
+                if loved { draw_icon(mut v, c, "loved", .HeartFilled, 15.0, c.red(9)) }
+            } else {
+                let k = v.spring("love-k", if loved || shown { 1.0 } else { 0.0 }, over(0.12))
+                if k > 0.01 {
+                    v.row("love-in", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: k, transition: .Snap }) }) { mut v => heart(s, mut v, c, "heart", 15.0, loved, c.muted, .LoveShelf(i)) }
+                }
+            }
+        }
+        v.text_box("time", format_interval(tr.interval_ms), .Fixed { pt: 44.0 }, .Fixed { pt: 18.0 }, v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.faint) }))
+    }
+    let marks = can_mark(s)
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Down { button, .. } if button is .Left && marks && e.mods.shift => .Send(.Mark(.To(i)))
+            .Down { button, .. } if button is .Left && marks && e.mods.cmd => .Send(.Mark(.Row(i)))
+            .Down { button, .. } if button is .Right => .Send(.RowMenu(.Page, i, e.rect.x + e.x, e.rect.y + e.y))
+            .Wheel { dx: _, dy, precise } => .Send(wheel(.Page, dy, precise))
+            .Key { key, .. } if key == .Char { ch: 'm' } && e.mods == ui.Mods {} => .Send(.RowMenu(.Page, i, e.rect.x + 24.0, e.rect.y + TRACK_H))
+            _ => .Pass
+        }
+    })
+}
+
+/// What stands where a song's number is: the number, which gives way to a play mark once the pointer rests on the row; the dancing bars of the
+/// song playing; or the box that ticks it.
+priv fn row_number(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, i: u64, live: bool, shown: bool, ticked: bool) {
+    let k = v.spring("mark-k", if shown { 1.0 } else { 0.0 }, over(0.12))
+    v.row("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if cols.ranked { .End } else { .Start } }) { mut v =>
+        if s.marks.on { return check_box(mut v, c, ticked) }
+        if live { return playing_bars(s, mut v, 16.0, 14.0, c.accent) }
+        if k < 0.99 {
+            let top = cols.ranked && i < 3
+            v.text("digits", "${i + 1}", v.style(ui.Style { font: font(13.0, if top { ui.FACE_BOLD } else { ui.FACE_REGULAR }), color: .Some(if top { c.accent } else { c.faint }), opacity: 1.0 - k, transition: .Snap }))
+        }
+    }
+    if k > 0.01 && !live && !s.marks.on {
+        v.row("mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if cols.ranked { .End } else { .Start }, style: v.style(ui.Style { opacity: k, transition: .Snap }) }) { mut v => draw_icon(mut v, c, "play", .Play, 13.0, c.text) }
+    }
+}
+
+/// The box of a row that can be ticked.
+priv fn check_box(mut v: ui.View<Msg>, c: Palette, on: bool) {
+    let k = v.spring("tick", if on { 1.0 } else { 0.0 }, over(0.12))
+    let look = v.style(ui.Style {
+        bg: .Some(c.accent.with_alpha(k))
+        border: .Some(c.bg.over_srgb(c.muted, 0.55).mix_srgb(c.accent, k))
+        border_w: 1.5
+        radius: 5.0
+        transition: .Snap
+    })
+    v.row("box", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+        if k > 0.01 { draw_icon(mut v, c, "check", .Check, 12.0, rgb(WHITE).with_alpha(k)) }
+    }
+}
+
+/// A word that opens a page: it turns from quiet to plain under the pointer. Without a page to open it is only the word. One too long for its
+/// `w` points ends in "…".
+priv fn link(mut v: ui.View<Msg>, c: Palette, key: str, word: str, w: f32, move opens: Option<Msg>) {
+    let face = font(12.5, ui.FACE_REGULAR)
+    let hot = opens is .Some(_) && v.is_hovered(v.scope_id().child(key))
+    let wide = std.num.min(std.f32.ceil(v.measure_text(word, face)) + 1.0, w)
+    v.text_box(key, word, .Fixed { pt: wide }, .Fixed { pt: 12.5 * 1.33 }, v.style(ui.Style { font: face, color: .Some(if hot { c.text } else { c.muted }) }))
+    if opens is .Some(msg) { v.on_click(move msg) }
+}
+
+/// The singers of a song, each a link to its page, on a line of `w` points. What does not fit is left out.
+priv fn singer_links(mut v: ui.View<Msg>, c: Palette, tr: Track, w: f32, lang: Lang) {
+    if tr.singer.is_empty() { return words(mut v, "singer", t(lang, "本地文件", "Local file"), 12.5, ui.FACE_REGULAR, c.muted) }
+    if !is_platform(tr.source) { return words(mut v, "singer", tr.singer.clone(), 12.5, ui.FACE_REGULAR, c.muted) }
+    let comma = v.measure_text("、", font(12.5, ui.FACE_REGULAR))
+    v.row("singers", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let left = w
+        let names = std.text.split(tr.singer, "、")
+        for k in 0..names.len() {
+            if left < 24.0 { break }
+            let name = names[k].trim().clone()
+            if name.is_empty() { continue }
+            link(mut v, c, "singer-$k", name.clone(), left, .Some(.Open(Head { kind: .Artist, id: "", name: name.clone() })))
+            left -= std.f32.ceil(v.measure_text(name, font(12.5, ui.FACE_REGULAR))) + 1.0
+            if k + 1 < names.len() && left > comma {
+                v.text("comma-$k", "、", v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) }))
+                left -= comma
+            }
+        }
+    }
+}
+
+/// The page of a song's album. Only QQ Music's id opens it at once; another platform's album is looked up by its name (open_head).
+pub fn album_of(tr: Track) -> Head {
+    Head { kind: .Album, id: if tr.source == "tx" { tr.album_id.clone() } else { "" }, name: tr.album.clone(), by: tr.singer.clone(), pic: tr.img.clone() }
+}
+
+/// The list of the user's that a song is in: the liked songs, or the first of the playlists.
+priv fn found_in(s: State, tr: Track) -> str {
+    if s.loves(tr) { return t(s.lang, "我喜欢", "Liked songs") }
+    for l in s.mine {
+        if has_id(l.tracks, tr.id) { return l.name.clone() }
+    }
+    ""
+}
+
+/// A song's picture in the window, if it is there: its own, or that of the song playing.
+pub fn song_pic(s: State, tr: Track, live: bool) -> Option<ui.ImageId> {
+    let pic = picture_of(s.pics, tr.img, .Row)
+    if !pic.is_none() { return .Some(pic) }
+    if live { s.cover } else { .None }
+}
+
+// ---- The way back to the song playing ----
+
+/// Which way the row at `top` lies out of sight: above (-1), below (1), or in sight, if only by a part (0).
+pub fn out_of_sight(p: Pane, top: f32) -> i64 {
+    if top + TRACK_H <= p.y { -1 } else if top >= p.y + p.view { 1 } else { 0 }
+}
+
+/// The round button that scrolls to the song playing. It shows while that song is on the page and out of sight.
+priv fn locate_button(s: State, mut v: ui.View<Msg>, c: Palette, songs: [Track], view: f32) {
+    let p = s.panes[Area.Page.ix()]
+    let to: f32 = 0.0
+    let way: i64 = 0
+    if p.head >= 0.0 && s.queue.current() is .Some(now) {
+        for i in 0..songs.len() {
+            if songs[i].id == now.id {
+                let top = p.head + i.to_f32() * TRACK_H
+                way = out_of_sight(p, top)
+                to = top + TRACK_H / 2.0 - view / 2.0
+                break
+            }
+        }
+    }
+    let k = v.spring("locate-k", if way != 0 { 1.0 } else { 0.0 }, over(0.14))
+    if k <= 0.01 { return }
+    let hint = if to < p.y { t(s.lang, "定位上方的当前歌曲", "Go up to the song playing") } else { t(s.lang, "定位下方的当前歌曲", "Go down to the song playing") }
+    let look = v.style(ui.Style { bg: .Some(if c.is_dark { rgb(0x22372eu32) } else { rgb(0xdbf0e3u32) }), radius: 999.0, opacity: k, scale: 0.92 + 0.08 * k, transition: .Snap })
+    let foot: f32 = if s.marks.on { 74.0 } else { 20.0 }
+    v.col("locate-at", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 20.0, bottom: foot - 6.0 * (1.0 - k), specified: true } }) { mut v =>
+        v.row("locate", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+            press(s, mut v, .Pane(.Page, .Glide(to)))
+            v.describe(0u8, t(s.lang, "定位当前歌曲", "Go to the song playing"))
+            draw_icon(mut v, c, "icon", .Locate, 16.0, c.live)
+        }
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, hint) })
+    }
+}
