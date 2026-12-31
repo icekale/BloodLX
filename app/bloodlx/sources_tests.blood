@@ -431,12 +431,14 @@ test "a saved source with no version, from before versions were kept, loads with
     }
 }
 
-test "a saved platform song is rebuilt from the ids it kept, and only a platform song with no file needs its link" {
+test "a saved platform song is rebuilt from the ids it kept, and only a platform or WebDAV song with no file needs its link" {
     let track = Track { id: "tx:0042", name: "T", source: "tx", tiers: "128k", hash: "h", song_id: "42", copyright_id: "6001" }
     let song = song_of_track(track.clone())
     assert song.platform == "tx" && song.songmid == "0042" && song.tiers == "128k" && song.song_id == "42" && song.copyright_id == "6001"
     assert needs_link(track.clone()) && !needs_link(Track { id: "tx:1", name: "T", source: "tx", path: "a.mp3" })
-    assert !needs_link(Track { id: "webdav:/a", name: "W", source: "webdav" }) && !needs_link(Track { id: "local:x", name: "X" })
+    assert !needs_link(Track { id: "local:x", name: "X" })
+    // A WebDAV song is fetched again from its path on the server.
+    assert needs_link(Track { id: "webdav:/a", name: "W", source: "webdav" })
 }
 
 @tag("sdk-engine")
@@ -447,6 +449,30 @@ test "a saved platform song that waits for its link asks for it, and starts noth
         assert !begin_replay(mut s) && s.replay_wait.is_none() && s.replay.is_none() && s.job == 0
         // The reason reaches the player bar, which every page shows.
         assert s.problem.starts_with("没有启用的音源提供")
+    }
+}
+
+@tag("sdk-engine")
+test "a saved WebDAV song is fetched again from the server in the settings, and says so when there is none" {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            provide { lxsdk.Native } {
+                let s = State { queue: Queue { tracks: [Track { id: "webdav:/m/a%3Ab.flac", name: "a:b.flac", source: "webdav" }], at: .Some(0) } }
+                s.replay_wait = .Some(0)
+                assert !begin_replay(mut s) && s.job == 0 && s.problem.contains("WebDAV")
+                // Nothing listens on port 9, so the download starts and fails.
+                s.webdav = Webdav { url: "http://127.0.0.1:9/m/" }
+                s.replay_wait = .Some(0)
+                assert begin_replay(mut s) && s.job == 10 && s.replay == .Some(0)
+                assert s.play_hit is .Some(h) && h.songmid == "/m/a%3Ab.flac"
+                let rounds: u64 = 0
+                while !poll_sources(mut s) && rounds < 6000 {
+                    playback.sleep_ms(10)
+                    rounds += 1
+                }
+                assert s.job == 0 && s.problem.starts_with("播放失败（下载）") && s.queue.tracks.len() == 1
+            }
+        }
     }
 }
 
