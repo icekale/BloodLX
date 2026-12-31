@@ -487,11 +487,11 @@ priv fn past_list(s: State, mut v: ui.View<Msg>, c: Palette, is_hot: bool, w: f3
     let rows = (n + cols - 1) / cols
     let pitch = if two { PAST_H + 2.0 } else { PAST_H }
     let side = (w - 10.0 - 28.0 * (cols - 1).to_f32()) / cols.to_f32()
-    // One light glides over the rows of one column; in two columns each row has its own (hot_row).
-    let end = if two { 0.0f32 } else { n.to_f32() * PAST_H }
-    scroll_area(s, mut v, c, a, view, |y| if y < end { .Some((y / PAST_H).to_u64()) } else { .None }, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+    // The rows say themselves that the pointer has come and gone, as two of them may stand side by side.
+    scroll_area(s, mut v, c, a, view, |_y| if p.hot { .Some(p.row) } else { .None }, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
         v.stack("rows", ui.Box { w: .Fixed { pt: w - 10.0 }, h: .Fixed { pt: rows.to_f32() * pitch + 12.0 } }) { mut v =>
-            glide_pill(mut v, "hover-${p.leap}", p.hot && !two, p.row.to_f32() * PAST_H, PAST_H, 10.0, pill_ground(c), 0.06, 0.175)
+            let (line, place) = ((p.row / cols).to_f32(), (p.row % cols).to_f32())
+            glide_pill(mut v, "hover-${p.leap}", p.hot, line * pitch, PAST_H, 10.0, pill_ground(c), 0.06, 0.1656, place * (side + 28.0), .Fixed { pt: side })
             v.col("list", ui.Box { w: .Fill, h: .Hug, gap: pitch - PAST_H }) { mut v =>
                 let (first, end) = rows_shown(rows, pitch, y, view)
                 if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * pitch - (pitch - PAST_H) }) }
@@ -500,7 +500,16 @@ priv fn past_list(s: State, mut v: ui.View<Msg>, c: Palette, is_hot: bool, w: f3
                         for k in 0..cols {
                             let i = r * cols + k
                             if i >= n { break }
-                            if is_hot { hot_row(s, mut v, c, i, side, two) } else { last_row(s, mut v, c, i, side) }
+                            if is_hot { hot_row(s, mut v, c, i, side) } else { last_row(s, mut v, c, i, side) }
+                            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                                let on = p.hot && p.row == i
+                                match e.kind {
+                                    .Move => if on { .Pass } else { .Send(.Pane(a, .Over(i))) }
+                                    .Leave => if on { .Send(.Pane(a, .Out)) } else { .Pass }
+                                    .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+                                    _ => .Pass
+                                }
+                            })
                         }
                     }
                 }
@@ -521,12 +530,10 @@ priv fn last_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32) {
     }
 }
 
-/// One of the hot searches, with its place; a press searches for it. In two columns each has a ground of its own under the pointer.
-priv fn hot_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32, alone: bool) {
+/// One of the hot searches, with its place; a press searches for it.
+priv fn hot_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32) {
     let asked = s.net.hot.list[i]
-    let k = v.spring("hot-$i", if alone && v.hover_within(v.scope_id().child("hot-row-$i")) { 1.0 } else { 0.0 }, over(0.06))
-    let look = v.style(ui.Style { bg: .Some(pill_ground(c).with_alpha(k)), radius: 10.0, transition: .Snap })
-    v.row("hot-row-$i", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
+    v.row("hot-row-$i", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         press(s, mut v, .SearchFor(asked.clone()))
         v.describe(0u8, asked)
         v.row("place", ui.Box { w: .Fixed { pt: 20.0 }, h: .Hug, justify: .Center }) { mut v =>
