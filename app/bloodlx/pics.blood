@@ -47,6 +47,8 @@ pub struct Pics {
     priv held: Map<Wanted, Pic> = Map.new()
     /// The pass of the loop, counted.
     priv pass: u64 = 0
+    /// Whether a batch was running when the pass began.
+    priv batch: bool = false
     /// Whether a Pics tick is on its way: its message sets this back.
     pub timer: bool = false
 }
@@ -148,10 +150,12 @@ pub fn picture_of(p: Pics, img: str, size: PicSize) -> ui.ImageId {
 /// wanted ones without the repeats: the rows of one album share a cover.
 priv fn pics_want(mut p: Pics, wanted: [Wanted], now: u64) -> Vec<Wanted> {
     let last = p.pass
+    // A cover the batch still brings is kept: the page may come back to it, and would have it downloaded again.
+    let batch = p.batch
     p.held.retain(|_, e| match e.step {
         .Ready(_, _) => true
         .Failed(until) => now < until
-        _ => e.asked || e.seen == last
+        _ => e.asked || e.seen == last || (batch && e.step == .Coming)
     })
     p.pass += 1
     let list: Vec<Wanted> = Vec.new()
@@ -317,9 +321,10 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
 /// shortcut: one batch runs at a time, so the covers of a server that does not answer hold up the next batch, for five seconds per eight of them, upgrade when a server is seen to hang.
 pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>, host: u64) -> bool needs { lxsdk.Native, std.sys.Clock, ui.WindowHost } {
     let now = std.sys.Clock.now()
+    let running = lxsdk.pictures_running()
+    p.batch = running
     let list = pics_want(mut p, wanted, now)
     pics_take(mut p, got, now, host)
-    let running = lxsdk.pictures_running()
     // A batch waits for the answers that are open, so that it is a full one.
     let start = !running && pics_open(p) == 0
     for ask in move pics_ask(mut p, list, running) { let _ = asks.try_send(ask) }
