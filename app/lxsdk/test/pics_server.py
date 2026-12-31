@@ -65,6 +65,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# Python lets 5 connections wait, which would hide a curl that opens more than it should.
+http.server.ThreadingHTTPServer.request_queue_size = 64
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 server.daemon_threads = True
 server.handle_error = lambda *args: None  # a client that was stopped is no error
