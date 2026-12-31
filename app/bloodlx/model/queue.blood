@@ -28,6 +28,8 @@ pub struct Queue {
     pub mode: PlayMode = .ListLoop
     /// State of the random order; any nonzero value. main sets it from the system at each start.
     pub seed: u64 = 0x9e3779b97f4a7c15
+    /// The ids of the songs put in to play next, which the random order takes first. Not kept across runs.
+    pub soon: Set<str> = Set.new()
 }
 
 pub fn Queue.current(q: Queue) -> Option<Track> {
@@ -41,19 +43,15 @@ pub fn Queue.play_at(mut q: Queue, i: u64) -> Option<u64> {
     q.at
 }
 
-/// Puts `t` after the song playing, so it plays next; with nothing playing, first. The list is rebuilt, as Vec has no insert.
-/// shortcut: Random draws any song and SingleLoop repeats the one that ended, so a queued song plays only in list order (ListLoop, Sequence and next); upgrade with a play-next slot that Random and SingleLoop take first.
-pub fn Queue.play_next(mut q: Queue, move t: Track) {
-    let cut = match q.at {
-        .Some(i) => i + 1
-        .None => 0
+/// Puts songs after the one playing, so they play next; with nothing playing, first. SingleLoop still repeats the song that ended, as in Lilt.
+pub fn Queue.play_next(mut q: Queue, list: Vec<Track>) {
+    let cut = if q.at is .Some(i) { i + 1 } else { 0 }
+    let out = q.tracks.slice(0, cut)
+    for t in list {
+        let _ = q.soon.insert(t.id.clone())
+        out.push(t.clone())
     }
-    let out: Vec<Track> = Vec.new()
-    for i in 0..q.tracks.len() {
-        if i == cut { out.push(t.clone()) }
-        out.push(q.tracks[i].clone())
-    }
-    if cut >= q.tracks.len() { out.push(t) }
+    for i in cut..q.tracks.len() { out.push(q.tracks[i].clone()) }
     q.tracks = out
 }
 
@@ -77,14 +75,15 @@ pub fn Queue.next(mut q: Queue, ended: bool) -> Option<u64> {
         return .None
     }
     let .Some(i) = q.at else {
-        if q.mode == .Random { q.seed = xorshift(q.seed) }
-        q.at = .Some(if q.mode == .Random { q.seed % n } else { 0 })
+        let first = q.mode != .Random || q.soon.remove(q.tracks[0].id)
+        if !first { q.seed = xorshift(q.seed) }
+        q.at = .Some(if first { 0 } else { q.seed % n })
         return q.at
     }
     let j = match q.mode {
         .SingleLoop => if ended { i } else { (i + 1) % n }
         .ListLoop => (i + 1) % n
-        .Random => q.random_other(i, n)
+        .Random => if i + 1 < n && q.soon.remove(q.tracks[i + 1].id) { i + 1 } else { q.random_other(i, n) }
         .Sequence => if i + 1 < n { i + 1 } else { return .None }
     }
     q.at = .Some(j)
