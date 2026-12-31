@@ -64,7 +64,7 @@ fn page_of(key: str) -> Page {
 /// Whether a message changes a saved setting. A song's start, and so the queue and its place, is marked by start_current instead.
 pub fn saves_config(msg: Msg) -> bool {
     match msg {
-        .SetVolume(_) | .VolumeBy(_) | .LyricSize(_) | .ToggleTranslation | .SetEq(_, _) | .ResetEq | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .SetMode(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .MoveRow(_, _) | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetLang(_) | .SetStartPage(_) | .DownloadDir(_) | .MusicDir(_) | .PickMusicDir | .ToggleNextOnError | .Go(_) | .OpenList(_) | .ForgetSearch(_) | .ForgetSearches => true
+        .SetVolume(_) | .VolumeBy(_) | .LyricSize(_) | .ToggleTranslation | .SetEq(_, _) | .ResetEq | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .SetShuffle(_) | .SetRepeat(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .MoveRow(_, _) | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetLang(_) | .SetStartPage(_) | .DownloadDir(_) | .MusicDir(_) | .PickMusicDir | .ToggleNextOnError | .Go(_) | .OpenList(_) | .ForgetSearch(_) | .ForgetSearches => true
         .Home(.Love(_, _)) => true
         .Prefs(.ToggleFlow) | .Prefs(.Wave(_)) | .Prefs(.PickDownloadDir) | .Prefs(.DropMusicDir) => true
         .Now(.Sparks) | .Now(.Pane(_)) => true
@@ -106,12 +106,15 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
         .Some(i) => "$i"
         .None => "null"
     }
-    let mode: u64 = match s.queue.mode {
-        .ListLoop => 0
-        .SingleLoop => 1
-        .Random => 2
-        .Sequence => 3
+    // 2 was the random play of older versions, which went round.
+    let mode: u64 = match s.queue.repeat {
+        .All => 0
+        .One => 1
+        .Off => 3
     }
+    let shuffle = if s.queue.shuffle { "true" } else { "false" }
+    let order: Vec<str> = Vec.new()
+    for i in s.queue.home { order.push("$i") }
     let exclusive = if s.exclusive { "true" } else { "false" }
     let next_on_error = if s.next_on_error { "true" } else { "false" }
     let translation = if s.show_translation { "true" } else { "false" }
@@ -132,7 +135,7 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
     let words: Vec<str> = Vec.new()
     for w in s.searches { words.push(lxsdk.json_string(w)) }
     let searches = std.text.join(words, ",")
-    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"lang\":${lxsdk.json_string(lang_key(s.lang))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"sparks\":$sparks,\"on_stage\":$on_stage,\"mode\":$mode,\"next_on_error\":$next_on_error,\"translation\":$translation,\"flow\":$flow,\"wave\":$wave,\"lyric_size\":${s.lyric_size},\"eq\":[$eq],\"start\":${s.start_page},\"download_dir\":${lxsdk.json_string(s.download_dir)},\"music_dir\":${lxsdk.json_string(s.music_dir)},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"searches\":[$searches],\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
+    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"lang\":${lxsdk.json_string(lang_key(s.lang))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"sparks\":$sparks,\"on_stage\":$on_stage,\"mode\":$mode,\"shuffle\":$shuffle,\"order\":[${std.text.join(order, ",")}],\"next_on_error\":$next_on_error,\"translation\":$translation,\"flow\":$flow,\"wave\":$wave,\"lyric_size\":${s.lyric_size},\"eq\":[$eq],\"start\":${s.start_page},\"download_dir\":${lxsdk.json_string(s.download_dir)},\"music_dir\":${lxsdk.json_string(s.music_dir)},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"searches\":[$searches],\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
     write_json(path, body)
 }
 
@@ -187,8 +190,10 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
         if k >= 0 && k <= 2 { s.stage_style = k.to_u64() }
     }
     if int_of(doc.clone(), "mode") is .Some(m) {
-        s.queue.mode = if m == 1 { .SingleLoop } else if m == 2 { .Random } else if m == 3 { .Sequence } else { .ListLoop }
+        s.queue.repeat = if m == 1 { .One } else if m == 3 { .Off } else { .All }
+        s.queue.shuffle = m == 2
     }
+    if bool_of(doc.clone(), "shuffle") is .Some(on) { s.queue.shuffle = on }
     if bool_of(doc.clone(), "next_on_error") is .Some(on) { s.next_on_error = on }
     if bool_of(doc.clone(), "translation") is .Some(on) { s.show_translation = on }
     if bool_of(doc.clone(), "flow") is .Some(on) { s.flow = on }
@@ -220,11 +225,26 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
         .Err(_) => {}
     }
     // shortcut: a hand-edited file can hold more than 100 recent songs, or one twice, and the page shows them as saved; upgrade when loading checks the list as recent_add does.
+    let order: Vec<u64> = Vec.new()
     if s.queue.tracks.is_empty() {
         s.queue.tracks = tracks_of(doc.clone(), "queue")
-        if int_of(doc, "queue_at") is .Some(n) {
+        if int_of(doc.clone(), "queue_at") is .Some(n) {
             if n >= 0 && n.to_u64() < s.queue.tracks.len() { s.queue.at = .Some(n.to_u64()) }
         }
+        order = order_of_doc(doc)
+    }
+    if s.queue.shuffle { s.queue.resume(order) }
+}
+
+/// The places saved under "order"; anything that is no list of them gives none.
+priv fn order_of_doc(doc: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let .Ok(list) = try doc.get("order") else { return out }
+    loop {
+        let .Ok(item) = try list.at(out.len()) else { return out }
+        let .Some(n) = item.as_i64() else { return Vec.new() }
+        if n < 0 { return Vec.new() }
+        out.push(n.to_u64())
     }
 }
 
