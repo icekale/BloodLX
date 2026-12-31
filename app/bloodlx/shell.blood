@@ -1,8 +1,6 @@
 /// The window around the pages: the sidebar, the strip above the page with the way back, the player bar, and the two popovers over the bar.
 /// They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_main.go,
 /// ui_sidebar_select.go, ui_account.go, ui_player.go and ui_queue.go.
-/// shortcut: the strip and the bar are opaque and the page ends at them, where Lilt's page shows through them blurred, upgrade when pkg/ui blurs
-/// what lies behind a node.
 namespace bloodlx
 
 /// What is open over the player bar, or over the playlist square.
@@ -18,17 +16,22 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // The play page hides all of it, unless it is on its way or pulled aside.
         if !s.now_open || up < 0.999 || pull != 0.0 {
+            // How far the page shows through the strip over it, and through the player bar.
+            let (goes_up, goes_down) = page_goes_on(s)
+            let above = v.spring("above-k", if goes_up { 1.0 } else { 0.0 }, over(0.18))
+            let below = v.spring("below-k", if goes_down { 1.0 } else { 0.0 }, over(0.18))
             v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 sidebar(s, mut v, c)
                 v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(c.ink(c.bg, if see_through(s) { 0.07 } else { 0.08 })) }) })
                 // The settings lie on the sidebar's ground, on which their cards stand out.
                 let m = if s.page == .Settings { Palette { bg: c.side, ..c } } else { c }
                 v.col("main", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(m.bg) }) }) { mut v =>
-                    strip(s, mut v, m)
+                    strip(s, mut v, m, above)
                     v.col("content", ui.Box { w: .Fill, h: .Fill }) { mut v => page(s, mut v, m) }
-                    player_bar(s, mut v, m, up > 0.001)
+                    player_bar(s, mut v, m, up > 0.001, below)
                 }
             }
+            edge_lines(s, mut v, above, below)
             batch_bars(s, mut v, c)
             tips_layer(s, mut v, c)
         }
@@ -226,9 +229,10 @@ priv fn list_nav(s: State, mut v: ui.View<Msg>, c: Palette, k: u64, lit: bool, h
 
 // ---- The strip above the page ----
 
-priv fn strip(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let under = v.spring("strip-line-k", if s.panes[0].y > 0.5 && !nothing_searched(s) { 1.0 } else { 0.0 }, over(0.18))
+/// `under`: how far the page shows through it.
+priv fn strip(s: State, mut v: ui.View<Msg>, c: Palette, under: f32) {
     v.stack("strip", ui.Box { w: .Fill, h: .Fixed { pt: STRIP_H } }) { mut v =>
+        frosted(s, mut v, false, under)
         v.rect("strip-grab", ui.Box { w: .Fill, h: .Fill })
         grab_window(mut v)
         if can_go_back(s) {
@@ -236,15 +240,6 @@ priv fn strip(s: State, mut v: ui.View<Msg>, c: Palette) {
                 icon_button(s, mut v, c, "back", t(s.lang, "返回", "Back"), .Back, 18.0, c.muted, .Back)
             }
         }
-        hairline(mut v, c, "strip-line", .End, under)
-    }
-}
-
-/// A line along the edge of the strip or the bar, `k` of the way in: the page goes on behind that edge.
-priv fn hairline(mut v: ui.View<Msg>, c: Palette, key: str, side: ui.Justify, k: f32) {
-    if k <= 0.01 { return }
-    v.col("${key}-at", ui.Box { w: .Fill, h: .Fill, justify: side }) { mut v =>
-        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c.line), opacity: k, transition: .Snap }) })
     }
 }
 
@@ -257,13 +252,12 @@ pub fn bar_parts(w: f32) -> (f32, f32) {
     (mid, (room - 40.0 - mid) / 2.0)
 }
 
-/// `flying`: the cover is on the play page, or on its way there or back, so this one is hidden.
-priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool) {
+/// `flying`: the cover is on the play page, or on its way there or back, so this one is hidden. `under`: how far the page shows through the bar.
+priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, under: f32) {
     let (mid, side) = bar_parts(v.width())
     let quiet = c.bg.over_srgb(c.text, 0.75)
-    let under = v.spring("bar-line-k", if pane_ends(s.panes[0]) || nothing_searched(s) { 0.0 } else { 1.0 }, over(0.18))
     v.stack("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR_H } }) { mut v =>
-        hairline(mut v, c, "bar-line", .Start, under)
+        frosted(s, mut v, true, under)
         v.row("bar-row", ui.Box { w: .Fill, h: .Fill, gap: 20.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
             v.row("now", ui.Box { w: .Fixed { pt: side }, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
                 bar_song(s, mut v, c, side, flying)

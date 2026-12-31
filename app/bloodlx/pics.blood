@@ -49,6 +49,9 @@ priv struct Pic {
 /// The covers the window holds, and those on their way.
 pub struct Pics {
     priv held: Map<Wanted, Pic> = Map.new()
+    /// The covers of rows and cards on the page once more, shrunk to a few pixels, by the number the window gave the picture: for the frosted edges, as
+    /// the window does not give back what it holds.
+    priv few: Map<u32, image.Image> = Map.new()
     /// The pass of the loop, counted.
     priv pass: u64 = 0
     /// Whether a batch was running when the pass began.
@@ -67,11 +70,13 @@ pub struct PicAsk {
     file: str
 }
 
-/// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file; and its colours, for `.Tones`.
+/// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file; its colours, for `.Tones`; and its few pixels
+/// for the frosted edges.
 pub struct PicGot {
     key: Wanted
     pic: Option<image.Image>
     tones: Vec<Tones> = Vec.new()
+    few: Option<image.Image> = .None
 }
 
 /// The window holds at most 256 pictures for all of the app, and can bring back 64 MB of them when the graphics card is reset. A large window shows
@@ -200,18 +205,17 @@ pub fn tones_come(p: Pics, img: str) -> bool {
 pub fn pics_load(mut p: Pics, path: str, img: str, size: PicSize, host: u64) needs { std.sys.Fs, ui.WindowHost } {
     let got = read_ask(path, Wanted { img: img.clone(), size: size })
     let .Some(pic) = got.pic else { return }
-    let step = pic_step(mut p, host, pic, !got.tones.is_empty()) ?? return
+    let step = pic_step(mut p, host, pic, !got.tones.is_empty(), got.few) ?? return
     let _ = p.held.insert(got.key, Pic { url: img.clone(), file: pic_file(img), step: step, tones: got.tones })
 }
 
 /// How far a cover is once the window has taken it in: None when it could not. Of one whose colours alone are wanted it takes nothing.
-priv fn pic_step(mut p: Pics, host: u64, move pic: image.Image, tones: bool) -> Option<PicStep> needs { ui.WindowHost } {
+priv fn pic_step(mut p: Pics, host: u64, move pic: image.Image, tones: bool, move few: Option<image.Image>) -> Option<PicStep> needs { ui.WindowHost } {
     if tones { return .Some(.Ready(ui.ImageId.none(), 0)) }
     let bytes = pic.pixels.len()
-    match pics_upload(mut p, host, .Some(pic)) {
-        .Some(id) => .Some(.Ready(id, bytes))
-        .None => .None
-    }
+    let .Some(id) = pics_upload(mut p, host, .Some(pic)) else { return .None }
+    if few is .Some(px) { let _ = p.few.insert(id.raw, px) }
+    .Some(.Ready(id, bytes))
 }
 
 /// Begins a pass: marks the covers it wants, the first PICS_HELD, and forgets those that are neither wanted any more nor worth keeping. Gives the
@@ -336,7 +340,10 @@ priv fn pic_to_drop(p: Pics, bytes: u64) -> Option<Wanted> {
 priv fn drop_pic(mut p: Pics, bytes: u64, host: u64) -> bool needs { ui.WindowHost } {
     let .Some(old) = pic_to_drop(p, bytes) else { return false }
     if p.held.remove(old) is .Some(e) {
-        if e.step is .Ready(id, _) && !id.is_none() { release_picture(host, id) }
+        if e.step is .Ready(id, _) && !id.is_none() {
+            release_picture(host, id)
+            let _ = p.few.remove(id.raw)
+        }
     }
     true
 }
@@ -359,7 +366,7 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
             .Ok(a) => a
             .Err(_) => return came
         }
-        let PicGot { key, pic: got_pic, tones } = answer
+        let PicGot { key, pic: got_pic, tones, few } = answer
         match got_pic {
             .None => pic_missing(mut p, key, now)
             .Some(pic) => {
@@ -373,7 +380,7 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
                 }
                 if shown {
                     while drop_pic(mut p, bytes, host) {}
-                    step = pic_step(mut p, host, pic, !tones.is_empty()) ?? .Failed(now + PIC_AGAIN_NS)
+                    step = pic_step(mut p, host, pic, !tones.is_empty(), few) ?? .Failed(now + PIC_AGAIN_NS)
                     came = came || step is .Ready(_, _)
                 }
                 let _ = p.held.modify(key, |mut e| {
@@ -492,7 +499,18 @@ priv fn read_ask(path: str, move key: Wanted) -> PicGot needs { std.sys.Fs } {
     let pic = read_pic(path, key.size)
     let tones: Vec<Tones> = Vec.new()
     if key.size == .Tones && pic is .Some(small) && tones_of(small) is .Some(of) { tones.push(of) }
-    PicGot { key: key, pic: pic, tones: tones }
+    let few = few_of(pic, key.size)
+    PicGot { key: key, pic: pic, tones: tones, few: few }
+}
+
+/// A cover with so few pixels that each stands for about one cell of the frosted edges' map (frost.blood), None for one that never lies behind them.
+priv fn few_of(pic: Option<image.Image>, size: PicSize) -> Option<image.Image> {
+    let .Some(p) = pic else { return .None }
+    let w: u32 = match size { .Row => 8, .Card | .Turned(.Sleeve) | .Turned(.Behind) | .Turned(.Far) | .Turned(.Round) => 32, _ => return .None }
+    match try image.resize(p, w, w * p.h / p.w) {
+        .Ok(few) => .Some(few)
+        .Err(_) => .None
+    }
 }
 
 /// A file of the folder: its name, its bytes, and when it was written.
