@@ -79,8 +79,12 @@ priv fn head_part(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32) {
 }
 
 /// The buttons of a page's head: its songs from the first on, or mixed; the boxes that tick them; and the heart that keeps it, or for a playlist of the
-/// user's own its menu. What has no songs yet cannot be played.
+/// user's own its menu. What has no songs yet cannot be played, and for the day, of which no card tells anything, there are grey shapes till then.
 priv fn head_buttons(s: State, mut v: ui.View<Msg>, c: Palette, h: Head) {
+    if h.kind == .Daily && s.net.daily.awaited() {
+        for i in 0u64..2 { bone(mut v, c, "bone-$i", HEAD_WORDS_X + i.to_f32() * 122.0, 112.0, 36.0, 18.0, c.bg) }
+        return
+    }
     let on = table_len(s) > 0
     pill_of(s, mut v, c, "play", .Some(.Play), if h.kind == .Daily { t(s.lang, "播放全部", "Play all") } else { t(s.lang, "播放", "Play") }, .Main, on, .PlayAll)
     if h.kind != .Album { pill_of(s, mut v, c, "shuffle", .Some(.Shuffle), t(s.lang, "随机播放", "Shuffle"), .Quiet, on, .Shuffle) }
@@ -156,26 +160,18 @@ priv fn works_page(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32, v
     scroll_area(s, mut v, c, .Page, view, |_y: f32| -> Option<u64> { .None }, |_i: u64, _x: f32, _y: f32| -> Option<Msg> { .None }) { mut v, y =>
         v.col("head", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 0.0) }) { mut v => head_part(s, mut v, c, h, w) }
         v.col("works", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, 0.0, PAGE_PAD, 32.0) }) { mut v =>
-            let words = t(s.lang, "专辑加载失败", "Couldn't load the albums")
-            if albums.list.is_empty() {
-                let g = works_grid(w, 0)
-                match albums.load {
-                    .Here => nothing_here(mut v, c, t(s.lang, "暂无专辑", "No albums"))
-                    .Failed(_) => failed_here(s, mut v, c, words, .Again)
-                    _ => cards_bones(mut v, c, "bones", SIDEBAR_W + 1.0 + PAGE_PAD, Grid { n: 3 * g.cols, ..g }, false)
-                }
-                return
-            }
             // Until the head's height is known, all the rows are drawn that it could leave in sight.
             let (from, tall) = if above < 0.0 { (y - 432.0, view + 432.0) } else { (y - above, view) }
             card_grid(mut v, "albums", works_grid(w, albums.list.len()), from, tall, |mut _v, _i, side| album_card_h(side)) { mut v, i, side =>
                 album_card(s, mut v, c, "card", albums.list[i], side, false)
             }
             match albums.load {
-                .Coming => more_foot(s, mut v, c, "", .Again)
-                .Failed(_) => more_foot(s, mut v, c, words, .Again)
-                _ => {}
+                // The line under the cards keeps its place when it has nothing to say.
+                .Here => v.spacer("foot", .Fill, .Fixed { pt: 56.0 })
+                .Failed(_) => more_foot(s, mut v, c, t(s.lang, "专辑加载失败", "Couldn't load the albums"), .Again)
+                .None | .Coming => more_foot(s, mut v, c, "", .Again)
             }
+            if albums.load == .Here && albums.list.is_empty() { nothing_here(mut v, c, t(s.lang, "暂无专辑", "No albums")) }
         }
     }
 }
@@ -224,8 +220,9 @@ pub fn head_meta(h: Head, lang: Lang) -> str {
     }
 }
 
-/// The picture of a page's head is this wide and high.
+/// The picture of a page's head is this wide and high, and its words begin here in the window.
 priv const HEAD_ART: f32 = 212.0
+priv const HEAD_WORDS_X: f32 = SIDEBAR_W + 1.0 + PAGE_PAD + HEAD_ART + 28.0
 
 /// The head of the page of a playlist, a chart, an album, an artist or the day, `w` points wide: its picture, what it is, its name, what is known about
 /// it and what the platform writes about it, over the buttons that `actions` draws side by side. The card that opened the page knew all this already.
@@ -262,7 +259,11 @@ pub fn cover_head(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32, ac
             v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: line_h }, align: .Center }) { mut v =>
                 match h.kind {
                     .Album => album_meta(s, mut v, c, h, room)
-                    .Daily => if !s.net.daily.list.is_empty() { words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, c.muted) }
+                    .Daily => if s.net.daily.awaited() {
+                        bone_line(mut v, c, "bone", HEAD_WORDS_X, 240.0, 13.0, 16.9, c.bg)
+                    } else if !s.net.daily.list.is_empty() {
+                        words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, c.muted)
+                    }
                     _ => {
                         let known = if s.page == .Love { t(s.lang, "${h.count} 首单曲", songs_of(count_of(h.count), .En)) } else { head_meta(h, s.lang) }
                         words(mut v, "words", known, 13.0, ui.FACE_REGULAR, c.muted)
