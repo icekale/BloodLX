@@ -25,7 +25,7 @@ pub fn from_page(s: State) -> MenuFrom {
         .Love => .Love
         .Recent => .Recent
         .Mine => .Mine(s.mine_open)
-        .Local => .Local
+        .Local => if s.local.tab is .Saved { .Saved } else { .Local }
         _ => .Net
     }
 }
@@ -73,8 +73,9 @@ pub struct Menu {
     /// The entry that is lit, and the one whose submenu is open.
     pub lit: Option<u64> = .None
     pub open: Option<u64> = .None
-    /// The entry of the submenu that is lit, and the first one shown of a submenu too long for the window.
+    /// The entry of the submenu that is lit.
     pub sub: Option<u64> = .None
+    /// The first entry shown where they are too many for the window: of the open submenu, or of the menu while none is open.
     pub first: u64 = 0
     /// The wait after which the submenu of the lit entry opens, or another one closes.
     pub wait: u64 = 0
@@ -85,14 +86,14 @@ pub enum MenuKey { Up, Down, Left, Right, Home, End, Enter, Escape }
 
 @derive(Copy, Eq)
 pub enum MenuMsg {
-    /// The pointer came to an entry of the menu, or of its submenu, or to none; it has rested there; or the wheel turned on a long submenu, of
-    /// which so many entries fit.
+    /// The pointer came to an entry of the menu, or of its submenu, or to none; and it has rested there.
     Over(Option<u64>)
     OverSub(Option<u64>)
     Rested(u64)
-    Roll(bool, u64)
-    /// A key, with how many entries of the submenu fit.
-    Key(MenuKey, u64)
+    /// Entries too many for a window this high roll on by one, or back, under the pointer, which is so far below the first one's place.
+    Roll { back: bool, y: f32, win_h: f32 }
+    /// A key, in a window this high.
+    Key(MenuKey, f32)
     /// An entry with a submenu was pressed, or one that does something.
     Open(u64)
     Do(Act)
@@ -113,11 +114,16 @@ priv fn joined(groups: Vec<Vec<Entry>>) -> Vec<Entry> {
     out
 }
 
-/// The singers of a song one by one. QQ Music, LX and the search join their names with "、", JOOX and Soda with " / ".
-pub fn singers_of(singer: str) -> Vec<str> {
+/// The singers of a song one by one. The platforms join their names with "、" or " / "; in a file's tags, as in Lilt, "/" and ";" stand between two
+/// as well, but not in AC/DC.
+pub fn singers_of(track: Track) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    for part in singer.replace(" / ", "、").split("、") {
-        if !part.trim().is_empty() { out.push(part.trim().clone()) }
+    let tags = track.source == "local"
+    let names = track.singer.replace(" / ", "、")
+    if tags { names = names.replace(";", "、").replace("；", "、") }
+    for part in names.split("、") {
+        let apart = tags && !std.text.eq_ignore_ascii_case(part.trim(), "AC/DC")
+        for name in part.split(if apart { "/" } else { "、" }) { if !name.trim().is_empty() && !out.contains(name.trim()) { out.push(name.trim().clone()) } }
     }
     out
 }
@@ -144,7 +150,7 @@ priv fn song_entries(s: State) -> Vec<Entry> {
     }
     let copy: Vec<Entry> = [entry(t(l, "复制歌名", "Copy name"), .CopyName), entry(t(l, "复制歌名和歌手", "Copy name and artist"), .CopyBoth)]
     let about: Vec<Entry> = Vec.new()
-    let singers = singers_of(track.singer)
+    let singers = singers_of(track)
     let look = t(l, "查看歌手", "Go to artist")
     if singers.len() == 1 {
         about.push(entry(look, .Artist(0)))
@@ -182,10 +188,10 @@ priv fn many_entries(s: State) -> Vec<Entry> {
 
 // ---- How they open ----
 
-/// Opens the menu of songs pressed at `x`, `y` in the window: of the one song, or of all that are ticked.
-pub fn open_song_menu(mut s: State, move songs: Vec<Track>, from: MenuFrom, x: f32, y: f32) {
+/// Opens the menu of songs pressed at `x`, `y` in the window: of the one song, or of all that are ticked, be it one.
+pub fn open_song_menu(mut s: State, move songs: Vec<Track>, from: MenuFrom, x: f32, y: f32, ticked: bool = false) {
     if songs.is_empty() { return }
-    s.layers.many = songs.len() > 1 || s.marks.on && !(from is .Queue(_)) && s.marks.ids.contains(songs[0].id)
+    s.layers.many = ticked || songs.len() > 1
     s.layers.from = from
     s.layers.songs = songs
     let entries = if s.layers.many { many_entries(s) } else { song_entries(s) }
@@ -209,15 +215,18 @@ priv fn open_menu(mut s: State, at: ui.Rect, move entries: Vec<Entry>) {
     s.layers.errands.push(.Focus(menu_id(false)))
 }
 
-/// A right press on row `i` of a part of the window. On the page a ticked row stands for all that are ticked.
+/// A right press on row `i` of a part of the window. On the page a ticked row stands for all that are ticked. `.Now` is the play page, whose
+/// buttons do not take the song out of the queue.
 pub fn row_menu(mut s: State, area: Area, i: u64, x: f32, y: f32) {
     match area {
         .Side => open_list_menu(mut s, i, x, y)
-        .Queue | .Now => if s.queue.tracks.get_cloned(i) is .Some(track) { open_song_menu(mut s, [track], .Queue(i), x, y) }
+        .Queue | .Now => if s.queue.tracks.get_cloned(i) is .Some(track) {
+            open_song_menu(mut s, [track], if area is .Queue { .Queue(i) } else { .Net }, x, y)
+        }
         .Page => {
             let .Some(track) = table_track(s, i) else { return }
-            let songs: Vec<Track> = if s.marks.on && s.marks.ids.contains(track.id) { marked(s) } else { [track] }
-            open_song_menu(mut s, songs, from_page(s), x, y)
+            let ticked = s.marks.on && s.marks.ids.contains(track.id)
+            open_song_menu(mut s, if ticked { marked(s) } else { [track] }, from_page(s), x, y, ticked)
         }
         // The words of a head, a tag and a hot search have no menu.
         .Read | .Tags | .Hot => {}
@@ -246,15 +255,47 @@ pub fn step_entry(list: Vec<Entry>, at: Option<u64>, back: bool) -> Option<u64> 
     .None
 }
 
-/// The entry `y` points down a menu, none on a line between two groups.
-pub fn entry_at(list: Vec<Entry>, y: f32) -> Option<u64> {
-    let top = MENU_EDGE
-    for i in 0..list.len() {
+/// The entry `y` points below the place of the first one shown, none on a line between two groups.
+pub fn entry_at(list: Vec<Entry>, first: u64, end: u64, y: f32) -> Option<u64> {
+    let top: f32 = 0.0
+    for i in first..end {
         let foot = top + entry_h(list[i])
         if y >= top && y < foot { return if list[i].words.is_empty() { .None } else { .Some(i) } }
         top = foot
     }
     .None
+}
+
+/// How high the entries of a list may stand in a window this high: all of them, or as many whole ones as go between the two strips of a menu that is
+/// too long.
+priv fn entry_room(list: Vec<Entry>, win_h: f32) -> f32 {
+    let most = win_h - 2.0 * (MENU_OFF + MENU_EDGE)
+    let all = menu_h(list) - 2.0 * MENU_EDGE
+    if all <= most { return all }
+    let room: f32 = 0.0
+    for i in 0..last_shown(list, 0, most - 2.0 * MENU_STRIP) { room += entry_h(list[i]) }
+    room
+}
+
+/// Where the entries end that go into `room` from `first` on.
+priv fn last_shown(list: Vec<Entry>, first: u64, room: f32) -> u64 {
+    let (end, h) = (first, 0.0f32)
+    while end < list.len() && h + entry_h(list[end]) <= room {
+        h += entry_h(list[end])
+        end += 1
+    }
+    end
+}
+
+/// The first entry to show, `first` or the one next to it that brings the entry `at` in sight.
+priv fn shown_from(list: Vec<Entry>, first: u64, at: u64, room: f32) -> u64 {
+    if at < first { return at }
+    let (from, h) = (at + 1, 0.0f32)
+    while from > first && h + entry_h(list[from - 1]) <= room {
+        h += entry_h(list[from - 1])
+        from -= 1
+    }
+    from
 }
 
 pub fn take_menu(mut s: State, msg: MenuMsg) needs { playback.Native } {
@@ -281,9 +322,14 @@ pub fn take_menu(mut s: State, msg: MenuMsg) needs { playback.Native } {
             let lit = m.lit
             m.unfold(lit)
         }
-        .Roll(back, fit) => {
-            let n = m.more().len()
-            m.first = if back { m.first - std.num.min(m.first, 1) } else { std.num.min(m.first + 1, n - std.num.min(fit, n)) }
+        .Roll { back, y, win_h } => {
+            let list = m.rolls()
+            let room = entry_room(list, win_h)
+            let to = step_entry(list, .Some(m.first), back) ?? 0
+            m.first = if back { std.num.min(to, m.first) } else { std.num.min(to, shown_from(list, 0, list.len() - 1, room)) }
+            // Another entry is under the pointer now.
+            let row = entry_at(list, m.first, last_shown(list, m.first, room), y)
+            if m.open is .None { m.lit = row } else { m.sub = row }
         }
         .Open(i) => m.unfold(.Some(i))
         .Do(act) => {
@@ -291,7 +337,7 @@ pub fn take_menu(mut s: State, msg: MenuMsg) needs { playback.Native } {
             do_act(mut s, act)
             return
         }
-        .Key(key, fit) => {
+        .Key(key, win_h) => {
             s.layers.keyed = true
             if key is .Escape && m.open is .None { return shut(mut s) }
             if key is .Enter && m.chosen() is .Some(act) {
@@ -299,7 +345,7 @@ pub fn take_menu(mut s: State, msg: MenuMsg) needs { playback.Native } {
                 do_act(mut s, act)
                 return
             }
-            m.press(key, fit)
+            m.press(key, win_h)
             let row = if m.sub is .Some(i) { ui.Id.index(menu_id(true).child("row"), i) } else { ui.Id.index(menu_id(false).child("row"), m.lit ?? 0) }
             s.layers.errands.push(.Focus(row))
         }
@@ -313,12 +359,16 @@ priv fn Menu.more(m: Menu) -> Vec<Entry> {
     m.entries[i].more.clone()
 }
 
+/// The entries that roll when they are too many: a menu with submenus is never too long itself.
+priv fn Menu.rolls(m: Menu) -> Vec<Entry> { if m.open is .None { m.entries.clone() } else { m.more() } }
+
 /// Opens the submenu of the entry `i`, if it has one, and closes any other.
 priv fn Menu.unfold(mut m: Menu, i: Option<u64>) {
+    let open: Option<u64> = if i is .Some(k) && !m.entries[k].more.is_empty() { i } else { .None }
+    if open != m.open { m.first = 0 }
+    m.open = open
     m.lit = i
-    m.open = if i is .Some(k) && !m.entries[k].more.is_empty() { i } else { .None }
     m.sub = .None
-    m.first = 0
     m.wait = 0
 }
 
@@ -329,16 +379,13 @@ priv fn Menu.chosen(m: Menu) -> Option<Act> {
     if list[i].on { list[i].act } else { .None }
 }
 
-/// A key that walks. `fit` entries of the submenu are shown at a time.
-priv fn Menu.press(mut m: Menu, key: MenuKey, fit: u64) {
+/// A key that walks, in a window this high.
+priv fn Menu.press(mut m: Menu, key: MenuKey, win_h: f32) {
     let end = key is .Home || key is .End
     let back = key is .Up || key is .End
     match key {
         .Up | .Down | .Home | .End => if m.sub is .Some(_) {
             m.sub = step_entry(m.more(), if end { .None } else { m.sub }, back)
-            let at = m.sub ?? 0
-            if at < m.first { m.first = at }
-            if at >= m.first + fit { m.first = at + 1 - fit }
         } else {
             let from: Option<u64> = if end { .None } else { m.lit }
             m.unfold(.None)
@@ -348,8 +395,13 @@ priv fn Menu.press(mut m: Menu, key: MenuKey, fit: u64) {
             m.unfold(.Some(i))
             m.sub = step_entry(m.more(), .None, false)
         }
-        .Left | .Escape => if m.open is .Some(i) { m.lit = .Some(i); m.open = .None; m.sub = .None }
+        .Left | .Escape => if m.open is .Some(i) {
+            m.unfold(.None)
+            m.lit = .Some(i)
+        }
     }
+    let list = m.rolls()
+    if (if m.open is .None { m.lit } else { m.sub }) is .Some(i) { m.first = shown_from(list, m.first, i, entry_room(list, win_h)) }
 }
 
 // ---- How they look ----
@@ -399,13 +451,8 @@ pub fn menu_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
     let k = v.spring("menu-k", if s.layers.menu is .Some(_) { 1.0 } else { 0.0 }, over(0.12))
     let .Some(m) = s.layers.menu else { return }
     let vp = v.vp()
-    let (w, h) = (menu_w(mut v, m.entries, vp.w), menu_h(m.entries))
-    let (x, y) = menu_place(m.at, w, h, vp.w, vp.h)
-    let more = m.more()
-    // A submenu too long for the window shows some of its entries, between two strips.
-    let most = vp.h - 2.0 * MENU_OFF
-    let long = menu_h(more) > most
-    let fit = if long { ((most - 2.0 * MENU_EDGE - 2.0 * MENU_STRIP) / MENU_ITEM_H).to_u64() } else { more.len() }
+    let w = menu_w(mut v, m.entries, vp.w)
+    let (x, y) = menu_place(m.at, w, panel_h(m.entries, vp.h), vp.w, vp.h)
     let over_all = v.style(ui.Style { opacity: std.num.max(clamp01(k), 0.01), overlay: true, blocks_input: true, transition: .Snap })
     v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: over_all }) { mut v =>
         v.rect("away", ui.Box { w: .Fill, h: .Fill })
@@ -415,19 +462,18 @@ pub fn menu_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
         let keys: [(ui.KeyIn, MenuKey)] = [
             (.Up, .Up), (.Down, .Down), (.Left, .Left), (.Right, .Right), (.Home, .Home), (.End, .End), (.Enter, .Enter), (.Escape, .Escape),
         ]
-        for (key, to) in keys { v.key(key, plain, .Layer(.Menu(.Key(to, fit)))) }
+        for (key, to) in keys { v.key(key, plain, .Layer(.Menu(.Key(to, vp.h)))) }
         v.key(.Tab, plain, .Stay)
         v.key(.Tab, ui.Mods { shift: true }, .Stay)
-        v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
-        menu_panel(mut v, c, "main", m.entries, 0, m.entries.len(), m.lit, m.open, false, x, y, w)
+        outside_keys(mut v)
+        menu_panel(mut v, c, "main", t(s.lang, "菜单", "Menu"), m.entries, if m.open is .None { m.first } else { 0 }, m.lit, m.open, x, y, w)
         if m.open is .Some(i) {
+            let more = m.more()
             let top = y + MENU_EDGE
             for e in m.entries.slice(0, i) { top += entry_h(e) }
             let wide = menu_w(mut v, more, vp.w)
-            let high = if long { 2.0 * MENU_EDGE + 2.0 * MENU_STRIP + fit.to_f32() * MENU_ITEM_H } else { menu_h(more) }
-            let (sx, sy) = submenu_place(x, w, top, wide, high, vp.w, vp.h)
-            let first = std.num.min(m.first, more.len() - fit)
-            menu_panel(mut v, c, "more", more, first, first + fit, m.sub, .None, long, sx, sy, wide)
+            let (sx, sy) = submenu_place(x, w, top, wide, panel_h(more, vp.h), vp.w, vp.h)
+            menu_panel(mut v, c, "more", m.entries[i].words, more, m.first, m.sub, .None, sx, sy, wide)
         }
     }
 }
@@ -442,15 +488,24 @@ priv fn menu_w(mut v: ui.View<Msg>, list: Vec<Entry>, win_w: f32) -> f32 {
     std.num.clamp(std.f32.ceil(widest) + 32.0, 96.0, win_w - 2.0 * MENU_OFF)
 }
 
-/// One panel, with the entries `first` to `end` of a list. `long` when it is a part of a longer list.
+/// How high a menu is in a window this high. Where the window is too low for its entries, it shows some of them between two strips.
+priv fn panel_h(list: Vec<Entry>, win_h: f32) -> f32 {
+    let room = entry_room(list, win_h)
+    room + 2.0 * MENU_EDGE + if room < menu_h(list) - 2.0 * MENU_EDGE { 2.0 * MENU_STRIP } else { 0.0 }
+}
+
+/// One panel, with the entries of a list from `first` on. A screen reader calls it `name`.
 priv fn menu_panel(
-    mut v: ui.View<Msg>, c: Palette, key: str, list: Vec<Entry>, first: u64, end: u64, lit: Option<u64>, open: Option<u64>, long: bool,
-    x: f32, y: f32, w: f32,
+    mut v: ui.View<Msg>, c: Palette, key: str, name: str, list: Vec<Entry>, first: u64, lit: Option<u64>, open: Option<u64>, x: f32, y: f32, w: f32,
 ) {
-    let shown = list.slice(first, end)
     let sub = key == "more"
-    let head = if long { MENU_STRIP } else { 0.0 }
-    let h = menu_h(shown) + 2.0 * head
+    let win_h = v.vp().h
+    let (h, room) = (panel_h(list, win_h), entry_room(list, win_h))
+    let long = h > room + 2.0 * MENU_EDGE
+    let head = MENU_EDGE + if long { MENU_STRIP } else { 0.0 }
+    // The window may have grown since it was rolled.
+    let from = std.num.min(first, shown_from(list, 0, list.len() - 1, room))
+    let end = last_shown(list, from, room)
     let text = rgb(if c.is_dark { 0xffffffu32 } else { 0x1a1a1au32 })
     v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
         v.stack("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
@@ -458,8 +513,8 @@ priv fn menu_panel(
             let (fill, rim) = if c.is_dark { (rgb(0x2c2c2cu32), rgb(0x414141u32)) } else { (rgb(0xf9f9f9u32), rgb(0xe0e0e0u32)) }
             let look = v.style(ui.Style { bg: .Some(fill), border: .Some(rim), border_w: 1.0, radius: 8.0, overlay: true, blocks_input: true })
             v.col("panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(1.0, MENU_EDGE), style: look }) { mut v =>
-                if long { strip_mark(mut v, c, "less", first > 0, true, text) }
-                for i in first..end {
+                if long { strip_mark(mut v, c, "less", from > 0, true, text) }
+                for i in from..end {
                     let e = list[i].clone()
                     if e.words.is_empty() {
                         v.row_at("line", i, ui.Box { w: .Fill, h: .Fixed { pt: MENU_LINE_H }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
@@ -470,20 +525,26 @@ priv fn menu_panel(
                     }
                     menu_row(mut v, c, i, e, lit == .Some(i) || open == .Some(i), open == .Some(i), text)
                 }
-                if long { strip_mark(mut v, c, "further", end < list.len(), false, text) }
+                if long {
+                    v.spacer("rest", .Fill, .Fill)
+                    strip_mark(mut v, c, "further", end < list.len(), false, text)
+                }
             }
+            v.describe(0u8, name)
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                 match e.kind {
                     .Move => {
-                        let row = match entry_at(shown, e.y - head) {
-                            .Some(i) => Option<u64>.Some(first + i)
-                            .None => Option<u64>.None
-                        }
+                        let row = entry_at(list, from, end, e.y - head)
                         if row == lit { .Pass } else { .Send(.Layer(.Menu(if sub { .OverSub(row) } else { .Over(row) }))) }
                     }
                     .Leave => if lit == open && !sub { .Pass } else { .Send(.Layer(.Menu(if sub { .OverSub(.None) } else { .Over(.None) }))) }
-                    .Wheel { dy, .. } if long && dy != 0.0 => .Send(.Layer(.Menu(.Roll(dy < 0.0, end - first))))
+                    .Wheel { dy, .. } if long && dy != 0.0 => .Send(.Layer(.Menu(.Roll { back: dy < 0.0, y: e.y - head, win_h })))
                     .Down { .. } => .Take
+                    // Both buttons work in a menu, as on Windows; on_click is for the left one.
+                    .Up { button } => {
+                        let .Some(i) = entry_at(list, from, end, e.y - head) else { return .Pass }
+                        if button is .Right && e.x >= 0.0 && e.x < w && entry_msg(i, list[i]) is .Some(msg) { .Send(msg) } else { .Pass }
+                    }
                     _ => .Pass
                 }
             })
@@ -491,16 +552,18 @@ priv fn menu_panel(
     }
 }
 
+/// What a press on the entry `i` does: it opens its submenu or does its action, and nothing while it is off.
+priv fn entry_msg(i: u64, e: Entry) -> Option<Msg> {
+    if !e.more.is_empty() { return .Some(.Layer(.Menu(.Open(i)))) }
+    if e.on && e.act is .Some(act) { .Some(.Layer(.Menu(.Do(act)))) } else { .None }
+}
+
 /// One entry: lit under the pointer or the keyboard, and while its submenu is open.
 priv fn menu_row(mut v: ui.View<Msg>, c: Palette, i: u64, e: Entry, lit: bool, open: bool, text: ui.Color) {
-    let ink = if e.on { text } else { rgb(if c.is_dark { 0x787878u32 } else { 0x9f9f9fu32 }) }
+    let ink = if e.on { text } else { off_ink(c) }
     let fill = v.style(ui.Style { bg: if lit { .Some(rgb(if c.is_dark { 0x383838u32 } else { 0xf0f0f0u32 })) } else { .None }, radius: 4.0 })
     v.row_at("row", i, ui.Box { w: .Fill, h: .Fixed { pt: MENU_ITEM_H }, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-        if !e.more.is_empty() {
-            v.on_click(.Layer(.Menu(.Open(i))))
-        } else if e.on && e.act is .Some(act) {
-            v.on_click(.Layer(.Menu(.Do(act))))
-        }
+        if entry_msg(i, e) is .Some(msg) { v.on_click(msg) }
         v.describe(if !e.on { ui.DISABLED } else if open { ui.EXPANDED } else { 0u8 }, e.words)
         v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: fill }) { mut v =>
             words(mut v, "words", e.words, 14.0, ui.FACE_REGULAR, ink)
@@ -509,12 +572,18 @@ priv fn menu_row(mut v: ui.View<Msg>, c: Palette, i: u64, e: Entry, lit: bool, o
     }
 }
 
-/// The strip at an end of a long submenu, with an arrow when more follows there.
-priv fn strip_mark(mut v: ui.View<Msg>, c: Palette, key: str, shown: bool, up: bool, ink: ui.Color) {
+/// The strip at an end of a menu that is too long. Its arrow is off where nothing more follows; else a press on it shows the next entry there.
+priv fn strip_mark(mut v: ui.View<Msg>, c: Palette, key: str, more: bool, up: bool, text: ui.Color) {
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: MENU_STRIP }, align: .Center, justify: .Center }) { mut v =>
-        if shown { draw_icon(mut v, c, "arrow", if up { .Up } else { .Down }, 10.0, ink) }
+        if more {
+            v.on_click(.Layer(.Menu(.Roll { back: up, y: -1.0, win_h: v.vp().h })))
+            v.decorative()
+        }
+        draw_icon(mut v, c, "arrow", if up { .Up } else { .Down }, 10.0, if more { text } else { off_ink(c) })
     }
 }
+
+priv fn off_ink(c: Palette) -> ui.Color { rgb(if c.is_dark { 0x787878u32 } else { 0x9f9f9fu32 }) }
 
 // ---- What an entry does ----
 
@@ -533,8 +602,7 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
         .Next => {
             let list = that_play(s, songs)
             let left = songs.len() - list.len()
-            // Each goes right after the song playing, so the last one goes first.
-            for i in 0..list.len() { s.queue.play_next(list[list.len() - 1 - i].clone()) }
+            s.queue.play_next(list)
             s.config_dirty = true
             if !s.layers.many { return say(mut s, t(l, "已设为下一首播放", "Plays next")) }
             let done = t(l, "已添加 ${list.len()} 首到下一首播放", "${songs_of(list.len(), l)} will play next")
@@ -543,10 +611,10 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
         .Download => download_songs(mut s, songs)
         .CopyName => s.layers.errands.push(.Copy(songs[0].name.clone()))
         .CopyBoth => {
-            let by = std.text.join(singers_of(songs[0].singer), ", ")
+            let by = std.text.join(singers_of(songs[0]), ", ")
             s.layers.errands.push(.Copy(if by.is_empty() { songs[0].name.clone() } else { "${songs[0].name} - $by" }))
         }
-        .Artist(i) => if singers_of(songs[0].singer).get_cloned(i) is .Some(name) {
+        .Artist(i) => if singers_of(songs[0]).get_cloned(i) is .Some(name) {
             update(mut s, .Open(Head { kind: .Artist, id: "", name }))
         }
         .Album => update(mut s, .Open(album_of(songs[0])))
@@ -554,9 +622,11 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
         .AddTo(k) => add_songs(mut s, k)
         .Love => {
             let n = 0u64
+            let loved: Set<str> = Set.new()
+            for track in s.loved { let _ = loved.insert(track.id.clone()) }
             for track in songs {
-                if !s.loves(track.clone()) {
-                    toggle_loved(mut s, track.clone())
+                if loved.insert(track.id.clone()) {
+                    s.loved.push(track.clone())
                     n += 1
                 }
             }
@@ -564,7 +634,8 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
             say(mut s, if n == 0 { t(l, "所选歌曲均已喜欢", "You already like them all") } else { t(l, "已喜欢 $n 首歌曲", "You like ${songs_of(n, l)} more") })
         }
         .TakeOut => if s.layers.many { open_question(mut s, .TakeOut) } else { take_out(mut s) }
-        .Drop => if s.layers.from is .Queue(i) { drop_queued(mut s, i) }
+        // The queue may have changed while the menu was open.
+        .Drop => if s.layers.from is .Queue(i) && s.queue.tracks.get_cloned(i) is .Some(track) && track.id == songs[0].id { drop_queued(mut s, i) }
         .Reveal => s.layers.errands.push(.Show(songs[0].path.clone()))
         .Rename(k) => open_question(mut s, .Rename(k))
         .DeleteList(k) => open_question(mut s, .DeleteList(k))
@@ -614,7 +685,7 @@ priv fn drop_queued(mut s: State, i: u64) needs { playback.Native } {
     }
 }
 
-/// Deletes the user's playlist at `k`; its page is left when it was open.
+/// Deletes the user's playlist at `k`. Its page is left for the one before it. When the sidebar opened it, the pages opened from it close as well.
 pub fn delete_list(mut s: State, k: u64) needs { playback.Native } {
     if k >= s.mine.len() { return }
     remove_list(mut s, k)
@@ -625,8 +696,8 @@ pub fn delete_list(mut s: State, k: u64) needs { playback.Native } {
 pub fn remove_list(mut s: State, k: u64) needs { playback.Native } {
     let kept: Vec<UserList> = Vec.new()
     for i in 0..s.mine.len() { if i != k { kept.push(s.mine[i].clone()) } }
+    if root_page(s) == (Page.Mine, k) { update(mut s, .Go(.Home)) } else if s.page == .Mine && s.mine_open == k { go_back(mut s) }
     s.mine = kept
-    if s.page == .Mine && s.mine_open == k { update(mut s, .Go(.Home)) }
     if s.mine_open > k { s.mine_open -= 1 }
     // The way back leaves it out, and finds the others at their new places.
     s.trail.retain(|p| p.page != .Mine || p.mine != k)

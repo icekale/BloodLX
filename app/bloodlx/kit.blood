@@ -224,7 +224,7 @@ priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32,
     let deep: f32 = if held { 0.6 } else if hot { 0.46 } else { 0.24 }
     let fill = match a {
         .Now => pale(c, if held { 0.54 } else if hot { 0.38 } else { 0.2 })
-        .Side => if s.glass { c.sage(11).with_alpha(deep) } else { c.side.over_srgb(c.sage(11), deep) }
+        .Side => if see_through(s) { c.sage(11).with_alpha(deep) } else { side_ground(s, c).over_srgb(c.sage(11), deep) }
         _ => c.bg.over_srgb(c.sage(11), deep)
     }
     let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, opacity: k, transition: .Snap })
@@ -276,41 +276,47 @@ pub fn black(alpha: f32) -> ui.Color {
     ui.Color.srgb(0u8, 0u8, 0u8, 1.0 - ui.Color.srgb(g, g, g, 1.0).r)
 }
 
-/// Marks that do not end a line, and marks that do not begin one.
-const OPENING: str = "（「『《〈【“‘"
-const CLOSING: str = "，。、；：？！）」』》〉】”’…"
-
-/// Words broken into lines `width` points wide, at most `most` of them; the last one holds what is left. A line breaks between two Chinese
-/// characters, or after a space.
+/// Words broken into lines `width` points wide, at most `most` of them; the last one holds what is left. A line breaks after a space and between
+/// two Chinese characters, but not before a mark that closes or after one that opens. A word that is longer than a line breaks anywhere.
 pub fn lines(mut v: ui.View<Msg>, text: str, face: ui.Font, width: f32, most: u64) -> Vec<str> {
     if most < 2 || v.measure_text(text, face) <= width { return [text.clone()] }
     let out: Vec<str> = []
     let bytes: [u8] = text
-    let from = 0u64
-    let at = 0u64
-    let wide: f32 = 0.0
-    while at < text.len && out.len() + 1u64 < most {
-        let (last, end) = (at, at)
-        while end == at || end < text.len && (OPENING.contains(text[last..end]) || CLOSING.contains(text[end..ui.next_utf8_cluster(bytes, end, text.len)])) {
-            last = end
-            end = ui.next_utf8_cluster(bytes, end, text.len)
-            if bytes[last] >= 0xE3u8 { continue }
-            // A word of a language with spaces stays whole.
-            while end < text.len && bytes[end] < 0xE3u8 && bytes[end - 1u64] != ' ' { end = ui.next_utf8_cluster(bytes, end, text.len) }
+    // The line's start, the last place it may break at, the character before this one, and this one.
+    let (from, stop, last, at) = (0u64, 0u64, 0u64, 0u64)
+    // How wide the line is up to `at`, and up to `stop`.
+    let (wide, kept) = (0.0f32, 0.0f32)
+    while at < text.len && out.len() + 1 < most {
+        let end = ui.next_utf8_cluster(bytes, at, text.len)
+        let one = text[at..end]
+        let chinese = bytes[last] >= 0xE3u8 || bytes[at] >= 0xE3u8
+        if at > from && (text[last..at] == " " || chinese && !OPENING.contains(text[last..at]) && !CLOSING.contains(one)) {
+            stop = at
+            kept = wide
         }
-        wide += v.measure_text(text[at..end], face)
-        let blank = if bytes[end - 1u64] == ' ' { v.measure_text(" ", face) } else { 0.0 }
-        if wide - blank > width && at > from {
-            out.push(text[from..at].trim().clone())
-            from = at
-            wide = 0.0
+        let more = v.measure_text(one, face)
+        // A space may hang over the end.
+        if wide + more > width && one != " " && at > from {
+            if stop == from {
+                stop = at
+                kept = wide
+            }
+            out.push(text[from..stop].trim().clone())
+            from = stop
+            wide -= kept
             continue
         }
+        wide += more
+        last = at
         at = end
     }
     if from < text.len { out.push(text[from..text.len].trim().clone()) }
     out
 }
+
+/// The marks no line ends with, and those none begins with.
+priv const OPENING: str = "“‘（《「『【〈([{"
+priv const CLOSING: str = "”’）》」』】〉。，、；：？！…—·～)]},.;:?!%"
 
 /// A shadow as CSS writes it, `0 dy blur -inset`, behind what follows it in the same stack: a box without a fill, `r` its corners. Where the shadow is
 /// more than twice as soft as they are round it has square ones, as a rounded box's own shows a seam where the corners begin.
@@ -415,7 +421,7 @@ pub fn pill_of(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option
     let warm = warmth(mut v, key)
     // Half of it is the page's own ground while it is off.
     let bg = if on { rest.mix_srgb(hover, warm) } else { rest.mix_srgb(c.bg, 0.5) }
-    let ink = (if tone == .Quiet { c.text } else { c.on_accent }).mix_srgb(c.bg, if on { 0.0 } else { 0.5 })
+    let ink = (if tone == .Quiet { c.text } else { c.on_accent }).mix_srgb(bg, if on { 0.0 } else { 0.5 })
     let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.96, SNAPPY), transition: .Snap })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: look }) { mut v =>
         if on { press(s, mut v, move msg) }
@@ -567,6 +573,7 @@ pub fn pop_look(c: Palette, radius: f32) -> ui.Style {
 /// The layer of an open popover: a press beside the popover or Escape sends `close`. `body` draws the popover, in a stack as big as the window.
 pub fn pop_layer(mut v: ui.View<Msg>, name: str, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
     v.stack(name, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        outside_keys(mut v)
         v.key(.Escape, ui.Mods {}, close.clone())
         v.rect("away", ui.Box { w: .Fill, h: .Fill })
         v.on_click(move close)
@@ -577,12 +584,12 @@ pub fn pop_layer(mut v: ui.View<Msg>, name: str, move close: Msg, body: |mut ui.
 
 // ---- Covers ----
 
-/// A cover `side` points wide: the picture, or a note on a quiet ground until it is there. The picture fades in. Its corners are
+/// A cover `side` points wide: the picture, or a quiet ground until it is there, with a `note` on it. The picture fades in. Its corners are
 /// cut by the box round it, as pkg/ui draws every picture square.
-pub fn art(mut v: ui.View<Msg>, c: Palette, key: str, pic: Option<ui.ImageId>, side: f32, r: f32) {
+pub fn art(mut v: ui.View<Msg>, c: Palette, key: str, pic: Option<ui.ImageId>, side: f32, r: f32, note: bool = true) {
     let k = v.spring("${key}-in", if pic is .Some(_) { 1.0 } else { 0.0 }, over(0.32))
     v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: v.style(ui.Style { bg: .Some(c.hover), radius: r, clip_children: true }) }) { mut v =>
-        if k < 0.99 {
+        if note && k < 0.99 {
             v.row("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 draw_icon(mut v, c, "note", .Note, side * 0.3, c.faint)
             }
