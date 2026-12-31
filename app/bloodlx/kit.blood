@@ -113,6 +113,16 @@ priv const NOTCH: f32 = 4.125
 /// What the wheel over a part sends. It stops at the innermost control with an `on_input`, so a row that has one answers it with this too.
 pub fn wheel(a: Area, dy: f32, precise: bool) -> Msg { .Pane(a, .By(if precise { dy } else { dy * NOTCH })) }
 
+/// What row `i` of a part answers when it has a menu: a right press and the M key open it, and the wheel turns the part.
+pub fn row_reply(a: Area, i: u64, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } if button is .Right => .Send(.RowMenu(a, i, e.rect.x + e.x, e.rect.y + e.y))
+        .Key { key, .. } if key == .Char { ch: 'm' } && e.mods == ui.Mods {} => .Send(.RowMenu(a, i, e.rect.x + 24.0, e.rect.y + e.rect.h))
+        .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+        _ => .Pass
+    }
+}
+
 /// The offset to draw at: it glides to where the wheel sent it, and follows a held thumb at once.
 priv fn pane_y(s: State, mut v: ui.View<Msg>, a: Area, view: f32) -> f32 {
     let p = s.panes[a.ix()]
@@ -162,7 +172,7 @@ pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32
                         }
                     }
                     .Down { button, .. } if button is .Left && a is .Side => .Send(.MoveWindow)
-                    _ => .Pass
+                    _ => past(e)
                 }
             })
         }
@@ -182,7 +192,8 @@ priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32,
     let long = std.num.max(run * view / (view + p.most), least)
     let at = (run - long) * std.num.clamp(y / p.most, 0.0, 1.0)
     let hot = v.hover_within(v.scope_id().child("bar").child("bar-track"))
-    let fill = (if a is .Side { c.side } else { c.bg }).over_srgb(c.sage(11), if held { 0.6 } else if hot { 0.46 } else { 0.24 })
+    let deep: f32 = if held { 0.6 } else if hot { 0.46 } else { 0.24 }
+    let fill = if a is .Side && s.glass { c.sage(11).with_alpha(deep) } else { (if a is .Side { c.side } else { c.bg }).over_srgb(c.sage(11), deep) }
     let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, opacity: k, transition: .Snap })
     v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
         v.col("bar-track", ui.Box { w: .Fixed { pt: track }, h: .Fill, align: .Center }) { mut v =>
@@ -232,6 +243,39 @@ pub fn black(alpha: f32) -> ui.Color {
     ui.Color.srgb(0u8, 0u8, 0u8, 1.0 - ui.Color.srgb(g, g, g, 1.0).r)
 }
 
+/// Words broken into lines `width` points wide, at most `most` of them; the last one holds what is left. A line breaks between two Chinese
+/// characters, or after a space.
+pub fn lines(mut v: ui.View<Msg>, text: str, face: ui.Font, width: f32, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let from = 0u64
+    let at = 0u64
+    let wide: f32 = 0.0
+    while at < text.len && out.len() + 1u64 < most {
+        let end = ui.next_utf8_cluster(bytes, at, text.len)
+        // A word of a language with spaces stays whole.
+        if bytes[at] < 0xE3u8 { while end < text.len && bytes[end] < 0xE3u8 && bytes[end - 1u64] != ' ' { end = ui.next_utf8_cluster(bytes, end, text.len) } }
+        wide += v.measure_text(text[at..end], face)
+        let blank = if bytes[end - 1u64] == ' ' { v.measure_text(" ", face) } else { 0.0 }
+        if wide - blank > width && at > from {
+            out.push(text[from..at].trim().clone())
+            from = at
+            wide = 0.0
+            continue
+        }
+        at = end
+    }
+    if from < text.len { out.push(text[from..text.len].trim().clone()) }
+    out
+}
+
+/// The shadow of the box drawn after it in the same stack: `dy` lower, `blur` wide, from a box `inset` smaller. Its corners are round only where
+/// `radius` is at least half of `blur`: under that pkg/ui draws the shadow of a round box with a seam.
+pub fn soft_shadow(mut v: ui.View<Msg>, name: str, dy: f32, blur: f32, inset: f32, alpha: f32, radius: f32 = 0.0) {
+    let look = v.style(ui.Style { shadow_blur: blur, shadow_dy: dy, shadow_alpha: black(alpha).a, radius, transition: .Snap })
+    v.col("${name}-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(inset) }) { mut v => v.rect(name, ui.Box { w: .Fill, h: .Fill, style: look }) }
+}
+
 // ---- Buttons ----
 
 /// Presses the open control: a click sends `msg`, and so do Space and Enter once Tab has come to it. Where only a click left the focus, Space
@@ -243,6 +287,10 @@ pub fn press(s: State, mut v: ui.View<Msg>, move msg: Msg) {
     }
     v.on_click(move msg)
 }
+
+/// The last answer of a surface that takes the wheel or a press but is no control: pkg/ui makes it a stop of Tab, which goes on past it
+/// (`learn_focus`).
+pub fn past(e: ui.InputEvent) -> ui.Reply<Msg> { if e.kind is .Focus { .Send(.Layer(.Past(e.mods.shift))) } else { .Pass } }
 
 /// The ring round the control Tab has come to. A song row shows it by its own ground, and the controls of fields.blood in their own ways.
 pub fn ring_box(s: State, mut v: ui.View<Msg>, c: Palette) {
@@ -302,14 +350,30 @@ pub fn bar_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: st
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
 }
 
+/// What a pill's button does: the main thing, what stands beside it, or a deletion.
+@derive(Copy, Eq)
+pub enum Tone { Main, Quiet, Danger }
+
 /// The main action's button, and with `quiet` the one beside it: an icon and a word on a pill 36 points high.
 pub fn pill(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option<Icon>, label: str, quiet: bool, move msg: Msg) {
-    let ink = if quiet { c.text } else { c.on_accent }
-    let (rest, hover) = if quiet { (c.hover, c.hover.mix_srgb(c.sage(5), 0.2)) } else { (c.accent, c.green(10)) }
-    let bg = rest.mix_srgb(hover, warmth(mut v, key))
+    pill_of(s, mut v, c, key, icon, label, if quiet { .Quiet } else { .Main }, true, move msg)
+}
+
+/// A pill that also deletes, or that cannot be pressed now (`on` false).
+pub fn pill_of(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option<Icon>, label: str, tone: Tone, on: bool, move msg: Msg) {
+    let (rest, hover) = match tone {
+        .Main => (c.accent, c.green(10))
+        .Quiet => (c.hover, c.hover.mix_srgb(c.sage(5), 0.2))
+        .Danger => (c.red(9), if c.is_dark { rgb(0xc04347u32) } else { rgb(0xe4676au32) })
+    }
+    let warm = warmth(mut v, key)
+    // Half of it is the page's own ground while it is off.
+    let bg = if on { rest.mix_srgb(hover, warm) } else { rest.mix_srgb(c.bg, 0.5) }
+    let ink = (if tone == .Quiet { c.text } else { c.on_accent }).mix_srgb(c.bg, if on { 0.0 } else { 0.5 })
     let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.96, SNAPPY), transition: .Snap })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: look }) { mut v =>
-        press(s, mut v, move msg)
+        if on { press(s, mut v, move msg) }
+        v.describe(if on { 0u8 } else { ui.DISABLED }, label)
         if icon is .Some(i) { draw_icon(mut v, c, "icon", i, 14.0, ink) }
         v.text("label", label, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(ink) }))
     }
@@ -377,12 +441,12 @@ pub fn hint_box(s: State, mut v: ui.View<Msg>, c: Palette) {
 pub fn pop_look(c: Palette, radius: f32) -> ui.Style {
     ui.Style {
         bg: .Some(c.card)
-        border: .Some(if c.is_dark { c.sage(6) } else { c.ink(c.card, 0.09) })
-        border_w: if c.is_dark { 0.5 } else { 1.0 }
+        border: .Some(c.line)
+        border_w: 0.5
         radius
-        shadow_blur: if c.is_dark { 24.0 } else { 14.0 }
-        shadow_dy: if c.is_dark { 8.0 } else { 6.0 }
-        shadow_alpha: black(if c.is_dark { 0.2 } else { 0.1 }).a
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: black(0.2).a
         overlay: true
         blocks_input: true
         transition: .Snap
@@ -402,7 +466,7 @@ pub fn pop_layer(mut v: ui.View<Msg>, name: str, move close: Msg, body: |mut ui.
 
 // ---- Covers ----
 
-/// A cover `side` points wide: the picture, or a note on a quiet ground until it is there. The picture fades in and has a thin rim. Its corners are
+/// A cover `side` points wide: the picture, or a note on a quiet ground until it is there. The picture fades in. Its corners are
 /// cut by the box round it, as pkg/ui draws every picture square.
 pub fn art(mut v: ui.View<Msg>, c: Palette, key: str, pic: Option<ui.ImageId>, side: f32, r: f32) {
     let k = v.spring("${key}-in", if pic is .Some(_) { 1.0 } else { 0.0 }, over(0.32))
@@ -413,9 +477,7 @@ pub fn art(mut v: ui.View<Msg>, c: Palette, key: str, pic: Option<ui.ImageId>, s
             }
         }
         if pic is .Some(id) {
-            let rim = if c.is_dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.1) } else { black(0.1) }
             v.image_styled("picture", ui.Size { w: side, h: side }, id, v.style(ui.Style { opacity: k, transition: .Snap }))
-            v.rect("rim", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { border: .Some(rim), border_w: 1.0, radius: r, opacity: k, transition: .Snap }) })
         }
     }
 }

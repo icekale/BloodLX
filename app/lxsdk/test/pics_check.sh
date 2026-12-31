@@ -28,7 +28,7 @@ batch() {
   mkdir "$out"
   list+=("$at/gone" gone "$at/large" large "$at/large-unsaid" large-unsaid "$at/cut" cut "$at/to?file://$dir/secret" to-file "file://$dir/secret" file)
   for i in $(seq 12); do list+=("$at/late/$i" "p$i"); done
-  list+=("$at/pic/a\"b" quote "$at/pic/a b" space "$at/pic/a"$'\n'"output = \"pwned\""$'\n'"-o pwned" newline "-o pwned" dash "--output=pwned" dashes "" empty)
+  list+=("$at/pic/a\"b[1-2]{c,d}" marks "$at/pic/a b" space "$at/pic/a"$'\n'"output = \"pwned\""$'\n'"-o pwned" newline "-o pwned" dash "--output=pwned" dashes "" empty)
   for i in $(seq 13 24); do list+=("$at/late/$i" "p$i"); done
   list+=("$at/to?$at/pic/moved" moved)
   "$tool" get "$out" "${list[@]}"
@@ -38,10 +38,10 @@ good() {
   for i in $(seq 24); do [ "$(cat "$out/p$i" 2>/dev/null)" = "/late/$i" ] || missing="$missing $i"; done
   check "$missing" "" "$name: all good pictures are there"
   check "$(cat "$out/moved" 2>/dev/null)" "/pic/moved" "$name: a redirect to a web address is followed"
-  check "$(cat "$out/quote" 2>/dev/null)" '/pic/a"b' "$name: a quote in an address is sent as it is"
+  check "$(cat "$out/marks" 2>/dev/null)" '/pic/a"b[1-2]{c,d}' "$name: a quote and brackets in an address are sent as they are"
   # Some curls refuse a space and a line break in an address, others send them: either way nothing but their own file may come of it.
   rm -f "$out/space" "$out/newline"
-  check "$(cd "$out" && ls | grep -v '^p[0-9]*$' | tr '\n' ' ')" "moved quote " "$name: what failed left no file, and no address became an option"
+  check "$(cd "$out" && ls | grep -v '^p[0-9]*$' | tr '\n' ' ')" "marks moved " "$name: what failed left no file, and no address became an option"
 }
 # How many of the late pictures were asked for at the same time since the last time this was asked.
 at_once() {

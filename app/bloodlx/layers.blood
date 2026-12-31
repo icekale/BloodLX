@@ -1,9 +1,508 @@
-/// What lies over the window: the short messages.
-/// shortcut: a message is one line in the player bar until the layers of Lilt's look are merged (branch lilt/layers).
+/// What lies over the page and tells something or asks: messages that go by themselves (toasts), and questions (dialogs). The menus are in
+/// menu.blood, the bars of batch selection in batch.blood. They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see
+/// NOTICE): its internal/app/ui_toast.go, ui_playlistedit.go, ui_account.go and selection.go.
 namespace bloodlx
 
-/// Tells the user what was done.
-pub fn say(mut s: State, words: str) { s.problem = words.clone() }
+pub struct Layers {
+    /// The toasts, the oldest first.
+    pub toasts: Vec<Toast> = Vec.new()
+    /// How many toasts there were: the number of the next one.
+    pub said: u64 = 0
+    /// Whether the pointer is on the toasts: their time stands still then.
+    pub held: bool = false
+    /// Counts the waits, so one that is no longer wanted ends nothing.
+    pub waits: u64 = 0
+    pub dialog: Dialog = Dialog {}
+    /// The open menu.
+    pub menu: Option<Menu> = .None
+    /// What the open menu or question is about: the songs, where they were pressed, and whether they are the ticked ones.
+    pub songs: Vec<Track> = Vec.new()
+    pub from: MenuFrom = .Net
+    pub many: bool = false
+    /// What the bars of batch selection say; it stays while they fade.
+    pub tally: Tally = Tally {}
+    /// Who had the keyboard before a menu or a question opened, and whether it had come there by keys.
+    pub focus: ui.Id = ui.Id.none()
+    pub keyed: bool = false
+    /// The control the app gave the keyboard to after a press, and whether it has arrived there: no ring shows until a key moves it.
+    pub quiet: ui.Id = ui.Id.none()
+    pub quiet_met: bool = false
+    /// The control that has the keyboard.
+    pub focused: ui.Id = ui.Id.none()
+    /// A surface has got the keyboard (`past`), with Shift held or not; the last one that did; and the Tab the window sends on from it, or Shift and Tab.
+    pub past: Option<bool> = .None
+    pub bare: ui.Id = ui.Id.none()
+    pub tab: Option<bool> = .None
+    pub errands: Vec<Errand> = Vec.new()
+}
 
-/// Tells the user what did not work.
-pub fn say_failed(mut s: State, words: str) { s.problem = words.clone() }
+@derive(Eq)
+pub enum LayerMsg {
+    /// The pointer came onto the toasts, or left them.
+    Hold(bool)
+    /// The wait with this number is over: a toast's time, or its fade.
+    ToastOver(u64)
+    /// A question opens; its text field is typed in; its button is pressed, or Enter; and it, or the open menu, closes.
+    Ask(Ask)
+    Name(str)
+    Yes
+    Shut
+    /// Tab in the open question, or Shift and Tab.
+    Walk(bool)
+    /// The keyboard came to a surface (`past`), with Shift held or not.
+    Past(bool)
+    /// The open menu.
+    Menu(MenuMsg)
+    /// The song playing is liked or not liked any more, by a key: a toast says which, as its heart may not be in sight.
+    LoveNow
+    /// A button of the bars of batch selection; and the one that opens the list of playlists, with its place in the window.
+    Bar(Act)
+    BarLists(f32, f32, f32, f32)
+}
+
+pub fn take_layer(mut s: State, msg: LayerMsg) needs { playback.Native } {
+    match msg {
+        .Hold(on) => s.layers.held = on
+        .ToastOver(wait) => toast_over(mut s, wait)
+        .Ask(what) => {
+            // A playlist made from the sidebar gets no songs.
+            if what is .NewList { s.layers.songs = Vec.new() }
+            open_question(mut s, what)
+        }
+        .Name(name) => s.layers.dialog.name = name.clone()
+        .Yes => confirm(mut s)
+        .Shut => shut(mut s)
+        .Walk(back) => tab_round(mut s, back)
+        .Past(back) => s.layers.past = .Some(back)
+        .Menu(m) => take_menu(mut s, m)
+        .LoveNow => if s.queue.current() is .Some(track) {
+            toggle_loved(mut s, track)
+            s.config_dirty = true
+            say(mut s, if s.loves(track) { t(s.lang, "已添加到我喜欢的音乐", "Added to your liked songs") } else { t(s.lang, "已取消喜欢", "Unliked") })
+        }
+        .Bar(act) => bar_do(mut s, act)
+        .BarLists(x, y, w, h) => bar_lists(mut s, x, y, w, h)
+    }
+}
+
+// ---- What only the window loop can do ----
+
+/// `update` has no clock, no clipboard and no commands: it notes here what is to be done, and `run_errands` does it after the message.
+@derive(Eq)
+pub enum Errand {
+    /// Words for the screen reader, and words for the clipboard.
+    Speak(str)
+    Copy(str)
+    /// A file, to be shown in its folder.
+    Show(str)
+    /// The files of the songs the question was about, to be deleted.
+    Erase
+    Focus(ui.Id)
+    After(u64, LayerMsg)
+}
+
+pub fn run_errands(mut s: State, mut c: ui.Cmds<Msg>, host: u64)
+needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    if s.layers.toasts.is_empty() && s.layers.errands.is_empty() { return }
+    time_toasts(mut s, std.sys.Clock.now())
+    // One can note another: a file that will not show says so.
+    while !s.layers.errands.is_empty() {
+        let list = s.layers.errands.clone()
+        s.layers.errands = Vec.new()
+        for e in list {
+            match e {
+                .Speak(words) => { let _ = ui.WindowHost.a11y_announce(host, std.bytes.of_str(words), 1u64) }
+                .Copy(words) => { let _ = ui.engine.host_clipboard_write(host, words) }
+                .Show(path) => if !show_file(path) { say_failed(mut s, t(s.lang, "无法打开文件所在位置", "Can't open the file's folder")) }
+                .Erase => erase_files(mut s)
+                .Focus(id) => c.focus(id)
+                .After(ms, msg) => c.after(std.time.millis(ms.to_i64()), .Layer(msg.clone()))
+            }
+        }
+        time_toasts(mut s, std.sys.Clock.now())
+    }
+}
+
+/// Opens the folder of a file, with the file selected where the system can. Its program is not waited for.
+priv fn show_file(path: str) -> bool needs { std.sys.Process } {
+    let still = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let .Ok(child) = try std.sys.spawn_io(show_command(path, std.os.target()), still) else { return false }
+    match child.detach() {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: left, error: _ }) => { left.abort(); false }
+    }
+}
+
+/// The program that does it, and its words.
+pub fn show_command(path: str, os: std.os.Os) -> std.sys.Command {
+    let cmd = std.sys.command(match os { .Windows => "explorer.exe", .MacOs => "open", _ => "xdg-open" })
+    match os {
+        // Explorer finds the file only with its own slashes and with the quotes round the path alone; a path here can hold both kinds of slash.
+        .Windows => cmd.raw_win_args = .Some("/select,\"${std.text.replace_ascii_byte(path, '/', '\\')}\"")
+        .MacOs => cmd.args = ["-R", path.clone()]
+        _ => cmd.args = [folder_of(path)]
+    }
+    cmd
+}
+
+// ---- Toasts ----
+
+/// A toast stands for two seconds and a half, and at most three are seen: older ones wait behind them.
+const TOAST_NS: u64 = 2_500_000_000
+const TOASTS: u64 = 3
+/// One toast is 37 points high, with 8 between two.
+const TOAST_H: f32 = 37.0
+const TOAST_PITCH: f32 = 45.0
+
+pub struct Toast {
+    pub words: str
+    /// Its number, which its place and its fade in the window are known by.
+    pub id: u64
+    /// How long it still stands, in ns, and since when that runs: not yet, or not while the pointer is on the toasts.
+    pub left: u64 = TOAST_NS
+    pub since: Option<u64> = .None
+    /// The wait that ends it.
+    pub wait: u64 = 0
+    /// Its time is over: it fades where it stood, so many toasts from the newest, while the others close up.
+    pub gone: Option<u64> = .None
+}
+
+/// Tells the user in passing that something is done. The same words again only stand longer.
+pub fn say(mut s: State, words: str) {
+    if words.is_empty() { return }
+    s.layers.errands.push(.Speak(words.clone()))
+    for i in 0..s.layers.toasts.len() {
+        if s.layers.toasts[i].gone is .None && s.layers.toasts[i].words == words {
+            s.layers.toasts[i].left = TOAST_NS
+            s.layers.toasts[i].since = .None
+            return
+        }
+    }
+    s.layers.toasts.push(Toast { words: words.clone(), id: s.layers.said })
+    s.layers.said += 1
+}
+
+/// Tells that something did not work. Lilt shows no difference.
+pub fn say_failed(mut s: State, words: str) { say(mut s, words) }
+
+/// Runs the toasts' time, or stops it while the pointer is on them.
+pub fn time_toasts(mut s: State, now: u64) {
+    for i in 0..s.layers.toasts.len() {
+        let since = s.layers.toasts[i].since
+        if s.layers.toasts[i].gone is .Some(_) || s.layers.held == (since is .None) { continue }
+        s.layers.waits += 1
+        s.layers.toasts[i].wait = s.layers.waits
+        let left = s.layers.toasts[i].left
+        if since is .Some(from) {
+            s.layers.toasts[i].left = left - std.num.min(now - std.num.min(from, now), left)
+            s.layers.toasts[i].since = .None
+        } else {
+            s.layers.toasts[i].since = .Some(now)
+            s.layers.errands.push(.After(left / 1_000_000, .ToastOver(s.layers.waits)))
+        }
+    }
+}
+
+/// The toast's time is over, or its fade.
+priv fn toast_over(mut s: State, wait: u64) {
+    let kept: Vec<Toast> = Vec.new()
+    let live = 0u64
+    for i in 0..s.layers.toasts.len() {
+        let toast = s.layers.toasts[i].clone()
+        if toast.wait == wait && toast.gone is .None {
+            let place = toast_place(s, i)
+            // One that waited behind the others is not seen: it has nothing to fade.
+            if place >= TOASTS { continue }
+            s.layers.waits += 1
+            toast.gone = .Some(place)
+            toast.wait = s.layers.waits
+            s.layers.errands.push(.After(250, .ToastOver(s.layers.waits)))
+        } else if toast.wait == wait {
+            continue
+        }
+        if toast.gone is .None { live += 1 }
+        kept.push(toast)
+    }
+    s.layers.toasts = kept
+    // The pointer has nothing to rest on any more.
+    if live == 0 { s.layers.held = false }
+}
+
+/// How many toasts stand below this one.
+priv fn toast_place(s: State, i: u64) -> u64 {
+    if s.layers.toasts[i].gone is .Some(place) { return place }
+    let n = 0u64
+    for k in i + 1..s.layers.toasts.len() { if s.layers.toasts[k].gone is .None { n += 1 } }
+    n
+}
+
+/// The toasts, over everything but a hint: the newest lowest, in the middle of the page. The bar of batch selection lifts them, and over the play
+/// page they stand above its controls.
+pub fn toast_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let over_play = s.now_open
+    let left = if over_play { 0.0 } else { SIDEBAR_W + 1.0 }
+    let foot: f32 = if !over_play { if s.marks.on { 156.0 } else { BAR_H + 12.0 } }
+        else if s.now_tab == 1 { 108.0 } else if s.now_tab == 3 { 104.0 } else { 24.0 }
+    // A new toast's fade is asked for before it comes, so it starts from nothing.
+    for id in s.layers.said..s.layers.said + TOASTS { let _ = v.spring("toast-in-$id", 0.0, over(0.2)) }
+    if s.layers.toasts.is_empty() { return }
+    let night = over_play || c.is_dark
+    let face = font(13.0, ui.FACE_MEDIUM)
+    // As in Lilt, the edge takes its room beside that for the words.
+    let edge: f32 = if night { 0.5 } else { 1.0 }
+    let most = v.vp().w - left - 48.0
+    let widest: f32 = 0.0
+    let live = 0u64
+    let shown: Vec<(Toast, f32, f32, f32)> = Vec.new()
+    for i in 0..s.layers.toasts.len() {
+        let toast = s.layers.toasts[i].clone()
+        let place = toast_place(s, i)
+        let k = v.spring("toast-in-${toast.id}", if toast.gone is .None && place < TOASTS { 1.0 } else { 0.0 }, over(0.2))
+        let y = v.spring("toast-y-${toast.id}", place.to_f32() * TOAST_PITCH, over(0.2))
+        if toast.gone is .None && place < TOASTS { live += 1 }
+        if k <= 0.01 { continue }
+        let w = std.num.min(std.f32.ceil(v.measure_text(toast.words, face)) + 32.0 + 2.0 * edge, most)
+        widest = std.num.max(widest, w)
+        // It comes up from 6 points below, and only fades as it goes.
+        let up = if toast.gone is .None { y + 6.0 * k } else { y + 6.0 }
+        shown.push((toast, k, up, w))
+    }
+    if shown.is_empty() { return }
+    let clear = v.style(ui.Style { overlay: true, blocks_input: false })
+    let (fill, rim, ink) = if over_play { (rgb(0x171918u32).with_alpha(0.95), rgb(0xffffffu32).with_alpha(0.15), rgb(0xeceeedu32)) }
+        else if c.is_dark { (rgb(0x161817u32), c.sage(6), c.text) } else { (rgb(0xffffffu32), rgb(0xe8e8e8u32), c.text) }
+    let at = ui.Insets { left: left, top: 0.0, right: 0.0, bottom: foot - 6.0, specified: true }
+    v.col("toasts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: at, style: clear }) { mut v =>
+        v.stack("toast-box", ui.Box { w: .Fixed { pt: widest }, h: .Fixed { pt: TOASTS.to_f32() * TOAST_PITCH } }) { mut v =>
+            // Under the pointer, the gaps between them as well, they stand still, and a press on them reaches nothing below.
+            v.col("toast-hold-at", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: foot_pad(6.0) }) { mut v =>
+                v.rect("toast-hold", ui.Box { w: .Fill, h: .Fixed { pt: std.num.max(live.to_f32() * TOAST_PITCH - 8.0, 0.0) } })
+                v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                    match e.kind {
+                        .Move => if s.layers.held { .Pass } else { .Send(.Layer(.Hold(true))) }
+                        .Leave => .Send(.Layer(.Hold(false)))
+                        .Down { .. } => .Take
+                        _ => past(e)
+                    }
+                })
+                v.decorative()
+            }
+            for (toast, k, y, w) in shown {
+                v.col_at("toast", toast.id, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: foot_pad(y) }) { mut v =>
+                    let fade = v.style(ui.Style { opacity: k, transition: .Snap })
+                    v.stack("toast-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: TOAST_H }, style: fade }) { mut v =>
+                        let round = TOAST_H / 2.0
+                        if night { soft_shadow(mut v, "shadow", 8.0, 24.0, 4.0, 0.4, round - 4.0) }
+                        else { soft_shadow(mut v, "shadow", 5.0, 14.0, 2.0, 0.11, round - 2.0) }
+                        let look = v.style(ui.Style { bg: .Some(fill), border: .Some(rim), border_w: edge, radius: 999.0 })
+                        v.row("toast-pill", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(16.0 + edge, 0.0), style: look }) { mut v =>
+                            words(mut v, "words", toast.words, 13.0, ui.FACE_MEDIUM, ink)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn foot_pad(pt: f32) -> ui.Insets { ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: pt, specified: true } }
+
+// ---- Questions ----
+
+@derive(Copy, Eq)
+pub enum Ask {
+    NewList
+    /// A playlist of the user's, by its place in `mine`.
+    Rename(u64)
+    DeleteList(u64)
+    /// Whether to take the songs (`Layers.songs`) out of where they are (`Layers.from`).
+    TakeOut
+    ClearRecent
+}
+
+/// The question that is open, or was last: its words stay while it fades.
+pub struct Dialog {
+    pub open: bool = false
+    pub what: Ask = .NewList
+    pub title: str = ""
+    /// What is asked, or "" over a text field, and what is typed in that.
+    pub words: str = ""
+    pub name: str = ""
+    /// The words on its button, and whether that is red.
+    pub yes: str = ""
+    pub red: bool = false
+}
+
+/// Whether the question is answered with a name.
+priv fn named_by(what: Ask) -> bool { what is .NewList || what is .Rename(_) }
+
+/// Whether its button can be pressed: not while a name is missing.
+priv fn Dialog.ready(d: Dialog) -> bool { !named_by(d.what) || !d.name.trim().is_empty() }
+
+/// The panel's node in the window.
+pub fn dialog_id() -> ui.Id { ui.key("window").child("dialog").child("center").child("middle").child("panel-at").child("panel") }
+
+/// Opens a question. `Layers.songs` and `Layers.from` say what it is about.
+pub fn open_question(mut s: State, what: Ask) {
+    let l = s.lang
+    let d = match what {
+        .NewList => Dialog { title: t(l, "新建歌单", "New playlist"), yes: t(l, "创建", "Create") }
+        .Rename(k) => {
+            if k >= s.mine.len() { return }
+            Dialog { title: t(l, "重命名歌单", "Rename playlist"), yes: t(l, "保存", "Save"), name: s.mine[k].name.clone() }
+        }
+        .DeleteList(k) => {
+            if k >= s.mine.len() { return }
+            let name = s.mine[k].name.clone()
+            let words = t(l, "确定删除歌单“$name”吗？删除后无法恢复。", "Delete the playlist “$name”? You can't get it back.")
+            Dialog { title: t(l, "删除歌单", "Delete playlist"), words, yes: t(l, "删除", "Delete") }
+        }
+        .TakeOut => {
+            let .Some(r) = removal_of(s.layers.from, s.layers.songs.len(), l) else { return }
+            Dialog { title: r.title, words: r.words, yes: r.yes, red: true }
+        }
+        .ClearRecent => {
+            let words = t(l, "确定清空最近播放的全部记录吗？清空后无法恢复。", "Clear all your recently played songs? You can't get them back.")
+            Dialog { title: t(l, "清空最近播放", "Clear recently played"), words, yes: t(l, "确认清空", "Clear"), red: true }
+        }
+    }
+    s.layers.dialog = Dialog { open: true, what, ..d }
+    s.layers.menu = .None
+    give_focus(mut s, if named_by(what) { dialog_id().child("name").child("text") } else { dialog_id().child("buttons").child("no") })
+}
+
+/// Closes the open question or menu, and gives the keyboard back to who had it.
+pub fn shut(mut s: State) {
+    s.layers.dialog.open = false
+    s.layers.menu = .None
+    // The row the menu was opened on was lit all the while; the pointer lights the one it is on now.
+    for i in 0..s.panes.len() { s.panes[i].hot = false }
+    if !s.layers.focus.is_none() { give_focus(mut s, s.layers.focus) }
+}
+
+/// The question's button, or Enter in its field.
+priv fn confirm(mut s: State) needs { playback.Native } {
+    let d = s.layers.dialog.clone()
+    let name = d.name.trim().clone()
+    if !d.open || !d.ready() { return }
+    shut(mut s)
+    s.config_dirty = true
+    match d.what {
+        .NewList => {
+            add_list(mut s, UserList { name: name })
+            open_list(mut s, 0)
+            add_songs(mut s, 0)
+        }
+        .Rename(k) => if k < s.mine.len() { s.mine[k].name = name }
+        .DeleteList(k) => delete_list(mut s, k)
+        .TakeOut => take_out(mut s)
+        .ClearRecent => s.recent = Vec.new()
+    }
+}
+
+/// Tab goes round the question's own controls. To the toolkit the darkened window behind it is one as well.
+priv fn tab_round(mut s: State, back: bool) {
+    let buttons = dialog_id().child("buttons")
+    let stops: Vec<ui.Id> = Vec.new()
+    if named_by(s.layers.dialog.what) { stops.push(dialog_id().child("name").child("text")) }
+    stops.push(buttons.child("no"))
+    if s.layers.dialog.ready() { stops.push(buttons.child("yes")) }
+    let n = stops.len()
+    let at = if back { 0 } else { n - 1 }
+    for i in 0..n { if stops[i] == s.layers.focused { at = i } }
+    s.layers.keyed = true
+    give_focus(mut s, stops[(at + if back { n - 1 } else { 1 }) % n])
+}
+
+/// The open question over a darkened window: a press beside it or Escape closes it, and it takes every key.
+pub fn dialog_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let d = s.layers.dialog.clone()
+    let k = v.spring("dialog-k", if d.open { 1.0 } else { 0.0 }, SNAPPY)
+    if !d.open && k <= 0.001 { return }
+    // At nothing at all its field could not be given the keyboard in the picture it comes in.
+    let seen = std.num.max(clamp01(k), 0.01)
+    let scale = if d.open { 0.94 + 0.06 * k } else { 0.96 + 0.04 * k }
+    let over_all = v.style(ui.Style { bg: .Some(black(0.35)), opacity: seen, overlay: true, blocks_input: d.open, transition: .Snap })
+    v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: over_all }) { mut v =>
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        if d.open {
+            v.on_click(.Layer(.Shut))
+            v.decorative()
+            v.key(.Escape, ui.Mods {}, .Layer(.Shut))
+            for back in [false, true] { v.key(.Tab, ui.Mods { shift: back }, .Layer(.Walk(back))) }
+            v.key(ui.KeyIn.Hotkey { id: WAKE }, ui.Mods {}, .OpenGiven)
+        }
+        v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                v.stack("panel-at", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, style: v.style(ui.Style { scale, transition: .Snap }) }) { mut v =>
+                    soft_shadow(mut v, "shadow", 24.0, 60.0, 12.0, 0.4)
+                    dialog_panel(s, mut v, c, d)
+                }
+            }
+        }
+    }
+}
+
+priv fn dialog_panel(s: State, mut v: ui.View<Msg>, c: Palette, d: Dialog) {
+    let typed = named_by(d.what)
+    let look = v.style(ui.Style { bg: .Some(c.bg), border: .Some(c.line), border_w: 1.0, radius: 18.0, overlay: true, blocks_input: d.open })
+    v.col("panel", ui.Box { w: .Fill, h: .Hug, gap: if typed { 16.0 } else { 8.0 }, pad: ui.Insets.all(25.0), style: look }) { mut v =>
+        v.describe(0u8, d.title.clone())
+        v.describe_dialog()
+        // As high as a line is in Lilt, which is less than the toolkit's.
+        v.row("title-at", ui.Box { w: .Fill, h: .Fixed { pt: 23.0 }, align: .Center }) { mut v =>
+            v.text("title", d.title.clone(), v.style(ui.Style { font: font(17.0, ui.FACE_BOLD), color: .Some(c.title) }))
+        }
+        if typed {
+            text_field(s, mut v, c, "name", t(s.lang, "歌单名称", "Playlist name"), d.name, false, .Some(.Layer(.Yes)), |move name: str| -> Msg { .Layer(.Name(name)) })
+        } else {
+            let face = font(13.0, ui.FACE_REGULAR)
+            let look = v.style(ui.Style { font: face, color: .Some(c.muted) })
+            v.col("words", ui.Box { w: .Fill, h: .Hug, pad: foot_pad(8.0) }) { mut v =>
+                let list = lines(mut v, d.words.clone(), face, 310.0, 20)
+                for i in 0..list.len() {
+                    v.row_at("line", i, ui.Box { w: .Fill, h: .Fixed { pt: 18.85 }, align: .Center }) { mut v => v.text("words", list[i].clone(), look) }
+                }
+            }
+        }
+        v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+            pill_of(s, mut v, c, "no", .None, t(s.lang, "取消", "Cancel"), .Quiet, true, .Layer(.Shut))
+            pill_of(s, mut v, c, "yes", .None, d.yes.clone(), if d.red { .Danger } else { .Main }, d.ready(), .Layer(.Yes))
+        }
+    }
+}
+
+// ---- The keyboard's place ----
+
+/// Gives the keyboard to a control. After a press it shows no ring there.
+pub fn give_focus(mut s: State, to: ui.Id) {
+    s.layers.quiet = if s.layers.keyed { ui.Id.none() } else { to }
+    s.layers.quiet_met = false
+    s.layers.errands.push(.Focus(to))
+}
+
+/// Who has the keyboard in the last picture, and whether keys brought it there: who gets it back when a menu or a question closes, and which
+/// control shows the ring (`State.ring`). True when that changes the picture. The open menu knows by itself whether it is walked through by keys.
+pub fn learn_focus(mut s: State, at: ui.Id, by_keys: bool) -> bool {
+    let quiet = at == s.layers.quiet && !at.is_none()
+    if quiet {
+        s.layers.quiet_met = true
+    } else {
+        // A key moved it on: from now on it shows, there as well.
+        if s.layers.quiet_met { s.layers.quiet = ui.Id.none() }
+        s.layers.quiet_met = false
+        if s.layers.menu is .None { s.layers.keyed = by_keys }
+    }
+    if s.layers.menu is .None && !s.layers.dialog.open { s.layers.focus = at }
+    // A surface has nothing to press: it shows no ring, and where Tab brought the keyboard, one more goes on.
+    if s.layers.past is .Some(_) { s.layers.bare = at }
+    s.layers.tab = if by_keys { s.layers.past } else { .None }
+    s.layers.past = .None
+    // A menu has the keyboard itself. The ring stays at what it was opened for, until the pointer comes into the menu (take_menu).
+    let ring = if s.layers.menu is .Some(_) { s.ring } else if by_keys && !quiet && at != s.layers.bare { at } else { ui.Id.none() }
+    let news = ring != s.ring || at != s.layers.focused
+    s.ring = ring
+    s.layers.focused = at
+    news
+}

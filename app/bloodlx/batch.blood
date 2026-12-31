@@ -1,0 +1,252 @@
+/// The two bars over the page while songs are being selected (marks.blood): how many are ticked, and what is done with them. They look and move
+/// as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/selection.go.
+namespace bloodlx
+
+/// What the bars say about the songs ticked. Counted when a tick changes, not in every picture.
+@derive(Copy, Eq)
+pub struct Tally {
+    pub all: u64 = 0
+    /// Those that can play, that can be downloaded, and that are not liked yet.
+    pub plays: u64 = 0
+    pub online: u64 = 0
+    pub unloved: u64 = 0
+    /// Whether the page has no songs to tick.
+    pub nothing: bool = false
+}
+
+pub fn tally_of(s: State, songs: Vec<Track>) -> Tally {
+    let loved: Set<str> = Set.new()
+    for track in s.loved { let _ = loved.insert(track.id.clone()) }
+    let n = Tally { all: songs.len(), nothing: table_len(s) == 0 }
+    for track in songs {
+        if can_play(s, track) { n.plays += 1 }
+        if can_download(track.source) { n.online += 1 }
+        if !loved.contains(track.id) { n.unloved += 1 }
+    }
+    n
+}
+
+/// Counts the songs ticked anew.
+pub fn count_marks(mut s: State) { if s.marks.on { s.layers.tally = tally_of(s, marked(s)) } }
+
+/// Whether the songs of a page can be downloaded, put into a playlist or liked: what is on this computer is not downloaded, and what is liked
+/// is not liked again.
+pub fn offers(from: MenuFrom, act: Act) -> bool {
+    match act {
+        .Download => !(from is .Local || from is .Saved)
+        .Love => !(from is .Local || from is .Love)
+        _ => true
+    }
+}
+
+/// Taking songs out of a page: what that is called, what it asks first, and the word on the button that does it.
+pub struct Removal {
+    pub title: str
+    pub words: str
+    pub yes: str
+}
+
+/// None for a page of the network's songs, which nothing is taken out of.
+pub fn removal_of(from: MenuFrom, n: u64, l: Lang) -> Option<Removal> {
+    let songs = songs_of(n, l)
+    let remove = t(l, "移除", "Remove")
+    let (title, words, yes) = match from {
+        .Net | .Queue(_) => { return .None }
+        .Love => (
+            t(l, "取消喜欢", "Unlike"),
+            t(l, "确定将选中的 $n 首歌曲从「我喜欢」取消喜欢吗？", "Take the $songs selected out of your liked songs?"),
+            t(l, "取消喜欢", "Unlike"),
+        )
+        .Mine(_) => (
+            t(l, "从歌单移除", "Remove from playlist"),
+            t(l, "确定从当前歌单移除选中的 $n 首歌曲吗？", "Remove the $songs selected from this playlist?"),
+            remove,
+        )
+        .Saved => (
+            t(l, "删除下载", "Delete downloads"),
+            t(l, "会从磁盘删除 $n 首已下载的音频文件，删除后无法恢复。", "The files of $songs are deleted from the disk. You can't get them back."),
+            t(l, "删除", "Delete"),
+        )
+        .Local => (
+            t(l, "从列表移除", "Remove from the list"),
+            t(l, "仅从列表移除 $n 首歌曲，保留磁盘原文件。", "The $songs only leave the list. Their files stay on the disk."),
+            remove,
+        )
+        .Recent => (
+            t(l, "移除记录", "Remove from recent"),
+            t(l, "确定从最近播放移除选中的 $n 首记录吗？", "Remove the $songs selected from your recently played songs?"),
+            remove,
+        )
+    }
+    .Some(Removal { title, words, yes })
+}
+
+// ---- What the buttons do ----
+
+/// Takes what is ticked as the songs the next action is about.
+priv fn pick_marked(mut s: State) {
+    s.layers.songs = marked(s)
+    s.layers.from = from_page(s)
+    s.layers.many = true
+}
+
+/// A button of the lower bar.
+pub fn bar_do(mut s: State, act: Act) needs { playback.Native } {
+    pick_marked(mut s)
+    if !s.layers.songs.is_empty() { do_act(mut s, act) }
+}
+
+/// The button that offers the playlists, at its place in the window.
+pub fn bar_lists(mut s: State, x: f32, y: f32, w: f32, h: f32) {
+    pick_marked(mut s)
+    if !s.layers.songs.is_empty() { open_lists(mut s, ui.Rect { x, y, w, h }) }
+}
+
+/// Takes the songs (`Layers.songs`) out of where they are listed, and ends their selection.
+/// shortcut: a song taken off the local page is there again at the next start, which reads the folder anew, upgrade when the config keeps what was taken off.
+pub fn take_out(mut s: State) {
+    let l = s.lang
+    let n = s.layers.songs.len()
+    let ids: Set<str> = Set.new()
+    for track in s.layers.songs { let _ = ids.insert(track.id.clone()) }
+    let done = match s.layers.from {
+        .Love => {
+            s.loved = all_but(s.loved, ids)
+            t(l, "已取消喜欢 $n 首歌曲", "Unliked ${songs_of(n, l)}")
+        }
+        .Recent => {
+            s.recent = all_but(s.recent, ids)
+            t(l, "已从最近播放移除 $n 首", "Removed ${songs_of(n, l)} from recent")
+        }
+        .Mine(k) => {
+            if k < s.mine.len() { s.mine[k].tracks = all_but(s.mine[k].tracks, ids) }
+            // One song goes without a word, as in Lilt.
+            if s.layers.many { t(l, "已从歌单移除 $n 首", "Removed ${songs_of(n, l)} from the playlist") } else { "" }
+        }
+        .Local => {
+            s.library = all_but(s.library, ids)
+            if n == 1 { t(l, "已从列表移除", "Removed from the list") } else { t(l, "已从列表移除 $n 首", "Removed ${songs_of(n, l)} from the list") }
+        }
+        .Saved => {
+            s.layers.errands.push(.Erase)
+            ""
+        }
+        .Net | .Queue(_) => ""
+    }
+    say(mut s, done)
+    s.marks = Marks {}
+    s.config_dirty = true
+}
+
+priv fn all_but(list: Vec<Track>, ids: Set<str>) -> Vec<Track> {
+    let kept: Vec<Track> = Vec.new()
+    for track in list { if !ids.contains(track.id) { kept.push(track.clone()) } }
+    kept
+}
+
+/// Deletes the files of downloaded songs, with the words and the cover saved beside each.
+pub fn erase_files(mut s: State) needs { std.sys.Fs } {
+    let l = s.lang
+    let ids: Set<str> = Set.new()
+    for track in s.layers.songs {
+        if !(try std.sys.Fs.remove(track.path)).is_ok() { continue }
+        let _ = ids.insert(track.id.clone())
+        let lrc = lrc_path(track.path)
+        for ext in ["lrc", "jpg", "png"] { let _ = (try std.sys.Fs.remove("${lrc[0..lrc.len() - 3]}$ext")).is_ok() }
+    }
+    s.library = all_but(s.library, ids)
+    let (n, left) = (ids.len(), s.layers.songs.len() - ids.len())
+    if s.layers.songs.len() == 1 { return say(mut s, if n == 1 { t(l, "已删除下载", "Download deleted") } else { t(l, "删除失败", "Can't delete it") }) }
+    let done = t(l, "已删除 $n 首下载", "Deleted ${songs_of(n, l)}")
+    say(mut s, if left == 0 { done } else { t(l, "$done，$left 首删除失败", "$done; can't delete $left") })
+}
+
+// ---- The bars ----
+
+/// The bars of batch selection, over the page and the player bar: the count at the top, and what can be done with the songs at the bottom.
+pub fn batch_bars(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let on = s.marks.on && !s.now_open
+    let top = v.spring("batch-top", if on { 1.0 } else { 0.0 }, over(0.16))
+    let foot = v.spring("batch-foot", if on { 1.0 } else { 0.0 }, over(0.18))
+    let l = s.lang
+    let n = s.layers.tally
+    let full = n.all > 0 && n.all == table_len(s)
+    if on || top > 0.01 {
+        let at = ui.Insets { left: SIDEBAR_W + 1.0, top: 44.0 + 6.0 * top, right: 0.0, bottom: 0.0, specified: true }
+        v.col("batch-top-at", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: at }) { mut v =>
+            capsule(s, mut v, c, "batch-top", 40.0, 4.0, 8.0, top) { mut v =>
+                bar_pill(s, mut v, c, "none", .Some(.Close), t(l, "取消", "Cancel"), c.muted, on, 32.0, .Mark(.End))
+                v.row("count", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    v.text("words", t(l, "已选 ${n.all} 首", "${n.all} selected"), v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) }))
+                }
+                let every = if full { t(l, "取消全选", "Select none") } else { t(l, "全选", "Select all") }
+                bar_pill(s, mut v, c, "all", .None, every, c.accent, on && !n.nothing, 32.0, .Mark(if full { .Nothing } else { .All }))
+            }
+        }
+    }
+    if on || foot > 0.01 {
+        let from = from_page(s)
+        let at = ui.Insets { left: SIDEBAR_W + 1.0, top: 0.0, right: 0.0, bottom: 88.0 + 10.0 * foot, specified: true }
+        v.col("batch-foot-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: at }) { mut v =>
+            capsule(s, mut v, c, "batch-foot", 48.0, 6.0, 2.0, foot) { mut v =>
+                bar_pill(s, mut v, c, "next", .Some(.PlayNext), t(l, "下一首播放", "Play next"), c.text, on && n.plays > 0, 36.0, .Layer(.Bar(.Next)))
+                if offers(from, .Download) {
+                    bar_pill(s, mut v, c, "download", .Some(.Download), t(l, "下载", "Download"), c.text, on && n.online > 0, 36.0, .Layer(.Bar(.Download)))
+                }
+                bar_pill(s, mut v, c, "lists", .Some(.PlaylistAdd), t(l, "添加到歌单", "Add to playlist"), c.text, on && n.all > 0, 36.0, .Stay)
+                if offers(from, .Love) {
+                    bar_pill(s, mut v, c, "love", .Some(.Heart), t(l, "喜欢", "Like"), c.text, on && n.unloved > 0, 36.0, .Layer(.Bar(.Love)))
+                }
+                if removal_of(from, n.all, l) is .Some(r) {
+                    v.row("gap", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: v.style(ui.Style { bg: .Some(c.line) }) })
+                    }
+                    bar_pill(s, mut v, c, "remove", .Some(.Trash), r.title, c.red(10), on && n.all > 0, 36.0, .Layer(.Bar(.TakeOut)))
+                }
+            }
+        }
+    }
+}
+
+/// The surface of a bar, `h` points high. `k` says how far it has come in. A press beside its buttons does not reach the page under it.
+priv fn capsule(s: State, mut v: ui.View<Msg>, c: Palette, key: str, h: f32, pad: f32, gap: f32, k: f32, body: |mut ui.View<Msg>| -> ()) {
+    let look = ui.Style {
+        bg: .Some(if c.is_dark { rgb(0x171918u32) } else { rgb(0xffffffu32) })
+        border: .Some(if c.is_dark { c.sage(6) } else { rgb(0xe8e8e8u32) })
+        border_w: 1.0
+        radius: 999.0
+    }
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, style: v.style(ui.Style { opacity: k, transition: .Snap }) }) { mut v =>
+        if c.is_dark { soft_shadow(mut v, "shadow", 10.0, 26.0, 6.0, 0.5, h / 2.0 - 6.0) } else {
+            soft_shadow(mut v, "edge", 1.0, 2.0, 0.0, 0.06, h / 2.0)
+            soft_shadow(mut v, "shadow", 6.0, 14.0, 2.0, 0.1, h / 2.0 - 2.0)
+        }
+        v.row("bar", ui.Box { w: .Hug, h: .Fill, gap, align: .Center, pad: ui.Insets.xy(pad + 1.0, 0.0), style: v.style(look) }) { mut v => body(mut v) }
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { if e.kind is .Down { .. } { .Take } else { past(e) } })
+        v.describe(0u8, t(s.lang, "多选", "Batch selection"))
+    }
+}
+
+/// A button of a bar, `h` points high: an icon and a word, on a fill that shows under the pointer. The one that offers the playlists opens on the
+/// press, as a menu's button does.
+priv fn bar_pill(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option<Icon>, label: str, ink: ui.Color, on: bool, h: f32, move msg: Msg) {
+    let ground = if c.is_dark { rgb(0x171918u32) } else { rgb(0xffffffu32) }
+    let warm = if on { warmth(mut v, key) } else { 0.0 }
+    let held = on && s.pressed == v.scope_id().child(key)
+    let bg = if held { c.sage(4) } else { c.sage(3).with_alpha(warm) }
+    let shown = if on { ink } else { ground.over_srgb(ink, 0.4) }
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.97, over(0.12)), transition: .Snap })
+    let opens = msg is .Stay
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, gap: 5.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: look }) { mut v =>
+        // A press by a screen reader tells no place: the playlists then open at the window's foot.
+        if on { if opens { v.on_click(.Layer(.BarLists(SIDEBAR_W + 24.0, 1.0e6, 0.0, 0.0))) } else { press(s, mut v, move msg) } }
+        v.describe(if on { 0u8 } else { ui.DISABLED }, label)
+        if icon is .Some(i) { draw_icon(mut v, c, "icon", i, 14.0, shown) }
+        v.text("label", label, v.style(ui.Style { font: font(12.5, ui.FACE_SEMIBOLD), color: .Some(shown) }))
+    }
+    if on && opens {
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+            if opens_menu(e) { .Send(.Layer(.BarLists(e.rect.x, e.rect.y, e.rect.w, e.rect.h))) } else { .Pass }
+        })
+    }
+}

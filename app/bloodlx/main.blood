@@ -144,20 +144,8 @@ pub enum Msg {
     DeleteSource(u64)
     InstallImport
     CancelImport
-    /// The user lists: a new one made and opened, a list opened from the sidebar, a row's "+" (the song is offered to the lists),
-    /// a list picked for it or the offer cancelled, a row taken out of the open list, and the open list deleted (the first press asks again).
-    NewList
+    /// A playlist of the user's opened from the sidebar.
     OpenList(u64)
-    AddRow(u64)
-    AddTo(u64)
-    AddCancel
-    /// The list the picker's keys are on, counted from the top (↑ and ↓).
-    PickerPick(u64)
-    RemoveRow(u64)
-    /// The song of the row plays next: a copy goes after the song playing.
-    PlayNext(u64)
-    /// The platform song of the row is put in the download queue; it is saved into the download folder.
-    Download(u64)
     /// Every song of the page that can be downloaded is put in the download queue (download_songs); StopDownloads empties the queue.
     DownloadAll
     StopDownloads
@@ -171,9 +159,8 @@ pub enum Msg {
     /// Music files picked in the system's dialog, opened and played; and the wake-up for paths that came from outside (State.given).
     PickFiles
     OpenGiven
-    /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
+    /// The rows `from` and `to`, beside each other in the open playlist, swap; the page then shows row `to`.
     MoveRow(u64, u64)
-    DeleteList
     /// Remote: a folder opened by its row, or the folder above the open one.
     OpenRemote(u64)
     RemoteUp
@@ -196,10 +183,6 @@ pub enum Msg {
     FoldLists
     /// The queue pane's wheel: the points it moves by, and the largest offset it can take (QueueScroll).
     QueueScroll(f32, f32)
-    /// A row's menu opened, or closed, and the item of it the keyboard is on, counted from the top (↑ and ↓).
-    OpenMenu(u64)
-    CloseMenu
-    MenuPick(u64)
     /// The search page, with the focus in its field (Ctrl or ⌘ F).
     FocusSearch
     /// A card pressed: its playlist, chart, album or artist opens; or its play button: the songs are asked for and played.
@@ -211,6 +194,8 @@ pub enum Msg {
     Mark(MarkMsg)
     /// The settings page and its controls (settings.blood).
     Prefs(PrefsMsg)
+    /// What lies over the page: toasts, questions, menus and the bars of batch selection (layers.blood).
+    Layer(LayerMsg)
 }
 
 /// A list the user made: its name, and its songs in the order added.
@@ -236,15 +221,9 @@ pub struct State {
     pub loved: Vec<Track> = Vec.new()
     /// The songs played, the latest first, at most 100, each once; kept across runs.
     pub recent: Vec<Track> = Vec.new()
-    /// The lists the user made, in the order made, and the one the list page shows.
+    /// The lists the user made, the newest first, and the one the list page shows.
     pub mine: Vec<UserList> = Vec.new()
     pub mine_open: u64 = 0
-    /// The song whose "+" was pressed: the lists are offered for it until one is picked or the offer cancelled.
-    pub adding: Option<Track> = .None
-    /// The list the picker's keys are on (↑ and ↓): the first one when it opens.
-    pub picker_pick: u64 = 0
-    /// Whether the open list's delete was pressed once: the next press deletes it.
-    pub mine_armed: bool = false
     /// The WebDAV server from the config, its listing (the folder shown, "" until one is read, and the folder asked for last), and how far that is.
     pub webdav: Webdav = Webdav {}
     pub remote: Vec<RemoteEntry> = Vec.new()
@@ -265,6 +244,8 @@ pub struct State {
     /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
     pub theme: ThemeMode = .System
     pub is_dark: bool = true
+    /// Whether the system's material shows through the sidebar (tray.glass).
+    pub glass: bool = false
     /// The interface language, shown at once when changed, and kept.
     pub lang: Lang = .Zh
     /// The qualities checked in the settings, in the order a play tries them: a play takes the first one that its source offers.
@@ -366,13 +347,10 @@ pub struct State {
     pub play_fails: Vec<str> = Vec.new()
     /// Whether the play on its way is the self-test of the source just installed: its result goes to the sources page, and its file is not queued.
     pub checking: bool = false
-    /// Whether the play on its way is a download from the song menu: its file is saved into the download folder, not queued.
+    /// Whether the play on its way is a download: its file is saved into the download folder, not queued.
     pub saving: bool = false
-    /// The songs waiting to be downloaded, the first next (next_download), how many of this run were tried and saved, and what the one on its
-    /// way, or the last one, did.
+    /// The songs waiting to be downloaded, the first next (next_download), and the step the one on its way is at.
     pub downloads: Vec<Track> = Vec.new()
-    pub download_tried: u64 = 0
-    pub download_ok: u64 = 0
     pub download_note: str = ""
     /// The download folder set in Settings; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
@@ -380,8 +358,6 @@ pub struct State {
     pub music_dir: str = ""
     /// The songs of the local page. Separate from the queue: a row played here makes the library the queue, and the saved queue stays until then.
     pub library: Vec<Track> = []
-    /// Where the song being downloaded was saved, for the line once its lyric and picture are asked (jobs 24 to 26).
-    pub save_dest: str = ""
     /// The place in play_qualitys of the quality Kuwo's own link is asked at (job 18).
     pub kuwo_try: u64 = 0
     /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
@@ -409,9 +385,8 @@ pub struct State {
     pub ring_at: Option<ui.Rect> = .None
     /// The songs ticked on the page. Not kept across runs.
     pub marks: Marks = Marks {}
-    /// The row whose menu is open, and the item the keyboard is on, counted from the top. Not kept across runs.
-    pub menu: Option<u64> = .None
-    pub menu_pick: u64 = 0
+    /// What lies over the page. Not kept across runs.
+    pub layers: Layers = Layers {}
     /// How far the queue pane is scrolled, in points from the song playing on. Not kept across runs.
     pub queue_y: f32 = 0.0
 }
@@ -427,14 +402,15 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
                 turn_to(mut s, p)
             }
         }
-        .Mark(m) => take_mark(mut s, m)
+        .Mark(m) => {
+            take_mark(mut s, m)
+            count_marks(mut s)
+        }
+        .Layer(m) => take_layer(mut s, m)
         .Open(h) => open_head(mut s, h)
         .PlayHead(h) => play_head(mut s, h)
-        .RowMenu(a, i, _, _) => if a is .Page { update(mut s, .OpenMenu(i)) }
-        .PlayAt(i) => {
-            s.menu = .None
-            if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
-        }
+        .RowMenu(a, i, x, y) => row_menu(mut s, a, i, x, y)
+        .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
         .PlayAll => play_list(mut s, table_list(s))
         .Shuffle => {
             let songs = table_list(s)
@@ -463,12 +439,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             }
         }
         .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
-        .Love(i) => {
-            s.menu = .None
-            if s.queue.tracks.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
-        }
+        .Love(i) => if s.queue.tracks.get_cloned(i) is .Some(t) { toggle_loved(mut s, t) }
         .PlayShelf(i) => {
-            s.menu = .None
             // A song found is played now, and the queue goes on after it.
             if s.page == .Search {
                 if table_track(s, i) is .Some(t) { play_now(mut s, t) }
@@ -481,10 +453,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
                 start_current(mut s)
             }
         }
-        .LoveShelf(i) => {
-            s.menu = .None
-            if table_track(s, i) is .Some(t) { toggle_loved(mut s, t) }
-        }
+        .LoveShelf(i) => if table_track(s, i) is .Some(t) { toggle_loved(mut s, t) }
         .Query(q) => s.query = q.clone()
         .PlatformAt(i) => pick_platform(mut s, platform_id_at(i))
         .Submit => {
@@ -513,6 +482,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Again => again(mut s)
         .Poll => {}
         .ToggleNow => s.now_open = !s.now_open
+        // The row a menu is open for stays lit, though the pointer is on the menu.
+        .Pane(_, .Out) if s.layers.menu is .Some(_) => {}
         .Pane(a, m) => {
             let p = s.panes[a.ix()]
             p.take(m)
@@ -532,12 +503,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .MoveWindow => {}
         .FoldLists => s.lists_shut = !s.lists_shut
         .QueueScroll(dy, most) => s.queue_y = std.num.clamp(s.queue_y + dy, 0.0, most)
-        .OpenMenu(i) => {
-            s.menu = .Some(i)
-            s.menu_pick = 0
-        }
-        .CloseMenu => s.menu = .None
-        .MenuPick(k) => s.menu_pick = k
         // The focus moves in the window loop, which holds the commands.
         .FocusSearch => if s.page == .Search { s.now_open = false } else { update(mut s, .Go(.Search)) }
         .NowTab(t) => s.now_tab = t
@@ -566,10 +531,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .DeleteSource(i) => delete_source(mut s, i)
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
-        .Download(i) => {
-            s.menu = .None
-            if table_track(s, i) is .Some(t) { download_songs(mut s, [t]) }
-        }
         .DownloadAll => download_songs(mut s, table_list(s))
         .StopDownloads => s.downloads = Vec.new()
         .DownloadDir(d) => s.download_dir = d.clone()
@@ -608,32 +569,8 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .SetEq(b, db) => set_eq(mut s, b, db)
         .ResetEq => reset_eq(mut s)
         .ListSave => save_shelf(mut s)
-        .NewList => new_list(mut s)
         .OpenList(i) => open_list(mut s, i)
-        .AddRow(i) => {
-            s.menu = .None
-            s.picker_pick = 0
-            if table_track(s, i) is .Some(t) { s.adding = .Some(t) }
-        }
-        .AddTo(i) => add_to_list(mut s, i)
-        .AddCancel => s.adding = .None
-        .PickerPick(k) => s.picker_pick = k
-        .RemoveRow(i) => {
-            s.menu = .None
-            remove_row(mut s, i)
-        }
-        .PlayNext(i) => {
-            s.menu = .None
-            if table_track(s, i) is .Some(tr) {
-                s.queue.play_next(tr)
-                s.problem = t(s.lang, "已加入下一首。", "Added to play next.")
-            }
-        }
-        .MoveRow(from, to) => {
-            s.menu = .None
-            if move_row(mut s, from, to) { reveal(mut s, to) }
-        }
-        .DeleteList => delete_list(mut s)
+        .MoveRow(from, to) => if move_row(mut s, from, to) { reveal(mut s, to) }
     }
 }
 
@@ -891,9 +828,10 @@ pub const WAKE: u32 = 4
 
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓, Page Up, Page Down, Home and
 /// End scroll the page, and on the play page ↑ and ↓ move the volume 5%. Ctrl+A ticks all songs of the page, and Escape ends the ticking.
-/// While a song's menu is open, its own keys take ↑, ↓, Enter and Escape (`song_menu`), and the window's keys are off.
+/// While a menu or a question is open it takes all keys, and the window's are off (menu_layer, dialog_layer).
 /// Ctrl (⌘ on macOS) with ↑ or ↓ moves the volume, with ← or → goes to the song before or after, with L opens or closes the play page, with D
-/// likes the song playing, with N makes a playlist, with F goes to the search field, with , to the settings, and with [ back.
+/// likes the song playing, with N makes a playlist, with F goes to the search field, with , to the settings, with [ back, and with A selects the
+/// songs of the page, which Escape ends.
 /// The media keys (registered in `main`) play or pause, skip on and skip back, with the window hidden too.
 /// A text field with focus takes Space, the arrows (↑ ↓ through `keep_arrows`) and typed keys first, so they type there and are no shortcut. A
 /// control Tab has come to takes Space and Enter (press).
@@ -905,16 +843,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(.Char { ch: ']' }, plain, .Next)
     v.key(.Left, plain, .SeekBy(-5000))
     v.key(.Right, plain, .SeekBy(5000))
-    if s.adding is .Some(_) {
-        // An open list picker takes the arrows and Enter for its lists, and Escape cancels it.
-        let last = s.mine.len()
-        if last > 0 {
-            if s.picker_pick > 0 { v.key(.Up, plain, .PickerPick(s.picker_pick - 1)) }
-            if s.picker_pick + 1 < last { v.key(.Down, plain, .PickerPick(s.picker_pick + 1)) }
-            v.key(ui.KeyIn.Enter, plain, .AddTo(s.picker_pick))
-        }
-        v.key(.Escape, plain, .AddCancel)
-    } else if s.now_open {
+    if s.now_open {
         v.key(.Up, plain, .VolumeBy(0.05))
         v.key(.Down, plain, .VolumeBy(-0.05))
     } else {
@@ -926,20 +855,20 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         v.key(.PageDown, plain, .Pane(.Page, .By(screen)))
         v.key(.Home, plain, .Pane(.Page, .To(0.0)))
         v.key(.End, plain, .Pane(.Page, .To(p.most)))
-        if can_mark(s) && table_len(s) > 0 { v.key(.Char { ch: 'a' }, cmd, .Mark(.All)) }
+        if can_mark(s) && table_len(s) > 0 && !(s.pop is .Queue) { v.key(.Char { ch: 'a' }, cmd, .Mark(.All)) }
         if s.marks.on { v.key(.Escape, plain, .Mark(.End)) }
     }
     v.key(.Up, cmd, .VolumeBy(0.05))
     v.key(.Down, cmd, .VolumeBy(-0.05))
     v.key(.Char { ch: 'l' }, cmd, .ToggleNow)
     v.key(.Char { ch: 'f' }, cmd, .FocusSearch)
-    v.key(.Char { ch: 'n' }, cmd, .NewList)
+    v.key(.Char { ch: 'n' }, cmd, .Layer(.Ask(.NewList)))
     v.key(.Char { ch: ',' }, cmd, .Go(.Settings))
     v.key(.Left, cmd, .Prev)
     v.key(.Right, cmd, .Next)
-    if s.queue.at is .Some(i) { v.key(.Char { ch: 'd' }, cmd, .Love(i)) }
+    v.key(.Char { ch: 'd' }, cmd, .Layer(.LoveNow))
     if can_go_back(s) { v.key(.Char { ch: '[' }, cmd, .Back) }
-    // The keys of what lies over the page come first (pop_layer, song_menu), and the list picker's Escape above.
+    // The keys of what lies over the page come first (pop_layer, menu_layer, dialog_layer).
     if s.now_open { v.key(.Escape, plain, .Back) }
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
@@ -955,72 +884,6 @@ fn left_out(e: ui.engine.HostEvent) -> bool {
         .Up | .Down | .PageUp | .PageDown | .Tab => false
         .Left | .Right => ui.engine.mac_mods(e.mods).cmd
         _ => true
-    }
-}
-
-/// The items of a song's menu, from the top: the moves and the removal are on a playlist only.
-@derive(Copy, Eq)
-enum MenuItem {
-    Play
-    Next
-    Add
-    Like
-    Download
-    Up
-    Down
-    Remove
-}
-
-/// The items of the song's menu for row `i`, in the order they show; none when the row has no song.
-priv fn menu_items(s: State, i: u64) -> Vec<MenuItem> {
-    let out: Vec<MenuItem> = Vec.new()
-    if table_track(s, i) is .Some(tr) {
-        out.push(.Play)
-        out.push(.Next)
-        out.push(.Add)
-        out.push(.Like)
-        // JOOX has no link to download, so its menu has no Download.
-        if is_platform(tr.source) && tr.source != "jx" { out.push(.Download) }
-        if s.page == .Mine {
-            if i > 0 { out.push(.Up) }
-            if i + 1 < table_len(s) { out.push(.Down) }
-            out.push(.Remove)
-        }
-    }
-    out
-}
-
-/// The words of a menu item for row `i`.
-priv fn menu_label(s: State, i: u64, item: MenuItem) -> str {
-    match item {
-        .Play => t(s.lang, "播放", "Play")
-        .Next => t(s.lang, "加入下一首", "Play next")
-        .Add => t(s.lang, "加入歌单", "Add to playlist")
-        .Like => {
-            let liked = match table_track(s, i) {
-                .Some(tr) => s.loves(tr)
-                .None => false
-            }
-            if liked { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
-        }
-        .Download => t(s.lang, "下载", "Download")
-        .Up => t(s.lang, "上移", "Move up")
-        .Down => t(s.lang, "下移", "Move down")
-        .Remove => t(s.lang, "从歌单移除", "Remove from playlist")
-    }
-}
-
-/// The message a menu item sends for row `i`.
-priv fn menu_msg(i: u64, item: MenuItem) -> Msg {
-    match item {
-        .Play => .PlayShelf(i)
-        .Next => .PlayNext(i)
-        .Add => .AddRow(i)
-        .Like => .LoveShelf(i)
-        .Download => .Download(i)
-        .Up => .MoveRow(i, i - 1)
-        .Down => .MoveRow(i, i + 1)
-        .Remove => .RemoveRow(i)
     }
 }
 
@@ -1175,6 +1038,7 @@ priv fn without(list: Vec<Track>, id: str) -> Vec<Track> {
 /// Adds the song to the loved songs, or takes it out when it is loved already.
 pub fn toggle_loved(mut s: State, t: Track) {
     if s.loves(t.clone()) { s.loved = without(s.loved.clone(), t.id.clone()) } else { s.loved.push(t.clone()) }
+    count_marks(mut s)
 }
 
 /// Runs `body` over the songs the rows of the page show, which are not copied for it.
@@ -1209,27 +1073,6 @@ pub fn table_track(s: State, i: u64) -> Option<Track> {
     with_songs(s, |songs: [Track]| -> Option<Track> { if i < songs.len() { .Some(songs[i].clone()) } else { .None } })
 }
 
-/// The height of the list the picker's lists scroll in: a row of 32 pt each, at most 160 pt.
-priv fn picker_list_h(s: State) -> f32 {
-    let rows = s.mine.len().to_f32() * 32.0
-    if rows > 160.0 { 160.0 } else { rows }
-}
-
-/// The name for a new list: 列表 N, with N the first number from the count on that no list has.
-pub fn new_list_name(lists: Vec<UserList>, lang: Lang) -> str {
-    let n = lists.len() + 1
-    let word = t(lang, "列表", "List")
-    while named(lists.clone(), "$word $n") { n += 1 }
-    "$word $n"
-}
-
-priv fn named(lists: Vec<UserList>, name: str) -> bool {
-    for l in lists {
-        if l.name == name { return true }
-    }
-    false
-}
-
 /// Whether a song with id `id` is in the list.
 priv fn has_id(list: Vec<Track>, id: str) -> bool {
     for t in list {
@@ -1238,43 +1081,28 @@ priv fn has_id(list: Vec<Track>, id: str) -> bool {
     false
 }
 
-/// A new list at the end, named by new_list_name, and its page opened.
-priv fn new_list(mut s: State) {
-    let name = new_list_name(s.mine.clone(), s.lang)
-    s.mine.push(UserList { name: name })
-    open_list(mut s, s.mine.len() - 1)
+/// Whether a playlist of the user's has this name.
+priv fn named(lists: Vec<UserList>, name: str) -> bool {
+    for l in lists { if l.name == name { return true } }
+    false
 }
 
-/// Opens the list `i` from the sidebar, which forgets the pages before.
+/// Puts a new playlist of the user's before the others, as Lilt does.
+pub fn add_list(mut s: State, l: UserList) {
+    let lists: Vec<UserList> = [l.clone()]
+    for old in s.mine { lists.push(old.clone()) }
+    s.mine = lists
+    // The others are found at their new places.
+    s.mine_open += 1
+    for i in 0..s.trail.len() { s.trail[i].mine += 1 }
+}
+
+/// Opens the user's playlist at `i`, which forgets the pages before.
 priv fn open_list(mut s: State, i: u64) {
     if i >= s.mine.len() { return }
     s.trail = Vec.new()
     s.mine_open = i
     turn_to(mut s, .Mine)
-}
-
-/// Adds the song being offered to the list `i`, unless the list has it; the offer is over either way.
-priv fn add_to_list(mut s: State, i: u64) {
-    let picked = s.adding.clone()
-    s.adding = .None
-    if picked is .Some(t) && i < s.mine.len() {
-        if !has_id(s.mine[i].tracks.clone(), t.id.clone()) {
-            let list = s.mine[i].tracks.clone()
-            list.push(t.clone())
-            s.mine[i].tracks = list
-        }
-    }
-}
-
-/// Takes the song at row `i` out of the open list. Rows are taken by place, so a song listed twice by hand is not dropped both times.
-priv fn remove_row(mut s: State, i: u64) {
-    if s.page != .Mine || s.mine_open >= s.mine.len() { return }
-    let open = s.mine_open
-    let kept: Vec<Track> = Vec.new()
-    for j in 0..s.mine[open].tracks.len() {
-        if j != i { kept.push(s.mine[open].tracks[j].clone()) }
-    }
-    s.mine[open].tracks = kept
 }
 
 /// Swaps the rows `from` and `to` of the open playlist, which are beside each other; false when they are not rows of it. The list is rebuilt
@@ -1293,22 +1121,6 @@ priv fn move_row(mut s: State, from: u64, to: u64) -> bool {
     }
     s.mine[open].tracks = moved
     true
-}
-
-/// Deletes the open list. The first press only asks again; the second deletes it, and the local page shows.
-priv fn delete_list(mut s: State) {
-    if s.page != .Mine || s.mine_open >= s.mine.len() { return }
-    if !s.mine_armed {
-        s.mine_armed = true
-        return
-    }
-    let kept: Vec<UserList> = Vec.new()
-    for i in 0..s.mine.len() {
-        if i != s.mine_open { kept.push(s.mine[i].clone()) }
-    }
-    s.mine = kept
-    s.trail = Vec.new()
-    turn_to(mut s, .Local)
 }
 
 /// The page's title: the name of the open list, or of the playlist, chart, album or artist shown, else the page's own.
@@ -1357,7 +1169,7 @@ pub fn library_at_start(mut s: State) {
 pub fn load_music_dir(mut s: State) needs { std.sys.Fs } {
     match try scan(s.music_dir.clone()) {
         .Ok(tracks) => s.library = tracks
-        .Err(_) => s.problem = t(s.lang, "音乐文件夹打不开，请在设置里检查路径。", "The music folder cannot be opened. Check its path in Settings.")
+        .Err(_) => say_failed(mut s, t(s.lang, "音乐文件夹打不开，请在设置里检查路径。", "The music folder cannot be opened. Check its path in Settings."))
     }
 }
 
@@ -1380,7 +1192,7 @@ priv fn given_paths() -> Vec<str> needs { std.sys.Env, std.sys.FsSys } {
 }
 
 /// Plays `paths`, music files or folders of them: the songs the library does not have join its end, and the first one plays, as its row on the
-/// local page does. When there is no music in them, only a note says so.
+/// local page does. When there is no music in them, a toast says so.
 /// shortcut: songs from outside the music folder stay in the queue but leave the local page at the next start, upgrade when the library is saved.
 pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sys.Fs } {
     if paths.is_empty() { return }
@@ -1393,7 +1205,7 @@ pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sy
         }
     }
     if found.is_empty() {
-        s.problem = t(s.lang, "没有找到可以播放的音乐文件。", "No music files to play were found.")
+        say_failed(mut s, t(s.lang, "没有找到可以播放的音乐文件。", "No music files to play were found."))
         return
     }
     let known: Set<str> = Set.new()
@@ -1401,7 +1213,6 @@ pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sy
     for t in found {
         if known.insert(path_key(t.path)) { s.library.push(t.clone()) }
     }
-    s.problem = ""
     update(mut s, .Go(.Local))
     for i in 0..s.library.len() {
         if path_key(s.library[i].path) == path_key(found[0].path) {
@@ -1431,7 +1242,6 @@ priv fn page_head(s: State, mut v: ui.View<Msg>, c: Palette) {
         .Local => if !s.library.is_empty() { table_actions(s, mut v, c, false, true) }
         _ => if table_len(s) > 0 { table_actions(s, mut v, c, true, false) }
     }
-    if s.adding is .Some(t) { picker(s, t, mut v, c) }
 }
 
 /// What follows the songs of a page, or stands in their place while there are none.
@@ -1450,7 +1260,7 @@ priv fn page_foot(s: State, mut v: ui.View<Msg>, c: Palette) {
         .Remote => remote_foot(s, mut v, c)
         .Love => placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it."))
         .Recent => placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet."))
-        .Mine => placeholder(mut v, c, t(s.lang, "列表还是空的。在别的页面右键点歌曲，选「加入歌单」。", "This playlist is empty. Right-click a song on another page and choose “Add to playlist”."))
+        .Mine => placeholder(mut v, c, t(s.lang, "歌单还是空的。在别的页面右击歌曲，选「添加到歌单」。", "This playlist is empty. Right-click any song and choose “Add to playlist”."))
         .Home | .Charts | .Square | .Settings => {}
     }
 }
@@ -1508,12 +1318,12 @@ priv fn music_dir_picked(mut s: State, picked: Option<Vec<str>>) needs { std.sys
     rescan_music_dir(mut s)
 }
 
-/// What was picked in the system's dialog. When it did not open, a note says so.
+/// What was picked in the system's dialog. When it did not open, a toast says so.
 priv fn dialog_paths(mut s: State, picked: Option<Vec<str>>) -> Vec<str> {
     match picked {
         .Some(paths) => paths.clone()
         .None => {
-            s.problem = t(s.lang, "系统的选择窗口打不开。", "The system's file dialog did not open.")
+            say_failed(mut s, t(s.lang, "系统的选择窗口打不开。", "The system's file dialog did not open."))
             []
         }
     }
@@ -1521,7 +1331,6 @@ priv fn dialog_paths(mut s: State, picked: Option<Vec<str>>) -> Vec<str> {
 
 /// Reads the music folder into the library at once, so a change shows without a restart. With no folder set, the library is the queue again.
 priv fn rescan_music_dir(mut s: State) needs { std.sys.Fs } {
-    s.problem = ""
     if s.music_dir.is_empty() {
         s.library = s.queue.tracks.clone()
         return
@@ -1541,7 +1350,6 @@ priv fn mine_actions(s: State, mut v: ui.View<Msg>, c: Palette) {
     let btn = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
     // Deleting is the danger the proposal names, so its words take the danger colour.
     let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.danger) })
-    let armed = s.mine_armed
     let empty = table_len(s) == 0
     v.row("mine-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 16.0, specified: true } }) { mut v =>
         if !empty {
@@ -1553,39 +1361,8 @@ priv fn mine_actions(s: State, mut v: ui.View<Msg>, c: Palette) {
             download_all_button(s, mut v, c, "mine-download-all")
         }
         v.row("mine-delete", ui.Box { w: .Hug, align: .Center, style: btn }) { mut v =>
-            v.on_click(.DeleteList)
-            v.text("mine-delete-label", if armed { t(s.lang, "再点一次，删除这个列表", "Tap again to delete this playlist") } else { t(s.lang, "删除列表", "Delete playlist") }, ink)
-        }
-    }
-}
-
-/// The lists offered for the song whose "+" was pressed: its name, a cancel, and a chip for each list. Drawn above the songs until one is picked.
-priv fn picker(s: State, song: Track, mut v: ui.View<Msg>, c: Palette) {
-    let chip = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(11.0, 5.0) })
-    let chip_text = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let hint = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    // The list the keys are on is filled as a hovered one is.
-    let chip_on = v.style(ui.Style { bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(11.0, 5.0) })
-    // The lists stack one per line in a box of at most 160 pt that scrolls, so many lists cannot push the cancel off the page.
-    let list_h = picker_list_h(s)
-    v.col("picker", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0, specified: true } }) { mut v =>
-        v.row("picker-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("picker-song", t(s.lang, "加入「${song.name}」到", "Add “${song.name}” to"), hint)
-            v.row("pick-cancel", ui.Box { w: .Hug, align: .Center, style: chip }) { mut v =>
-                v.on_click(.AddCancel)
-                v.text("pick-cancel-label", t(s.lang, "取消", "Cancel"), chip_text)
-            }
-        }
-        if s.mine.is_empty() { v.text("picker-none", t(s.lang, "还没有列表，先在侧栏点「新建列表」", "No playlists yet. Tap “New playlist” in the sidebar first."), hint) }
-        v.scroll("picker-lists", ui.Box { h: .Fixed { pt: list_h } }) { mut v =>
-            v.col("picker-col", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-                for i in 0..s.mine.len() {
-                    v.row("pick-$i", ui.Box { w: .Hug, align: .Center, style: if s.picker_pick == i { chip_on } else { chip } }) { mut v =>
-                        v.on_click(.AddTo(i))
-                        v.text("pick-name-$i", s.mine[i].name.clone(), chip_text)
-                    }
-                }
-            }
+            v.on_click(.Layer(.Ask(.DeleteList(s.mine_open))))
+            v.text("mine-delete-label", t(s.lang, "删除歌单", "Delete playlist"), ink)
         }
     }
 }
@@ -1647,51 +1424,6 @@ priv fn skeleton_rows(mut v: ui.View<Msg>, c: Palette, n: u64, h: f32, gap: f32)
                 v.col("skel-text-$i", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                     v.rect("skel-name-$i", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 12.0 }, style: bar })
                     v.rect("skel-sub-$i", ui.Box { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 10.0 }, style: bar })
-                }
-            }
-        }
-    }
-}
-
-/// A song's menu, opened by its "…": play, add to a list, like or unlike, and on a list take it out. A click outside the card, or Escape,
-/// closes it; the arrows move its highlight and Enter presses the item it is on (shortcuts).
-priv fn song_menu(s: State, i: u64, mut v: ui.View<Msg>, c: Palette) {
-    if table_track(s, i) is .Some(tr) {
-        let scrim_alpha: f32 = if s.is_dark { 0.56 } else { 0.36 }
-        let scrim = ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)
-        let stack_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) })
-        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
-        let card_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(c.card), border_w: 1.0, border: .Some(c.line), radius: 12.0, pad: ui.Insets.all(8.0) })
-        let title_st = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.muted), pad: ui.Insets.xy(10.0, 6.0) })
-        let item_row = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(10.0, 0.0) })
-        // The item the keyboard is on is filled as a hovered one is.
-        let item_on = v.style(ui.Style { radius: 8.0, bg: .Some(c.hover), pad: ui.Insets.xy(10.0, 0.0) })
-        let item_text = v.style(ui.Style { font: font(14.0, ui.FACE_REGULAR), color: .Some(c.text) })
-        let items = menu_items(s, i)
-        let pick = std.num.min(s.menu_pick, items.len() - 1)
-        v.stack("song-menu", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
-            // The menu's keys are its own, since the window's sit behind its backdrop: ↑ and ↓ move the highlight, Enter presses the item
-            // it is on, and Escape closes the menu.
-            let plain = ui.Mods {}
-            if pick > 0 { v.key(.Up, plain, .MenuPick(pick - 1)) }
-            if pick + 1 < items.len() { v.key(.Down, plain, .MenuPick(pick + 1)) }
-            v.key(ui.KeyIn.Enter, plain, menu_msg(i, items[pick]))
-            v.key(.Escape, plain, .CloseMenu)
-            v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
-            v.rect("menu-backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
-            v.on_click(.CloseMenu)
-            v.decorative()
-            v.col("menu-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                v.col("menu-card", ui.Box { w: .Fixed { pt: 280.0 }, gap: 2.0, style: card_st }) { mut v =>
-                    v.text("menu-title", tr.name.clone(), title_st)
-                    for k in 0..items.len() {
-                        let item = items[k]
-                        let st = if k == pick { item_on } else { item_row }
-                        v.row("menu-$k", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: st }) { mut v =>
-                            v.on_click(menu_msg(i, item))
-                            v.text("menu-$k-label", menu_label(s, i, item), item_text)
-                        }
-                    }
                 }
             }
         }
@@ -1844,9 +1576,11 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         st.polling = true
         c.after(std.time.millis(50), .Poll)
     }
+    run_errands(mut st, mut c, host)
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
         .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Prefs(.Over(_, _, _)) => {}
+        .Layer(.Hold(_)) | .Layer(.ToastOver(_)) => {}
         _ => {
             st.hint.shown = false
             st.hint.run += 1
@@ -1867,14 +1601,20 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     c
 }
 
+/// Whether the control `at` is a part of `whole`, and not of what lies over it.
+priv fn stands_in(scene: ui.Scene<Msg>, at: ui.Id, whole: ui.Id) -> bool {
+    let (Option.Some(i), Option.Some(k)) = (scene.slab.v.decl.find(at), scene.slab.v.decl.find(whole)) else { return false }
+    i > k && i < scene.slab.v.decl.end[k.to_u64()]
+}
+
 /// What only the window knows between two pictures: the control that is held down, the one Tab has come to, and how the parts that scroll lie.
 /// True when that changes the picture.
 pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    let ring = shown_focus(mut s, scene)
-    let came = ring != s.ring && !ring.is_none()
-    let news = scene.pressed() != s.pressed || ring != s.ring
+    let was = s.ring
+    let news = learn_focus(mut s, scene.focused(), scene.focus_visible()) || scene.pressed() != s.pressed
     s.pressed = scene.pressed()
-    s.ring = ring
+    let ring = s.ring
+    let came = ring != was && !ring.is_none()
     let at = scene.rect_of(ring)
     for a in [Area.Page, Area.Side, Area.Queue] {
         let .Some(view) = scene.rect_of(a.id()) else { continue }
@@ -1894,11 +1634,12 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         }
         // Tab came to a control near the part's edge, or half behind it: the part jumps until the one after it shows too, as Tab finds only what
         // shows. It does not glide there, so a Tab held down does not run ahead of it.
-        if came && (if s.pop is .Queue { a is .Queue } else { s.pop is .None }) && at is .Some(r) && r.x >= view.x && r.x < view.x + view.w && r.h < view.h / 3.0 {
+        if came && at is .Some(r) && r.h < view.h / 3.0 && stands_in(scene, ring, list) {
             // How far the next control is off: on the settings it is far, elsewhere as far as this one is high.
             let room = if a is .Page && s.page == .Settings { REVEAL } else { r.h }
-            let by = std.num.min(std.num.max(r.y + r.h + room - view.y - view.h, 0.0), r.y - room - view.y)
-            if by != 0.0 && r.y + r.h > view.y && r.y < view.y + view.h {
+            let (above, below) = (r.y - room - view.y, r.y + r.h + room - view.y - view.h)
+            let by = if above < 0.0 && r.y + r.h > view.y { above } else if below > 0.0 && r.y < view.y + view.h { below } else { 0.0f32 }
+            if by != 0.0 {
                 p.take(.To(view.y - body.y + by))
                 p.visit += 1
             }
@@ -1958,6 +1699,9 @@ pub fn main() -> u8 {
                 let _ = ui.Window.register_hotkey(mut sh, MEDIA_NEXT, 0xB0u32, ui.Mods {})
                 let _ = ui.Window.register_hotkey(mut sh, MEDIA_PREV, 0xB1u32, ui.Mods {})
             }
+            s.glass = tray.glass() || std.os.target() is .MacOs
+            // macOS shows its material only behind as much of the window as it is told.
+            if std.os.target() is .MacOs { sh.core.sidebar_w = SIDEBAR_W }
             // The tray icon's close button hides the window to it, so the icon is the way back: it is taken off on the way out.
             let _ = tray.add(s.lang is .En)
             defer tray.remove()
@@ -2002,6 +1746,9 @@ pub fn main() -> u8 {
                         if !open { break }
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)
                         if learn(mut s, scene) || came { scene.invalidate() }
+                        if s.layers.tab is .Some(back) {
+                            let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
+                        }
                     }
                 }
             }
