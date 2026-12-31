@@ -408,6 +408,81 @@ test "a board has its picture, its update and its first three songs, and QQ's pr
     }
 }
 
+test "song lists are asked by sort, tag and page, and a song list by a number only, never by an address" {
+    assert lists_request("-1", "", 1) == r#"{"module":"tx.songList","method":"getList","args":[-1,null,1]}"#
+    assert lists_request("3", "132", 2) == r#"{"module":"tx.songList","method":"getList","args":[3,132,2]}"#
+    assert list_songs_request("7217720898") == r#"{"module":"tx.pages","method":"list","args":[7217720898]}"#
+    assert list_songs_request("https://127.0.0.1/?id=1") == r#"{"module":"tx.pages","method":"list","args":[null]}"#
+}
+
+// Two lists of a tag, of which QQ gives the second no count, and one of a search, whose description QQ cuts within a character.
+test "a song list has its number of songs and its description, and a page past the last one has no lists" {
+    match lists_of(r#"{"ok":true,"value":{"list":[{"id":"9772431752","name":"燃脂续航🔥心率拉满，内耗清零","author":"情歌气象播报","play_count":"5.5万","img":"https://music-file.y.qq.com/a.jpg","total":22,"desc":"用汗水置换松弛感"},{"id":"9770512156","name":"House极简律动场","total":0,"desc":null},{"id":"3805603854","name":"周杰伦歌曲大全","total":223,"desc":"所有关于杰伦的都值��..."}]}}"#) {
+        .Lists { list } => {
+            assert list.len() == 3
+            assert list[0].author == "情歌气象播报" && list[0].play_count == "5.5万" && list[0].song_count == "22" && list[0].desc == "用汗水置换松弛感"
+            assert list[1].song_count.is_empty() && list[1].desc.is_empty() && list[1].author.is_empty()
+            assert list[2].desc == "所有关于杰伦的都值..."
+        }
+        _ => assert false
+    }
+    match lists_of(r#"{"ok":true,"value":{"list":[],"total":0}}"#) {
+        .Lists { list } => assert list.is_empty()
+        _ => assert false
+    }
+}
+
+/// The value of an answer; one that failed ends the test with its message.
+priv fn ready<T>(move answer: Answer<T>) -> T fails { Error } {
+    match move answer {
+        .Ready { value } => value
+        .Failed { message } => fail Error.Failed { message }
+        .Pending => fail Error.Failed { message: "still running" }
+    }
+}
+
+test "a song list's answer has its info beside its songs, and is still read as its songs alone" {
+    let answer = r#"{"ok":true,"value":{"list":[{"songmid":"003esFsv2t80PA","name":"Clap Clap!! (Live)","singer":"西野加奈"},{"name":"没有编号"}],"info":{"id":7217720898,"name":"晨跑活力站","author":"QQ音乐官方歌单","play_count":"158.8万","img":"https://qpic.y.qq.com/a/300","total":35,"desc":"用无负担的晨跑\n开始新的一天"}}}"#
+    let detail = ready(list_detail_of(answer))?
+    assert detail.info.id == "7217720898" && detail.info.name == "晨跑活力站" && detail.info.author == "QQ音乐官方歌单"
+    assert detail.info.play_count == "158.8万" && detail.info.song_count == "35" && detail.info.desc == "用无负担的晨跑\n开始新的一天"
+    assert detail.songs.len() == 1 && detail.songs[0].songmid == "003esFsv2t80PA"
+    match board_songs_of(answer) {
+        .Songs { list } => assert list.len() == 1
+        _ => assert false
+    }
+    let empty = ready(list_detail_of(r#"{"ok":true,"value":{"list":[]}}"#))?
+    assert empty.songs.is_empty() && empty.info.name.is_empty()
+}
+
+test "the tags of song lists come in their groups beside the hot ones, and the groups alone are enough" {
+    let tags = ready(list_tags_of(r#"{"ok":true,"value":{"groups":[{"name":"热门","list":[{"id":3317,"name":"官方歌单"},{"id":3418,"name":"免费热歌"},null,{"id":1}]},{"name":"语种","list":null}],"hot":[{"id":"3270","name":"门店音乐"}]}}"#))?
+    assert tags.groups.len() == 2 && tags.groups[0].name == "热门" && tags.groups[1].tags.is_empty()
+    assert tags.groups[0].tags.len() == 2 && tags.groups[0].tags[1].id == "3418" && tags.groups[0].tags[1].name == "免费热歌"
+    assert tags.hot.len() == 1 && tags.hot[0].id == "3270"
+    assert ready(list_tags_of(r#"{"ok":true,"value":{"groups":[{"name":"热门","list":[{"id":3317,"name":"官方歌单"}]}]}}"#))?.hot.is_empty()
+}
+
+/// The message of an answer that failed; "" for any other.
+priv fn failure<T>(answer: Answer<T>) -> str {
+    match answer {
+        .Failed { message } => message.clone()
+        _ => ""
+    }
+}
+
+test "an answer without its list, or with nothing usable in it, fails with the reason" {
+    for value in ["null", "7", "[]", "{}", r#"{"list":null}"#, r#"{"list":{"0":{}}}"#, r#"{"list":"x"}"#, r#"{"list":[null,7,[],{},{"name":7}]}"#] {
+        let answer = "{\"ok\":true,\"value\":$value}"
+        assert boards_of(answer) is .Failed(m) && m == "榜单没有列表。"
+        assert lists_of(answer) is .Failed(m) && m == "歌单没有列表。"
+        assert failure(list_tags_of(answer)) == "没有歌单标签。"
+        if !value.contains("[null") {
+            assert failure(list_detail_of(answer)) == "没有歌曲列表。"
+        }
+    }
+}
+
 // The script asks a server for its qualities when it loads, and declares its platforms once the answer has come, as several real sources do.
 // Without the parsed answer, the form body, the script's own name and text, console.group or the address with brackets as it is, the declaration never comes.
 @tag("sdk-engine")
