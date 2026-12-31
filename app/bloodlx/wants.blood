@@ -15,8 +15,10 @@ pub struct Paged<T> {
     pub load: Load = .None
 }
 
-/// Adds the page numbered `page`; the first starts the list anew, and an empty one is its end.
+/// Adds the page numbered `page`; the first starts the list anew, and an empty one is its end. One that is not the next was asked for by the same page
+/// opened earlier, and is left out.
 pub fn Paged.take<T>(mut p: Paged<T>, move list: Vec<T>, page: u64) {
+    if page > p.page + 1 { return }
     if page <= 1 { p.list = Vec.new() }
     p.ended = list.is_empty()
     p.list.append_move(list)
@@ -396,7 +398,10 @@ priv fn useful(s: State, w: Want) -> bool {
         .Square(tag, _) => tag == s.net.tag
         .Shelf(kind, id, _) => s.shelf.head.kind == kind && s.shelf.head.id == id
         .Newest(id, _) | .Works(id, _) => s.shelf.head.kind == .Artist && s.shelf.head.id == id
-        .Named(kind, name, _) => s.shelf.head.kind == kind && s.shelf.head.name == name
+        .Named(kind, name, by) => {
+            let h = s.shelf.head
+            h.id.is_empty() && h.kind == kind && h.name == name && h.by == by
+        }
         .Play(kind, id) => s.net.play is .Some(h) && h.kind == kind && h.id == id
         .Songs(p, words, _) => p == s.platform_id && words == s.net.find.words
         .Artists(words, _) | .Albums(words, _) | .Lists(words, _) => words == s.net.find.words
@@ -733,6 +738,8 @@ pub fn net_words(why: str, lang: Lang) -> str {
 priv fn failed(mut s: State, w: Want, why: str) {
     let said = net_words(why, s.lang)
     let bad: Load = .Failed(said.clone())
+    // The search page has words of its own, which tell a search that took too long from the others (search_failed).
+    let raw: Load = .Failed(why.clone())
     match w {
         .Boards => s.net.boards.load = bad
         .Daily(id) => {
@@ -749,10 +756,10 @@ priv fn failed(mut s: State, w: Want, why: str) {
             let name = play_name(mut s)
             say_failed(mut s, t(s.lang, "「$name」读取失败：$said", "Couldn't load $name: $said"))
         }
-        .Songs(_, _, _) => s.net.find.songs.load = bad
-        .Artists(_, _) => s.net.find.artists.load = bad
-        .Albums(_, _) => s.net.find.albums.load = bad
-        .Lists(_, _) => s.net.find.lists.load = bad
+        .Songs(_, _, _) => s.net.find.songs.load = raw
+        .Artists(_, _) => s.net.find.artists.load = raw
+        .Albums(_, _) => s.net.find.albums.load = raw
+        .Lists(_, _) => s.net.find.lists.load = raw
         .Hot => s.net.hot.load = bad
         // Without suggestions the field works as before. They are not asked for again until something else is typed.
         .Tips(typed) => tips_here(mut s, Vec.new(), typed)
@@ -798,11 +805,12 @@ pub fn daily_of(pool: [Track], day: u64, n: u64) -> Vec<Track> {
     out
 }
 
-/// The artists or albums found for a name: the page is now for the one of that name, and by that singer, else for the first one.
+/// The artists or albums found for a name: the page is now for the one of that name, and by the first of the singers `by` (a song names guests whom its
+/// album does not), else for the first one.
 priv fn named_arrived(mut s: State, heads: [Head], name: str, by: str) {
     let best: Option<Head> = .None
     for h in heads {
-        if best is .None && h.name == name && (by.is_empty() || h.by.contains(by)) { best = .Some(h.clone()) }
+        if best is .None && h.name == name && (by.is_empty() || h.by.contains(by.split("、")[0])) { best = .Some(h.clone()) }
     }
     if best is .None && !heads.is_empty() { best = .Some(heads[0].clone()) }
     match best {
