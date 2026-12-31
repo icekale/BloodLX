@@ -1,0 +1,476 @@
+/// The parts the pages are made of: what scrolls and its bar, the pill that glides under the pointer, round buttons and their hints, popovers,
+/// covers, and the wavy progress bar. They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its
+/// internal/app/ui_kit.go, ui_quiet_hover.go, ui_player.go and ui_seek_wave.go, with its toolkit's scrollbar and tooltip.
+namespace bloodlx
+
+/// How long a change of colour, a glide or a fade takes. None of them swings past its end.
+priv fn over(seconds: f32) -> motion.Token {
+    let spring = motion.Spring { duration: seconds, bounce: 0.0 }
+    motion.Token { enter: spring, exit: spring }
+}
+
+// ---- What scrolls ----
+
+/// A part of the window that scrolls by itself: the page, the sidebar's lists, and the queue over the player bar.
+@derive(Copy, Eq)
+pub enum Area { Page, Side, Queue }
+
+pub fn Area.ix(a: Area) -> u64 {
+    match a {
+        .Page => 0
+        .Side => 1
+        .Queue => 2
+    }
+}
+
+/// The part's node in the window: what is seen of it. Its content lies in "list" and "body" below.
+pub fn Area.id(a: Area) -> ui.Id {
+    let window = ui.key("window")
+    match a {
+        .Page => window.child("root").child("main").child("content").child("page").child("area")
+        .Side => window.child("root").child("sidebar").child("area")
+        .Queue => window.child("queue-pop").child("queue-place").child("queue-box").child("area")
+    }
+}
+
+/// Where a scrolling part stands, and what the pointer does to it.
+@derive(Copy)
+pub struct Pane {
+    /// How far it is scrolled, in points.
+    pub y: f32 = 0.0
+    /// How far it goes. Below 0 until it has been drawn once (learn).
+    pub most: f32 = -1.0
+    /// The place on the scrollbar's thumb the pointer holds it at.
+    pub grip: Option<f32> = Option.None
+    /// The row the pointer is on, or was on last, and whether it is on it now.
+    pub row: u64 = 0
+    pub hot: bool = false
+    /// Counts the pages shown here, so a new page starts at its place and does not glide there from the old one's.
+    pub visit: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum PaneMsg {
+    /// The wheel turned.
+    By(f32)
+    To(f32)
+    Fits(f32)
+    Grip(Option<f32>)
+    Over(u64)
+    Out
+}
+
+pub fn Pane.take(mut p: Pane, msg: PaneMsg) {
+    match msg {
+        .By(dy) => {
+            p.y = std.num.clamp(p.y + dy, 0.0, std.num.max(p.most, 0.0))
+            // The row under the pointer is another one now: its pill comes back when the pointer moves.
+            p.hot = false
+        }
+        .To(y) => p.y = std.num.clamp(y, 0.0, std.num.max(p.most, 0.0))
+        .Fits(most) => {
+            p.most = most
+            p.y = std.num.min(p.y, most)
+        }
+        .Grip(at) => p.grip = at
+        .Over(row) => {
+            p.row = row
+            p.hot = true
+        }
+        .Out => p.hot = false
+    }
+}
+
+/// A notch of the wheel moves 99 points, as in Lilt, where pkg/ui counts 24. A touchpad's own distance stays as it is.
+priv const NOTCH: f32 = 4.125
+
+/// The offset to draw at: it glides to where the wheel sent it, and follows a held thumb at once.
+priv fn pane_y(s: State, mut v: ui.View<Msg>, a: Area, view: f32) -> f32 {
+    let p = s.panes[a.ix()]
+    if p.grip is .Some(_) { return p.y }
+    let y = v.spring("y-${p.visit}", p.y, over(0.15))
+    // Not all of a long way is flown through: at most a screen and a half.
+    // shortcut: of the notches that come between two frames, those past that way are lost, upgrade when pkg/ui finds a node again whose rows have changed.
+    std.num.clamp(y, p.y - 1.5 * view, p.y + 1.5 * view)
+}
+
+/// Whether a part shows its content's end.
+pub fn pane_ends(p: Pane) -> bool { p.y > p.most - 0.5 }
+
+/// The rows of a long list that a view shows, the first and the one after the last, of `n` rows `pitch` points apart. `y` is how far the view's
+/// top lies below the first row's. Only they are drawn.
+pub fn rows_shown(n: u64, pitch: f32, y: f32, view: f32) -> (u64, u64) {
+    let first = std.num.min((std.num.max(y, 0.0) / pitch).to_u64(), n)
+    let end = std.num.min((std.num.max(y + view, 0.0) / pitch).to_u64() + 1, n)
+    (first, std.num.max(first, end))
+}
+
+/// A part that scrolls, `view` points high: `body` draws its content in a column as high as it likes, and is told how far it is scrolled as it is
+/// drawn. `row_at` says which row lies at a place down the content, for the pill, and `menu` answers a right press on a row, at a place in the
+/// window. In the sidebar a press beside the rows moves the window.
+/// shortcut: Tab to a control outside the view does not scroll it into view, upgrade when pkg/ui says where the focused control lies.
+pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32, row_at: |f32| -> Option<u64>, menu: |u64, f32, f32| -> Option<Msg>, body: |mut ui.View<Msg>, f32| -> ()) {
+    let p = s.panes[a.ix()]
+    v.stack("area", ui.Box { w: .Fill, h: .Fixed { pt: view } }) { mut v =>
+        let here = v.hover_within(v.scope_id())
+        let y = pane_y(s, mut v, a, view)
+        v.list("list", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - y, sticky: Option<ui.Sticky>.None, count: 1 }) { mut v =>
+            v.col("body", ui.Box { w: .Fill, h: .Hug, min_h: view }) { mut v => body(mut v, y) }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Wheel { dx: _, dy, precise } => .Send(.Pane(a, .By(if precise { dy } else { dy * NOTCH })))
+                    .Move => match row_at(e.y) {
+                        .Some(i) => if p.hot && p.row == i { .Pass } else { .Send(.Pane(a, .Over(i))) }
+                        .None => if p.hot { .Send(.Pane(a, .Out)) } else { .Pass }
+                    }
+                    .Leave => if p.hot { .Send(.Pane(a, .Out)) } else { .Pass }
+                    .Down { button, .. } if button is .Right => {
+                        let .Some(i) = row_at(e.y) else { return .Pass }
+                        match menu(i, e.rect.x + e.x, e.rect.y + e.y) {
+                            .Some(msg) => .Send(move msg)
+                            .None => .Pass
+                        }
+                    }
+                    .Down { button, .. } if button is .Left && a is .Side => .Send(.MoveWindow)
+                    _ => .Pass
+                }
+            })
+        }
+        scrollbar(s, mut v, c, a, view, y, here)
+    }
+}
+
+/// The scrollbar at a part's right edge: only while the pointer is over the part and there is more than fits. The thumb is dragged; a press
+/// above or below it goes on by most of a screen.
+priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32, y: f32, here: bool) {
+    let p = s.panes[a.ix()]
+    let held = p.grip is .Some(_)
+    let k = v.spring("bar-k", if p.most > 0.5 && (here || held) { 1.0 } else { 0.0 }, over(0.25))
+    if k <= 0.01 || p.most <= 0.5 { return }
+    let (track, thumb, least) = if a is .Page { (12.0f32, 5.0f32, 32.0f32) } else { (10.0f32, 4.0f32, 24.0f32) }
+    let run = view - 4.0
+    let long = std.num.max(run * view / (view + p.most), least)
+    let at = (run - long) * std.num.clamp(y / p.most, 0.0, 1.0)
+    let hot = v.hover_within(v.scope_id().child("bar").child("bar-track"))
+    let fill = (if a is .Side { c.side } else { c.bg }).over_srgb(c.sage(11), if held { 0.6 } else if hot { 0.46 } else { 0.24 })
+    let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, opacity: k, transition: .Snap })
+    v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+        v.col("bar-track", ui.Box { w: .Fixed { pt: track }, h: .Fill, align: .Center }) { mut v =>
+            v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                let up = e.y - e.rect.y
+                match e.kind {
+                    .Start => if up >= at && up <= at + long { .Some(.Pane(a, .Grip(.Some(up - at)))) }
+                        else { .Some(.Pane(a, .To(p.y + if up < at { 0.0 - 0.9 * view } else { 0.9 * view }))) }
+                    .Move => match p.grip {
+                        .Some(g) => .Some(.Pane(a, .To((up - g) / (run - long) * p.most)))
+                        .None => .None
+                    }
+                    _ => .Some(.Pane(a, .Grip(.None)))
+                }
+            })
+            v.describe(0u8, t(s.lang, "滚动条", "Scroll bar"))
+            v.spacer("bar-gap", .Fill, .Fixed { pt: at })
+            v.rect("bar-thumb", ui.Box { w: .Fixed { pt: thumb }, h: .Fixed { pt: long }, style: look })
+        }
+    }
+}
+
+/// The pill behind the rows of a list. It comes up under the row at `top`, and when that changes it glides there in `glide` seconds. Draw it
+/// before the rows, in one stack with them.
+pub fn glide_pill(mut v: ui.View<Msg>, name: str, shown: bool, top: f32, h: f32, r: f32, fill: ui.Color, fade: f32, glide: f32) {
+    let k = v.spring("${name}-k", if shown { 1.0 } else { 0.0 }, over(fade))
+    // Once it is gone its place is forgotten, so the next time it comes up where it is wanted.
+    if k <= 0.01 { return }
+    let y = v.spring("${name}-y", top, over(glide))
+    let look = v.style(ui.Style { bg: .Some(fill), radius: r, opacity: k, transition: .Snap })
+    v.col("${name}-at", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.rect(name, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: look })
+    }
+}
+
+// ---- Words ----
+
+/// One line of words that ends in "…" where it is too long for its place.
+pub fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
+    v.text_box(key, text, .Fill, .Fixed { pt: std.f32.ceil(size * 1.4) }, v.style(ui.Style { font: font(size, face), color: .Some(ink) }))
+}
+
+/// Black as strong as Lilt shows it at `alpha`, over any ground. The window blends in linear light, Lilt in sRGB, where (1 - alpha) of the
+/// ground's number stays; `srgb(g).r` is the share of its light that is.
+pub fn black(alpha: f32) -> ui.Color {
+    let g = (255.0 * (1.0 - alpha) + 0.5).to_u8()
+    ui.Color.srgb(0u8, 0u8, 0u8, 1.0 - ui.Color.srgb(g, g, g, 1.0).r)
+}
+
+// ---- Buttons ----
+
+/// Whether the pointer is on the control `key` of this part, as a number that runs between 0 and 1.
+priv fn warmth(mut v: ui.View<Msg>, key: str) -> f32 {
+    let hot = v.hover_within(v.scope_id().child(key))
+    v.spring("${key}-hot", if hot { 1.0 } else { 0.0 }, over(0.14))
+}
+
+/// Lilt's own spring, for what answers a press.
+priv const SNAPPY: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.5, bounce: 0.15 }
+    exit: motion.Spring { duration: 0.5, bounce: 0.15 }
+}
+
+/// The size of the control `key` of this part, as a share of its own: `to` while it is held down.
+priv fn squeeze(s: State, mut v: ui.View<Msg>, key: str, to: f32, how: motion.Token) -> f32 {
+    let held = s.pressed == v.scope_id().child(key)
+    1.0 - (1.0 - to) * v.spring("${key}-held", if held { 1.0 } else { 0.0 }, how)
+}
+
+/// A round button of the player bar, `side` points wide. An `on` button keeps the look it has under the pointer. `label` is its name for a screen
+/// reader. `icon` draws what is on it, and is told how far the button has the look it has under the pointer, 0 to 1.
+pub fn round_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, side: f32, on: bool, move msg: Msg, icon: |mut ui.View<Msg>, f32| -> ()) {
+    let k = if on { 1.0 } else { warmth(mut v, key) }
+    let hover = c.ink(c.bg, if c.is_dark { 0.1 } else { 0.07 })
+    let press = c.ink(c.bg, if c.is_dark { 0.15 } else { 0.11 })
+    let scale = squeeze(s, mut v, key, 0.97, over(0.14))
+    let look = v.style(ui.Style { bg: .Some(c.bg.mix_srgb(hover, k)), pressed_bg: .Some(press), radius: 999.0, scale, transition: .Snap })
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        icon(mut v, k)
+    }
+}
+
+/// A round button with one icon, `size` points wide, and a hint. A quiet icon wakes under the pointer; a coloured one keeps its colour.
+pub fn bar_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, size: f32, side: f32, ink: ui.Color, on: bool, move msg: Msg) {
+    round_button(s, mut v, c, key, label, side, on, move msg) { mut v, k =>
+        draw_icon(mut v, c, "icon", icon, size, if ink == c.muted { ink.mix_srgb(c.text, k) } else { ink })
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
+}
+
+/// The main action's button, and with `quiet` the one beside it: an icon and a word on a pill 36 points high.
+pub fn pill(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option<Icon>, label: str, quiet: bool, move msg: Msg) {
+    let ink = if quiet { c.text } else { c.on_accent }
+    let (rest, hover) = if quiet { (c.hover, c.hover.mix_srgb(c.sage(5), 0.2)) } else { (c.accent, c.green(10)) }
+    let bg = rest.mix_srgb(hover, warmth(mut v, key))
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.96, SNAPPY), transition: .Snap })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: look }) { mut v =>
+        v.on_click(move msg)
+        if icon is .Some(i) { draw_icon(mut v, c, "icon", i, 14.0, ink) }
+        v.text("label", label, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(ink) }))
+    }
+}
+
+/// An icon alone that answers a press: on a circle 16 points wider than itself, which shows under the pointer.
+pub fn icon_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, size: f32, ink: ui.Color, move msg: Msg) {
+    let bg = c.sage(3).with_alpha(warmth(mut v, key))
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.88, SNAPPY), transition: .Snap })
+    v.row(key, ui.Box { w: .Fixed { pt: size + 16.0 }, h: .Fixed { pt: size + 16.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        draw_icon(mut v, c, "icon", icon, size, ink)
+    }
+}
+
+/// The heart of a song, red once it is liked, else in `rest`.
+pub fn heart(s: State, mut v: ui.View<Msg>, c: Palette, key: str, size: f32, loved: bool, rest: ui.Color, move msg: Msg) {
+    let label = if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
+    icon_button(s, mut v, c, key, label, if loved { .HeartFilled } else { .Heart }, size, if loved { c.red(9) } else { rest }, move msg)
+}
+
+// ---- Hints ----
+
+/// The hint of a button: its words come up beside it once the pointer has rested on it for a while.
+pub struct Hint {
+    pub words: str = ""
+    /// The button's place in the window.
+    pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub shown: bool = false
+    /// Counts the buttons the pointer came to, so an old wait does not show a new hint.
+    pub run: u64 = 0
+}
+
+/// What a button with the hint `label` answers as the pointer comes and goes.
+pub fn hint_reply(s: State, e: ui.InputEvent, label: str) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => if s.hint.words == label { .Pass } else { .Send(.Hint(label.clone(), e.rect.x, e.rect.y, e.rect.w, e.rect.h)) }
+        .Leave => .Send(.HintOff)
+        _ => .Pass
+    }
+}
+
+/// The hint, drawn last of all: over the button, centred, 6 points off, and 4 from the window's edges.
+pub fn hint_box(s: State, mut v: ui.View<Msg>, c: Palette) {
+    if !s.hint.shown { return }
+    let face = font(13.0, ui.FACE_REGULAR)
+    let w = v.measure_text(s.hint.words, face) + 16.0
+    let h: f32 = 26.0
+    let (at, vp) = (s.hint.at, v.vp())
+    let x = std.num.clamp(at.x + (at.w - w) / 2.0, 4.0, std.num.max(vp.w - w - 4.0, 4.0))
+    let y = if at.y - 6.0 - h >= 4.0 { at.y - 6.0 - h } else { at.y + at.h + 6.0 }
+    let look = v.style(ui.Style { bg: .Some(c.title), radius: 5.0, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: black(0.2).a, overlay: true, blocks_input: false })
+    let ink = v.style(ui.Style { font: face, color: .Some(if c.is_dark { rgb(0x18181bu32) } else { rgb(0xffffffu32) }), overlay: true, blocks_input: false })
+    v.col("hint-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.row("hint", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: look }) { mut v =>
+            v.text("hint-words", s.hint.words.clone(), ink)
+        }
+    }
+}
+
+// ---- Popovers ----
+
+/// A popover's surface.
+pub fn pop_look(c: Palette, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(c.card)
+        border: .Some(if c.is_dark { c.sage(6) } else { c.ink(c.card, 0.09) })
+        border_w: if c.is_dark { 0.5 } else { 1.0 }
+        radius
+        shadow_blur: if c.is_dark { 24.0 } else { 14.0 }
+        shadow_dy: if c.is_dark { 8.0 } else { 6.0 }
+        shadow_alpha: black(if c.is_dark { 0.2 } else { 0.1 }).a
+        overlay: true
+        blocks_input: true
+        transition: .Snap
+    }
+}
+
+/// The layer of an open popover: a press beside the popover or Escape sends `close`. `body` draws the popover, in a stack as big as the window.
+pub fn pop_layer(mut v: ui.View<Msg>, name: str, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(name, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(move close)
+        v.decorative()
+        body(mut v)
+    }
+}
+
+// ---- Covers ----
+
+/// A cover `side` points wide: the picture, or a note on a quiet ground until it is there. The picture fades in and has a thin rim. Its corners are
+/// cut by the box round it, as pkg/ui draws every picture square.
+pub fn art(mut v: ui.View<Msg>, c: Palette, key: str, pic: Option<ui.ImageId>, side: f32, r: f32) {
+    let k = v.spring("${key}-in", if pic is .Some(_) { 1.0 } else { 0.0 }, over(0.32))
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: v.style(ui.Style { bg: .Some(c.hover), radius: r, clip_children: true }) }) { mut v =>
+        if k < 0.99 {
+            v.row("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, c, "note", .Note, side * 0.3, c.faint)
+            }
+        }
+        if pic is .Some(id) {
+            let rim = if c.is_dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.1) } else { black(0.1) }
+            v.image_styled("picture", ui.Size { w: side, h: side }, id, v.style(ui.Style { opacity: k, transition: .Snap }))
+            v.rect("rim", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { border: .Some(rim), border_w: 1.0, radius: r, opacity: k, transition: .Snap }) })
+        }
+    }
+}
+
+/// Four bars that dance on what plays, `w` by `h` points, and lie down when it stops.
+/// shortcut: they move by the clock and not by the sound, where Lilt's follow its bands, upgrade when `playback` gives the levels of what it plays.
+pub fn playing_bars(s: State, mut v: ui.View<Msg>, w: f32, h: f32, ink: ui.Color) {
+    let k = v.spring("bars-k", if s.playing { 1.0 } else { 0.0 }, over(0.25))
+    let gap = 0.38 * w / 4.0
+    let wide = (w - 3.0 * gap) / 4.0
+    let now = (v.now_ns % 60000000000u64).to_f32() / 1000000000.0
+    v.canvas("bars", ui.Size { w, h }) { mut cx, _t =>
+        for i in 0u64..4u64 {
+            let f = i.to_f32()
+            // Two swings that do not meet, so a bar does not repeat itself soon.
+            let dance = 0.55 + 0.27 * std.f32.sin(now * (5.1 + 1.3 * f) + 1.7 * f) + 0.18 * std.f32.sin(now * (8.3 - 0.9 * f) + 2.9 * f)
+            let high = 2.5 + (std.num.min(dance, 1.0) * h - 2.5) * k
+            let x = f * (wide + gap) + wide / 2.0
+            let half = std.num.max((high - wide) / 2.0, 0.01)
+            cx.line(ui.canvas.Pt.new(x, h / 2.0 - half), ui.canvas.Pt.new(x, h / 2.0 + half), ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND })
+        }
+    }
+}
+
+// ---- The progress bar ----
+
+priv const TAU: f32 = 6.2831853
+
+/// The wave swells in 600 ms when the music starts and lies down in 500 when it stops.
+priv const SWELL: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.6, bounce: 0.0 }
+    exit: motion.Spring { duration: 0.5, bounce: 0.0 }
+}
+
+/// Where the handle's left edge stands on a bar `w` points long at the share `r` of the song, and its width: thinner while it is held.
+pub fn handle_at(w: f32, r: f32, held: bool) -> (f32, f32) {
+    let wide: f32 = if held { 2.0 } else { 4.0 }
+    ((w - wide) * clamp01(r), wide)
+}
+
+/// The bar of the song, `w` points long on a row 14 high: what is played waves while the music plays, then a handle, then the rest as a straight
+/// line that ends in a dot. A drag points at a place, and letting go plays from there.
+pub fn seek_bar(s: State, mut v: ui.View<Msg>, key: str, w: f32, ink: ui.Color, rest: ui.Color) {
+    let held = s.scrub is .Some(_)
+    let r = if s.length_ms == 0 { 0.0f32 } else { shown_ms(s).to_f32() / s.length_ms.to_f32() }
+    let hot = v.hover_within(v.scope_id().child("${key}-track"))
+    let tall = v.spring("${key}-tall", if hot || held { 1.0 } else { 0.0 }, over(0.14))
+    let swell = v.spring("${key}-swell", if s.playing { 1.0 } else { 0.0 }, SWELL)
+    // 30 points a second, and a wave is 40 points long.
+    let shift = (v.now_ns % 1333333333u64).to_f32() / 1333333333.0 * WAVE
+    v.row("${key}-track", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 14.0 }, align: .Center }) { mut v =>
+        v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+            match e.kind {
+                .Start => .Some(.Scrub(drag_ratio(e)))
+                .Move => .Some(.Scrub(drag_ratio(e)))
+                .End => .Some(.SeekTo(drag_ratio(e)))
+                .Cancel => .Some(.ScrubCancel)
+            }
+        })
+        v.describe(0u8, t(s.lang, "播放进度", "Playback position"))
+        v.canvas("${key}-wave", ui.Size { w, h: 14.0 }) { mut cx, _t =>
+            let (x, wide) = handle_at(w, r, held)
+            // At the first and the last few points the gaps of 3 beside the handle give way to a round end.
+            let (before, after) = (x - gap(x), w - wide - x)
+            wave(mut cx, before, 3.0 * swell * (if held { 0.58 } else { 1.0 }), shift, ink)
+            bar_line(mut cx, w - after + gap(after), after - gap(after), rest)
+            let dot = std.num.min(4.0, after - gap(after) - 3.0)
+            if dot > 0.0 { bar_line(mut cx, w - dot, dot, ink) }
+            let high = 13.0 + tall
+            let st = ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND }
+            cx.line(ui.canvas.Pt.new(x + wide / 2.0, 7.0 - (high - wide) / 2.0), ui.canvas.Pt.new(x + wide / 2.0, 7.0 + (high - wide) / 2.0), st)
+        }
+    }
+}
+
+/// The gap between the handle and a line that has `space` points to lie in.
+priv fn gap(space: f32) -> f32 { std.num.min(3.0, space * 3.0 / 7.0) }
+
+/// A straight line 4 points thick with round ends, thinner where it is shorter than that.
+priv fn bar_line(mut c: ui.canvas.Ctx, x: f32, long: f32, ink: ui.Color) {
+    let thick = std.num.min(long, 4.0)
+    if thick <= 0.0 { return }
+    let st = ui.canvas.StrokeStyle { width: thick, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x + thick / 2.0, 7.0), ui.canvas.Pt.new(x + std.num.max(long - thick / 2.0, thick / 2.0 + 0.01), 7.0), st)
+}
+
+priv const WAVE: f32 = 40.0
+
+priv fn smooth(d: f32, all: f32) -> f32 {
+    let k = clamp01(d / all)
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// The wave's height at `x` of `span`: it swells from nothing at both ends.
+priv fn wave_y(x: f32, span: f32, high: f32, shift: f32) -> f32 {
+    high * smooth(x, 0.62 * WAVE) * smooth(span - x, 0.62 * WAVE) * std.f32.sin(TAU * (x + shift) / WAVE)
+}
+
+/// What is played, `long` points of it, as a wave `high` points up and down: one curve for every 5 points.
+priv fn wave(mut c: ui.canvas.Ctx, long: f32, high: f32, shift: f32, ink: ui.Color) {
+    let span = long - 4.0
+    if span <= 2.0 || high <= 0.01 { return bar_line(mut c, 0.0, long, ink) }
+    let st = ui.canvas.StrokeStyle { width: 4.0, ink, caps: ui.CAP_ROUND }
+    let n = (span / 5.0).to_u64() + 1
+    let step = span / n.to_f32()
+    let y0 = wave_y(0.0, span, high, shift)
+    for i in 0..n {
+        let x = i.to_f32() * step
+        let mid = wave_y(x + step / 2.0, span, high, shift)
+        let y1 = wave_y(x + step, span, high, shift)
+        // The curve goes through the wave's own middle: a quadratic's middle is (p0 + 2 ctrl + p1) / 4.
+        c.quad_bezier(ui.canvas.Pt.new(2.0 + x, 7.0 + y0), ui.canvas.Pt.new(2.0 + x + step / 2.0, 7.0 + 2.0 * mid - (y0 + y1) / 2.0), ui.canvas.Pt.new(2.0 + x + step, 7.0 + y1), st)
+        y0 = y1
+    }
+}

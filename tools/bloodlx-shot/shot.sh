@@ -1,7 +1,7 @@
 #!/bin/bash
-# Draws the BloodLX pages offscreen at 1180 x 760, the narrow-* pictures at the minimum 900 x 560, and writes each as a PNG. See README.md.
+# Draws the BloodLX pages offscreen at 1180 x 780, the narrow-* pictures at the minimum 880 x 580, and writes each as a PNG. See README.md.
 # usage: tools/bloodlx-shot/shot.sh [OUT_DIR]     (default /tmp/bloodlx-shots/shot)
-# The page code is app/bloodlx/shot/main.blood (bloodlx_shot.main); the sizes 1180 x 760 and 900 x 560 must match bloodlx.WINDOW_W x WINDOW_H and WIN_MIN_W x WIN_MIN_H in app/bloodlx/theme.blood (shot_tests checks them).
+# The page code is app/bloodlx/shot/main.blood (bloodlx_shot.main); the sizes 1180 x 780 and 880 x 580 must match bloodlx.WINDOW_W x WINDOW_H and WIN_MIN_W x WIN_MIN_H in app/bloodlx/theme.blood (shot_tests checks them).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -19,7 +19,7 @@ trap 'rm -rf "$raw"' EXIT
 for frame in "$raw"/*.bgra; do
     name=$(basename "$frame" .bgra)
     # The narrow-* pictures are drawn at the minimum window size; the rest at the start size.
-    w=1180; h=760
-    case "$name" in narrow-*) w=900; h=560 ;; esac
+    w=1180; h=780
+    case "$name" in narrow-*) w=880; h=580 ;; esac
     python3 -I "$here/png.py" "$frame" "$w" "$h" "$out/$name.png"
 done

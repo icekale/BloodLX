@@ -1,0 +1,153 @@
+namespace bloodlx
+
+test "the sidebar's rows stand 38 points apart, with the playlists' title between the pages and the lists" {
+    assert side_top(0) == 0.0 && side_top(1) == 38.0
+    assert side_top(6) == 6.0 * 38.0 + 54.0
+    let s = State { mine: [UserList { name: "A" }, UserList { name: "B" }] }
+    assert side_rows(s) == 9
+    assert side_row_at(s, 0.0) == .Some(0) && side_row_at(s, 33.0) == .Some(0)
+    // Between two rows, on the title, and under the last list there is none.
+    assert side_row_at(s, 36.0) == .None && side_row_at(s, 240.0) == .None && side_row_at(s, 1000.0) == .None
+    assert side_row_at(s, side_top(8)) == .Some(8)
+    s.lists_shut = true
+    assert side_rows(s) == 6 && side_row_at(s, side_top(8)) == .None
+}
+
+test "the sidebar lights the row of the page that shows, and none under the play page" {
+    let s = State { page: .Local, mine: [UserList { name: "A" }, UserList { name: "B" }], mine_open: 1 }
+    assert side_row_of(s) == .Some(4)
+    s.page = .Love
+    assert side_row_of(s) == .Some(6)
+    s.page = .Mine
+    assert side_row_of(s) == .Some(8)
+    // A list that is folded away has no row to light, and the settings have their own entry at the foot.
+    s.lists_shut = true
+    assert side_row_of(s) == .None
+    s.page = .Settings
+    assert side_row_of(s) == .None
+    s.page = .Local
+    s.now_open = true
+    assert side_row_of(s) == .None
+}
+
+test "the bar's middle part keeps its centre and gives way first in a narrow window" {
+    assert bar_parts(1174.0) == (440.0f32, 210.5f32)
+    assert bar_parts(WIN_MIN_W) == (300.0f32, 133.5f32)
+}
+
+test "the queue over the bar is as high as its songs, up to 460 points" {
+    let s = State {}
+    assert queue_span(s, WINDOW_H) == (12.0f32, 0.0f32)
+    s.queue.tracks = many_songs(3)
+    assert queue_span(s, WINDOW_H) == (192.0f32, 0.0f32)
+    s.queue.tracks = many_songs(100)
+    assert queue_span(s, WINDOW_H) == (404.0f32, 5608.0f32)
+    // In the lowest window it stays under the strip.
+    assert queue_span(s, WIN_MIN_H).0 == WIN_MIN_H - STRIP_H - BAR_H - 24.0 - 56.0
+    assert queue_row_at(3, 3.0) == .None && queue_row_at(3, 4.0) == .Some(0)
+    assert queue_row_at(3, 63.0) == .None && queue_row_at(3, 64.0) == .Some(1) && queue_row_at(3, 184.0) == .None
+}
+
+test "the volume's slider is full at its top and silent at its foot, and a notch of the wheel is five hundredths" {
+    assert volume_at(10.0) == 1.0 && volume_at(62.0) == 0.5 && volume_at(114.0) == 0.0
+    assert volume_at(-20.0) == 1.0 && volume_at(500.0) == 0.0
+    provide { playback.Native } {
+        let s = State { volume: 0.5 }
+        update(mut s, volume_turn(24.0, false))
+        assert s.volume == 0.45
+        update(mut s, volume_turn(-24.0, false))
+        assert s.volume == 0.5
+        // A touchpad's whole way is 400 points.
+        update(mut s, volume_turn(-100.0, true))
+        assert s.volume == 0.75
+    }
+}
+
+test "the window tells the state how far each part scrolls and which control is held down" {
+    provide { playback.Native } {
+        let lists: Vec<UserList> = Vec.new()
+        for i in 0u64..40u64 { lists.push(UserList { name: "L$i" }) }
+        let s = State { queue: Queue { tracks: many_songs(100), at: .Some(0) }, mine: lists, pop: .Queue }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        assert s.panes[1].most < 0.0
+        lay_out(mut w, mut sh, s.clone())
+        assert learn(mut s, w)
+        // 47 rows and the title, in a sidebar with 28 points of edge and the settings' row at its foot.
+        assert s.panes[1].most == side_top(46) + NAV_H - (WINDOW_H - 28.0 - title_bar_inset() - 38.0)
+        assert s.panes[2].most == queue_span(s, WINDOW_H).1
+        // Nothing new: the window need not be drawn again for it.
+        assert !learn(mut s, w)
+        // A fresh scene for the bar: the popover's still takes the presses.
+        s.pop = .None
+        let w2: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut w2, mut sh2, s.clone())
+        let toggle = bar_id().child("center").child("controls").child("toggle")
+        let .Some(r) = w2.rect_of(toggle) else { assert false; return }
+        send(mut w2, mut s, ui.Input.Move { x: r.x + 15.0, y: r.y + 15.0 })
+        send(mut w2, mut s, ui.Input.Down { x: r.x + 15.0, y: r.y + 15.0 })
+        assert learn(mut s, w2) && s.pressed == toggle
+        send(mut w2, mut s, ui.Input.Up { x: r.x + 15.0, y: r.y + 15.0 })
+        assert learn(mut s, w2) && s.pressed != toggle
+    }
+}
+
+test "Back closes the play page first, then the open list" {
+    provide { playback.Native } {
+        let s = State { page: .Discover, list_open: true, now_open: true }
+        assert can_go_back(s)
+        update(mut s, .Back)
+        assert !s.now_open && s.list_open && can_go_back(s)
+        update(mut s, .Back)
+        assert !s.list_open && !can_go_back(s)
+    }
+}
+
+test "a hint shows only for the button the pointer came to last, and goes with the pointer" {
+    provide { playback.Native } {
+        let s = State {}
+        update(mut s, .Hint("Next", 10.0, 20.0, 32.0, 32.0))
+        let first = s.hint.run
+        update(mut s, .Hint("Queue", 90.0, 20.0, 32.0, 32.0))
+        // The first button's wait ends, but the pointer has gone on.
+        update(mut s, .HintShow(first))
+        assert !s.hint.shown
+        update(mut s, .HintShow(s.hint.run))
+        assert s.hint.shown && s.hint.words == "Queue" && s.hint.at.x == 90.0
+        update(mut s, .HintOff)
+        assert !s.hint.shown
+    }
+}
+
+/// What the window sends for a press at `x`, `y`: "move", "" for nothing, and "other" for the rest.
+priv fn press_sends(s: State, x: f32, y: f32) -> str {
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let st = s.clone()
+    let _ = w.step_outline_with(st, mut sh, ui.OutlineText {}, draw)
+    for ev in [ui.Input.Move { x: x, y: y }, ui.Input.Down { x: x, y: y }, ui.Input.Up { x: x, y: y }] {
+        w.input_with(mut st, ev, draw, |mut app: State, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+            match msg {
+                .MoveWindow => app.problem = "move"
+                // The pill follows the pointer.
+                .Pane(_, _) => {}
+                _ => app.problem = "other"
+            }
+            cmds
+        })
+    }
+    st.problem.clone()
+}
+
+test "a press on an empty place of the strip or the sidebar moves the window, and one on a row or a button does what that is for" {
+    let s = State { page: .Local, library: many_songs(3) }
+    assert press_sends(s, 700.0, 20.0) == "move"
+    // Under the last row, at the sidebar's edge, and between two rows.
+    assert press_sends(s, 100.0, 600.0) == "move"
+    assert press_sends(s, 4.0, 300.0) == "move"
+    assert press_sends(s, 100.0, 14.0 + title_bar_inset() + 36.0) == "move"
+    assert press_sends(s, 100.0, 14.0 + title_bar_inset() + 17.0) == "other"
+    // The back button lies in the strip.
+    assert press_sends(State { page: .Local, now_open: true }, SIDEBAR_W + 1.0 + 37.0, 23.0) == "other"
+}

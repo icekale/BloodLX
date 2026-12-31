@@ -17,9 +17,9 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 
 | 输出文件 | 状态 |
 |---|---|
-| `/tmp/bloodlx-shots/shot/library.png` | 本地音乐页，全屏播放页关闭，右侧歌词面板开着，正在播放第 2 首 |
-| `/tmp/bloodlx-shots/shot/love.png` | 我喜欢页，右侧面板开着（固定数据） |
-| `/tmp/bloodlx-shots/shot/search.png` | 搜索页，平台芯片选中酷我，备注「找到 5 首。」，5 首示例结果是 7 列的歌曲表（固定数据），右侧面板开着 |
+| `/tmp/bloodlx-shots/shot/library.png` | 本地与下载页，播放页关闭，正在播放第 2 首 |
+| `/tmp/bloodlx-shots/shot/love.png` | 我喜欢页（固定数据） |
+| `/tmp/bloodlx-shots/shot/search.png` | 搜索页，平台芯片选中酷我，备注「找到 5 首。」，5 首示例结果是 7 列的歌曲表（固定数据） |
 | `/tmp/bloodlx-shots/shot/search-loading.png` | 搜索页，搜索进行中：备注「正在搜索…」，表头和 6 行占位（骨架），没有结果（固定数据） |
 | `/tmp/bloodlx-shots/shot/play-lyric.png` | 播放页，歌词标签（`now_open`，`now_tab` 0），播放位置 23.275 秒，正唱的 Gulls 一行停在窗格高度的 30% 处 |
 | `/tmp/bloodlx-shots/shot/play-lyric-large.png` | 同 `play-lyric.png`，歌词字号 38 点（`lyric_size`），译文关闭（`show_translation` false），标签右侧的字号滑块在对应位置 |
@@ -43,8 +43,8 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/play-cover-fly-rest.png` | 同上，打开后 3 s，页面静止；与 `play-cover-lyric.png` 逐字节相同 |
 | `/tmp/bloodlx-shots/shot/play-wall.png` | 壁纸标签（`now_tab` 3，`WALL_TAB`），五首的队列：正在播放的第 2 首 Small Boats 带白圈、放大并有阴影；第 4 首 Paper Kites 有封面（`fixtures/kites/cover.jpg`），其余四首是占位图，第 5 首在第二行第一列 |
 | `/tmp/bloodlx-shots/shot/play-wall-online.png` | 同上，第 3 首 Night Ferry 没有封面，在线封面是 `fixtures/online/cover.jpg`（`SHOT_ONLINE_AT`），它显示在该格上 |
-| `/tmp/bloodlx-shots/shot/charts.png` | 发现页的榜单部分（Charts 与 Discover 是同一页），三个榜单、流行指数榜的三首歌（固定数据，不联网） |
-| `/tmp/bloodlx-shots/shot/lists.png` | 发现页的推荐部分，排序标签和歌单卡片（固定数据，不联网）。这份数据没有可用音源，所以顶部有「还没有可用的音源」入口，按钮去「设置 › 音源」 |
+| `/tmp/bloodlx-shots/shot/charts.png` | 排行榜页，三个榜单、流行指数榜的三首歌（固定数据，不联网） |
+| `/tmp/bloodlx-shots/shot/lists.png` | 首页，推荐歌单：排序标签和歌单卡片（固定数据，不联网）。这份数据没有可用音源，所以顶部有「还没有可用的音源」入口，按钮去「设置 › 音源」 |
 | `/tmp/bloodlx-shots/shot/lists-open.png` | 推荐页，打开一张歌单：歌曲列表，上方是「存成列表」按钮（固定数据，不联网） |
 | `/tmp/bloodlx-shots/shot/settings.png` | 设置页的通用组：外观和启动页面 |
 | `/tmp/bloodlx-shots/shot/settings-playback.png` | 设置页的播放组：独占输出、优先音质（排序按钮）、默认播放模式、出错后下一首 |
@@ -61,24 +61,23 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/settings-en.png` | 同 `settings.png`，界面语言为 English，通用页的语言行 |
 | `/tmp/bloodlx-shots/shot/sources-import-en.png` | 同 `sources-import.png`，界面语言为 English |
 
-## 900 × 560：窄窗口（最小可用尺寸）
+## 880 × 580：窄窗口（最小可用尺寸）
 
 | 输出文件 | 状态 |
 |---|---|
-| `/tmp/bloodlx-shots/shot/narrow-library.png` | 本地音乐页，右侧面板是覆盖抽屉，启动时是开着的 |
-| `/tmp/bloodlx-shots/shot/narrow-library-shut.png` | 同上，面板收起 |
-| `/tmp/bloodlx-shots/shot/narrow-love.png` | 我喜欢页，面板收起 |
-| `/tmp/bloodlx-shots/shot/narrow-lists.png` | 发现页，面板收起，顶部有「还没有可用的音源」入口 |
-| `/tmp/bloodlx-shots/shot/narrow-charts.png` | 发现页的榜单部分，面板收起 |
+| `/tmp/bloodlx-shots/shot/narrow-library.png` | 本地与下载页 |
+| `/tmp/bloodlx-shots/shot/narrow-love.png` | 我喜欢页 |
+| `/tmp/bloodlx-shots/shot/narrow-lists.png` | 首页，顶部有「还没有可用的音源」入口 |
+| `/tmp/bloodlx-shots/shot/narrow-charts.png` | 排行榜页 |
 | `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的通用组：7 个分组芯片在一行内 |
 | `/tmp/bloodlx-shots/shot/narrow-settings-en.png` | 同上，English |
-| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 快捷键组：9 行快捷键和说明在 900 × 560 内 |
-| `/tmp/bloodlx-shots/shot/narrow-play-lyric.png` | 全屏播放页，歌词：封面缩到 185 点，歌词窗格 400 点 |
+| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 快捷键组：9 行快捷键和说明在 880 × 580 内 |
+| `/tmp/bloodlx-shots/shot/narrow-play-lyric.png` | 全屏播放页，歌词：封面缩到 137 点，歌词窗格 380 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-stage.png` | 全屏播放页，舞台：放不下封面，舞台 520 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-up-next.png` | 全屏播放页，待播放 |
 | `/tmp/bloodlx-shots/shot/narrow-play-wall.png` | 全屏播放页，壁纸：放不下封面 |
 
-上面第一张表的图是 1180 × 760（`WINDOW_W`、`WINDOW_H`，起始窗口）；`narrow-*` 是 900 × 560（`WIN_MIN_W`、`WIN_MIN_H`）。`shot.sh` 按文件名前缀 `narrow-` 选尺寸，两组尺寸都写死在脚本里，必须与 `app/bloodlx/theme.blood` 一致。`blood test` 里的 `shot.sh's 1180 x 760 …` 与 `shot.sh's 900 x 560 …` 两个测试只检查应用里的常量，脚本里写死的尺寸没有测试覆盖，改动时要一起看。
+上面第一张表的图是 1180 × 780（`WINDOW_W`、`WINDOW_H`，起始窗口）；`narrow-*` 是 880 × 580（`WIN_MIN_W`、`WIN_MIN_H`）。`shot.sh` 按文件名前缀 `narrow-` 选尺寸，两组尺寸都写死在脚本里，必须与 `app/bloodlx/theme.blood` 一致。`blood test` 里的 `shot.sh's 1180 x 780 …` 与 `shot.sh's 880 x 580 …` 两个测试只检查应用里的常量，脚本里写死的尺寸没有测试覆盖，改动时要一起看。
 
 ## 状态从哪里来
 
@@ -86,7 +85,7 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 - 画面是应用自己的 `bloodlx.draw`：`ui.Window.open` 离屏打开 Headless 表面，`Scene.step_host_with` 排版和绘制，`present_offscreen` 提交，`read_pixels` 读回 BGRA。
 - `fixtures/queue.tsv`：五首虚构曲目（id、名称、歌手、专辑、长度毫秒、文件名，制表符分隔）。第 4 首的文件在 `fixtures/kites/` 里，那里的 `cover.jpg` 是它的封面（虚构的风筝画，只有它有封面）；其余曲目的文件夹里没有封面。`fixtures/song.lrc`：虚构歌词，带译文，33.5 秒处有一个空行（间奏）。两者都不是真实歌曲。
 - `fixtures/online/cover.jpg`：在线封面的替身，见上表的 `play-cover-online.png`。
-- 窄窗截图用 `render_at` 以 `WIN_MIN_W`、`WIN_MIN_H` 打开。`narrow-library.png` 的面板开着；其余的音乐库、列表、设置截图用 `panel_shut` 收起面板；`narrow-play-*` 是全屏页。固定数据与 1180 的截图相同。
+- 窄窗截图用 `render_at` 以 `WIN_MIN_W`、`WIN_MIN_H` 打开。`narrow-play-*` 是全屏页。固定数据与 1180 的截图相同。
 
 ## 中文字体
 
@@ -129,8 +128,8 @@ FONTCONFIG_FILE=tools/bloodlx-shot/fonts.conf blood run --release bloodlx_shot.b
 ```sh
 blood test app/bloodlx -k "each shot draws"    # 四个状态经应用的 draw 排版，检查各自显示的文字；需要从仓库根目录运行，原生引擎（--engine vm 会拒绝）
 blood test app/bloodlx -k "mid-word"            # 播放位置确实落在 counting 一词中间
-blood test app/bloodlx -k "1180"                # 应用的 WINDOW_W、WINDOW_H 是 1180 × 760（不检查 shot.sh 里写死的尺寸）
-blood test app/bloodlx -k "900"                # 最小窗口的常量 WIN_MIN_W、WIN_MIN_H
+blood test app/bloodlx -k "1180"                # 应用的 WINDOW_W、WINDOW_H 是 1180 × 780（不检查 shot.sh 里写死的尺寸）
+blood test app/bloodlx -k "880"                # 最小窗口的常量 WIN_MIN_W、WIN_MIN_H
 blood test app/bloodlx -k "glides"              # 换行后歌词窗口在 0 ms 不动、中途在两点之间、250 ms 内落在 30% 处；原生引擎
 blood test app/bloodlx -k "stage styles"        # 舞台的风格选择与云阶、倾诉两页的文字；原生引擎
 blood test app/bloodlx -k "wall"                # 壁纸的排列、标签、点击播放、封面和逐张取图；大部分可在 --engine vm 运行，取图和点击需原生引擎
