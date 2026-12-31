@@ -120,12 +120,13 @@ await esbuild.build({
   logLevel: 'warning',
 });
 // Hand fixes to LX's code, each line matched once (the build fails if one is not there). QQ's song lists (commit 3ba492f): a list with
-// no creator or cover must not throw, which LX's source does not check, nor a search that found none, whose answer has no data; a
-// category's lists keep their number of songs, which LX drops; and an emoji in the name of an open list comes as &#128293;, which LX
-// leaves so. QQ's songs in a list or a chart: one without a file or an album is left out, where LX throws for all of them. QQ's search:
-// its code 2001 comes in bursts, so a try that fails waits one second more than the last before the next, where LX tries at once.
-// shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them. Kugou's search: its code 149 is a page past
-// the 480 songs it gives of a search, which has no songs, where LX tries again and then fails.
+// no creator or cover must not throw, which LX's source does not check, nor a search that found none, whose answer has no data; an id or a
+// play count that is missing is empty, where LX writes undefined; a category's lists keep their number of songs, which LX drops; and an
+// emoji in the name of an open list comes as &#128293;, which LX leaves so. QQ's songs in a list or a chart: one without a file or an album
+// is left out, where LX throws for all of them. Kugou's search: its code 149 is a page past the 480 songs it gives of a search, which has no
+// songs, where LX tries again and then fails. QQ's search: its code 2001 comes in bursts, so a try that fails waits one second more than the
+// last before the next, where LX tries at once.
+// shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them.
 const lxFixes = [
   ['return this.musicSearch(str, page, limit, ++retryNum);', 'return new Promise((r) => setTimeout(r, 1000 * ++retryNum)).then(() => this.musicSearch(str, page, limit, retryNum));'],
   ['id: String(Playlist.basic.tid),', 'id: String(Playlist.basic.tid || ""),'],
@@ -136,6 +137,8 @@ const lxFixes = [
   ['img: basic.cover.medium_url || basic.cover.default_url,', 'img: basic.cover?.medium_url || basic.cover?.default_url, total: basic.song_cnt,'],
   ['author: decodeName(item.creator.name),', 'author: decodeName(item.creator?.name),'],
   ['name: cdlist.dissname,', 'name: decodeName(cdlist.dissname),'],
+  ['return String(num);', 'return String(num ?? "");'],
+  ['id: String(item.dissid),', 'id: String(item.dissid || ""),'],
   ['list: body.data.list.map((item) => {', 'list: (body.data?.list || []).map((item) => {'],
   ['total: body.data.sum,', 'total: body.data?.sum,'],
   ['filterListDetail(rawList) {\n      return rawList.map(', 'filterListDetail(rawList) {\n      return rawList.filter((s) => s?.file && s.album).map('],
