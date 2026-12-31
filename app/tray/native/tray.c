@@ -1,5 +1,6 @@
 /*
- * The native half of `tray`: the notification-area icon, the window's close button and files dropped on the window, on Windows.
+ * The native half of `tray`: the notification-area icon, the window's close button, files dropped on the window and one running copy at
+ * a time, on Windows.
  *
  * The icon's clicks and menu come back to the window as messages, which this file's window procedure takes before the
  * toolkit's. A menu command that plays, pauses or skips posts the media key's hotkey id to the window, so it takes the
@@ -26,6 +27,9 @@
 
 #define BL_TRAY_MSG (WM_APP + 0x51)
 #define BL_TRAY_UID 1u
+/* The kind of WM_COPYDATA a second start sends its paths with, also the answer to it, and the most bytes it takes. */
+#define BL_COPY_PATHS 0x424C5850u
+#define BL_COPY_MAX (1u << 20)
 #define ID_SHOW 101u
 #define ID_PLAY 102u
 #define ID_NEXT 103u
@@ -45,19 +49,27 @@ static size_t paths_len = 0;
 
 struct FindCtx {
     DWORD pid;
+    BOOL other; /* the window of another copy, not of process pid */
     HWND found;
 };
 
-/* The window the app opened: this process's top-level window with the title app_name() gives it. */
+/* The window the app opened, hidden or not: a top-level window of the toolkit's class with the title app_name() gives it. */
 static BOOL CALLBACK find_main(HWND hwnd, LPARAM lp) {
     struct FindCtx *c = (struct FindCtx *)lp;
     DWORD pid = 0u;
-    wchar_t title[64];
+    wchar_t name[64];
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != c->pid || GetWindowTextW(hwnd, title, 64) == 0) return TRUE;
-    if (lstrcmpW(title, L"BloodLX") != 0) return TRUE;
+    if ((pid != c->pid) != c->other) return TRUE;
+    if (GetClassNameW(hwnd, name, 64) == 0 || lstrcmpW(name, L"BloodUiWindowClass") != 0) return TRUE;
+    if (GetWindowTextW(hwnd, name, 64) == 0 || lstrcmpW(name, L"BloodLX") != 0) return TRUE;
     c->found = hwnd;
     return FALSE;
+}
+
+static HWND find_window(BOOL other) {
+    struct FindCtx c = { GetCurrentProcessId(), other, NULL };
+    EnumWindows(find_main, (LPARAM)&c);
+    return c.found;
 }
 
 static BOOL tray_icon_add(void) {
@@ -141,6 +153,19 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         take_drop(hwnd, (HDROP)wp);
         return 0;
     }
+    if (msg == WM_COPYDATA) {
+        const COPYDATASTRUCT *sent = (const COPYDATASTRUCT *)lp;
+        if (sent->dwData == BL_COPY_PATHS && sent->cbData <= BL_COPY_MAX) {
+            uint8_t *out = sent->cbData > 0 ? paths_room(sent->cbData) : NULL;
+            if (out) {
+                memcpy(out, sent->lpData, sent->cbData);
+                paths_len += sent->cbData;
+            }
+            show_window(hwnd);
+            PostMessageW(hwnd, WM_HOTKEY, BL_HOTKEY_WAKE, 0);
+            return BL_COPY_PATHS;
+        }
+    }
     if (msg == WM_COMMAND) {
         switch (LOWORD(wp)) {
             case ID_SHOW: show_window(hwnd); return 0;
@@ -157,15 +182,35 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
 }
 
+/* Called at start. With another copy open, shows its window, gives it these paths (UTF-8, each with a 0 byte after it) and answers 1: this
+ * copy is to end. 0 when this is the only copy. The first copy owns the mutex until it ends, so a copy that is just closing is waited for.
+ * shortcut: when the other copy does not answer for 8 seconds (it hangs), this one starts beside it and the last to write its settings wins,
+ * upgrade when the player can say so in a window. */
+uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
+    HANDLE first = CreateMutexW(NULL, TRUE, L"Local\\BloodLX.OneCopy");
+    if (!first || GetLastError() != ERROR_ALREADY_EXISTS) return 0u;
+    ULONGLONG end = GetTickCount64() + 8000u;
+    while (GetTickCount64() < end) {
+        HWND hwnd = find_window(TRUE);
+        if (hwnd) {
+            COPYDATASTRUCT data = { BL_COPY_PATHS, (DWORD)len, (void *)bytes };
+            DWORD pid = 0u;
+            DWORD_PTR answer = 0u;
+            GetWindowThreadProcessId(hwnd, &pid);
+            /* Lets the other copy come to the front: this one has that right, as the person just started it. */
+            AllowSetForegroundWindow(pid);
+            if (SendMessageTimeoutW(hwnd, WM_COPYDATA, 0u, (LPARAM)&data, SMTO_ABORTIFHUNG, 3000u, &answer) && answer == BL_COPY_PATHS) return 1u;
+        }
+        if (WaitForSingleObject(first, 100u) != WAIT_TIMEOUT) return 0u;
+    }
+    return 0u;
+}
+
 /* Shows the icon and takes over the window's messages. 1 when the icon is shown, 0 when it is not; the close button then closes the window as usual. */
 uint32_t bl_tray_add(uint32_t en) {
-    struct FindCtx c;
     english = en != 0u;
-    c.pid = GetCurrentProcessId();
-    c.found = NULL;
-    EnumWindows(find_main, (LPARAM)&c);
-    if (!c.found) return 0u;
-    main_hwnd = c.found;
+    main_hwnd = find_window(FALSE);
+    if (!main_hwnd) return 0u;
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     prev_proc = (WNDPROC)SetWindowLongPtrW(main_hwnd, GWLP_WNDPROC, (LONG_PTR)tray_proc);
     if (!prev_proc) return 0u;
@@ -195,6 +240,12 @@ void bl_tray_paths_take(uint8_t *out, size_t cap) {
 }
 
 #else
+
+uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
+    (void)bytes;
+    (void)len;
+    return 0u;
+}
 
 uint32_t bl_tray_add(uint32_t en) {
     (void)en;
