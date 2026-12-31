@@ -7,12 +7,14 @@ priv fn near(a: f32, b: f32, tol: f32) -> bool {
 test "the parts of the play page keep Lilt's places in windows from the smallest to a large one" {
     // The window, and in it the cover's side, the column's, its left end, the cover's top, and where the pane starts and how wide it is.
     for (w, h, want) in [
-        (880.0f32, 580.0f32, [144.0f32, 280.0, 72.0, 97.87, 424.0, 384.0])
-        (960.0, 640.0, [204.0, 280.0, 72.0, 97.87, 424.0, 464.0])
-        (1174.0, 856.0, [420.0, 420.0, 72.0, 97.87, 564.0, 538.0])
-        (1180.0, 780.0, [344.0, 344.0, 72.0, 97.87, 488.0, 620.0])
-        (1440.0, 900.0, [440.0, 440.0, 80.0, 109.87, 592.0, 768.0])
-        (1920.0, 1080.0, [440.0, 440.0, 320.0, 199.87, 832.0, 768.0])
+        (880.0f32, 580.0f32, [144.0f32, 280.0, 72.0, 104.25, 424.0, 384.0])
+        (960.0, 640.0, [204.0, 280.0, 72.0, 104.25, 424.0, 464.0])
+        // The window of the user's picture.
+        (1062.0, 743.5, [307.5, 307.5, 72.0, 104.25, 451.5, 538.5])
+        (1174.0, 856.0, [420.0, 420.0, 72.0, 104.25, 564.0, 538.0])
+        (1180.0, 780.0, [344.0, 344.0, 72.0, 104.25, 488.0, 620.0])
+        (1440.0, 900.0, [440.0, 440.0, 80.0, 116.25, 592.0, 768.0])
+        (1920.0, 1080.0, [440.0, 440.0, 320.0, 206.25, 832.0, 768.0])
     ] {
         let p = now_places(w, h)
         let got: [f32; 6] = [p.cover, p.side, p.x, p.y, p.pane_x, p.pane_w]
@@ -173,7 +175,7 @@ test "a line too long for the pane breaks between its words, and Chinese at any 
         let face = font(30.0, ui.FACE_BOLD)
         for (text, words) in [("We will row until the lamps go out", true), ("我们一直划到灯火熄灭为止", false), ("数到 ten 再睡", false)] {
             let room = 0.4 * v.measure_text(text, face)
-            let rows = lyric_lines(mut v, text, face, room)
+            let rows = lines(mut v, text, face, room, MOST_ROWS)
             assert rows.len() >= 3
             let all = ""
             for r in rows {
@@ -183,9 +185,9 @@ test "a line too long for the pane breaks between its words, and Chinese at any 
             assert all.replace(" ", "") == text.replace(" ", "")
             assert !words || all.trim() == text
         }
-        assert lyric_lines(mut v, "Short", face, 900.0).len() == 1
+        assert lines(mut v, "Short", face, 900.0, MOST_ROWS).len() == 1
         // A word wider than the pane stands alone on its row.
-        assert lyric_lines(mut v, "a incomprehensibilities b", face, 60.0).len() == 3
+        assert lines(mut v, "a incomprehensibilities b", face, 60.0, MOST_ROWS).len() == 3
         v.spacer("nothing", .Fill, .Fill)
     })
 }
@@ -238,6 +240,30 @@ test "the speaker silences the song and gives its volume back, half of the whole
     }
 }
 
+test "the mark between the times says what the file that plays keeps, not what its name says" {
+    provide { playback.Native } {
+        let s = with_two()?
+        assert s.bits == 0
+        update(mut s, .PlayAt(1))
+        assert s.bits == 16
+        finish(mut s)
+        assert s.bits == 0
+    }
+    let badge = now_id().child("now-times-at").child("now-times").child("times").child("badge")
+    for (bits, tall) in [(0u32, 0.0f32), (16, 13.4), (24, 13.4)] {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = page_state(.Lyrics, 2)
+        s.queue.tracks[0].path = "/songs/a.flac"
+        s.bits = bits
+        for at in [0u64, 20, 500] { draw_at(mut w, mut sh, s, at) }
+        match w.rect_of(badge) {
+            .Some(r) => assert bits > 0 && near(r.h, tall, 0.02)
+            .None => assert bits == 0
+        }
+    }
+}
+
 test "the backdrop stays the last song's until the next one's cover has come or failed, and the page draws on meanwhile" {
     provide { ui.WindowHost } {
         let s = page_state(.Lyrics, 2)
@@ -258,27 +284,64 @@ test "the backdrop stays the last song's until the next one's cover has come or 
     }
 }
 
-test "a new song starts its lyrics anew, a heart's sparks fly for three quarters of a second, and with the last song the page goes" {
+test "a new song starts its lyrics anew with the first picture that shows it, and with the last song the page goes" {
     provide { playback.Native, ui.WindowHost } {
         let s = page_state(.Lyrics, 2)
         now_tick(mut s, 0, 5_000_000_000)
         assert s.now.fresh && s.now.song == "t0"
+        // Another message before the picture does not make the song an old one.
         now_tick(mut s, 0, 5_010_000_000)
-        assert !s.now.fresh
+        assert s.now.fresh && now_shown(mut s) && !s.now.fresh && !now_shown(mut s)
         s.now.browse = .Some(30.0)
-        update(mut s, .Now(.Love(0)))
         now_tick(mut s, 0, 5_020_000_000)
-        assert s.now.liked == 5_020_000_000 && s.now.browse == .Some(30.0) && now_busy(s)
-        now_tick(mut s, 0, 5_800_000_000)
-        assert s.now.liked == 0
-        // Taking the heart back lets nothing fly.
-        update(mut s, .Now(.Love(0)))
-        assert s.now.liked == 0
+        assert !s.now.fresh && s.now.browse == .Some(30.0)
         s.queue.at = .Some(1)
         now_tick(mut s, 0, 5_900_000_000)
         assert s.now.fresh && s.now.browse is .None
         s.queue = Queue {}
         now_tick(mut s, 0, 6_000_000_000)
         assert !s.now_open
+    }
+}
+
+test "the cover goes aside with the pointer and shows the next song, whose cover comes in from the other side" {
+    provide { playback.Native, ui.WindowHost } {
+        let s = page_state(.Lyrics, 4)
+        s.queue.at = .Some(1)
+        s.playing = true
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        now_tick(mut s, 0, 0)
+        assert s.now.turn.way == 0.0 && now_shown(mut s)
+        draw_at(mut w, mut sh, s, 0)
+        let box = now_id().child("now-cover-at").child("now-cover")
+        let reel = box.child("now-cover-reel")
+        let (face, gone) = (reel.child("face-at").child("face"), reel.child("gone-at").child("gone"))
+        let .Some(at) = w.rect_of(box) else { assert false; return }
+        assert near(at.w, now_places(WINDOW_W, WINDOW_H).cover, 0.1) && w.rect_of(gone) is .None
+        let (x, y) = (at.x + 200.0, at.y + 200.0)
+        send(mut w, mut s, ui.Input.Down { x, y })
+        send(mut w, mut s, ui.Input.Move { x: x - 200.0, y: y + 30.0 })
+        for t in [20u64, 300] { draw_at(mut w, mut sh, s, t) }
+        let .Some(aside) = w.rect_of(face) else { assert false; return }
+        // The cover goes along, and neither its place nor the page does.
+        assert near(aside.x, at.x - 200.0, 0.5) && near(aside.y, at.y, 0.1) && w.rect_of(box) == .Some(at)
+        send(mut w, mut s, ui.Input.Up { x: x - 200.0, y: y + 30.0 })
+        assert s.queue.at == .Some(2) && s.now_open
+        now_tick(mut s, 0, 1_000_000)
+        draw_at(mut w, mut sh, s, 310)
+        let (.Some(old), .Some(new)) = (w.rect_of(gone), w.rect_of(face)) else { assert false; return }
+        // It comes in from beside the page, a little smaller.
+        assert near(old.x, at.x - 200.0, 3.0) && near(new.x, at.x + 1.54 * at.w, 0.5) && near(new.w, 0.92 * at.w, 0.1) && now_shown(mut s)
+        for t in [320u64, 400] { draw_at(mut w, mut sh, s, t) }
+        let (.Some(old), .Some(new)) = (w.rect_of(gone), w.rect_of(face)) else { assert false; return }
+        assert old.x < at.x - 210.0 && new.x < at.x + 1.4 * at.w
+        for t in [2000u64, 2010] { draw_at(mut w, mut sh, s, t) }
+        assert w.rect_of(gone) is .None && w.rect_of(face) is .Some(r) && near(r.x, at.x, 0.5)
+        // A new song by itself brings its cover from half its width away.
+        update(mut s, .Prev)
+        now_tick(mut s, 0, 2_000_000)
+        draw_at(mut w, mut sh, s, 2020)
+        assert w.rect_of(face) is .Some(r) && near(r.x, at.x - 0.46 * at.w, 0.5)
     }
 }

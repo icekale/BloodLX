@@ -42,30 +42,8 @@ pub struct LyricRow {
 /// Whether a line is one to show: a line without words only marks the end of the one before it, and a platform may say in words that there are none.
 pub fn is_sung(l: LrcLine) -> bool { !l.text.is_empty() && !l.text.contains("没有填词的纯音乐") }
 
-/// Where the rows of `text` end when each may be `room` points wide: it breaks after a space, and at any place in Chinese or Japanese.
-pub fn lyric_lines(mut v: ui.View<Msg>, text: str, face: ui.Font, room: f32) -> Vec<str> {
-    let out: Vec<str> = []
-    if v.measure_text(text, face) <= room { return [text.clone()] }
-    let bytes: [u8] = text
-    let (from, at, wide) = (0u64, 0u64, 0.0f32)
-    while at < text.len() {
-        let end = ui.next_utf8_cluster(bytes, at, text.len())
-        // Letters below U+3000 make a word up to the next space.
-        if bytes[at] < 0xE3u8 { while end < text.len() && bytes[end] < 0xE3u8 && bytes[end - 1] != ' ' { end += 1 } }
-        let blank = if bytes[end - 1] == ' ' { v.measure_text(" ", face) } else { 0.0 }
-        let more = v.measure_text(text[at..end], face)
-        if wide + more - blank > room && at > from {
-            out.push(text[from..at].trim().clone())
-            from = at
-            wide = 0.0
-            continue
-        }
-        wide += more
-        at = end
-    }
-    out.push(text[from..text.len()].trim().clone())
-    out
-}
+/// The rows a line of the lyrics may break into: as many as it needs.
+priv const MOST_ROWS: u64 = 99
 
 /// The lines that have words, laid out from `top` down in rows `room` points wide, and where the last one ends.
 /// shortcut: every line is measured for each picture, which the window's memory of a thousand widths makes cheap; of a text with more than 400 lines
@@ -77,10 +55,10 @@ priv fn lyric_rows(s: State, mut v: ui.View<Msg>, l: LyricLook, room: f32, top: 
     let long = s.lrc.len() > 400
     for i in 0..s.lrc.len() {
         if !is_sung(s.lrc[i]) { continue }
-        let n = if long { 1u64 } else { lyric_lines(mut v, s.lrc[i].text, face, room).len() }
+        let n = if long { 1u64 } else { lines(mut v, s.lrc[i].text, face, room, MOST_ROWS).len() }
         let h = 2.0 * l.pad + n.to_f32() * l.row
         if s.show_translation && !s.lrc[i].translation.is_empty() {
-            h += l.gap + (if long { 1u64 } else { lyric_lines(mut v, s.lrc[i].translation, small, room).len() }).to_f32() * l.small_row
+            h += l.gap + (if long { 1u64 } else { lines(mut v, s.lrc[i].translation, small, room, MOST_ROWS).len() }).to_f32() * l.small_row
         }
         rows.push(LyricRow { of: i, y, h })
         // The lines are 4 points apart.
@@ -119,7 +97,7 @@ priv const REEL: f32 = 900.0
 
 /// The lyrics, in a pane that reaches to a little above the window's foot.
 pub fn lyric_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
-    let view = z.h - NOW_HEAD - std.num.min(0.035 * z.h, 40.0)
+    let view = z.h - NOW_BODY - std.num.min(0.035 * z.h, 40.0)
     let l = lyric_look(s.lyric_size.to_f32())
     let room = z.at.pane_w - 8.0
     // The first words start level with the cover's top.
@@ -150,7 +128,7 @@ pub fn lyric_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
                 let away: Option<i64> = match sung { .Some(at) => .Some(n.to_i64() - at.to_i64()), .None => .None }
                 // The words fade towards the pane's edges; a row is only ever near one of them.
                 let fade = if top + rows[n].h / 2.0 < LYRIC_READ * view { std.num.min(head, 64.0) } else { 76.0 + 38.0 * looks }
-                lyric_line(s, mut v, now_inks(s, z, z.at.pane_x + 0.4 * z.at.pane_w, NOW_HEAD + top + rows[n].h / 2.0), l, rows[n], top, away, room, fade, still)
+                lyric_line(s, mut v, now_inks(s, z, z.at.pane_x + 0.4 * z.at.pane_w, NOW_BODY + top + rows[n].h / 2.0), l, rows[n], top, away, room, fade, still)
             }
         }
     }
@@ -160,7 +138,7 @@ pub fn lyric_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
             _ => holds(s, e, .Page, z.h)
         }
     })
-    back_pill(s, mut v, now_inks(s, z, z.at.pane_x + 0.4 * z.at.pane_w, NOW_HEAD + view - 26.0), std.num.min(z.at.pane_w, 480.0), view, follow < y)
+    back_pill(s, mut v, now_inks(s, z, z.at.pane_x + 0.4 * z.at.pane_w, NOW_BODY + view - 26.0), std.num.min(z.at.pane_w, 480.0), view, follow < y)
 }
 
 /// One line: its words, and under them their translation. `away` is its distance to the line sung, none before the first one, and `still` whether the
@@ -190,7 +168,7 @@ priv fn lyric_line(s: State, mut v: ui.View<Msg>, c: Palette, l: LyricLook, r: L
 /// A line's words in rows of `row` points.
 priv fn lyric_words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, row: f32, room: f32, ink: ui.Color, fade: f32) {
     let look = v.style(ui.Style { font: font(size, face), color: .Some(ink) })
-    let rows = lyric_lines(mut v, text, font(size, face), room - 4.0)
+    let rows = lines(mut v, text, font(size, face), room - 4.0, MOST_ROWS)
     for i in 0..rows.len() {
         v.row_at(key, i, ui.Box { w: .Fill, h: .Fixed { pt: row }, align: .Center }) { mut v =>
             v.text_box("row", rows[i], .Fill, .Fixed { pt: 2.0 * size }, look)
@@ -216,7 +194,7 @@ priv fn back_pill(s: State, mut v: ui.View<Msg>, c: Palette, w: f32, view: f32, 
         v.row("lyric-back", ui.Box { w: .Hug, h: .Fixed { pt: 33.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.5, top: 0.0, right: 14.5, bottom: 0.0, specified: true }, style: look }) { mut v =>
             v.on_click(.Now(.Follow))
             v.describe(0u8, label)
-            let ink = pale(ground, 0.86)
+            let ink = firm(ground, 0.86)
             v.canvas("arrow", ui.Size { w: 13.0, h: 13.0 }) { mut cx, _t =>
                 // The arrow of the icon set, 24 points wide there, turned about its middle.
                 let (cos, sin) = (std.f32.cos(3.1415927 * turn), std.f32.sin(3.1415927 * turn))
@@ -238,7 +216,7 @@ pub fn waits_for_words(s: State) -> bool {
 
 /// What stands where the words would, when there are none.
 priv fn no_words(s: State, mut v: ui.View<Msg>, z: NowSheet, view: f32) {
-    let c = now_inks(s, z, z.at.pane_x + z.at.pane_w / 2.0, NOW_HEAD + view / 2.0)
+    let c = now_inks(s, z, z.at.pane_x + z.at.pane_w / 2.0, NOW_BODY + view / 2.0)
     // Why there are none, when it is not that the song has no words.
     let why = no_lyric_reason(s)
     v.col("no-words", ui.Box { w: .Fill, h: .Fixed { pt: view }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
@@ -261,7 +239,7 @@ priv fn words_to_come(s: State, mut v: ui.View<Msg>, z: NowSheet) {
         v.describe(0u8, t(s.lang, "正在查找歌词", "Looking for the lyrics"))
         for i in 0u64..7u64 {
             let wide = [0.396f32, 0.702, 0.477, 0.63, 0.342, 0.594, 0.441][i] * z.at.pane_w
-            let c = now_inks(s, z, z.at.pane_x + wide / 2.0, NOW_HEAD + 84.0 + 57.5 * i.to_f32())
+            let c = now_inks(s, z, z.at.pane_x + wide / 2.0, NOW_BODY + 84.0 + 57.5 * i.to_f32())
             v.row_at("bar", i, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 23.4 }, style: v.style(ui.Style { radius: 7.5, clip_children: true }) }) { mut v =>
                 // The light's edges are straight lines, so pieces of 26 points between two colours show it well.
                 let step = wide / std.f32.ceil(wide / 26.0)
