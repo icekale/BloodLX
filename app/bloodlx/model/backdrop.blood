@@ -175,14 +175,14 @@ priv fn bare(u: f32, v: f32) -> [f32; 3] {
     [f32.lerp(79.0, 54.0, v) * light, f32.lerp(89.0, 61.0, v) * light, f32.lerp(85.0, 58.0, v) * light]
 }
 
-/// A picture of the backdrop as the window holds it, and its colours at SPOTS_X by SPOTS_Y places from corner to corner.
+/// A picture of the backdrop as the window holds it, and its colours, as light, in the middles of the SPOTS_X by SPOTS_Y squares it can be cut into.
 pub struct FlowPic {
     pub id: Option<ui.ImageId> = .None
     pub spots: Vec<[f32; 3]> = []
 }
 
-priv const SPOTS_X: u64 = 10
-priv const SPOTS_Y: u64 = 7
+priv const SPOTS_X: u64 = 30
+priv const SPOTS_Y: u64 = 20
 
 /// The backdrop as the window shows it: two pictures, half a second of its clock apart, of which the later comes up over the earlier; and for a
 /// moment after a change of song the one before over both.
@@ -219,12 +219,12 @@ pub fn Flow.busy(f: Flow) -> bool { f.speed > 0.0 || f.left > 0.0 }
 pub fn Flow.mix(f: Flow) -> f32 { std.num.clamp(f.clock / FLOW_STEP - f.step.to_f32(), 0.0, 1.0) }
 pub fn Flow.late(f: Flow) -> f32 { f.left * f.left * f.left }
 
-/// The colour that shows at u, v, each 0 to 1 over the window: what lies see-through on the page is mixed for it. Before the first picture it is the
-/// page's own.
+/// The colour that shows at u, v, each 0 to 1 over the window: what lies see-through on the page is mixed for it, and the frost of the wall is made of
+/// it. Before the first picture it is the page's own.
 pub fn Flow.at(f: Flow, u: f32, v: f32) -> ui.Color {
     if f.low.spots.is_empty() { return ui.Color.srgb(16u8, 18u8, 17u8, 1.0) }
     let c = f.old.over(f.top.over(f.low.spot(u, v), f.mix(), u, v), f.late(), u, v)
-    ui.Color.srgb((c[0] * 255.0 + 0.5).to_u8(), (c[1] * 255.0 + 0.5).to_u8(), (c[2] * 255.0 + 0.5).to_u8(), 1.0)
+    ui.Color { r: c[0], g: c[1], b: c[2], a: 1.0 }
 }
 
 /// The colour at u, v where `part` of a picture lies over the colour `under`.
@@ -234,15 +234,16 @@ priv fn FlowPic.over(p: FlowPic, under: [f32; 3], part: f32, u: f32, v: f32) -> 
     [f32.lerp(under[0], c[0], part), f32.lerp(under[1], c[1], part), f32.lerp(under[2], c[2], part)]
 }
 
-/// The colour of a picture at u, v, between its places too.
+/// The colour of a picture at u, v, between its places too, and beyond the outer ones as it changes between them.
 priv fn FlowPic.spot(p: FlowPic, u: f32, v: f32) -> [f32; 3] {
-    let (x, y) = (clamp01(u) * (SPOTS_X - 1).to_f32(), clamp01(v) * (SPOTS_Y - 1).to_f32())
-    let (col, row) = (std.num.min(x.to_u64(), SPOTS_X - 2), std.num.min(y.to_u64(), SPOTS_Y - 2))
+    let (x, y) = (clamp01(u) * SPOTS_X.to_f32() - 0.5, clamp01(v) * SPOTS_Y.to_f32() - 0.5)
+    let (col, row) = (std.num.min(std.num.max(x, 0.0).to_u64(), SPOTS_X - 2), std.num.min(std.num.max(y, 0.0).to_u64(), SPOTS_Y - 2))
     let (across, down) = (x - col.to_f32(), y - row.to_f32())
     let at = row * SPOTS_X + col
     let out: [f32; 3] = [0.0, 0.0, 0.0]
     for n in 0u64..3 {
-        out[n] = f32.lerp(f32.lerp(p.spots[at][n], p.spots[at + 1][n], across), f32.lerp(p.spots[at + SPOTS_X][n], p.spots[at + SPOTS_X + 1][n], across), down)
+        let top = f32.lerp(p.spots[at][n], p.spots[at + 1][n], across)
+        out[n] = std.num.max(f32.lerp(top, f32.lerp(p.spots[at + SPOTS_X][n], p.spots[at + SPOTS_X + 1][n], across), down), 0.0)
     }
     out
 }
@@ -296,8 +297,9 @@ priv fn paint_flow(mut p: FlowPic, host: u64, px: [[f32; 3]], step: u64) needs {
     p.spots = []
     for j in 0..SPOTS_Y {
         for i in 0..SPOTS_X {
-            let at = (j * (FLOW_H.to_u64() - 1) / (SPOTS_Y - 1) * FLOW_W.to_u64() + i * (FLOW_W.to_u64() - 1) / (SPOTS_X - 1)) * 4
-            p.spots.push([pixels[at].to_f32() / 255.0, pixels[at + 1].to_f32() / 255.0, pixels[at + 2].to_f32() / 255.0])
+            let at = ((2 * j + 1) * FLOW_H.to_u64() / (2 * SPOTS_Y) * FLOW_W.to_u64() + (2 * i + 1) * FLOW_W.to_u64() / (2 * SPOTS_X)) * 4
+            let c = ui.Color.srgb(pixels[at], pixels[at + 1], pixels[at + 2], 1.0)
+            p.spots.push([c.r, c.g, c.b])
         }
     }
     if host == 0 { return }

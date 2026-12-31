@@ -123,8 +123,6 @@ pub enum Msg {
     SeekLine(u64)
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
     StageStyle(u64)
-    /// A tick while the wall holds its pictures, 50 ms apart.
-    Wall
     /// Sources: the path typed, the import started (Enter or the button), a source switched on or off or moved, and the checked
     /// source installed or cancelled.
     SourcePath(str)
@@ -306,12 +304,6 @@ pub struct State {
     pub now_open: bool = false
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
     pub stage_style: u64 = 0
-    /// The wall's pictures, by song path: the picture beside each song, shrunk to the tile. A song with none is not in it.
-    pub wall_pics: Map<str, ui.ImageId> = Map.new()
-    /// The songs the wall has looked for a picture beside, by path: each is looked at once.
-    pub wall_looked: Set<str> = Set.new()
-    /// Whether a Wall tick is on its way; the wall holds its pictures one a tick.
-    pub wall_timer: bool = false
     /// The sources imported, in order, the path typed to import one, and what the last import said.
     pub sources: Vec<Source> = Vec.new()
     /// Whether the sources changed since they were saved; the window loop saves them.
@@ -416,11 +408,11 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .PlayAt(i) => if s.queue.play_at(i) is .Some(_) { start_current(mut s) }
         .PlayAll => {
             s.queue.set_shuffle(false)
-            play_list(mut s, table_list(s))
+            play_list(mut s, head_songs(s))
         }
         .Shuffle => {
             s.queue.set_shuffle(true)
-            play_list(mut s, table_list(s))
+            play_list(mut s, head_songs(s))
         }
         .Toggle => {
             if loaded(s) {
@@ -504,7 +496,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.stage_style = k
             s.now.show_pop(false)
         }
-        .Wall => s.wall_timer = false
         .SourcePath(p) => s.source_path = p.clone()
         .WebdavUrl(u) => {
             s.webdav.url = u.clone()
@@ -1458,7 +1449,6 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     refresh_lyric(mut st)
     now_tick(mut st, host, ui.WindowHost.now_ns())
     st.popped.tick(ui.WindowHost.now_ns())
-    if wall_tick(mut st, host) { c.after(std.time.millis(50), .Wall) }
     // What the page shows is asked for by itself, however the page was opened.
     need(mut st)
     if near_end(st) { need_more(mut st) }
@@ -1476,7 +1466,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
-        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) => {}
+        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) | .Now(.Wall(.Over(_))) => {}
         .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) | .Prefs(.Over(_, _, _)) => {}
         _ => {
             st.hint.shown = false
@@ -1650,7 +1640,7 @@ pub fn main() -> u8 {
                         if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) {
                             let _ = sh.present(mut scene, kind, more)
                             wanted = covers_shown(s, scene.vp())
-                            if now_shown(mut s) { scene.invalidate() }
+                            if now_shown(mut s, scene.vp()) { scene.invalidate() }
                         }
                         moving = more
                         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)

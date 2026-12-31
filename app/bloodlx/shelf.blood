@@ -78,22 +78,29 @@ pub enum ArtistTab { Hot, Newest, Albums }
 pub struct Shelf {
     pub head: Head = Head { kind: .List, id: "", name: "" }
     pub songs: Paged<Track> = Paged {}
-    /// An artist's newest songs and albums, which are asked for when their tab is opened first, and the tab open now.
+    /// An artist's newest songs and albums, which are asked for when their tab is opened first, and the tab chosen last: the next artist's page opens
+    /// on it.
     pub newest: Paged<Track> = Paged {}
     pub albums: Paged<Head> = Paged {}
     pub tab: ArtistTab = .Hot
 }
 
-/// What an artist's page lists now. While its id is looked up by its name, or was not found, that answer stands where the songs heard most do.
-pub fn open_tab(s: State) -> ArtistTab { if s.shelf.head.id.is_empty() { .Hot } else { s.shelf.tab } }
+/// What an artist's page lists now. While its id is looked up by its name, or was not found, that answer stands where the songs heard most do, and so do
+/// the songs of every other page.
+pub fn open_tab(s: State) -> ArtistTab { if s.shelf.head.kind != .Artist || s.shelf.head.id.is_empty() { .Hot } else { s.shelf.tab } }
 
 /// Whether the page shows an artist's albums in place of songs.
 pub fn on_works(s: State) -> bool { s.page == .Shelf && open_tab(s) == .Albums }
 
-/// Runs `body` over the songs of the playlist, chart, album or artist: the day's are those of the page 首页, an artist's go by the tab, and over the
-/// albums the buttons play the songs heard most.
+/// Runs `body` over the songs of the playlist, chart, album or artist: the day's are those of the page 首页, and an artist's go by the tab.
 pub fn with_shelf<R>(s: State, body: |Paged<Track>| -> R) -> R {
     if s.shelf.head.kind == .Daily { body(s.net.daily) } else if open_tab(s) == .Newest { body(s.shelf.newest) } else { body(s.shelf.songs) }
+}
+
+/// What the buttons 播放 and 随机播放 play: the songs of the page's rows, and an artist's songs heard most over the albums and while the newest are not here.
+pub fn head_songs(s: State) -> Vec<Track> {
+    let songs = table_list(s)
+    if songs.is_empty() && s.page == .Shelf { s.shelf.songs.list.clone() } else { songs }
 }
 
 /// A page the user can go back to, as it was left.
@@ -133,6 +140,8 @@ pub fn fresh(mut s: State) {
     s.marks = Marks {}
     s.panes[Area.Page.ix()] = Pane { visit: s.panes[Area.Page.ix()].visit + 1 }
     s.prefs.to_group = ""
+    // The keyboard may be where the words of the new page's head stand now: they stay shut until it comes there anew.
+    s.reading = Reading { of: s.ring, shut: true }
 }
 
 /// Opens the playlist, chart, album or artist of a card. One whose id is not known is looked up by its name (need_shelf). If its page shows already
@@ -146,7 +155,7 @@ pub fn open_head(mut s: State, h: Head) {
         return
     }
     go_on(mut s, .Shelf)
-    s.shelf = Shelf { head: h.clone() }
+    s.shelf = Shelf { head: h.clone(), tab: s.shelf.tab }
 }
 
 /// Plays a playlist, chart, album or artist from its first song. What is not here is asked for first, before all else.
@@ -171,7 +180,9 @@ pub fn go_back(mut s: State) {
     turn_to(mut s, p.page)
     s.mine_open = std.num.min(p.mine, if s.mine.is_empty() { 0 } else { s.mine.len() - 1 })
     s.find_tab = p.tab
+    let tab = s.shelf.tab
     s.shelf = p.shelf.clone()
+    if s.shelf.head.kind != .Artist { s.shelf.tab = tab }
     // Its question was dropped when the page was left (useful).
     if s.shelf.songs.load == .Coming { s.shelf.songs.reset() }
     if s.shelf.newest.load == .Coming { s.shelf.newest.reset() }
