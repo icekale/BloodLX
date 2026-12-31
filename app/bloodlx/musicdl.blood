@@ -602,26 +602,25 @@ priv fn poll_builtin(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
 pub fn can_download(platform: str) -> bool { is_platform(platform) && platform != "jx" }
 
 /// Whether the song waits for its download, or that is under way.
-pub fn downloading(s: State, tr: Track) -> bool {
-    has_id(s.downloads, tr.id) || s.saving && s.play_hit is .Some(song) && "${song.platform}:${song.songmid}" == tr.id
-}
+pub fn downloading(s: State, tr: Track) -> bool { task_of(s, tr.id) is .Some(i) && (s.downloads[i].state is .Waiting | .Running) }
 
-/// Puts `tr` at the end of the downloads. False when its platform cannot be downloaded or the song is there already.
+/// Puts `tr` at the end of the downloads; one that was held back or failed goes on at its place. False when its platform cannot be downloaded or
+/// the song waits already.
 pub fn queue_download(mut s: State, tr: Track) -> bool {
     if !can_download(tr.source) || downloading(s, tr) { return false }
-    s.downloads.push(tr.clone())
+    if task_of(s, tr.id) is .Some(i) { resume_task(mut s, i) } else { s.downloads.push(Task { track: tr.clone() }) }
     true
 }
 
 /// Starts the next download when no other request runs: its link is asked and downloaded as a play's is, then save_download keeps the file. A song
-/// that cannot start is given up, which the user is told, and the next one is tried. True when a download started.
+/// that cannot start has failed, which the user is told, and the next one is tried. True when a download started.
 pub fn next_download(mut s: State) -> bool needs { lxsdk.Native } {
-    while s.job == 0 && s.downloads.try_remove(0) is .Some(tr) {
+    while s.job == 0 && task_in(s, .Waiting) is .Some(i) {
+        s.downloads[i].state = .Running
         s.saving = true
-        if play_song(mut s, song_of_track(tr)) { return true }
-        s.saving = false
+        if play_song(mut s, song_of_track(s.downloads[i].track)) { return true }
         let why = s.download_note.clone()
-        say_failed(mut s, t(s.lang, "下载失败：$why", "Download failed: $why"))
+        task_failed(mut s, t(s.lang, "下载失败：$why", "Download failed: $why"))
     }
     false
 }
@@ -629,30 +628,37 @@ pub fn next_download(mut s: State) -> bool needs { lxsdk.Native } {
 /// Puts the songs that can be downloaded in line, and says how many, and why others are not; the window loop starts them (next_download).
 pub fn download_songs(mut s: State, songs: [Track]) {
     let l = s.lang
-    let (added, waits, here, other) = (0u64, 0u64, 0u64, 0u64)
+    let (added, again, waits, here, other) = (0u64, 0u64, 0u64, 0u64, 0u64)
     for tr in songs {
-        if queue_download(mut s, tr) { added += 1 }
+        let known = task_of(s, tr.id) is .Some(_)
+        if queue_download(mut s, tr) { if known { again += 1 } else { added += 1 } }
         else if can_download(tr.source) { waits += 1 }
         else if tr.source == "local" { here += 1 }
         else { other += 1 }
     }
     if songs.len() == 1 && added == 1 { return say(mut s, t(l, "开始下载", "Downloading")) }
+    if songs.len() == 1 && again == 1 { return say(mut s, t(l, "已继续下载", "Download resumed")) }
     let left: Vec<str> = Vec.new()
     if waits > 0 { left.push(t(l, "$waits 首已在队列", "$waits already waiting")) }
     if other > 0 { left.push(t(l, "$other 首无法下载", "$other can't be downloaded")) }
     if here > 0 { left.push(t(l, "$here 首本地歌曲", "$here on this computer")) }
     let why = std.text.join(left, t(l, "、", ", "))
-    let done = if added == 0 { t(l, "未加入下载", "Nothing to download") } else { t(l, "已加入 $added 首下载", "Downloading ${songs_of(added, l)}") }
+    let done = if added + again == 0 { t(l, "未加入下载", "Nothing to download") }
+        else if added == 0 { t(l, "已继续 $again 首下载", "Resumed ${songs_of(again, l)}") }
+        else if again == 0 { t(l, "已加入 $added 首下载", "Downloading ${songs_of(added, l)}") }
+        else { t(l, "已加入 $added 首下载（继续 $again 首）", "Downloading ${songs_of(added, l)}, $again resumed") }
     say(mut s, if left.is_empty() { done } else { t(l, "$done，跳过 $why", "$done; $why") })
 }
 
 /// The button over a whole list: “全部下载” downloads its songs (download_songs), and while songs wait for that it lets go of them; the one on its
 /// way still finishes.
 pub fn download_all_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str) {
-    if s.downloads.is_empty() {
+    let n = 0u64
+    for k in s.downloads { if k.state is .Waiting { n += 1 } }
+    if n == 0 {
         button(s, mut v, c, key, t(s.lang, "全部下载", "Download all"), false, .DownloadAll)
     } else {
-        button(s, mut v, c, key, t(s.lang, "停止下载（还剩 ${s.downloads.len()} 首）", "Stop downloads (${s.downloads.len()} left)"), false, .StopDownloads)
+        button(s, mut v, c, key, t(s.lang, "停止下载（还剩 $n 首）", "Stop downloads ($n left)"), false, .StopDownloads)
     }
 }
 
@@ -720,7 +726,10 @@ priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, pla
     let dir = download_folder(s.download_dir)
     let dest = std.path.join(dir, download_name(song.singer, song.name, ext))
     match try std.sys.Fs.exists(dest) {
-        .Ok(there) => if there { return play_done(mut s, t(s.lang, "已经下载过", "Already downloaded")) }
+        .Ok(there) => if there {
+            task_done(mut s, t(s.lang, "已经下载过", "Already downloaded"))
+            return play_done(mut s, "")
+        }
         .Err(_) => {}
     }
     let saved = match try std.sys.Fs.make_dir_all(dir) {

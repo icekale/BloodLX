@@ -1,0 +1,299 @@
+/// The page 本地与下载: the songs downloaded, the music on this computer, and the downloads under way (downloads.blood). It looks and works as Lilt's
+/// does (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_local.go and local_music.go.
+namespace bloodlx
+
+/// What the page shows: the songs in the download folder (已下载), those of the music folder and the files opened (本地音乐, `State.library`), or the
+/// downloads under way (下载中), which are there only while there are some.
+@derive(Copy, Eq)
+pub enum LocalTab {
+    Saved
+    Files
+    Tasks
+}
+
+pub struct Local {
+    pub tab: LocalTab = .Files
+    /// The songs in the download folder, the newest first, and how many bytes they are. They are read when the page comes to show them, and when
+    /// that is out of date (look_local).
+    pub saved: Vec<Track> = Vec.new()
+    pub saved_bytes: u64 = 0
+    pub stale: bool = true
+    /// The files opened that are not in the music folder. Kept across runs.
+    pub opened: Vec<Track> = Vec.new()
+    /// How many songs of the library have been measured so far, and their bytes.
+    pub sized: u64 = 0
+    pub bytes: u64 = 0
+}
+
+@derive(Eq)
+pub enum LocalMsg {
+    /// The page's entry in the sidebar: it opens with the downloads under way, or else with the songs downloaded.
+    Open
+    Tab(LocalTab)
+    /// Asks whether to delete all the songs downloaded.
+    Erase
+    Task(TaskMsg)
+}
+
+pub fn take_local(mut s: State, msg: LocalMsg) {
+    match msg {
+        .Open => {
+            s.trail = Vec.new()
+            s.local.tab = if s.downloads.is_empty() { .Saved } else { .Tasks }
+            turn_to(mut s, .Local)
+        }
+        .Tab(tab) => show_tab(mut s, tab)
+        .Erase => {
+            s.layers.songs = s.local.saved.clone()
+            s.layers.from = .Saved
+            s.layers.many = true
+            open_question(mut s, .TakeOut)
+        }
+        .Task(m) => take_task(mut s, m)
+    }
+}
+
+/// Shows other songs on the page; what was ticked is not on it any more.
+pub fn show_tab(mut s: State, tab: LocalTab) {
+    s.local.tab = tab
+    if s.page == .Local { fresh(mut s) }
+}
+
+// ---- The songs ----
+
+/// The same key for a path written with / and with \, as a scan and a Windows dialog write it.
+pub fn path_key(path: str) -> str { std.text.replace_ascii_byte(path, '\\', '/') }
+
+/// Makes the music folder's songs the music on this computer, and the files opened from elsewhere after them.
+pub fn set_library(mut s: State, move songs: Vec<Track>) {
+    keep_lengths(mut songs, s.library)
+    let known: Set<str> = Set.new()
+    for tr in songs { let _ = known.insert(path_key(tr.path)) }
+    for tr in s.local.opened { if known.insert(path_key(tr.path)) { songs.push(tr.clone()) } }
+    s.library = songs
+    s.local.sized = 0
+    s.local.bytes = 0
+}
+
+/// Gives the songs of `list` the lengths known `before`: a file tells its length only when it plays.
+priv fn keep_lengths(mut list: Vec<Track>, before: [Track]) {
+    let known: Map<str, u64> = Map.new()
+    for tr in before { if tr.interval_ms > 0 { let _ = known.insert(tr.id.clone(), tr.interval_ms) } }
+    for i in 0..list.len() { if (try known.get(list[i].id)) is .Ok(ms) { list[i].interval_ms = ms } }
+}
+
+/// Adds music files, and those in folders, to the music on this computer. Gives the songs found, and how many of them are new there.
+pub fn add_files(mut s: State, paths: [str]) -> (Vec<Track>, u64) needs { std.sys.Fs } {
+    let found: Vec<Track> = Vec.new()
+    for p in paths {
+        if is_dir(p) {
+            found.append_move(scan(p) ?? [])
+        } else if is_audio(p) && (std.sys.Fs.exists(p) ?? false) {
+            found.push(local_track(p, std.path.file_name_in(std.path.host_flavor(), p) ?? p))
+        }
+    }
+    let known: Set<str> = Set.new()
+    for tr in s.library { let _ = known.insert(path_key(tr.path)) }
+    let n = 0u64
+    for tr in found {
+        if !known.insert(path_key(tr.path)) { continue }
+        s.library.push(tr.clone())
+        s.local.opened.push(tr.clone())
+        n += 1
+    }
+    if n > 0 { s.config_dirty = true }
+    (found, n)
+}
+
+/// Adds the files picked, and says how many are new.
+pub fn import_files(mut s: State, paths: [str]) needs { std.sys.Fs } {
+    if paths.is_empty() { return }
+    let (_found, n) = add_files(mut s, paths)
+    say(mut s, imported(n, s.lang))
+}
+
+priv fn imported(n: u64, l: Lang) -> str {
+    if n == 0 { t(l, "未发现新的本地音乐", "No new local music found") } else { t(l, "已导入 $n 首本地音乐", "Added ${songs_of(n, l)} to local music") }
+}
+
+priv fn still_there(songs: [Track]) -> Vec<Track> needs { std.sys.Fs } {
+    let out: Vec<Track> = Vec.new()
+    for tr in songs { if std.sys.Fs.exists(tr.path) ?? true { out.push(tr.clone()) } }
+    out
+}
+
+/// Reads the music folder again, and looks which other files are still there. A folder just `picked` tells how many songs it brought.
+pub fn rescan(mut s: State, picked: bool) needs { std.sys.Fs } {
+    let was: Set<str> = Set.new()
+    for tr in s.library { let _ = was.insert(tr.id.clone()) }
+    s.local.opened = still_there(s.local.opened)
+    s.config_dirty = true
+    // Without a music folder there can still be the one given at this start.
+    if s.music_dir.is_empty() { set_library(mut s, still_there(s.library)) } else if !load_music_dir(mut s) { return }
+    let n = 0u64
+    for tr in s.library { if !was.contains(tr.id) { n += 1 } }
+    let same = n == 0 && s.library.len() == was.len()
+    say(mut s, if picked || same { imported(n, s.lang) } else { t(s.lang, "本地音乐已更新", "Local music updated") })
+}
+
+/// Empties the music on this computer: the files opened are forgotten, and the music folder is not read any more. No file is deleted.
+pub fn clear_library(mut s: State) {
+    s.music_dir = ""
+    s.local.opened = Vec.new()
+    set_library(mut s, Vec.new())
+    say(mut s, t(s.lang, "已清空本地音乐", "Local music cleared"))
+}
+
+/// A song of the download folder: its name there is "singer - name" (download_name).
+priv fn saved_track(path: str, file: str) -> Track {
+    let tr = local_track(path, file)
+    if (try tr.name.find(" - ")) is .Ok(at) {
+        tr.singer = tr.name[0..at].clone()
+        tr.name = tr.name[at + 3..tr.name.len()].clone()
+    }
+    tr
+}
+
+/// Reads the download folder. The folders in it are not read, as no download goes there, and what is listed here can be deleted.
+/// shortcut: it is read at one go, so many thousand songs hold the window up for a moment, upgrade to parts as in look_local when someone has that many.
+priv fn read_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let dir = download_folder(s.download_dir)
+    let found: Vec<(i64, Track)> = Vec.new()
+    let bytes = 0u64
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.hidden || e.name.starts_with(".") || !(e.kind is .File) || !is_audio(e.name) { continue }
+        let path = std.path.join(dir, e.name)
+        let .Ok(file) = try std.sys.Fs.stat(path) else { continue }
+        bytes += file.len
+        found.push((file.modified.ns, saved_track(path, e.name)))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let songs: Vec<Track> = Vec.new()
+    for (_at, tr) in found { songs.push(tr.clone()) }
+    keep_lengths(mut songs, s.library)
+    keep_lengths(mut songs, s.local.saved)
+    s.local.saved = songs
+    s.local.saved_bytes = bytes
+}
+
+/// Reads what the page shows: the download folder as it comes to show it and after a download, and the sizes of the files on this computer, a few
+/// milliseconds at a time. True while some of these are left.
+pub fn look_local(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let shows_saved = s.page == .Local && s.local.tab is .Saved
+    if shows_saved && s.local.stale { read_saved(mut s) }
+    s.local.stale = !shows_saved
+    if s.page != .Local || !(s.local.tab is .Files) { return false }
+    let until = std.sys.Clock.now() + 4_000_000
+    let i = s.local.sized
+    while i < s.library.len() && std.sys.Clock.now() < until {
+        if (try std.sys.Fs.stat(s.library[i].path)) is .Ok(file) { s.local.bytes += file.len }
+        i += 1
+    }
+    s.local.sized = i
+    i < s.library.len()
+}
+
+// ---- The page ----
+
+/// A file size as Lilt writes it: 2.4 KB, 25.3 MB, 1.25 GB.
+pub fn size_text(n: u64) -> str {
+    let (kb, mb) = (1024u64, 1_048_576u64)
+    if n == 0 { return "0 B" }
+    if n < 10 * kb { return "${in_tenths(n, kb)} KB" }
+    if n < mb { return "${(n + kb / 2) / kb} KB" }
+    if n < 1024 * mb { return "${in_tenths(n, mb)} MB" }
+    let x = (n * 100 + 512 * mb) / (1024 * mb)
+    "${x / 100}.${x / 10 % 10}${x % 10} GB"
+}
+
+priv fn in_tenths(n: u64, unit: u64) -> str {
+    let x = (n * 10 + unit / 2) / unit
+    "${x / 10}.${x % 10}"
+}
+
+/// The line under the title: how much there is. The size is left out until all the files are measured.
+priv fn local_line(s: State) -> str {
+    match s.local.tab {
+        .Tasks => tasks_line(s)
+        .Saved => "${songs_of(s.local.saved.len(), s.lang)} · ${size_text(s.local.saved_bytes)}"
+        .Files => {
+            let n = songs_of(s.library.len(), s.lang)
+            let whole = s.local.sized == s.library.len() && (s.local.bytes > 0 || s.library.is_empty())
+            if whole { "$n · ${size_text(s.local.bytes)}" } else { n }
+        }
+    }
+}
+
+priv fn local_pills(s: State) -> Vec<Pill> {
+    let l = s.lang
+    if s.local.tab is .Tasks { return task_pills(s) }
+    let out = song_pills(s)
+    let clear = t(l, "清空", "Clear")
+    if s.local.tab is .Saved {
+        out.push(Pill { key: "clear", icon: .Trash, label: clear, on: !s.local.saved.is_empty() && !s.marks.on, msg: .Local(.Erase) })
+        return out
+    }
+    if s.prefs.dialogs {
+        out.push(Pill { key: "files", icon: .Plus, label: t(l, "导入文件", "Add files"), msg: .PickFiles })
+        out.push(Pill { key: "folder", icon: .Plus, label: t(l, "导入文件夹", "Add a folder"), msg: .PickMusicDir })
+    }
+    let some = !s.music_dir.is_empty() || !s.local.opened.is_empty()
+    out.push(Pill { key: "scan", icon: .Reload, label: t(l, "重新扫描", "Scan again"), on: some, msg: .ReadMusicDir })
+    out.push(Pill { key: "clear", icon: .Trash, label: clear, on: !s.library.is_empty() && !s.marks.on, msg: .Layer(.Ask(.ClearLocal)) })
+    out
+}
+
+/// What stands over the rows: the title and how much there is, what the page can show, and its buttons.
+priv fn local_head(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let l = s.lang
+    let tabs: Vec<LocalTab> = [.Saved, .Files]
+    // English has less room for them: its title is long.
+    let labels: Vec<str> = [t(l, "已下载", "Saved"), t(l, "本地音乐", "Local")]
+    if !s.downloads.is_empty() {
+        tabs.push(.Tasks)
+        labels.push(t(l, "下载中 ${s.downloads.len()}", "Active ${s.downloads.len()}"))
+    }
+    let on = 0u64
+    for i in 0..tabs.len() { if tabs[i] == s.local.tab { on = i } }
+    v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+        v.col("title-at", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            words(mut v, "title", Page.Local.title(l), 30.0, ui.FACE_BOLD, c.title)
+            words(mut v, "below", local_line(s), 13.0, ui.FACE_REGULAR, c.muted)
+        }
+        segments(s, mut v, c, "tabs", labels, on, |i: u64| -> Msg { .Local(.Tab(tabs[i])) })
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 14.0 })
+    pill_lines(s, mut v, c, local_pills(s))
+}
+
+/// What stands in the place of the songs while there are none.
+priv fn local_foot(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let l = s.lang
+    if s.local.tab is .Saved { return nothing_here(mut v, c, t(l, "暂无下载", "Nothing downloaded yet")) }
+    nothing_here(mut v, c, t(l, "暂无本地音乐", "No local music yet"))
+    let hint = if s.prefs.dialogs { t(l, "导入文件或文件夹开始播放", "Add files or a folder to start playing") }
+        else { t(l, "启动时传入文件或文件夹：bloodlx <路径>", "Pass files or a folder at start: bloodlx <path>") }
+    v.row("hint", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 36.0, specified: true } }) { mut v =>
+        v.text("words", hint, v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.faint) }))
+    }
+}
+
+pub fn local_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    if s.local.tab is .Tasks { return tasks_page(s, mut v, c) }
+    let none = table_len(s) == 0
+    track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () {
+        local_head(s, mut v, c)
+        v.spacer("under", .Fill, .Fixed { pt: if none { 14.0 } else { 18.0 } })
+    }, |mut v: ui.View<Msg>| -> () { if none { local_foot(s, mut v, c) } })
+}
+
+/// The page as it shows the downloads under way.
+priv fn tasks_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let view = v.vp().h - STRIP_H - BAR_H
+    let p = s.panes[Area.Page.ix()]
+    scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 18.0, specified: true } }) { mut v => local_head(s, mut v, c) }
+        task_rows(s, mut v, c, y - std.num.max(p.head, 0.0), view)
+        v.spacer("end", .Fill, .Fixed { pt: 32.0 })
+    }
+}
