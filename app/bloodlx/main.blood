@@ -142,8 +142,16 @@ pub enum Msg {
     RemoveRow(u64)
     /// The song of the row plays next: a copy goes after the song playing.
     PlayNext(u64)
-    /// The platform song of the row is downloaded into the download folder (Music/BloodLX).
+    /// The platform song of the row is put in the download queue; it is saved into the download folder.
     Download(u64)
+    /// A song of the board shown, or of the open song list, by its row: it is put in the download queue.
+    BoardDownload(u64)
+    ListDownload(u64)
+    /// Every song of the page that can be downloaded is put in the download queue; StopDownloads empties the queue.
+    DownloadAll
+    StopDownloads
+    /// The download folder typed in Settings › General.
+    DownloadDir(str)
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the table then shows row `to` at scroll `y`.
     MoveRow(u64, u64, f32)
     DeleteList
@@ -263,7 +271,8 @@ pub struct State {
     pub play_page: Page = Page.Search
     /// What the background request is for: 0 none, 1 a search, 2 a lyric, 3 the search for a song's online lyric, 4 that lyric,
     /// 5 the search for a song's picture, 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import,
-    /// 9 the link of a search hit to play, 10 its download, 18 Kuwo's own link (musicdl.blood); and the platform it was started on.
+    /// 9 the link of a search hit to play, 10 its download, 18 to 23 the platforms' own searches and links (musicdl.blood), 24 to 26 a
+    /// download's lyric and picture, 27 a NetEase, Kugou or QQ Music play address (musicdl.blood); and the platform it was started on.
     pub job: u64 = 0
     pub job_platform: str = "kw"
     /// The lyric of the song that plays: its .lrc file beside it, or else its online lyric; empty when there is neither.
@@ -324,6 +333,14 @@ pub struct State {
     pub checking: bool = false
     /// Whether the play on its way is a download from the song menu: its file is saved into the download folder, not queued.
     pub saving: bool = false
+    /// The songs waiting to be downloaded, the first next (next_download), and how many of this run were tried and saved.
+    pub downloads: Vec<Download> = Vec.new()
+    pub download_tried: u64 = 0
+    pub download_ok: u64 = 0
+    /// The download folder set in Settings › General; "" for Music/BloodLX in the user's folder (download_folder).
+    pub download_dir: str = ""
+    /// Where the song being downloaded was saved, for the line once its lyric and picture are asked (jobs 24 to 26).
+    pub save_dest: str = ""
     /// The place in play_qualitys of the quality Kuwo's own link is asked at (job 18).
     pub kuwo_try: u64 = 0
     /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
@@ -464,6 +481,9 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .InstallImport => {}
         .CancelImport => cancel_import(mut s)
         .PlayHit(_) | .Download(_) => s.menu = .None
+        .BoardDownload(_) | .ListDownload(_) | .DownloadAll => {}
+        .StopDownloads => s.downloads = Vec.new()
+        .DownloadDir(d) => s.download_dir = d.clone()
         .OpenRemote(_) | .PlayRemote(_) | .RemoteUp => {}
         .SeekLine(ms) => seek_to_ms(mut s, ms)
         .Tick(_) => tick(mut s)
@@ -1697,6 +1717,11 @@ priv fn general_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
         }
         v.text("start-note", t(s.lang, "下次启动时打开这里选的页面。", "The next start opens the page chosen here."), note)
+        settings_rule(mut v, "rule-download", c)
+        v.text("download-label", t(s.lang, "下载文件夹", "Download folder"), row)
+        v.field("download-dir-field", "", s.download_dir.clone(), ui.FieldSpec {}, |move d: str| -> Msg { .DownloadDir(d) })
+        keep_arrows(mut v)
+        v.text("download-note", t(s.lang, "歌曲菜单、榜单和歌单的“下载”存到这里；留空时存到用户文件夹下的 Music/BloodLX。酷我、QQ音乐、酷狗和咪咕的歌同时存同名的歌词（.lrc）和封面。", "Downloads from the song menu, leaderboards and playlists go here; left empty, they go to Music/BloodLX in your user folder. Kuwo, QQ Music, Kugou and Migu songs also get a lyric (.lrc) and a cover of the same name."), note)
     }
 }
 
@@ -1916,6 +1941,7 @@ priv fn mine_page(s: State, mut v: ui.View<Msg>, c: Palette) {
                 draw_icon(mut v, "mine-play-icon", .PlayOutline, 20.0, c.on_accent)
                 v.text("mine-play-label", t(s.lang, "播放全部", "Play all"), on_accent)
             }
+            download_all_button(s, mut v, c, "mine-download-all")
         }
         v.row("mine-delete", ui.Box { w: .Hug, align: .Center, style: btn }) { mut v =>
             v.on_click(.DeleteList)
@@ -1995,6 +2021,8 @@ priv fn table_actions(s: State, mut v: ui.View<Msg>, c: Palette, shelf: bool, sh
                 v.text("shuffle-all-label", t(s.lang, "随机播放", "Shuffle"), ink)
             }
         }
+        // The liked and recent shelves hold platform songs, which can be downloaded together.
+        if shelf { download_all_button(s, mut v, c, "download-all") }
     }
 }
 
@@ -2373,6 +2401,21 @@ pub fn main() -> u8 {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
+                    .BoardDownload(i) => {
+                        if begin_song_download(mut st, false, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .ListDownload(i) => {
+                        if begin_song_download(mut st, true, i) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
+                    .DownloadAll => {
+                        if download_all(mut st) {
+                            c.after(std.time.millis(50), .Poll)
+                        }
+                    }
                     .OpenRemote(i) => {
                         if open_remote(mut st, i) {
                             c.after(std.time.millis(50), .Poll)
@@ -2410,6 +2453,8 @@ pub fn main() -> u8 {
                         } else if st.lists_wait && st.page == .Discover && begin_lists(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         } else if st.remote_wait && st.page == .Remote && begin_remote(mut st, root_of(st.webdav.url.clone())) {
+                            c.after(std.time.millis(50), .Poll)
+                        } else if next_download(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         }
                     }
