@@ -1,10 +1,12 @@
 /*
- * The native half of `tray`: the notification-area icon and the window's close button, on Windows.
+ * The native half of `tray`: the notification-area icon, the window's close button and files dropped on the window, on Windows.
  *
  * The icon's clicks and menu come back to the window as messages, which this file's window procedure takes before the
  * toolkit's. A menu command that plays, pauses or skips posts the media key's hotkey id to the window, so it takes the
- * same path as the key. Elsewhere nothing is shown and every call does nothing.
+ * same path as the key. Dropped paths are kept here until the app takes them, and a posted hotkey id wakes it. Elsewhere nothing is
+ * shown and every call does nothing.
  */
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -13,11 +15,14 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <stdlib.h>
+#include <string.h>
 
-/* The ids the window registers for the media keys (MEDIA_PLAY, MEDIA_NEXT, MEDIA_PREV in app/bloodlx/main.blood). */
+/* The ids the window registers for the media keys (MEDIA_PLAY, MEDIA_NEXT, MEDIA_PREV in app/bloodlx/main.blood), and its WAKE. */
 #define BL_HOTKEY_PLAY 1u
 #define BL_HOTKEY_NEXT 2u
 #define BL_HOTKEY_PREV 3u
+#define BL_HOTKEY_WAKE 4u
 
 #define BL_TRAY_MSG (WM_APP + 0x51)
 #define BL_TRAY_UID 1u
@@ -34,6 +39,9 @@ static HWND main_hwnd = NULL;
 static WNDPROC prev_proc = NULL;
 static UINT taskbar_created = 0u;
 static NOTIFYICONDATAW nid;
+/* The paths the app has not taken yet: UTF-8, each with a 0 byte after it. Only the window's thread touches them. */
+static uint8_t *paths = NULL;
+static size_t paths_len = 0;
 
 struct FindCtx {
     DWORD pid;
@@ -89,6 +97,30 @@ static void show_menu(HWND hwnd) {
     PostMessageW(hwnd, WM_NULL, 0u, 0);
 }
 
+/* Room for `more` bytes at the end of the paths, or NULL when there is no memory for them. */
+static uint8_t *paths_room(size_t more) {
+    uint8_t *grown = realloc(paths, paths_len + more);
+    if (!grown) return NULL;
+    paths = grown;
+    return paths + paths_len;
+}
+
+static void take_drop(HWND hwnd, HDROP drop) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
+    for (UINT i = 0u; i < count; i++) {
+        UINT len = DragQueryFileW(drop, i, NULL, 0u) + 1u;
+        wchar_t *path = malloc(len * sizeof *path);
+        if (!path) break;
+        DragQueryFileW(drop, i, path, len);
+        int n = WideCharToMultiByte(CP_UTF8, 0u, path, -1, NULL, 0, NULL, NULL);
+        uint8_t *out = n > 0 ? paths_room((size_t)n) : NULL;
+        if (out) paths_len += (size_t)WideCharToMultiByte(CP_UTF8, 0u, path, -1, (LPSTR)out, n, NULL, NULL);
+        free(path);
+    }
+    DragFinish(drop);
+    PostMessageW(hwnd, WM_HOTKEY, BL_HOTKEY_WAKE, 0);
+}
+
 static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == BL_TRAY_MSG) {
         if (LOWORD(lp) == WM_LBUTTONUP) show_window(hwnd);
@@ -103,6 +135,10 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         /* The close button hides the window; the icon brings it back, and the music plays on.
          * shortcut: "added" means the shell took the icon, not that the user keeps it visible; a hidden icon is still one click away in the overflow, upgrade with a check on its visibility. */
         ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    }
+    if (msg == WM_DROPFILES) {
+        take_drop(hwnd, (HDROP)wp);
         return 0;
     }
     if (msg == WM_COMMAND) {
@@ -133,6 +169,7 @@ uint32_t bl_tray_add(uint32_t en) {
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     prev_proc = (WNDPROC)SetWindowLongPtrW(main_hwnd, GWLP_WNDPROC, (LONG_PTR)tray_proc);
     if (!prev_proc) return 0u;
+    DragAcceptFiles(main_hwnd, TRUE);
     return tray_icon_add() ? 1u : 0u;
 }
 
@@ -147,6 +184,16 @@ void bl_tray_set_english(uint32_t en) {
     english = en != 0u;
 }
 
+uint64_t bl_tray_paths_len(void) {
+    return paths_len;
+}
+
+/* Moves the paths to `out`, which holds bl_tray_paths_len() bytes. */
+void bl_tray_paths_take(uint8_t *out, size_t cap) {
+    if (cap >= paths_len && paths_len > 0) memcpy(out, paths, paths_len);
+    paths_len = 0;
+}
+
 #else
 
 uint32_t bl_tray_add(uint32_t en) {
@@ -158,6 +205,15 @@ void bl_tray_remove(void) {}
 
 void bl_tray_set_english(uint32_t en) {
     (void)en;
+}
+
+uint64_t bl_tray_paths_len(void) {
+    return 0u;
+}
+
+void bl_tray_paths_take(uint8_t *out, size_t cap) {
+    (void)out;
+    (void)cap;
 }
 
 #endif
