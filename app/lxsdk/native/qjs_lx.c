@@ -2,6 +2,7 @@
 #include "quickjs.h"
 #include "lx_crypto.h"
 #include "lx_inflate.h"
+#include "lx_curl_config.h"
 
 #include <stdint.h>
 
@@ -184,6 +185,24 @@ int lx_remove(const char *path) {
 #else
     return unlink(path);
 #endif
+}
+
+/* A new temporary file holding the curl config for url, so curl can read the URL with -K and a login in it stays out of argv.
+ * Its path goes into path, and the caller removes it. Returns 0 on success.
+ * shortcut: a kill during a request leaves the file (mode 0600, with the login) in the temp folder, upgrade to `-K -` (curl reads the config from a pipe) once run_curl can pass a pipe on Windows too. */
+static int url_config(char *path, size_t cap, const char *url) {
+    if (make_temp(path, cap) != 0) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        lx_remove(path);
+        return -1;
+    }
+    int wrote = lx_curl_config(f, url);
+    if (fclose(f) != 0 || wrote != 0) {
+        lx_remove(path);
+        return -1;
+    }
+    return 0;
 }
 
 /* The time (mono_ms) when the script running now is interrupted. Each call into QuickJS gets DEADLINE_MS, and a request restarts
@@ -711,6 +730,8 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     int made_body = make_temp(tmpl, sizeof tmpl) == 0;
     int made_hdr = made_body && make_temp(hdr, sizeof hdr) == 0;
     int made = made_body && made_hdr;
+    char cfg[512] = "";
+    int made_cfg = made && url_config(cfg, sizeof cfg, url ? url : "") == 0;
     char *hcopy = strdup(headers ? headers : "");
     char *argvc[64];
     int n = 0;
@@ -745,13 +766,14 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     argvc[n++] = tmpl;
     argvc[n++] = "-w";
     argvc[n++] = "%{http_code}";
-    argvc[n++] = (char *)(url ? url : "");
+    argvc[n++] = "-K";
+    argvc[n++] = cfg;
     argvc[n] = NULL;
 
     char code[64] = "";
     char *data_for_trace = NULL;
     size_t body_len_trace = 0;
-    int rc = !made ? -1 : run_curl(argvc, code, sizeof code);
+    int rc = !made_cfg ? -1 : run_curl(argvc, code, sizeof code);
     if (rc == 0) {
         size_t len = 0;
         /* With -I, curl writes the headers into the output file too; a HEAD has no body, so it is not read. */
@@ -799,6 +821,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     free(data_for_trace);
     if (made_body) lx_remove(tmpl);
     if (made_hdr) lx_remove(hdr);
+    if (made_cfg) lx_remove(cfg);
     free(hcopy);
     if (url) JS_FreeCString(ctx, url);
     if (method) JS_FreeCString(ctx, method);
@@ -969,9 +992,16 @@ static const char *lx_fetch(const char *url) {
         snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
         return g_out;
     }
-    char *argv[] = {"curl", "-fsSL", "--max-time", "120", "--max-filesize", "209715200", "-o", path, (char *)url, NULL};
+    char cfg[512];
+    if (url_config(cfg, sizeof cfg, url ? url : "") != 0) {
+        remove(path);
+        snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
+        return g_out;
+    }
+    char *argv[] = {"curl", "-fsSL", "--max-time", "120", "--max-filesize", "209715200", "-o", path, "-K", cfg, NULL};
     char sink[256];
     int rc = run_curl(argv, sink, sizeof sink);
+    lx_remove(cfg);
     if (rc != 0) {
         remove(path);
         snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"download failed: curl exit %d\"}", rc);
