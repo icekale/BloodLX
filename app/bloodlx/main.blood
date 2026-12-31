@@ -859,7 +859,7 @@ pub const WAKE: u32 = 4
 
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓, Page Up, Page Down, Home and
 /// End scroll the page, and on the play page ↑ and ↓ move the volume 5%. Ctrl+A ticks all songs of the page, and Escape ends the ticking.
-/// While a menu or a question is open it takes all keys, and the window's are off (menu_layer, dialog_layer).
+/// While a menu or a question is open it takes all keys, and the window's are off (menu_layer, dialog_layer) but for the media keys.
 /// Ctrl (⌘ on macOS) with ↑ or ↓ moves the volume, with ← or → goes to the song before or after, with L opens or closes the play page, with D
 /// likes the song playing, with N makes a playlist, with F goes to the search field, with , to the settings, with [ back, and with A selects the
 /// songs of the page, which Escape ends. Words of a page's head that are open in full scroll in place of the page, and Escape shuts them first.
@@ -909,10 +909,7 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     if can_go_back(s) { v.key(.Char { ch: '[' }, cmd, .Back) }
     // The keys of what lies over the page come first (pop_layer, menu_layer, dialog_layer).
     if s.now_open { v.key(.Escape, plain, if s.now.pop { .Now(.Pop(false)) } else { .Back }) }
-    v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
-    v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
-    v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
-    v.key(ui.KeyIn.Hotkey { id: WAKE }, plain, .OpenGiven)
+    outside_keys(mut v)
 }
 
 /// Whether the window leaves an event out: a key held down comes again and again, which is meant for what goes on step by step (the page, the
@@ -924,6 +921,22 @@ fn left_out(e: ui.engine.HostEvent) -> bool {
         .Left | .Right => ui.engine.mac_mods(e.mods).cmd
         _ => true
     }
+}
+
+/// Hands an event of the system to what stands in the window. As on Windows, the press that closes a menu counts for what lies
+/// under the menu too: a right press on another song opens that song's menu at once.
+priv fn route(
+    mut sh: ui.Window,
+    e: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut s: State,
+    on: |mut State, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool needs { ui.WindowHost } {
+    let menu = s.layers.menu is .Some(_)
+    let open = sh.route_event_with(e, mut w, mut s, draw, on)
+    if !(menu && s.layers.menu is .None && e.kind == ui.engine.EV_DOWN) { return open }
+    let _ = w.step_host_with(s, mut sh, draw)
+    open && sh.route_event_with(e, mut w, mut s, draw, on)
 }
 
 /// Moves the song to `ms`; one that is not loaded yet starts there (start_or_skip).
@@ -1747,7 +1760,7 @@ pub fn main() -> u8 {
                             if left_out(e) && scene.field_route(scene.focused()) is .None { continue }
                             // A key goes to what stands in the window after the events before it, a dialog one of them opened for instance.
                             if ui.engine.ev_needs_routes(e) && scene.needs_routes_step() { let _ = scene.step_host_with(s, mut sh, draw) }
-                            open = open && sh.route_event_with(e, mut scene, mut s, draw, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+                            open = open && route(mut sh, e, mut scene, mut s, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
                                 answer(mut st, move sent, move cmds, host)
                             })
                             // A tap goes down and up between two pictures, and what it presses asks which control that was.
