@@ -40,12 +40,22 @@ pub struct Pane {
     pub y: f32 = 0.0
     /// How far it goes. Below 0 until it has been drawn once (learn).
     pub most: f32 = -1.0
+    /// How high the part is that shows, and how far down its content the rows begin: below 0 until it has been drawn once (learn).
+    pub view: f32 = 0.0
+    pub head: f32 = -1.0
     /// The place on the scrollbar's thumb the pointer holds it at.
     pub grip: Option<f32> = Option.None
-    /// The row the pointer is on, or was on last, and whether it is on it now.
+    /// The row the pointer is on, or was on last, whether it is on it now, and whether it has rested there: then the row shows what it can do.
     pub row: u64 = 0
     pub hot: bool = false
-    /// Counts the pages shown here, so a new page starts at its place and does not glide there from the old one's.
+    pub rested: bool = false
+    /// Counts the rows the pointer came to, so an old wait does not count for a new row.
+    pub run: u64 = 0
+    /// Counts the times the pointer came to a row far from the last one: the pill does not glide there.
+    pub leap: u64 = 0
+    /// Whether it is on its way to a place asked for (Glide), and not following the wheel.
+    pub slow: bool = false
+    /// Counts the pages shown here and the jumps, so a new page starts at its place and does not glide there from the old one's.
     pub visit: u64 = 0
 }
 
@@ -54,9 +64,13 @@ pub enum PaneMsg {
     /// The wheel turned.
     By(f32)
     To(f32)
+    /// Goes to a place that may be far off, slowly enough to follow.
+    Glide(f32)
     Fits(f32)
     Grip(Option<f32>)
     Over(u64)
+    /// The pointer has rested on the row it came to as the one of this number.
+    Rest(u64)
     Out
 }
 
@@ -64,19 +78,31 @@ pub fn Pane.take(mut p: Pane, msg: PaneMsg) {
     match msg {
         .By(dy) => {
             p.y = std.num.clamp(p.y + dy, 0.0, std.num.max(p.most, 0.0))
+            p.slow = false
             // The row under the pointer is another one now: its pill comes back when the pointer moves.
             p.hot = false
         }
-        .To(y) => p.y = std.num.clamp(y, 0.0, std.num.max(p.most, 0.0))
+        .To(y) => {
+            p.y = std.num.clamp(y, 0.0, std.num.max(p.most, 0.0))
+            p.slow = false
+        }
+        .Glide(y) => {
+            p.y = std.num.clamp(y, 0.0, std.num.max(p.most, 0.0))
+            p.slow = true
+        }
         .Fits(most) => {
             p.most = most
             p.y = std.num.min(p.y, most)
         }
         .Grip(at) => p.grip = at
         .Over(row) => {
+            if std.num.max(row, p.row) - std.num.min(row, p.row) > 7 { p.leap += 1 }
             p.row = row
             p.hot = true
+            p.rested = false
+            p.run += 1
         }
+        .Rest(run) => if run == p.run { p.rested = true }
         .Out => p.hot = false
     }
 }
@@ -84,11 +110,15 @@ pub fn Pane.take(mut p: Pane, msg: PaneMsg) {
 /// A notch of the wheel moves 99 points, as in Lilt, where pkg/ui counts 24. A touchpad's own distance stays as it is.
 priv const NOTCH: f32 = 4.125
 
+/// What the wheel over a part sends. It stops at the innermost control with an `on_input`, so a row that has one answers it with this too.
+pub fn wheel(a: Area, dy: f32, precise: bool) -> Msg { .Pane(a, .By(if precise { dy } else { dy * NOTCH })) }
+
 /// The offset to draw at: it glides to where the wheel sent it, and follows a held thumb at once.
 priv fn pane_y(s: State, mut v: ui.View<Msg>, a: Area, view: f32) -> f32 {
     let p = s.panes[a.ix()]
     if p.grip is .Some(_) { return p.y }
-    let y = v.spring("y-${p.visit}", p.y, over(0.15))
+    let y = v.spring("y-${p.visit}", p.y, over(if p.slow { 0.5 } else { 0.15 }))
+    if p.slow { return y }
     // Not all of a long way is flown through: at most a screen and a half.
     // shortcut: of the notches that come between two frames, those past that way are lost, upgrade when pkg/ui finds a node again whose rows have changed.
     std.num.clamp(y, p.y - 1.5 * view, p.y + 1.5 * view)
@@ -108,7 +138,7 @@ pub fn rows_shown(n: u64, pitch: f32, y: f32, view: f32) -> (u64, u64) {
 /// A part that scrolls, `view` points high: `body` draws its content in a column as high as it likes, and is told how far it is scrolled as it is
 /// drawn. `row_at` says which row lies at a place down the content, for the pill, and `menu` answers a right press on a row, at a place in the
 /// window. In the sidebar a press beside the rows moves the window.
-/// shortcut: Tab to a control outside the view does not scroll it into view, upgrade when pkg/ui says where the focused control lies.
+/// Tab finds what is drawn, and `learn` scrolls it into view.
 pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32, row_at: |f32| -> Option<u64>, menu: |u64, f32, f32| -> Option<Msg>, body: |mut ui.View<Msg>, f32| -> ()) {
     let p = s.panes[a.ix()]
     v.stack("area", ui.Box { w: .Fill, h: .Fixed { pt: view } }) { mut v =>
@@ -118,7 +148,7 @@ pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32
             v.col("body", ui.Box { w: .Fill, h: .Hug, min_h: view }) { mut v => body(mut v, y) }
             v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                 match e.kind {
-                    .Wheel { dx: _, dy, precise } => .Send(.Pane(a, .By(if precise { dy } else { dy * NOTCH })))
+                    .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
                     .Move => match row_at(e.y) {
                         .Some(i) => if p.hot && p.row == i { .Pass } else { .Send(.Pane(a, .Over(i))) }
                         .None => if p.hot { .Send(.Pane(a, .Out)) } else { .Pass }
@@ -132,7 +162,7 @@ pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32
                         }
                     }
                     .Down { button, .. } if button is .Left && a is .Side => .Send(.MoveWindow)
-                    _ => .Pass
+                    _ => past(e)
                 }
             })
         }
@@ -190,9 +220,9 @@ pub fn glide_pill(mut v: ui.View<Msg>, name: str, shown: bool, top: f32, h: f32,
 
 // ---- Words ----
 
-/// One line of words that ends in "…" where it is too long for its place.
+/// One line of words that ends in "…" where it is too long for its place. It is as high as Segoe UI makes it, the font of Windows.
 pub fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
-    v.text_box(key, text, .Fill, .Fixed { pt: std.f32.ceil(size * 1.4) }, v.style(ui.Style { font: font(size, face), color: .Some(ink) }))
+    v.text_box(key, text, .Fill, .Fixed { pt: size * 1.33 }, v.style(ui.Style { font: font(size, face), color: .Some(ink) }))
 }
 
 /// Black as strong as Lilt shows it at `alpha`, over any ground. The window blends in linear light, Lilt in sRGB, where (1 - alpha) of the
@@ -237,6 +267,37 @@ pub fn soft_shadow(mut v: ui.View<Msg>, name: str, dy: f32, blur: f32, inset: f3
 
 // ---- Buttons ----
 
+/// Presses the open control: a click sends `msg`, and so do Space and Enter once Tab has come to it. Where only a click left the focus, Space
+/// stays the music's.
+pub fn press(s: State, mut v: ui.View<Msg>, move msg: Msg) {
+    if s.ring == v.scope_id() {
+        v.on_key(.Space, ui.Mods {}, msg.clone())
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, msg.clone())
+    }
+    v.on_click(move msg)
+}
+
+/// The last answer of a surface that takes the wheel or a press but is no control: pkg/ui makes it a stop of Tab, which goes on past it
+/// (`learn_focus`).
+pub fn past(e: ui.InputEvent) -> ui.Reply<Msg> { if e.kind is .Focus { .Send(.Layer(.Past(e.mods.shift))) } else { .Pass } }
+
+/// The ring round the control Tab has come to. A song row shows it by its own ground.
+pub fn ring_box(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let .Some(at) = s.ring_at else { return }
+    let flat = v.style(ui.Style { overlay: true, blocks_input: false })
+    let look = v.style(ui.Style {
+        border: .Some(if c.is_dark { rgb(0x60a5fau32).with_alpha(0.6) } else { rgb(0x2563ebu32).with_alpha(0.55) })
+        border_w: 2.0
+        radius: if at.h <= 44.0 { at.h / 2.0 + 3.0 } else { 13.0 }
+        overlay: true
+        blocks_input: false
+        transition: .Snap
+    })
+    v.col("ring-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x - 3.0, top: at.y - 3.0, right: 0.0, bottom: 0.0, specified: true }, style: flat }) { mut v =>
+        v.rect("ring", ui.Box { w: .Fixed { pt: at.w + 6.0 }, h: .Fixed { pt: at.h + 6.0 }, style: look })
+    }
+}
+
 /// Whether the pointer is on the control `key` of this part, as a number that runs between 0 and 1.
 priv fn warmth(mut v: ui.View<Msg>, key: str) -> f32 {
     let hot = v.hover_within(v.scope_id().child(key))
@@ -260,14 +321,13 @@ priv fn squeeze(s: State, mut v: ui.View<Msg>, key: str, to: f32, how: motion.To
 pub fn round_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, side: f32, on: bool, move msg: Msg, icon: |mut ui.View<Msg>, f32| -> ()) {
     let k = if on { 1.0 } else { warmth(mut v, key) }
     let hover = c.ink(c.bg, if c.is_dark { 0.1 } else { 0.07 })
-    let press = c.ink(c.bg, if c.is_dark { 0.15 } else { 0.11 })
+    let pushed = c.ink(c.bg, if c.is_dark { 0.15 } else { 0.11 })
     let scale = squeeze(s, mut v, key, 0.97, over(0.14))
-    let look = v.style(ui.Style { bg: .Some(c.bg.mix_srgb(hover, k)), pressed_bg: .Some(press), radius: 999.0, scale, transition: .Snap })
-    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: look }) { mut v =>
-        v.on_click(move msg)
+    let look = v.style(ui.Style { bg: .Some(c.bg.mix_srgb(hover, k)), pressed_bg: .Some(pushed), radius: 999.0, scale, transition: .Snap })
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: look }) { mut v =>
+        press(s, mut v, move msg)
         v.describe(0u8, label)
-        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, k) }
-        if s.layers.ring == v.scope_id() { ring(mut v, c, side, side, side) }
+        icon(mut v, k)
     }
 }
 
@@ -299,28 +359,12 @@ pub fn pill_of(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option
     // Half of it is the page's own ground while it is off.
     let bg = if on { rest.mix_srgb(hover, warm) } else { rest.mix_srgb(c.bg, 0.5) }
     let ink = (if tone == .Quiet { c.text } else { c.on_accent }).mix_srgb(c.bg, if on { 0.0 } else { 0.5 })
-    let face = font(14.0, ui.FACE_SEMIBOLD)
     let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.96, SNAPPY), transition: .Snap })
-    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, style: look }) { mut v =>
-        if on { v.on_click(move msg) }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: look }) { mut v =>
+        if on { press(s, mut v, move msg) }
         v.describe(if on { 0u8 } else { ui.DISABLED }, label)
-        v.row("face", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
-            if icon is .Some(i) { draw_icon(mut v, c, "icon", i, 14.0, ink) }
-            v.text("label", label, v.style(ui.Style { font: face, color: .Some(ink) }))
-        }
-        if s.layers.ring == v.scope_id() { ring(mut v, c, v.measure_text(label, face) + if icon is .Some(_) { 58.0 } else { 36.0 }, 36.0, 18.0) }
-    }
-}
-
-/// The ring of the control the keyboard has come to (`Layers.ring`), which is `w` by `h` points with corners of `radius`: 2 points thick, 1 off it.
-/// Draw it last in the control's stack; its size there does not count.
-pub fn ring(mut v: ui.View<Msg>, c: Palette, w: f32, h: f32, radius: f32) {
-    let ink = if c.is_dark { rgb(0x60a5fau32).with_alpha(0.6) } else { rgb(0x2563ebu32).with_alpha(0.55) }
-    // A box in the middle of a smaller one stands over its edges on both sides.
-    v.col("ring-x", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
-        v.row("ring-y", ui.Box { w: .Fixed { pt: w + 6.0 }, h: .Fill, align: .Center }) { mut v =>
-            v.rect("ring", ui.Box { w: .Fill, h: .Fixed { pt: h + 6.0 }, style: v.style(ui.Style { border: .Some(ink), border_w: 2.0, radius: radius + 3.0 }) })
-        }
+        if icon is .Some(i) { draw_icon(mut v, c, "icon", i, 14.0, ink) }
+        v.text("label", label, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(ink) }))
     }
 }
 
@@ -328,12 +372,10 @@ pub fn ring(mut v: ui.View<Msg>, c: Palette, w: f32, h: f32, radius: f32) {
 pub fn icon_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, size: f32, ink: ui.Color, move msg: Msg) {
     let bg = c.sage(3).with_alpha(warmth(mut v, key))
     let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.88, SNAPPY), transition: .Snap })
-    let side = size + 16.0
-    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: look }) { mut v =>
-        v.on_click(move msg)
+    v.row(key, ui.Box { w: .Fixed { pt: size + 16.0 }, h: .Fixed { pt: size + 16.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+        press(s, mut v, move msg)
         v.describe(0u8, label)
-        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => draw_icon(mut v, c, "icon", icon, size, ink) }
-        if s.layers.ring == v.scope_id() { ring(mut v, c, side, side, side) }
+        draw_icon(mut v, c, "icon", icon, size, ink)
     }
 }
 

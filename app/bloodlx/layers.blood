@@ -27,9 +27,12 @@ pub struct Layers {
     /// The control the app gave the keyboard to after a press, and whether it has arrived there: no ring shows until a key moves it.
     pub quiet: ui.Id = ui.Id.none()
     pub quiet_met: bool = false
-    /// The control that has the keyboard, and the one that shows its ring.
+    /// The control that has the keyboard.
     pub focused: ui.Id = ui.Id.none()
-    pub ring: ui.Id = ui.Id.none()
+    /// A surface has got the keyboard (`past`), with Shift held or not; the last one that did; and the Tab the window sends on from it, or Shift and Tab.
+    pub past: Option<bool> = .None
+    pub bare: ui.Id = ui.Id.none()
+    pub tab: Option<bool> = .None
     pub errands: Vec<Errand> = Vec.new()
 }
 
@@ -46,6 +49,8 @@ pub enum LayerMsg {
     Shut
     /// Tab in the open question, or Shift and Tab.
     Walk(bool)
+    /// The keyboard came to a surface (`past`), with Shift held or not.
+    Past(bool)
     /// The open menu.
     Menu(MenuMsg)
     /// The song playing is liked or not liked any more, by a key: a toast says which, as its heart may not be in sight.
@@ -68,6 +73,7 @@ pub fn take_layer(mut s: State, msg: LayerMsg) needs { playback.Native } {
         .Yes => confirm(mut s)
         .Shut => shut(mut s)
         .Walk(back) => tab_round(mut s, back)
+        .Past(back) => s.layers.past = .Some(back)
         .Menu(m) => take_menu(mut s, m)
         .LoveNow => if s.queue.current() is .Some(track) {
             toggle_loved(mut s, track)
@@ -277,7 +283,7 @@ pub fn toast_layer(s: State, mut v: ui.View<Msg>, c: Palette) {
                         .Move => if s.layers.held { .Pass } else { .Send(.Layer(.Hold(true))) }
                         .Leave => .Send(.Layer(.Hold(false)))
                         .Down { .. } => .Take
-                        _ => .Pass
+                        _ => past(e)
                     }
                 })
                 v.decorative()
@@ -478,7 +484,7 @@ pub fn give_focus(mut s: State, to: ui.Id) {
 }
 
 /// Who has the keyboard in the last picture, and whether keys brought it there: who gets it back when a menu or a question closes, and which
-/// button shows the ring. True when that changes the picture. The open menu knows by itself whether it is walked through by keys.
+/// control shows the ring (`State.ring`). True when that changes the picture. The open menu knows by itself whether it is walked through by keys.
 pub fn learn_focus(mut s: State, at: ui.Id, by_keys: bool) -> bool {
     let quiet = at == s.layers.quiet && !at.is_none()
     if quiet {
@@ -490,9 +496,14 @@ pub fn learn_focus(mut s: State, at: ui.Id, by_keys: bool) -> bool {
         if s.layers.menu is .None { s.layers.keyed = by_keys }
     }
     if s.layers.menu is .None && !s.layers.dialog.open { s.layers.focus = at }
-    let ring = if by_keys && !quiet { at } else { ui.Id.none() }
-    let news = ring != s.layers.ring || at != s.layers.focused
-    s.layers.ring = ring
+    // A surface has nothing to press: it shows no ring, and where Tab brought the keyboard, one more goes on.
+    if s.layers.past is .Some(_) { s.layers.bare = at }
+    s.layers.tab = if by_keys { s.layers.past } else { .None }
+    s.layers.past = .None
+    // A menu has the keyboard itself. The ring stays at what it was opened for, until the pointer comes into the menu (take_menu).
+    let ring = if s.layers.menu is .Some(_) { s.ring } else if by_keys && !quiet && at != s.layers.bare { at } else { ui.Id.none() }
+    let news = ring != s.ring || at != s.layers.focused
+    s.ring = ring
     s.layers.focused = at
     news
 }

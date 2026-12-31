@@ -1262,15 +1262,14 @@ static _Atomic int pics_stop; /* nobody wants the batch running now any more */
 static void pics_run(struct job *j) {
     char cfg[512], none[1];
     if (url_config(cfg, sizeof cfg, j->b, j->len) == 0) {
-        /* Without --parallel-immediate the first picture of a server holds up the others until its answer begins. */
-        char *argv[] = {"curl", "-gfsL", "--connect-timeout", "10", "--max-time", "30", "--max-filesize", "8388608", "-K", cfg,
+        /* A server that sends nothing is given up after 5 seconds, because the next batch waits for this one; one that is only slow has 30.
+         * Without --parallel-immediate the first picture of a server holds up the others until its answer begins. */
+        char *argv[] = {"curl", "-gfsL", "--connect-timeout", "5", "--speed-time", "5", "--max-time", "30", "--max-filesize", "8388608", "-K", cfg,
                         "--parallel", "--parallel-immediate", "--parallel-max", "8", "--remove-on-error", NULL};
-        /* Windows still has curls that know no --parallel (before 7.66) or --remove-on-error (before 7.83). They end with 2, and get the
-         * batch again without these options: one picture after the other. */
-        if (run_curl(argv, none, sizeof none, j->a, &pics_stop) == 2) {
-            argv[10] = NULL;
-            run_curl(argv, none, sizeof none, j->a, &pics_stop);
-        }
+        /* A curl that does not know an option ends with 2, and gets the batch again without it: Macs and Windows still have some from before
+         * --remove-on-error (7.83), and Windows even some from before --parallel (7.66), which load one picture after the other. */
+        static const int shorter[] = {16, 12};
+        for (int i = 0; run_curl(argv, none, sizeof none, j->a, &pics_stop) == 2 && i < 2; i++) argv[shorter[i]] = NULL;
         lx_remove(cfg);
     }
     pics_busy = 0;
