@@ -104,8 +104,9 @@ test "an M4A AAC-LC mono track decodes to its golden PCM, within one 16-bit step
         let bytes = std.sys.Fs.read(testdata("sine441.m4a"))?
         let gold = std.sys.Fs.read(testdata("sine441_44k.s16"))?
         let wav = wav_of(bytes)?
-        assert wav.len() == 44 + gold.len()
-        assert worst_step(wav, gold) <= 1
+        // The edit list keeps 250 ms at 44.1 kHz (11025 frames); the golden is ffmpeg's longer decode, whose start is the same.
+        assert wav.len() == 44 + 11025 * 2
+        assert worst_step(wav, gold.slice(0, 11025 * 2)) <= 1
     }
 }
 
@@ -124,8 +125,9 @@ test "an M4A AAC-LC stereo track skips its priming and decodes to its golden PCM
         let bytes = std.sys.Fs.read(testdata("enc48m.m4a"))?
         let gold = std.sys.Fs.read(testdata("enc48m.lavc.s16"))?
         let wav = wav_of(bytes)?
-        assert wav.len() == 44 + gold.len()
-        assert worst_step(wav, gold) <= 1
+        // The edit list keeps 28800 frames after its priming; the golden is ffmpeg's longer decode, whose start is the same.
+        assert wav.len() == 44 + 28800 * 4
+        assert worst_step(wav, gold.slice(0, 28800 * 4)) <= 1
     }
 }
 
@@ -241,8 +243,8 @@ test "a fragmented M4A with its edit list decodes to the same WAV as the plain M
         let frag = wav_of(std.sys.Fs.read(testdata("frag48_edts.m4a"))?)?
         assert plain.len() > 44 && frag.len() == plain.len()
         assert frag == plain
-        // 24576 frames, as ffmpeg decodes this file: the edit list names 24000, but the end is not trimmed (see wav_of).
-        assert (plain.len() - 44) / 4 == 24576
+        // 24000 frames: the edit list's 500 ms at 48 kHz after its priming. ffmpeg 4.3.1 keeps 24576 here (it does not cut the end).
+        assert (plain.len() - 44) / 4 == 24000
     }
 }
 
@@ -252,7 +254,7 @@ test "a fragmented M4A keeps its AAC setup, its samples, and the priming its edi
         let bytes = std.sys.Fs.read(testdata("frag48_edts.m4a"))?
         let t = m4a_audio(bytes.clone())?
         assert t.asc.rate == 48000 && t.asc.channels == 2 && t.asc.ext_aot == 0
-        assert t.sizes.len() == 25 && plain.sizes.len() == 25 && t.skip == 1024 && plain.skip == 1024
+        assert t.sizes.len() == 25 && plain.sizes.len() == 25 && t.skip == 1024 && plain.skip == 1024 && t.keep == 24000
         for i in 0..t.sizes.len() {
             assert t.sizes[i] == plain.sizes[i] && t.offsets[i] + t.sizes[i] <= bytes.len()
         }
@@ -266,9 +268,9 @@ test "a fragmented M4A without an edit list keeps the encoder's priming, as its 
         let plain = wav_of(std.sys.Fs.read(testdata("stereo48.m4a"))?)?
         let frag = wav_of(std.sys.Fs.read(testdata("frag48.m4a"))?)?
         let nobase = wav_of(std.sys.Fs.read(testdata("frag48_nobase.m4a"))?)?
-        // The first 1024 frames (4096 bytes of stereo) are the priming the plain file's edit list drops.
-        assert frag.len() == plain.len() + 4096 && nobase == frag
-        assert frag.slice(44 + 4096, frag.len()) == plain.slice(44, plain.len())
+        // 25600 frames with no edit list to cut them. The first 1024 (4096 bytes of stereo) are the priming the plain file's edit list drops, and the plain file's end is cut at 24000.
+        assert frag.len() == 44 + 25600 * 4 && nobase == frag
+        assert frag.slice(44 + 4096, 44 + 4096 + plain.len() - 44) == plain.slice(44, plain.len())
     }
 }
 
@@ -309,5 +311,15 @@ test "a fragmented M4A cut at any of many places is refused or decoded, and neve
             }
             cut = cut + 37
         }
+    }
+}
+
+test "a fragmented M4A made by ffmpeg, with no edit list, decodes to ffmpeg's PCM" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("sine_frag.m4a"))?
+        let gold = std.sys.Fs.read(testdata("sine_frag_48k.s16"))?
+        let wav = wav_of(bytes)?
+        assert wav.len() == 44 + gold.len()
+        assert worst_step(wav, gold) <= 1
     }
 }
