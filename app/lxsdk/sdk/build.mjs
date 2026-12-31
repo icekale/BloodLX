@@ -124,8 +124,8 @@ await esbuild.build({
 // category's lists keep their number of songs, which LX drops; and an emoji in the name of an open list comes as &#128293;, which LX
 // leaves so. QQ's songs in a list or a chart: one without a file or an album is left out, where LX throws for all of them. QQ's search:
 // its code 2001 comes in bursts, so a try that fails waits one second more than the last before the next, where LX tries at once.
-// shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them. Kugou's search: its code 149 is the page
-// after the last one, which has no songs, where LX tries again and then fails.
+// shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them. Kugou's search: its code 149 is a page past
+// the 480 songs it gives of a search, which has no songs, where LX tries again and then fails.
 const lxFixes = [
   ['return this.musicSearch(str, page, limit, ++retryNum);', 'return new Promise((r) => setTimeout(r, 1000 * ++retryNum)).then(() => this.musicSearch(str, page, limit, retryNum));'],
   ['id: String(Playlist.basic.tid),', 'id: String(Playlist.basic.tid || ""),'],

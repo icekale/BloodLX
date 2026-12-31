@@ -91,7 +91,7 @@ assert.equal(opened.value.list.length, 1);
 // A search for playlists that found none: QQ's answer has no data then.
 assert.deepEqual((await call({ client_music_search_songlist: { code: 0 } }, 'tx.songList', 'search', '没有', 1)).value.list, []);
 
-// Kugou has an error code for the page after the last one of a search.
+// Kugou gives 480 songs of a search, and an error code for the pages after them.
 assert.deepEqual((await call({ song_search_v2: { error_code: 149, error_msg: 'Out Page Range', data: { total: 0, lists: [] } } }, 'kg.musicSearch', 'search', '周杰伦', 17, 30)).value.list, []);
 
 // The hot words and suggestions of each platform. An answer of another shape has no list.
@@ -107,7 +107,7 @@ const singer = { kind: 'singer', name: '周杰伦', detail: '' };
 const words = [{ kind: 'text', name: '周杰伦', detail: '' }];
 const suggest = {
   kw: [{ WORDITEMS: [{ RELWORD: '周杰伦' }, null] }, words],
-  // QQ says which kind comes first, and leaves out a kind that found nothing.
+  // QQ says which kind comes first. A kind that is missing has no entries.
   tx: [{ data: { song: { order: 1, itemlist: [{ name: '七里香', singer: '周杰伦', mid: '004Z8Ihr0JIu5s' }] }, singer: { order: 0, itemlist: [{ name: '周杰伦', singer: '周杰伦', mid: '1' }] } } }, [{ ...singer, mid: '1' }, { ...songs, mid: '004Z8Ihr0JIu5s' }]],
   kg: [{ data: [{ RecordDatas: [{ HintInfo: '周杰伦' }] }] }, words],
   mg: [{ songSuggests: [{ name: '七里香', singerName: '周杰伦' }], singerSuggests: [{ name: '周杰伦' }] }, [songs, singer]],
