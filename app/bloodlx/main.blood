@@ -154,8 +154,9 @@ pub enum Msg {
     /// What is open over the player bar. The queue opens at an offset, of the largest it can take.
     Pop(Pop)
     ShowQueue(f32, f32)
-    /// The pointer came to a button with these words, whose place in the window is given; it rested there (the count of State.hint); it left.
-    Hint(str, f32, f32, f32, f32)
+    /// The pointer, or the keyboard, came to a button with these words, whose place in the window is given; the wait that has this number (State.hint) is
+    /// over; it left.
+    Hint(str, f32, f32, f32, f32, bool)
     HintShow(u64)
     HintOff
     /// The next picture of the progress bar's wave.
@@ -372,9 +373,10 @@ pub struct State {
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
     pub pressed: ui.Id = ui.Id.none()
-    /// The control the keyboard is on (learn), none after a click, and the place in the window of the ring round it.
+    /// The control the keyboard is on (learn), none after a click, and the ring round it: the control's place in the window, and how round its corners are.
     pub ring: ui.Id = ui.Id.none()
     pub ring_at: Option<ui.Rect> = .None
+    pub ring_round: f32 = 3.0
     /// The heart that swells after a press (kit.blood).
     pub popped: Popped = Popped {}
     /// The songs ticked on the page. Not kept across runs.
@@ -472,9 +474,12 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.layers.opener = s.layers.focused
             s.panes[Area.Queue.ix()] = Pane { y: std.num.clamp(y, 0.0, most), most, visit: s.panes[Area.Queue.ix()].visit + 1 }
         }
-        .Hint(words, x, y, w, h) => s.hint = Hint { words: words.clone(), at: ui.Rect { x, y, w, h }, shown: false, run: s.hint.run + 1 }
-        .HintShow(run) => if run == s.hint.run { s.hint.shown = true }
-        .HintOff => s.hint = Hint { run: s.hint.run + 1 }
+        .Hint(words, x, y, w, h, keyed) => s.hint = Hint { words: words.clone(), at: ui.Rect { x, y, w, h }, keyed, shown: s.hint.shown || s.hint.warm, run: s.hint.run + 1 }
+        .HintShow(run) => if run == s.hint.run {
+            s.hint.shown = !s.hint.words.is_empty()
+            s.hint.warm = false
+        }
+        .HintOff => s.hint = Hint { warm: s.hint.shown, run: s.hint.run + 1 }
         .Beat => {
             s.beating = false
             // The words of the play page light up with the song, not up to a quarter second after it.
@@ -1327,9 +1332,13 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         _ => {}
     }
     match msg.clone() {
-        .Hint(words, x, y, w, h) => {
-            update(mut st, .Hint(words, x, y, w, h))
-            c.after(std.time.millis(600), .HintShow(st.hint.run))
+        .Hint(words, x, y, w, h, keyed) => {
+            update(mut st, .Hint(words, x, y, w, h, keyed))
+            if !keyed && !st.hint.shown { c.after(std.time.millis(600), .HintShow(st.hint.run)) }
+        }
+        .HintOff => {
+            update(mut st, .HintOff)
+            if st.hint.warm { c.after(std.time.millis(400), .HintShow(st.hint.run)) }
         }
         .Pane(a, m) if m is .Over(_) || m is .By(_) => {
             update(mut st, .Pane(a, m))
@@ -1402,7 +1411,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
-        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) | .Now(.Light(_, _)) | .Now(.Wall(.Over(_))) => {}
+        .Hint(_, _, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) | .Now(.Light(_, _)) | .Now(.Wall(.Over(_))) => {}
         .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) | .Prefs(.Over(_, _, _)) | .Find(.At(_)) | .Find(.Rest(_)) => {}
         _ => {
             st.hint.shown = false
@@ -1453,6 +1462,13 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let ring = s.ring
     let came = ring != was && !ring.is_none()
     let at = scene.rect_of(ring)
+    // The sidebar's pill goes to the row Tab came to, as to the one the pointer came to, and leaves with it.
+    if ring != was {
+        let p = s.panes[Area.Side.ix()]
+        if side_row_in(s, scene, was) == .Some(p.row) { p.take(.Out) }
+        if side_row_in(s, scene, ring) is .Some(i) { p.take(.Over(i)) }
+        s.panes[Area.Side.ix()] = p
+    }
     // A card that is gone with its page does not say that the pointer has left it.
     if s.daily.on is .Some(card) && scene.rect_of(card) is .None { s.daily.on = .None }
     for a in AREAS {
@@ -1496,9 +1512,17 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         }
         s.panes[a.ix()] = p
     }
-    let ring_at = if is_row(s, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring) { Option<ui.Rect>.None } else { at }
+    let bare = is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
+    let ring_at = if bare { Option<ui.Rect>.None } else { at }
     if ring_at != s.ring_at {
         s.ring_at = ring_at
+        s.ring_round = ring_round(scene, ring)
+        news = true
+    }
+    // The hint of a button Tab came to shows at once, and goes along with it.
+    if s.hint.keyed && at is .Some(r) && (came && r == s.hint.at && !s.hint.shown || s.hint.shown && r != s.hint.at) {
+        s.hint.at = r
+        s.hint.shown = true
         news = true
     }
     let moved = hold_list(mut s, scene)
