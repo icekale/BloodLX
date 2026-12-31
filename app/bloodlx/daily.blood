@@ -102,9 +102,11 @@ pub fn day_ours(s: State) -> bool {
 /// The date on the card's head: 「12月31日 · 周四」.
 pub fn day_words(d: std.time.Date, lang: Lang) -> str {
     let day = std.time.weekday(d)
-    let han = match day { .Mon => "一", .Tue => "二", .Wed => "三", .Thu => "四", .Fri => "五", .Sat => "六", .Sun => "日" }
-    t(lang, "${d.month.to_u64()}月${d.day.to_u64()}日 · 周$han", "${std.time.month_short(d.month)} ${d.day.to_u64()} · ${std.time.weekday_short(day)}")
+    let en = "${std.time.month_short(d.month)} ${d.day.to_u64()} · ${std.time.weekday_short(day)}"
+    t(lang, "${d.month.to_u64()}月${d.day.to_u64()}日 · 周${han_day(day)}", en)
 }
+
+priv fn han_day(day: std.time.Weekday) -> str { match day { .Mon => "一", .Tue => "二", .Wed => "三", .Thu => "四", .Fri => "五", .Sat => "六", .Sun => "日" } }
 
 /// Who sings on the day: the first singers of its first songs, three at the most, and how many songs there are.
 pub fn day_singers(songs: [Track], lang: Lang) -> str {
@@ -246,24 +248,29 @@ priv fn quad(mut v: ui.View<Msg>, at: [(f32, f32); 4], ink: [ui.Color; 4]) {
     }
 }
 
-/// The ground: a net whose knots, `mesh` points apart, have the aura's colour there, with `white` over it. It is closer at the top, where the light on
-/// the edge fades.
-priv fn day_ground(mut v: ui.View<Msg>, a: Aura, soft: [[f32; 3]], mesh: f32, white: f32) {
-    let cols = (a.w / mesh).to_u64() + 1
-    let ys: [f32; 11] = [0.0, 9.0, 18.0, 27.0, 36.0, 60.0, 90.0, 120.0, 150.0, 181.0, DAILY_H]
+/// A net over a box `w` points wide and as high as the last of `ys`, the heights of its rows of knots: each knot has the colour `ink` gives for its
+/// place, 0 to 1 across and down.
+priv fn colour_net(mut v: ui.View<Msg>, w: f32, cols: u64, ys: [f32], ink: |f32, f32| -> ui.Color) {
     let above: Vec<ui.Color> = Vec.new()
-    for row in 0u64..11 {
+    for row in 0..ys.len() {
         let here: Vec<ui.Color> = Vec.new()
-        for col in 0..cols + 1 { here.push(colour(mixed(aura_at(a, soft, col.to_f32() / cols.to_f32(), ys[row] / DAILY_H), PALE, white))) }
+        for col in 0..cols + 1 { here.push(ink(col.to_f32() / cols.to_f32(), ys[row] / ys[ys.len() - 1])) }
         if row > 0 {
             for col in 0..cols {
-                let (left, right) = (a.w * col.to_f32() / cols.to_f32(), a.w * (col + 1).to_f32() / cols.to_f32())
+                let (left, right) = (w * col.to_f32() / cols.to_f32(), w * (col + 1).to_f32() / cols.to_f32())
                 let (top, foot) = (ys[row - 1], ys[row])
                 quad(mut v, [(left, top), (right, top), (right, foot), (left, foot)], [above[col], above[col + 1], here[col + 1], here[col]])
             }
         }
         above = here
     }
+}
+
+/// The ground: a net of the aura's colours with `white` over them, its knots `mesh` points apart. It is closer at the top, where the light on the edge
+/// fades.
+priv fn day_ground(mut v: ui.View<Msg>, a: Aura, soft: [[f32; 3]], mesh: f32, white: f32) {
+    let ys: [f32; 11] = [0.0, 9.0, 18.0, 27.0, 36.0, 60.0, 90.0, 120.0, 150.0, 181.0, DAILY_H]
+    colour_net(mut v, a.w, (a.w / mesh).to_u64() + 1, ys, |x, y| colour(mixed(aura_at(a, soft, x, y), PALE, white)))
 }
 
 /// The rings that go out from the record as it turns: `turn` is how far the round has come, `middle` where the record is.
@@ -313,7 +320,7 @@ priv fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, side: f32, body: |
 
 /// The cover `img` turned to `angle` degrees, or to the nearest pose there is, its middle at x, y. Until the store has it a sheet of the colour `blank`
 /// lies there just as it will.
-priv fn turned(
+priv fn turned_art(
     s: State, mut v: ui.View<Msg>, key: str, img: str, t: Turn, x: f32, y: f32, angle: f32, opacity: f32, blank: Option<ui.Color>
 ) {
     let p = poses_of(t)
@@ -394,7 +401,7 @@ priv fn day_record(s: State, mut v: ui.View<Msg>, x: f32, y: f32) {
         placed(mut v, "paper", mid, mid, side) { mut v =>
             v.rect("green", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(step(GREEN, false, 9)), radius: 999.0 }) })
         }
-        turned(s, mut v, "label", label_of(s), .Label, mid, mid, turn, 1.0, .None)
+        turned_art(s, mut v, "label", label_of(s), .Label, mid, mid, turn, 1.0, .None)
         placed(mut v, "ring", mid, mid, side) { mut v =>
             v.rect("line", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { border: .Some(black(0.35)), border_w: 1.5, radius: 999.0 }) })
         }
@@ -419,11 +426,11 @@ priv fn day_fan(s: State, mut v: ui.View<Msg>, a: Aura, record: f32, fan: f32) {
         let n = i.to_f32()
         let (left, top, k) = (x - (39.0 + 10.0 * fan) * n, y + 2.0 - 4.0 * fan, 1.0 - 0.12 * n)
         placed(mut v, "shade-$i", left, top, poses_of(t).side) { mut v => cast(mut v, "shade", 10.0, 22.0, 6.0, 10.0, 0.45 * k) }
-        turned(s, mut v, "cover-$i", s.net.daily.list[i].img, t, left, top, (-5.0 - 4.0 * fan) * n, k, .Some(blank))
+        turned_art(s, mut v, "cover-$i", s.net.daily.list[i].img, t, left, top, (-5.0 - 4.0 * fan) * n, k, .Some(blank))
     }
     day_record(s, mut v, record, y)
     placed(mut v, "shade-0", x, y - 3.0 * fan, 156.0) { mut v => cast(mut v, "shade", 16.0, 30.0, 8.0, 12.0, 0.5) }
-    turned(s, mut v, "cover-0", s.net.daily.list[0].img, .Sleeve, x, y - 3.0 * fan, -2.0 * fan, 1.0, .Some(blank))
+    turned_art(s, mut v, "cover-0", s.net.daily.list[0].img, .Sleeve, x, y - 3.0 * fan, -2.0 * fan, 1.0, .Some(blank))
 }
 
 /// The page with all of the day's songs.
@@ -552,6 +559,48 @@ priv fn day_pick(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], i:
             v.row("singer", ui.Box { w: .Fill, h: .Fixed { pt: 15.3 }, align: .Center }) { mut v =>
                 words(mut v, "words", song.singer, 11.5, ui.FACE_REGULAR, light(ground, PALE, 0.64))
             }
+        }
+    }
+}
+
+// ---- The head of its page ----
+
+/// The colour of the picture on the day's page at x, y, 0 to 1 each: the first cover, blurred, with `left` of its light, and darker from its middle to
+/// its foot. Without a cover it is the dark one of Lilt's greys.
+priv fn day_shade(soft: [[f32; 3]], x: f32, y: f32, left: f32) -> [f32; 3] {
+    let p = if soft.is_empty() { [0.180392f32, 0.192157, 0.188235] } else { cover_at(soft, x - 0.5, y - 0.5) }
+    mixed([0.0, 0.0, 0.0], p, left * (1.0 - 0.4 * clamp01((y - 0.35) / 0.65)))
+}
+
+/// How much light the picture keeps, so that the white words on it stand out 3 to 1. Lilt's is too bright for them where the cover is.
+priv fn day_left(soft: [[f32; 3]]) -> f32 {
+    let shown = 0.0f32
+    for x in [0.1f32, 0.3, 0.5, 0.7] { for y in [0.42f32, 0.6, 0.78, 0.92] { shown = std.num.max(shown, bright(day_shade(soft, x, y, 1.0))) } }
+    if shown > DAY_ART_DARK { std.f32.pow(DAY_ART_DARK / shown, 0.4167) } else { 1.0 }
+}
+
+priv const DAY_ART_DARK: f32 = 0.22
+
+/// The picture on the day's page, `side` points wide and high, `r` its corners: the first song's cover, blurred, with the day large on it. It wants that
+/// cover's PicSize.Tones from the store.
+priv fn day_art(s: State, mut v: ui.View<Msg>, side: f32, r: f32) {
+    let none: [[f32; 3]; 0] = []
+    let first = if s.net.daily.list.is_empty() { "" } else { s.net.daily.list[0].img.clone() }
+    let soft: [[f32; 3]] = match tones_at(s.pics, first) { .Some(tones) => tones.soft, .None => none }
+    let left = day_left(soft)
+    v.stack("art", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { radius: r, clip_children: true }) }) { mut v =>
+        let ys: [f32; 13] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+        for row in 0u64..13 { ys[row] *= side / 12.0 }
+        colour_net(mut v, side, 12, ys, |x, y| colour(day_shade(soft, x, y, left)))
+        if s.day == 0 { return }
+        let d = std.time.civil_from_days(s.day.to_i64())
+        let day = std.time.weekday(d)
+        let under = t(s.lang, "${d.month.to_u64()}月 · 星期${han_day(day)}", "${std.time.month_short(d.month)} · ${std.time.weekday_long(day)}")
+        let pad = ui.Insets { left: 0.09 * side, top: 0.0, right: 0.0, bottom: 0.08 * side }
+        v.col("day", ui.Box { w: .Fill, h: .Fill, justify: .End, pad }) { mut v =>
+            let (room, size, small) = (0.91 * side, 0.44 * side, 0.075 * side)
+            text_block(mut v, "number", "${d.day.to_u64()}", room, 1, size, size, ui.FACE_LIGHT, colour(PALE))
+            text_block(mut v, "month", under, room, 1, small * 1.3333, small, ui.FACE_SEMIBOLD, light(day_shade(soft, 0.5, 0.87, left), PALE, 0.85))
         }
     }
 }
