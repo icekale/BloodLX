@@ -193,6 +193,10 @@ priv fn wait_offers() -> OffersReply needs { Native } {
 
 priv fn link_reply(path: str) -> TextReply needs { Native } {
     assert begin_resolve(path, counter_song(), "128k")
+    wait_text()
+}
+
+priv fn wait_text() -> TextReply needs { Native } {
     let reply = poll_text()
     while reply is .Pending {
         reply = poll_text()
@@ -413,5 +417,28 @@ test "a script loaded on one thread answers on another" {
     provide { Native, std.mem.Arena } {
         let _ = Native.probe(std.ffi.CStr.from_str(counter_path())?)
         assert_link(counter_path(), "http://127.0.0.1/1")
+    }
+}
+
+// The server takes the request and never answers it, and the fixture's script never returns. Both would run for 20 seconds or more.
+@tag("sdk-engine")
+test "a request that is stopped answers Failed at once, and the next one runs" {
+    provide { std.sys.Host } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        provide { Native } {
+            stop()
+            assert begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/x.flac")
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            let started = std.time.Timer.start()
+            stop()
+            assert wait_text() is .Failed(_)
+            assert begin_resolve(spin_path(), counter_song(), "128k")
+            stop()
+            assert wait_text() is .Failed(_)
+            assert started.elapsed_ms() < 5000
+            assert_link(counter_path(), "http://127.0.0.1/1")
+        }
     }
 }

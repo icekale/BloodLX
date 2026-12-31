@@ -331,8 +331,10 @@ pub struct State {
     pub importing: Option<Candidate> = .None
     /// The search hit whose link is on its way (jobs 9 and 10); None when none is.
     pub play_hit: Option<lxsdk.Song> = .None
-    /// The queue place of a saved online song that waits for its link: begin_replay asks for it on the next frame.
+    /// The queue place of a saved online song that waits for its link: begin_replay asks for it once no request runs.
     pub replay_wait: Option<u64> = .None
+    /// The song clicked on a page while another request ran, and that page: begin_replay asks for it once that request has ended.
+    pub song_wait: Option<Download> = .None
     /// The queue place of a saved online song whose link is being asked again; its file becomes that track's path once downloaded.
     pub replay: Option<u64> = .None
     /// The path of the source the play on its way asked for; "" when none.
@@ -690,9 +692,16 @@ priv fn unload(mut s: State) needs { playback.Native } {
     s.length_ms = 0
 }
 
-/// Plays the song at the queue's place. With the move on set, a song that will not play is followed by the next one, once.
+/// Plays the song at the queue's place, as the user chose. Any other song on its way or waiting is left, so it cannot play over this one.
 pub fn start_current(mut s: State) needs { playback.Native } {
-    abandon_source_play(mut s)
+    // The song already on its way goes on when it is started again (start_track).
+    if !(s.queue.current() is .Some(t) && needs_link(t) && coming(s) == .Some(t.id)) { leave_play(mut s) }
+    s.song_wait = .None
+    start_or_skip(mut s)
+}
+
+/// Plays the song at the queue's place. With the move on set, a song that will not play is followed by the next one, once.
+pub fn start_or_skip(mut s: State) needs { playback.Native } {
     start_track(mut s)
     // A saved online song that waits for its link has no file to fail on, so nothing moves on.
     if s.queue.current() is .Some(t) && needs_link(t) { return }
@@ -715,7 +724,8 @@ priv fn start_track(mut s: State) needs { playback.Native } {
             if needs_link(track.clone()) {
                 // A saved online song keeps no file: the frame asks for its link (begin_replay), and it plays once downloaded.
                 s.playing = false
-                s.replay_wait = s.queue.at
+                s.problem = t(s.lang, "正在取这首歌…", "Getting this song…")
+                if coming(s) == .Some(track.id) { s.replay = s.queue.at } else { s.replay_wait = s.queue.at }
                 return
             }
             // Exclusive mode reads the file's rate before the output opens, so a file it cannot read is a format problem, not a device one.
@@ -1078,10 +1088,10 @@ priv fn tick(mut s: State) needs { playback.Native } {
     }
 }
 
-/// After a song ends: the next one by the play mode, or stop when there is none.
+/// After a song ends: the next one by the play mode, or stop when there is none. A song the user clicked that is still on its way is not left.
 priv fn advance(mut s: State) needs { playback.Native } {
     if s.queue.next(true) is .Some(_) {
-        start_current(mut s)
+        start_or_skip(mut s)
     } else {
         unload(mut s)
         s.playing = false
@@ -2651,6 +2661,9 @@ pub fn main() -> u8 {
                     .Poll => {
                         if !provide { std.sys.Host } { poll_reply(mut st) } {
                             c.after(std.time.millis(50), .Poll)
+                        } else if begin_replay(mut st) {
+                            // A song to play goes before the lists and the download queue.
+                            c.after(std.time.millis(50), .Poll)
                         } else if st.boards_wait && st.page == .Discover && begin_boards(mut st) {
                             c.after(std.time.millis(50), .Poll)
                         } else if st.lists_wait && st.page == .Discover && begin_lists(mut st) {
@@ -2691,10 +2704,10 @@ pub fn main() -> u8 {
                     wall_tick(mut st, host)
                 }
                 if wall_ticks { c.after(std.time.millis(50), .Wall) }
-                if begin_online(mut st) {
+                if begin_replay(mut st) {
                     c.after(std.time.millis(50), .Poll)
                 }
-                if begin_replay(mut st) {
+                if begin_online(mut st) {
                     c.after(std.time.millis(50), .Poll)
                 }
                 if begin_online_cover(mut st) {

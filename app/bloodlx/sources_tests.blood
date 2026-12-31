@@ -269,7 +269,7 @@ test "a self-test's file must decode: one that does not fails at decode, and the
 }
 
 @tag("sdk-engine")
-test "while another request is on its way, an install, a self-test or a play starts nothing and changes nothing" {
+test "while another request is on its way, an install or a self-test starts nothing and changes nothing, and a play waits" {
     provide { lxsdk.Native } {
         let cand = Candidate { source: Source { path: "/x/latest.js", name: "测试", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }, author: "", version: "", homepage: "" }
         let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
@@ -279,7 +279,7 @@ test "while another request is on its way, an install, a self-test or a play sta
         assert !begin_check(mut s, 0)
         assert s.job == 9 && !s.checking && s.source_note == "上一个请求还没有结束，请稍候。"
         assert !begin_play(mut s, 0)
-        assert s.job == 9 && s.note == "上一个请求还没有结束，请稍候。" && s.play_from.is_empty()
+        assert s.job == 9 && s.song_wait is .Some(w) && w.song.songmid == "228908" && s.play_from.is_empty()
     }
 }
 
@@ -565,44 +565,117 @@ test "a play whose first source cannot give a link asks the next one, and a play
     }
 }
 
-test "a source play abandoned by a track change drops its reply: its decodable file is deleted, nothing is queued or said" {
+test "the file of a play the user has left is deleted, and nothing is queued or said; a source's link is never taken for a file" {
     provide { lxsdk.Native } {
         provide { playback.Native } {
             provide { std.sys.Host } {
-                let t = std.r#test.TempDir.with_prefix("bloodlx-abandon")?
+                let t = std.r#test.TempDir.with_prefix("bloodlx-left")?
                 defer std.r#test.TempDir.close_quiet(move t)
                 let file = std.path.join(t.path(), "tone.wav")
-                std.sys.Fs.write(file.clone(), std.sys.Fs.read("app/playback/testdata/tone.wav")?)?
-                let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-                let s = State { sources: [Source { path: "a.js", name: "甲" }], play_from: "a.js", play_hit: .Some(song), play_tries: ["a.js"], job: 10 }
-                abandon_source_play(mut s)
-                assert s.play_hit.is_none()
-                assert add_and_play(mut s, file.clone())
-                assert s.job == 0 && s.queue.tracks.is_empty() && s.note.is_empty()
+                std.sys.write_text(file.clone(), "tone")?
+                let s = State { sources: [Source { path: "a.js", name: "甲" }], play_from: "a.js", play_hit: .Some(dav_song("a")), play_tries: ["a.js"], job: 9 }
+                leave_play(mut s)
+                assert play_left(s) && drop_answer(mut s, .Text { text: file.clone() })
+                assert s.job == 0 && std.sys.Fs.exists(file)?
+                s = State { play_from: "a.js", play_hit: .Some(dav_song("a")), job: 10 }
+                leave_play(mut s)
+                assert !drop_answer(mut s, .Pending) && s.job == 10
+                assert drop_answer(mut s, .Text { text: file.clone() })
+                assert s.job == 0 && s.queue.tracks.is_empty() && s.note.is_empty() && s.play_from.is_empty()
                 assert !std.sys.Fs.exists(file)?
             }
         }
     }
 }
 
-test "only a source play on its way is abandoned: a self-test, a download to the folder, a builtin play and a finished play keep their song" {
-    let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-    let s = State { play_from: "a.js", play_hit: .Some(song.clone()), job: 9, checking: true }
-    abandon_source_play(mut s)
-    assert s.play_hit.is_some()
+test "only a play on its way is left, a source's or a built-in one: a self-test, a download to the folder and a finished play keep their song" {
+    let s = State { play_hit: .Some(dav_song("a")), job: 9, checking: true }
+    leave_play(mut s)
+    assert s.play_hit.is_some() && coming(s).is_none()
     s.checking = false
     s.saving = true
-    abandon_source_play(mut s)
-    assert s.play_hit.is_some()
+    leave_play(mut s)
+    assert s.play_hit.is_some() && coming(s).is_none()
     s.saving = false
-    s.play_from = ""
-    abandon_source_play(mut s)
-    assert s.play_hit.is_some()
-    s.play_from = "a.js"
     s.job = 0
-    abandon_source_play(mut s)
-    assert s.play_hit.is_some()
-    s.job = 9
-    abandon_source_play(mut s)
-    assert s.play_hit.is_none()
+    leave_play(mut s)
+    assert s.play_hit.is_some() && coming(s).is_none() && !play_left(s)
+    s.job = 18
+    assert coming(s) == .Some("webdav:/m/a.wav") && !play_left(s)
+    leave_play(mut s)
+    assert s.play_hit.is_none() && coming(s).is_none() && play_left(s)
+}
+
+test "a song started again while it is on its way goes on, and a local song started leaves it" {
+    provide { playback.Native } {
+        let s = State { queue: Queue { tracks: [track_of_song(dav_song("a")), Track { id: "y", name: "Y", path: "app/playback/testdata/tone.wav" }], at: .Some(0) }, play_hit: .Some(dav_song("a")), job: 10 }
+        s.out = .Some(playback.Engine.offline(48000)?)
+        update(mut s, .Toggle)
+        assert coming(s) == .Some("webdav:/m/a.wav") && s.replay == .Some(0) && s.replay_wait.is_none() && !s.problem.is_empty()
+        s.song_wait = .Some(Download { song: dav_song("c"), page: .Remote })
+        update(mut s, .Next)
+        assert s.playing && play_left(s) && s.song_wait.is_none() && s.replay_wait.is_none()
+        finish(mut s)
+    }
+}
+
+priv fn dav_song(name: str) -> lxsdk.Song {
+    lxsdk.Song { platform: "webdav", songmid: "/m/$name.wav", name: name.clone(), singer: "", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+}
+
+/// Polls as the window loop does until the song that waits is asked for. False when it is not within 5 seconds.
+priv fn starts_next(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    for _ in 0..500 {
+        if poll_reply(mut s) && begin_replay(mut s) { return true }
+        playback.sleep_ms(10)
+    }
+    false
+}
+
+/// Polls as the window loop does until no request runs and no song waits, for 10 seconds at most.
+priv fn settle(mut s: State) needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    for _ in 0..1000 {
+        if poll_reply(mut s) && !begin_replay(mut s) { return }
+        playback.sleep_ms(10)
+    }
+}
+
+// The server never answers the song asked first, so nothing ends its download but the next choice.
+@tag("sdk-engine")
+test "a song chosen while another is on its way plays instead of it, from the queue and from a page" {
+    provide { std.sys.Host } {
+        provide { playback.Native } {
+            provide { lxsdk.Native } {
+                let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move door)
+                let wav = std.sys.Fs.read("app/playback/testdata/tone.wav")?
+                let s = State { webdav: Webdav { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}/m/" }, queue: Queue { tracks: [track_of_song(dav_song("a")), track_of_song(dav_song("b"))] } }
+                s.out = .Some(playback.Engine.offline(48000)?)
+                update(mut s, .PlayAt(0))
+                assert begin_replay(mut s)
+                let silent = std.sys.Net.accept(door)?
+                defer std.sys.Net.close_quiet(move silent)
+                // The next song of the queue.
+                update(mut s, .Next)
+                assert !begin_replay(mut s)
+                assert starts_next(mut s) && s.job == 10
+                let second = std.sys.Net.accept(door)?
+                defer std.sys.Net.close_quiet(move second)
+                // A song clicked on a page.
+                assert !play_song(mut s, dav_song("c"), .Remote)
+                assert !begin_replay(mut s)
+                assert starts_next(mut s) && s.job == 10
+                let third = std.sys.Net.accept(door)?
+                defer std.sys.Net.close_quiet(move third)
+                let _ = std.sys.Net.recv(third, mut std.bytes.Bytes.new())?
+                std.sys.Net.send(third, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${wav.len()}\r\n\r\n"))?
+                std.sys.Net.send(third, wav)?
+                settle(mut s)
+                assert s.playing && s.queue.at == .Some(2) && s.queue.tracks.len() == 3
+                assert s.queue.tracks[2].name == "c" && s.queue.tracks[0].path.is_empty() && s.queue.tracks[1].path.is_empty()
+                let _ = lxsdk.delete_file(s.queue.tracks[2].path)
+                finish(mut s)
+            }
+        }
+    }
 }
