@@ -105,12 +105,8 @@ pub enum Msg {
     ForgetSearches
     /// The playlist square: the playlists of the tag with this id, "" for all.
     PickTag(str)
-    /// An artist's page shows the albums, or the songs.
-    ShelfAlbums(bool)
     /// What failed on the page is asked for again.
     Again
-    /// The playlist, chart, album or artist on the page saved as a list the user made, with its songs.
-    ListSave
     /// Every 50 ms while a search or a lyric is on its way: is the answer here yet.
     Poll
     /// The play page opened or closed.
@@ -198,6 +194,8 @@ pub enum Msg {
     Daily(DailyMsg)
     /// The shelves of the page 首页 (home.blood).
     Home(HomeMsg)
+    /// The head of a playlist, a chart, an album or an artist (heads.blood).
+    Head(HeadMsg)
 }
 
 /// A list the user made: its name, and its songs in the order added.
@@ -478,10 +476,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             pick_tag(mut s, id)
             fresh(mut s)
         }
-        .ShelfAlbums(on) => {
-            s.shelf.on_albums = on
-            fresh(mut s)
-        }
+        .Head(m) => take_head(mut s, m)
         .Again => again(mut s)
         .Poll => {}
         .ToggleNow => toggle_now(mut s)
@@ -577,7 +572,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ToggleTranslation => s.show_translation = !s.show_translation
         .SetEq(b, db) => set_eq(mut s, b, db)
         .ResetEq => reset_eq(mut s)
-        .ListSave => save_shelf(mut s)
         .OpenList(i) => open_list(mut s, i)
         .MoveRow(from, to) => if move_row(mut s, from, to) { reveal(mut s, to) }
     }
@@ -1054,7 +1048,7 @@ pub fn toggle_loved(mut s: State, t: Track) {
 pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
     match s.page {
         .Search => if s.find_tab == .Mine { body(found_mine(s).view_of()) } else { body(s.net.find.songs.list.view_of()) }
-        .Shelf => body(s.shelf.songs.list.view_of())
+        .Shelf => with_shelf(s, |p: Paged<Track>| -> R { body(p.list.view_of()) })
         .Local => body(s.library.view_of())
         .Remote => body(remote_songs(s).view_of())
         .Love => body(s.loved.view_of())
@@ -1131,12 +1125,6 @@ priv fn move_row(mut s: State, from: u64, to: u64) -> bool {
     true
 }
 
-/// The page's title: the name of the open list, or of the playlist, chart, album or artist shown, else the page's own.
-priv fn title_of(s: State) -> str {
-    if s.page == .Mine && s.mine_open < s.mine.len() { return s.mine[s.mine_open].name.clone() }
-    if s.page == .Shelf { return s.shelf.head.name.clone() }
-    s.page.title(s.lang)
-}
 
 /// The recent songs with `t` first, an older copy of it dropped, and at most 100 kept.
 priv fn recent_add(list: Vec<Track>, t: Track) -> Vec<Track> {
@@ -1237,7 +1225,7 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
             .Search => songs_page(s, mut v, c)
             .Charts => charts_page(s, mut v, c)
             .Square => cards_page(s, mut v, c)
-            .Shelf | .Love | .Mine => songs_page(s, mut v, c)
+            .Shelf | .Love | .Mine => heads_page(s, mut v, c)
             .Recent => songs_page(s, mut v, c)
             .Local => songs_page(s, mut v, c)
             .Remote => songs_page(s, mut v, c)
@@ -1257,7 +1245,6 @@ priv fn page_head(s: State, mut v: ui.View<Msg>, c: Palette) {
     match s.page {
         .Search => search_top(s, mut v, c)
         .Remote => remote_top(s, mut v, c)
-        .Mine => mine_actions(s, mut v, c)
         .Local => if !s.library.is_empty() { table_actions(s, mut v, c, false, true) }
         _ => if table_len(s) > 0 { table_actions(s, mut v, c, true, false) }
     }
@@ -1266,21 +1253,15 @@ priv fn page_head(s: State, mut v: ui.View<Msg>, c: Palette) {
 /// What follows the songs of a page, or stands in their place while there are none.
 priv fn page_foot(s: State, mut v: ui.View<Msg>, c: Palette) {
     if table_len(s) > 0 {
-        return match s.page {
-            .Shelf => load_line(s, mut v, c, s.shelf.songs.load)
-            .Search => load_line(s, mut v, c, s.net.find.songs.load)
-            _ => {}
-        }
+        if s.page == .Search { load_line(s, mut v, c, s.net.find.songs.load) }
+        return
     }
     match s.page {
         .Local => empty(s, mut v, c)
-        .Shelf => load_line(s, mut v, c, s.shelf.songs.load)
         .Search => if s.net.find.songs.load == .Here { placeholder(mut v, c, t(s.lang, "没有找到。", "No results.")) } else { load_line(s, mut v, c, s.net.find.songs.load) }
         .Remote => remote_foot(s, mut v, c)
-        .Love => placeholder(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it."))
         .Recent => placeholder(mut v, c, t(s.lang, "还没有播放过歌曲。", "Nothing played yet."))
-        .Mine => placeholder(mut v, c, t(s.lang, "歌单还是空的。在别的页面右击歌曲，选「添加到歌单」。", "This playlist is empty. Right-click any song and choose “Add to playlist”."))
-        .Home | .Charts | .Square | .Settings => {}
+        _ => {}
     }
 }
 
@@ -1289,7 +1270,7 @@ pub fn page_top(s: State, mut v: ui.View<Msg>, c: Palette) {
     let title = v.style(ui.Style { font: font(22.0, ui.FACE_BOLD), color: .Some(c.text) })
     let sub = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
     v.col("page-top", ui.Box { w: .Fill, h: .Fixed { pt: TOP_H + PAGE_GAP }, gap: 4.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        v.text("page-title", title_of(s), title)
+        v.text("page-title", s.page.title(s.lang), title)
         v.text("page-sub", subtitle_of(s), sub)
     }
 }
@@ -1301,13 +1282,10 @@ pub fn search_field_id() -> ui.Id { Area.Page.id().child("list").child("body").c
 priv fn subtitle_of(s: State) -> str {
     match s.page {
         .Local => "${songs_of(s.library.len(), s.lang)} · ${total_length(s.library.clone())}"
-        .Love => songs_of(s.loved.len(), s.lang)
         .Recent => songs_of(s.recent.len(), s.lang)
         .Remote => pct_decode(s.remote_path.clone())
-        .Mine => songs_of(table_len(s), s.lang)
-        .Home | .Charts | .Square | .Shelf => "${t(s.lang, "数据来自 ", "From ")}${platform_label("tx", s.lang)}"
-        .Search => ""
-        .Settings => ""
+        .Square => "${t(s.lang, "数据来自 ", "From ")}${platform_label("tx", s.lang)}"
+        _ => ""
     }
 }
 
@@ -1349,29 +1327,6 @@ priv fn placeholder(mut v: ui.View<Msg>, c: Palette, words: str) {
     v.text("placeholder", words, st)
 }
 
-/// The actions of one of the user's lists: play it, download it, delete it.
-priv fn mine_actions(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let accent = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
-    let on_accent = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.on_accent) })
-    let btn = v.style(ui.Style { bg: .Some(c.hover), hover_bg: .Some(c.press), radius: 999.0, pad: ui.Insets.xy(13.0, 8.0) })
-    // Deleting is the danger the proposal names, so its words take the danger colour.
-    let ink = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.danger) })
-    let empty = table_len(s) == 0
-    v.row("mine-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 16.0, specified: true } }) { mut v =>
-        if !empty {
-            v.row("mine-play", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: accent }) { mut v =>
-                v.on_click(.PlayShelf(0))
-                draw_icon(mut v, c, "mine-play-icon", .Play, 20.0, c.on_accent)
-                v.text("mine-play-label", t(s.lang, "播放全部", "Play all"), on_accent)
-            }
-            download_all_button(s, mut v, c, "mine-download-all")
-        }
-        v.row("mine-delete", ui.Box { w: .Hug, align: .Center, style: btn }) { mut v =>
-            v.on_click(.Layer(.Ask(.DeleteList(s.mine_open))))
-            v.text("mine-delete-label", t(s.lang, "删除歌单", "Delete playlist"), ink)
-        }
-    }
-}
 
 priv fn empty(s: State, mut v: ui.View<Msg>, c: Palette) {
     let big = v.style(ui.Style { font: font(15.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
@@ -1462,11 +1417,7 @@ priv fn tell_time(mut s: State) needs { std.sys.Clock } {
     if told is .Ok(at) {
         s.hour = at.time.hour.to_u64()
         let day = std.time.days_from_civil(at.date).to_u64()
-        if s.day != 0 && day != s.day {
-            s.net.daily = Paged {}
-            s.net.heard = Paged {}
-            s.net.newest = Paged {}
-        }
+        if s.day != 0 && day != s.day { forget_daily(mut s) }
         s.day = day
     }
 }

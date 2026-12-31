@@ -1,0 +1,290 @@
+/// The pages with a cover at their top: a playlist, a chart, an album, an artist, the songs of the day, the liked songs and the user's own playlists.
+/// They look and work as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_pages.go, ui_album.go,
+/// ui_artist.go, ui_daily.go and ui_like.go.
+namespace bloodlx
+
+/// What the controls of a page's head do.
+@derive(Eq)
+pub enum HeadMsg {
+    /// An artist's page lists its songs heard most, its newest ones or its albums.
+    Turn(ArtistTab)
+    /// The heart: the playlist, chart or album becomes a playlist of the user's own, or is let go again.
+    Keep
+}
+
+pub fn take_head(mut s: State, msg: HeadMsg) needs { playback.Native } {
+    match msg {
+        .Turn(tab) => {
+            if tab == s.shelf.tab { return }
+            // The head stays where it is, and only what is under it changes.
+            let y = s.panes[Area.Page.ix()].y
+            s.shelf.tab = tab
+            fresh(mut s)
+            s.panes[Area.Page.ix()].y = y
+        }
+        .Keep => keep_shelf(mut s)
+    }
+}
+
+/// What the head of the page shows: what the card knew, and how many songs came.
+priv fn head_of_page(s: State) -> Head {
+    let n = table_len(s)
+    match s.page {
+        .Love => Head { kind: .List, id: "", name: Page.Love.title(s.lang), count: "$n" }
+        .Mine => {
+            let .Some(l) = s.mine.get_cloned(s.mine_open) else { return Head { kind: .List, id: "", name: "" } }
+            Head { kind: .List, id: "", name: l.name.clone(), pic: list_cover(l), count: "$n" }
+        }
+        _ => {
+            let h = s.shelf.head.clone()
+            if h.kind != .Artist && s.shelf.songs.load == .Here { h.count = "$n" }
+            h
+        }
+    }
+}
+
+/// How wide a page is between its margins, and how high the part of it in sight.
+priv fn page_room(win: ui.Size) -> (f32, f32) { (win.w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD, win.h - STRIP_H - BAR_H) }
+
+/// The page of a playlist, a chart, an album, an artist, the day, the liked songs or a playlist of the user's own.
+pub fn heads_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let h = head_of_page(s)
+    let (w, view) = page_room(v.vp())
+    if on_works(s) { return works_page(s, mut v, c, h, w, view) }
+    track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () { head_part(s, mut v, c, h, w) }, |mut v: ui.View<Msg>| -> () { songs_foot(s, mut v, c, h, view) })
+}
+
+/// What scrolls away over the songs or the albums: the cover with the words and the buttons, and on an artist's page the choice of what is listed.
+priv fn head_part(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32) {
+    cover_head(s, mut v, c, h, w) { mut v => head_buttons(s, mut v, c, h) }
+    if h.kind != .Artist { return }
+    section_title(mut v, c, "listed", if on_works(s) { t(s.lang, "专辑", "Albums") } else { t(s.lang, "歌曲", "Songs") }) { mut v =>
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        let tabs = [ArtistTab.Hot, .Newest, .Albums]
+        let on = 0u64
+        for i in 0..tabs.len() { if tabs[i] == s.shelf.tab { on = i } }
+        let labels: Vec<str> = [t(s.lang, "热门", "Popular"), t(s.lang, "最新", "Newest"), t(s.lang, "专辑", "Albums")]
+        segments(s, mut v, c, "tabs", labels, on, |i: u64| -> Msg { .Head(.Turn(tabs[i])) })
+    }
+}
+
+/// The buttons of a page's head: its songs from the first on, or mixed; the boxes that tick them; and the heart that keeps it, or for a playlist of the
+/// user's own its menu. What has no songs yet cannot be played.
+priv fn head_buttons(s: State, mut v: ui.View<Msg>, c: Palette, h: Head) {
+    let on = table_len(s) > 0
+    pill_of(s, mut v, c, "play", .Some(.Play), if h.kind == .Daily { t(s.lang, "播放全部", "Play all") } else { t(s.lang, "播放", "Play") }, .Main, on, .PlayAll)
+    if h.kind != .Album { pill_of(s, mut v, c, "shuffle", .Some(.Shuffle), t(s.lang, "随机播放", "Shuffle"), .Quiet, on, .Shuffle) }
+    if !on_works(s) { pill_of(s, mut v, c, "pick", .Some(.ListChecks), t(s.lang, "批量", "Select"), .Quiet, on, .Mark(.Begin)) }
+    if s.page == .Mine { return dots_button(s, mut v, c) }
+    if s.page == .Love || h.kind == .Artist || h.kind == .Daily || !on { return }
+    let kept = kept_at(s) is .Some(_)
+    let label = match (h.kind == .Album, kept) {
+        (true, false) => t(s.lang, "收藏专辑", "Save album")
+        (true, true) => t(s.lang, "取消收藏专辑", "Unsave album")
+        (false, false) => t(s.lang, "收藏歌单", "Save playlist")
+        (false, true) => t(s.lang, "取消收藏歌单", "Unsave playlist")
+    }
+    icon_button(s, mut v, c, "keep", label, if kept { .HeartFilled } else { .Heart }, 20.0, if kept { c.red(9) } else { c.muted }, .Head(.Keep))
+}
+
+/// The button with the three dots of a playlist of the user's own: its menu opens under it, on the press.
+priv fn dots_button(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let k = s.mine_open
+    let bg = c.sage(3).with_alpha(warmth(mut v, "more"))
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, "more", 0.88, SNAPPY), transition: .Snap })
+    v.row("more", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+        // A press by a screen reader tells no place: the menu then opens beside the sidebar.
+        v.on_click(.RowMenu(.Side, k, SIDEBAR_W + PAGE_PAD, STRIP_H))
+        v.describe(0u8, t(s.lang, "更多", "More"))
+        draw_icon(mut v, c, "icon", .More, 18.0, c.muted)
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        if opens_menu(e) { .Send(.RowMenu(.Side, k, e.rect.x, e.rect.y + e.rect.h)) } else { .Pass }
+    })
+}
+
+/// What follows the songs, or stands in their place: grey rows while they come, the words of a list that is still empty, or what went wrong.
+priv fn songs_foot(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, view: f32) {
+    let none = table_len(s) == 0
+    if s.page == .Love {
+        if none { nothing_here(mut v, c, t(s.lang, "还没有喜欢的歌。点歌曲右边的心形就收藏它。", "No liked songs yet. Tap the heart on the right of a song to save it.")) }
+        return
+    }
+    if s.page == .Mine {
+        if none { nothing_here(mut v, c, t(s.lang, "歌单还是空的。在别的页面右击歌曲，选「添加到歌单」。", "This playlist is empty. Right-click any song and choose “Add to playlist”.")) }
+        return
+    }
+    match with_shelf(s, |p: Paged<Track>| -> Load { p.load.clone() }) {
+        .Here => {}
+        .None | .Coming => if none { track_bones(s, mut v, c, view) } else { more_foot(s, mut v, c, "", .Again) }
+        .Failed(why) => {
+            let words = if why == not_found(h.name, s.lang) { why.clone() } else { failure_of(h.kind, none && open_tab(s) == .Hot, s.lang) }
+            if none { failed_here(s, mut v, c, words, .Again) } else { more_foot(s, mut v, c, words, .Again) }
+        }
+    }
+}
+
+/// What the page says when its songs did not come; `whole`: nothing at all came of an artist.
+priv fn failure_of(kind: Kind, whole: bool, lang: Lang) -> str {
+    match kind {
+        .List => t(lang, "歌单加载失败", "Couldn't load the playlist")
+        .Board => t(lang, "榜单加载失败", "Couldn't load the chart")
+        .Album => t(lang, "专辑加载失败", "Couldn't load the album")
+        .Artist => if whole { t(lang, "歌手加载失败", "Couldn't load the artist") } else { t(lang, "歌曲加载失败", "Couldn't load the songs") }
+        .Daily => t(lang, "暂时没有推荐", "No picks right now")
+    }
+}
+
+/// The grid of an artist's albums, `w` points wide.
+priv fn works_grid(w: f32, n: u64) -> Grid { Grid { w, cols: card_columns(w, ALBUM_MIN), n } }
+
+/// An artist's albums as cards, under the same head as the songs.
+priv fn works_page(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32, view: f32) {
+    let above = s.panes[Area.Page.ix()].head
+    let albums = s.shelf.albums
+    scroll_area(s, mut v, c, .Page, view, |_y: f32| -> Option<u64> { .None }, |_i: u64, _x: f32, _y: f32| -> Option<Msg> { .None }) { mut v, y =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 0.0) }) { mut v => head_part(s, mut v, c, h, w) }
+        v.col("works", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, 0.0, PAGE_PAD, 32.0) }) { mut v =>
+            let words = t(s.lang, "专辑加载失败", "Couldn't load the albums")
+            if albums.list.is_empty() {
+                let g = works_grid(w, 0)
+                match albums.load {
+                    .Here => nothing_here(mut v, c, t(s.lang, "暂无专辑", "No albums"))
+                    .Failed(_) => failed_here(s, mut v, c, words, .Again)
+                    _ => cards_bones(mut v, c, "bones", SIDEBAR_W + 1.0 + PAGE_PAD, Grid { n: 3 * g.cols, ..g }, false)
+                }
+                return
+            }
+            // Until the head's height is known, all the rows are drawn that it could leave in sight.
+            let (from, tall) = if above < 0.0 { (y - 432.0, view + 432.0) } else { (y - above, view) }
+            card_grid(mut v, "albums", works_grid(w, albums.list.len()), from, tall, |mut _v, _i, side| album_card_h(side)) { mut v, i, side =>
+                album_card(s, mut v, c, "card", albums.list[i], side, false)
+            }
+            match albums.load {
+                .Coming => more_foot(s, mut v, c, "", .Again)
+                .Failed(_) => more_foot(s, mut v, c, words, .Again)
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The covers such a page shows in a window of `win` points (covers_shown).
+pub fn heads_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
+    let h = head_of_page(s)
+    let (w, view) = page_room(win)
+    // The day's cover is painted, in the colours of its songs.
+    if h.kind == .Daily { for key in daily_wants(s, 0.0) { out.push(key.clone()) } } else if !h.pic.is_empty() { out.push(Wanted { img: h.pic.clone(), size: .Card }) }
+    if on_works(s) {
+        let p = s.panes[Area.Page.ix()]
+        return grid_wants(mut out, s.shelf.albums.list, works_grid(w, s.shelf.albums.list.len()), p.y - std.num.max(p.head, 0.0), view)
+    }
+    // The songs of an album have no covers of their own.
+    if h.kind != .Album { want_page_rows(mut out, s, win) }
+}
+
+// ---- The head of a page ----
+
+/// How much a platform says there is, 0 when it says nothing.
+priv fn count_of(text: str) -> u64 {
+    let n: Option<u64> = try std.num.parse_u64(text.trim())
+    n ?? 0
+}
+
+/// What the head of a page says about `h` under its name: who made it, how much it is and how often it was played, as far as that is known. An album's
+/// singers are not among it: cover_head draws them as links.
+pub fn head_meta(h: Head, lang: Lang) -> str {
+    let (songs, albums) = (count_of(h.count), count_of(h.albums))
+    let many = if h.count.is_empty() { "" } else { songs_of(songs, lang) }
+    match h.kind {
+        .Artist => {
+            let own = if songs == 0 { "" } else { t(lang, "$songs 首歌曲", many) }
+            dotted(own, if albums == 0 { "" } else { t(lang, "$albums 张专辑", if albums == 1 { "1 album" } else { "$albums albums" }) })
+        }
+        .Album => dotted(h.date, many)
+        _ => {
+            let plays = plays_text(h.plays, lang)
+            dotted(dotted(h.by, many), if plays.is_empty() { "" } else { t(lang, "$plays 次播放", "$plays plays") })
+        }
+    }
+}
+
+/// The picture of a page's head is this wide and high.
+priv const HEAD_ART: f32 = 212.0
+
+/// The head of the page of a playlist, a chart, an album, an artist or the day, `w` points wide: its picture, what it is, its name, what is known about
+/// it and what the platform writes about it, over the buttons that `actions` draws side by side. The card that opened the page knew all this already.
+pub fn cover_head(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, w: f32, actions: |mut ui.View<Msg>| -> ()) {
+    let day = h.kind is .Daily
+    let r: f32 = match h.kind { .Artist => HEAD_ART / 2.0, .Daily => 0.07 * HEAD_ART, _ => 14.0 }
+    let pad = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if h.kind is .Artist { 8.0 } else { 26.0 } }
+    v.row("cover-head", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 28.0, align: .End, pad }) { mut v =>
+        v.stack("cover", ui.Box { w: .Fixed { pt: HEAD_ART }, h: .Fixed { pt: HEAD_ART } }) { mut v =>
+            cast(mut v, "shade", 18.0, 40.0, 10.0, r, if c.is_dark { 0.5 } else { 0.15 })
+            if day {
+                day_art(s, mut v, HEAD_ART, r)
+            } else if s.page == .Love {
+                love_art(mut v, c, "art", HEAD_ART, r)
+            } else if h.kind is .Board && h.pic.is_empty() {
+                board_tile(mut v, c, h.id, h.name, HEAD_ART, r)
+            } else {
+                art(mut v, c, "art", card_pic(s, h.pic), HEAD_ART, r)
+            }
+        }
+        let room = w - HEAD_ART - 28.0
+        v.col("words", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 8.0 }) { mut v =>
+            let kind = match h.kind {
+                .List => if s.page == .Love { t(s.lang, "收藏", "Saved") } else { t(s.lang, "歌单", "Playlist") }
+                .Board => dotted(t(s.lang, "榜单", "Chart"), h.date)
+                .Album => t(s.lang, "专辑", "Album")
+                .Artist => t(s.lang, "歌手", "Artist")
+                .Daily => ""
+            }
+            if !day { text_block(mut v, "kind", kind, room, 1, 16.0, 12.0, ui.FACE_SEMIBOLD, c.accent) }
+            text_block(mut v, "name", h.name, room, 2, 40.0, 30.0, ui.FACE_BOLD, c.title)
+            // The line keeps its place while nothing is known yet.
+            v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: 17.33 }, align: .Center }) { mut v =>
+                match h.kind {
+                    .Album => album_meta(s, mut v, c, h, room)
+                    .Daily => if !s.net.daily.list.is_empty() { words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, c.muted) }
+                    _ => {
+                        let known = if s.page == .Love { t(s.lang, "${h.count} 首单曲", songs_of(count_of(h.count), .En)) } else { head_meta(h, s.lang) }
+                        words(mut v, "words", known, 13.0, ui.FACE_REGULAR, c.muted)
+                    }
+                }
+            }
+            let about = h.words.replace("\r", "").replace("\n", " ").trim()
+            if !about.is_empty() {
+                v.col("about", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    text_block(mut v, "about-lines", about, room, 2, 18.125, 12.5, ui.FACE_REGULAR, c.muted)
+                }
+            }
+            let over = ui.Insets { left: 0.0, top: if day { 8.0 } else { 10.0 }, right: 0.0, bottom: 0.0 }
+            v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 + over.top }, gap: 10.0, align: .Center, pad: over }) { mut v => actions(mut v) }
+        }
+    }
+}
+
+/// What is known about an album, in one line of `room` points: its singers, each a link to its page, its day, its songs, and its company when there is
+/// room for that. Where even the first of it is too long it is a line of words without links.
+priv fn album_meta(s: State, mut v: ui.View<Msg>, c: Palette, h: Head, room: f32) {
+    let face = font(13.0, ui.FACE_REGULAR)
+    let by = h.by.replace("、", ", ")
+    let known = head_meta(h, s.lang)
+    let tail = if v.measure_text(dotted(dotted(by, known), h.company), face) < room { dotted(known, h.company) } else { known }
+    let line = dotted(by, tail)
+    if by.is_empty() || v.measure_text(line, face) >= room { return words(mut v, "words", line, 13.0, ui.FACE_REGULAR, c.muted) }
+    let look = v.style(ui.Style { font: face, color: .Some(c.muted) })
+    let names = h.by.split("、")
+    for i in 0..names.len() {
+        let name = names[i]
+        if i > 0 { v.text("comma-$i", ", ", look) }
+        let hot = v.hover_within(v.scope_id().child("singer-$i"))
+        v.row("singer-$i", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+            press(s, mut v, .Open(Head { kind: .Artist, id: "", name: "$name" }))
+            v.describe(0u8, name)
+            v.text("name", name, if hot { v.style(ui.Style { font: face, color: .Some(c.text) }) } else { look })
+        }
+    }
+    if !tail.is_empty() { v.text("rest", " · $tail", look) }
+}
