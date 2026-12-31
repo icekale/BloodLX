@@ -24,11 +24,6 @@ priv fn task_states(s: State) -> str {
     std.text.join(out, "")
 }
 
-/// A button of the row `i`.
-priv fn task_way(i: u64, key: str) -> ui.Id {
-    ui.Id.index(Area.Page.id().child("list").child("body").child("tasks").child("task"), i).child("ways").child(key)
-}
-
 test "a download is held back, goes on and is tried again at its place, and the one on its way lets go of its request" {
     let s = four_tasks()
     take_task(mut s, .Pause("tx:0"))
@@ -119,23 +114,53 @@ test "a row's buttons answer the pointer and the keyboard, and say which song th
         let sh = ui.Window.headless(ui.tokens.Theme.Light)
         settle_page(mut w, mut sh, mut s)
         for (i, said) in [(0u64, "Pause N0"), (1, "Pause N1"), (2, "Resume N2"), (3, "Retry N3")] {
-            assert w.a11y.speak(task_way(i, "again")).contains(said) && w.a11y.speak(task_way(i, "cancel")).contains("Cancel N$i")
+            assert w.a11y.speak(task_way("tx:$i", "again")).contains(said) && w.a11y.speak(task_way("tx:$i", "cancel")).contains("Cancel N$i")
         }
-        tab_to(mut w, mut sh, mut s, task_way(1, "again"))
+        tab_to(mut w, mut sh, mut s, task_way("tx:1", "again"))
         live_key(mut w, mut sh, mut s, .Space)
         assert task_states(s) == "RPPF"
         live_key(mut w, mut sh, mut s, .Tab)
-        assert s.ring == task_way(1, "cancel")
+        assert s.ring == task_way("tx:1", "cancel")
         live_key(mut w, mut sh, mut s, .Enter)
         assert task_states(s) == "RPF"
-        click_id(mut w, mut s, task_way(2, "again"))
+        click_id(mut w, mut s, task_way("tx:3", "again"))
         assert task_states(s) == "RPW"
         lay_out(mut w, mut sh, s)
-        click_id(mut w, mut s, task_way(0, "cancel"))
+        click_id(mut w, mut s, task_way("tx:0", "cancel"))
         assert task_states(s) == "PW"
         lay_out(mut w, mut sh, s)
         click_id(mut w, mut s, head_pill(0, "cancel-all"))
         assert s.downloads.is_empty() && s.local.tab is .Saved
+    }
+}
+
+test "a button is about its own song while the rows move up, and the keyboard goes on with the next one after a song is given up" {
+    provide { playback.Native } {
+        let s = four_tasks()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        // The song on its way is saved while the button of the next one is held down.
+        let (x, y) = middle(w, task_way("tx:1", "cancel"))
+        live(mut w, mut sh, mut s, .Move { x, y })
+        live(mut w, mut sh, mut s, .Down { x, y })
+        task_done(mut s, "Downloaded")
+        lay_out(mut w, mut sh, s)
+        live(mut w, mut sh, mut s, .Up { x, y })
+        assert task_states(s) == "WPF"
+        tab_to(mut w, mut sh, mut s, task_way("tx:2", "cancel"))
+        let _ = s.downloads.try_remove(0)
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == task_way("tx:2", "cancel")
+        live_key(mut w, mut sh, mut s, .Enter)
+        settle_page(mut w, mut sh, mut s)
+        assert task_states(s) == "F" && s.ring == task_way("tx:3", "cancel")
+        // With the last row the one before it has the keyboard.
+        s.downloads = [Task { track: net_song(4) }, Task { track: net_song(3) }]
+        settle_page(mut w, mut sh, mut s)
+        live_key(mut w, mut sh, mut s, .Enter)
+        settle_page(mut w, mut sh, mut s)
+        assert task_states(s) == "W" && s.ring == task_way("tx:4", "cancel")
     }
 }
 
@@ -145,7 +170,7 @@ test "a download's row is lit wherever the pointer is on it, and not from the ga
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Light)
         settle_page(mut w, mut sh, mut s)
-        let (x, y) = middle(w, task_way(1, "cancel"))
+        let (x, y) = middle(w, task_way("tx:1", "cancel"))
         let lit: Vec<str> = Vec.new()
         // On a button of the second row, on its words, in the gap, on the next row, and under the last one.
         for (dx, dy) in [(0.0f32, 0.0f32), (-400.0, 0.0), (-400.0, 35.0), (-400.0, 70.0), (-400.0, 210.0)] {
@@ -167,7 +192,7 @@ test "a song that is saved cannot be held back while its words come: Tab goes pa
             settle_page(mut w, mut sh, mut s)
             tab_to(mut w, mut sh, mut s, head_pill(0, "cancel-all"))
             live_key(mut w, mut sh, mut s, .Tab)
-            assert s.ring == task_way(0, next)
+            assert s.ring == task_way("tx:0", next)
         }
     }
 }
@@ -186,7 +211,7 @@ test "of many downloads only the rows in sight are built, and their covers asked
         // A new visit jumps there at once.
         s.panes[Area.Page.ix()].visit += 1
         settle_page(mut w, mut sh, mut s)
-        assert w.rect_of(task_way(40, "again")) is .None && w.rect_of(task_way(50, "again")) is .Some(_) && w.rect_of(task_way(80, "again")) is .None
+        assert w.rect_of(task_way("s40", "again")) is .None && w.rect_of(task_way("s50", "again")) is .Some(_) && w.rect_of(task_way("s80", "again")) is .None
         let out: Vec<Wanted> = Vec.new()
         task_wants(mut out, s, ui.Size { w: WINDOW_W, h: WINDOW_H })
         assert out.len() < 14
