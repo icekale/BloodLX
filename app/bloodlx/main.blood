@@ -117,10 +117,8 @@ pub enum Msg {
     Poll
     /// The play page opened or closed.
     ToggleNow
-    /// The play page's tab: 0 the lyrics, 1 the stage, 2 the songs to play next, 3 the wall.
-    NowTab(u64)
-    /// The lyric size slider on the play page, at this share of its width.
-    LyricSize(f32)
+    /// The size of the lyrics on the play page, in points.
+    LyricSize(u64)
     /// The settings switch for a lyric line's translation.
     ToggleTranslation
     /// Settings: equalizer band `u64` set to this gain in dB, and all ten back to 0.
@@ -196,8 +194,6 @@ pub enum Msg {
     MoveWindow
     /// The sidebar's playlists fold away, or come back.
     FoldLists
-    /// The queue pane's wheel: the points it moves by, and the largest offset it can take (QueueScroll).
-    QueueScroll(f32, f32)
     /// A row's menu opened, or closed, and the item of it the keyboard is on, counted from the top (↑ and ↓).
     OpenMenu(u64)
     CloseMenu
@@ -280,7 +276,7 @@ pub struct State {
     /// Whether a lyric line shows its translation under it, on the lyric tab and the stage.
     pub show_translation: bool = true
     /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set by the slider on the play page.
-    pub lyric_size: u64 = 30
+    pub lyric_size: u64 = LYRIC_SIZE
     /// Whether the colours behind the play page move, and whether the progress is drawn as a wave; else it is a plain bar.
     pub flow: bool = true
     pub wave: bool = true
@@ -327,10 +323,8 @@ pub struct State {
     pub online_covers: Map<str, Vec<u8>> = Map.new()
     /// The covers of rows, cards and the play page, by address (pics.blood).
     pub pics: Pics = Pics {}
-    /// The play page is shown in place of the page.
+    /// The play page lies over the window.
     pub now_open: bool = false
-    /// The play page's tab: 0 the lyrics, 1 the stage, 2 the songs to play next.
-    pub now_tab: u64 = 0
     /// The stage's style: STYLE_FLOW, STYLE_STEPS or STYLE_TILT.
     pub stage_style: u64 = 0
     /// The picture of the song that plays, as the window holds it: the song it is for ("" when none), and its image when it has one.
@@ -396,7 +390,7 @@ pub struct State {
     /// Files and folders to open, given at start, dropped on the window or sent by a second start; the window's loop opens them (open_paths).
     pub given: Vec<str> = []
     /// The parts that scroll by themselves (Area). None of this group is kept across runs.
-    pub panes: [Pane; 3] = [Pane {}; 3]
+    pub panes: [Pane; 4] = [Pane {}; 4]
     /// The hint of the button under the pointer, and what is open over the player bar.
     pub hint: Hint = Hint {}
     pub pop: Pop = .None
@@ -417,8 +411,6 @@ pub struct State {
     /// The row whose menu is open, and the item the keyboard is on, counted from the top. Not kept across runs.
     pub menu: Option<u64> = .None
     pub menu_pick: u64 = 0
-    /// How far the queue pane is scrolled, in points from the song playing on. Not kept across runs.
-    pub queue_y: f32 = 0.0
 }
 
 /// What a message does to the state; the window only draws the result. Playback goes through the `playback` package.
@@ -532,11 +524,14 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Hint(words, x, y, w, h) => s.hint = Hint { words: words.clone(), at: ui.Rect { x, y, w, h }, shown: false, run: s.hint.run + 1 }
         .HintShow(run) => if run == s.hint.run { s.hint.shown = true }
         .HintOff => s.hint = Hint { run: s.hint.run + 1 }
-        .Beat => s.beating = false
+        .Beat => {
+            s.beating = false
+            // The words of the play page light up with the song, not up to a quarter second after it.
+            if s.now_open { tick(mut s) }
+        }
         // The window moves in the window loop, which holds it.
         .MoveWindow => {}
         .FoldLists => s.lists_shut = !s.lists_shut
-        .QueueScroll(dy, most) => s.queue_y = std.num.clamp(s.queue_y + dy, 0.0, most)
         .OpenMenu(i) => {
             s.menu = .Some(i)
             s.menu_pick = 0
@@ -545,7 +540,6 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .MenuPick(k) => s.menu_pick = k
         // The focus moves in the window loop, which holds the commands.
         .FocusSearch => if s.page == .Search { s.now_open = false } else { update(mut s, .Go(.Search)) }
-        .NowTab(t) => s.now_tab = t
         .StageStyle(k) => s.stage_style = k
         .Wall => s.wall_timer = false
         .SourcePath(p) => s.source_path = p.clone()
@@ -583,7 +577,10 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .PickMusicDir | .ReadMusicDir | .PickFiles | .OpenGiven => {}
         .OpenRemote(i) => if s.remote.get_cloned(i) is .Some(e) && e.dir { open_folder(mut s, e.href) }
         .RemoteUp => if configured(s.webdav.clone()) { open_folder(mut s, parent_of(s.remote_path.clone(), root_of(s.webdav.url.clone()))) }
-        .SeekLine(ms) => seek_to_ms(mut s, ms)
+        .SeekLine(ms) => {
+            s.now.browse = .None
+            seek_to_ms(mut s, ms)
+        }
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .SetTheme(m) => s.theme = m
@@ -610,7 +607,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .SeekBy(ms) => seek_by(mut s, ms)
         .VolumeBy(d) => set_volume(mut s, clamp01(s.volume + d))
         .Stay => {}
-        .LyricSize(r) => s.lyric_size = lyric_size_at(r)
+        .LyricSize(n) => s.lyric_size = std.num.clamp(n, LYRIC_MIN, LYRIC_MAX)
         .ToggleTranslation => s.show_translation = !s.show_translation
         .SetEq(b, db) => set_eq(mut s, b, db)
         .ResetEq => reset_eq(mut s)
@@ -923,8 +920,14 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         }
         v.key(.Escape, plain, .AddCancel)
     } else if s.now_open {
-        v.key(.Up, plain, .VolumeBy(0.05))
-        v.key(.Down, plain, .VolumeBy(-0.05))
+        // The lyrics and the queue scroll by these keys (lyric_pane, queue_pane).
+        if s.now.pane is .Stage | .Wall {
+            v.key(.Up, plain, .VolumeBy(0.05))
+            v.key(.Down, plain, .VolumeBy(-0.05))
+        }
+        let vp = v.vp()
+        let digits: [u32; 4] = ['1', '2', '3', '4']
+        for i in 0u64..4 { v.key(.Char { ch: digits[i] }, cmd, pane_msg(s, vp.w, vp.h, NOW_PANES[i])) }
     } else {
         let p = s.panes[Area.Page.ix()]
         let screen = std.num.max(p.view - 40.0, p.view / 2.0)
@@ -945,10 +948,10 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(.Char { ch: ',' }, cmd, .Go(.Settings))
     v.key(.Left, cmd, .Prev)
     v.key(.Right, cmd, .Next)
-    if s.queue.at is .Some(i) { v.key(.Char { ch: 'd' }, cmd, .Love(i)) }
+    if s.queue.at is .Some(i) { v.key(.Char { ch: 'd' }, cmd, if s.now_open { .Now(.Love(i)) } else { .Love(i) }) }
     if can_go_back(s) { v.key(.Char { ch: '[' }, cmd, .Back) }
     // The keys of what lies over the page come first (pop_layer, song_menu), and the list picker's Escape above.
-    if s.now_open { v.key(.Escape, plain, .Back) }
+    if s.now_open { v.key(.Escape, plain, if s.now.pop { .Now(.Pop(false)) } else { .Back }) }
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PLAY }, plain, .Toggle)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_NEXT }, plain, .Next)
     v.key(ui.KeyIn.Hotkey { id: MEDIA_PREV }, plain, .Prev)
@@ -1035,13 +1038,6 @@ priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
     }
 }
 
-/// How often the window ticks: as often as the words on the play page need while they show, otherwise a quarter second.
-/// The queue and the wall show no words, and the progress line still moves.
-priv fn tick_ms(s: State) -> i64 {
-    let words = s.now_open && s.now_tab < 2
-    if !words { 250 } else { stage_wait(s.lrc, shown_ms(s), stage_lead(s.stage_style)).to_i64() }
-}
-
 /// The master volume: kept in the state, and applied to the output when there is one.
 priv fn set_volume(mut s: State, v: f32) needs { playback.Native } {
     s.volume = v
@@ -1115,7 +1111,7 @@ priv fn reset_eq(mut s: State) needs { playback.Native } {
     }
 }
 
-/// Every quarter second while a song plays: where it is, and on to the next one when it has ended.
+/// Every quarter second while a song plays, and with every picture of the play page: where it is, and on to the next one when it has ended.
 priv fn tick(mut s: State) needs { playback.Native } {
     match s.song.take() {
         .Some(snd) => {
@@ -2171,6 +2167,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     refresh_lyric(mut st)
     refresh_cover(mut st, host)
+    now_tick(mut st, host, ui.WindowHost.now_ns())
     if wall_tick(mut st, host) { c.after(std.time.millis(50), .Wall) }
     // What the page shows is asked for by itself, however the page was opened.
     need(mut st)
@@ -2182,23 +2179,23 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
-        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) => {}
+        .Hint(_, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Wall | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) => {}
         _ => {
             st.hint.shown = false
             st.hint.run += 1
         }
     }
     if side_row_of(st) is .Some(i) { st.side_row = i }
-    // The wave of the progress bar moves with every picture. A window that is hidden draws none, and this keeps its loop from spinning.
-    if st.playing && !st.beating {
+    // The wave of the progress bar and the play page move with every picture. A window that is hidden draws none, and this keeps its loop from spinning.
+    if (st.playing || now_busy(st)) && !st.beating {
         st.beating = true
         c.after(std.time.millis(16), .Beat)
     }
     if st.playing && !was {
         st.timer += 1
-        c.after(std.time.millis(tick_ms(st)), .Tick(st.timer))
+        c.after(std.time.millis(250), .Tick(st.timer))
     } else if st.playing && ticked {
-        c.after(std.time.millis(tick_ms(st)), .Tick(st.timer))
+        c.after(std.time.millis(250), .Tick(st.timer))
     }
     c
 }
@@ -2212,7 +2209,7 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     s.pressed = scene.pressed()
     s.ring = ring
     let at = scene.rect_of(ring)
-    for a in [Area.Page, Area.Side, Area.Queue] {
+    for a in AREAS {
         let .Some(view) = scene.rect_of(a.id()) else { continue }
         let list = a.id().child("list").child("body")
         let .Some(body) = scene.rect_of(list) else { continue }
@@ -2238,9 +2235,15 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
                 p.visit += 1
             }
         }
+        // The queue of the play page goes along with the song that plays, as far as it must.
+        if a is .Now && s.now.reveal && s.queue.at is .Some(i) && scene.rect_of(now_id()) is .Some(r) {
+            s.now.reveal = false
+            p.take(.To(songs_reveal(p.y, i, view.h, now_places(r.w, r.h).head())))
+            news = true
+        }
         s.panes[a.ix()] = p
     }
-    let ring_at = if is_row(s, ring) { Option<ui.Rect>.None } else { at }
+    let ring_at = if is_row(s, ring) || s.now_open && !now_ringed(ring) { Option<ui.Rect>.None } else { at }
     if ring_at != s.ring_at {
         s.ring_at = ring_at
         news = true
