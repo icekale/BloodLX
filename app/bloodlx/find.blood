@@ -271,22 +271,26 @@ pub fn all_songs(s: State) -> Vec<Track> {
     out
 }
 
-/// The artist whose name was searched for, or else the album.
+/// The artist whose name was searched for, or else the album, among the first ones found.
 pub fn found_entity(s: State) -> Option<Head> {
     let words = lower_ascii(s.net.find.words)
-    for h in s.net.find.artists.list { if lower_ascii(h.name) == words { return .Some(h.clone()) } }
-    for h in s.net.find.albums.list { if lower_ascii(h.name) == words { return .Some(h.clone()) } }
+    if named(s.net.find.artists.list, words) is .Some(h) { .Some(h) } else { named(s.net.find.albums.list, words) }
+}
+priv fn named(list: [Head], words: str) -> Option<Head> {
+    for i in 0..std.num.min(list.len(), 20) { if lower_ascii(list[i].name) == words { return .Some(list[i].clone()) } }
     .None
 }
 
 /// The parts it shows for the answers that are here, and how high each is in a window `win_w` wide. The songs are among them even while they come, or when
-/// a platform has none, as the platforms stand at their title.
+/// a platform has none, as the platforms stand at their title: those of the platform before leave their room then, so that nothing below them moves.
 pub fn find_parts(s: State, win_w: f32) -> Vec<(Part, f32)> {
     let out: Vec<(Part, f32)> = []
     let f = s.net.find
+    let n = songs_in_all(s)
+    let left = f.stood.saturating_sub(n).to_f32() * TRACK_H
     if found_entity(s) is .Some(_) { out.push((.Strip, 104.0)) }
-    out.push((.Songs, 50.0 + songs_in_all(s).to_f32() * TRACK_H))
-    if f.songs.load != .Here { out.push((.Foot, FOOT_H)) } else if f.songs.list.is_empty() { out.push((.Nothing, NOTHING_H)) }
+    out.push((.Songs, 50.0 + n.to_f32() * TRACK_H))
+    if f.songs.load != .Here { out.push((.Foot, std.num.max(FOOT_H, left))) } else if n == 0 { out.push((.Nothing, std.num.max(NOTHING_H, left))) }
     let g = found_grid(.Albums, win_w, f.albums.list.len())
     if g.n > 0 { out.push((.Albums, 50.0 + album_card_h(g.side()))) }
     if mine_in_all(s) > 0 { out.push((.Mine, 50.0 + mine_in_all(s).to_f32() * TRACK_H)) }
@@ -305,9 +309,13 @@ pub fn row_top(s: State, win_w: f32, i: u64) -> f32 {
     top
 }
 pub fn row_at_y(s: State, win_w: f32, y: f32) -> Option<u64> {
-    for i in 0..songs_in_all(s) + mine_in_all(s) {
-        let top = row_top(s, win_w, i)
-        if y >= top && y < top + TRACK_H { return .Some(i) }
+    let top = PAGE_TOP
+    for (part, h) in find_parts(s, win_w) {
+        let below = y - top - 50.0
+        if (part == .Songs || part == .Mine) && below >= 0.0 && y < top + h {
+            return .Some((below / TRACK_H).to_u64() + if part == .Mine { songs_in_all(s) } else { 0u64 })
+        }
+        top += h
     }
     .None
 }
@@ -339,8 +347,10 @@ priv fn all_tab(s: State, mut v: ui.View<Msg>, c: Palette, view: f32) {
                             let cols = columns(s, win_w)
                             for i in 0..songs_in_all(s) { track_row(s, mut v, c, cols, songs[i], i, songs[i].id == live) }
                         }
-                        .Foot => foot_of(s, mut v, c, f.songs.load, true, search_failed(s, f.songs.load))
-                        .Nothing => nothing_found(s, mut v, c)
+                        .Foot => v.col("foot-room", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .Center }) { mut v =>
+                            foot_of(s, mut v, c, f.songs.load, true, search_failed(s, f.songs.load))
+                        }
+                        .Nothing => v.col("none-room", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .Center }) { mut v => nothing_found(s, mut v, c) }
                         .Albums => {
                             in_line(mut v, "albums-title", 50.0) { mut v =>
                                 result_title(s, mut v, c, "albums", find_name(.Albums, s.lang), .Some(.FindIn(.Albums)))
