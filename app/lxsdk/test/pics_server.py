@@ -14,21 +14,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
-        global now, most
-        with lock:
-            now += 1
-            most = max(most, now)
         try:
             self.answer()
         except (BrokenPipeError, ConnectionResetError):
             pass
-        with lock:
-            now -= 1
 
     def answer(self):
+        global now, most
         path = self.path
         if path.startswith("/late/"):
+            with lock:
+                now += 1
+                most = max(most, now)
             time.sleep(0.1)
+            with lock:
+                now -= 1
         if path == "/slow":
             time.sleep(3)
         if path == "/gone":
@@ -42,8 +42,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, bytes(500), length=1000)
         if path.startswith("/to?"):
             return self.send(302, b"", to=path[4:])
-        if path == "/most":
-            return self.send(200, str(most).encode())
+        if path == "/most":  # the most /late/ pictures asked for at the same time since the last /most
+            with lock:
+                body, most = str(most).encode(), 0
+            return self.send(200, body)
         self.send(200, path.encode("latin-1"))
 
     def send(self, status, body, length=0, to=None):

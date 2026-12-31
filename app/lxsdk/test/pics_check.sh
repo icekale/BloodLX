@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks the picture job of qjs_lx.c against a server on this computer: many pictures at once, pictures that fail without harm to the
-# others, addresses that try to be more than an address, a curl too old for the options, a stop, and a request of the SDK's job beside a
-# batch. Prints one line per failed check, then a summary.
+# others, addresses that try to be more than an address, curls too old for the options, a stop, and a request of the SDK's job beside
+# a batch. Prints one line per failed check, then a summary.
 # usage: test/pics_check.sh   (run from app/lxsdk, after: clang -std=c17 -O2 -Ivendor/include -Inative -o /tmp/pics_tool test/pics_tool.c native/*.c vendor/lib/libqjs.a -lm -lpthread)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -43,22 +43,33 @@ good() {
   rm -f "$out/space" "$out/newline"
   check "$(cd "$out" && ls | grep -v '^p[0-9]*$' | tr '\n' ' ')" "moved quote " "$name: what failed left no file, and no address became an option"
 }
+# How many of the late pictures were asked for at the same time since the last time this was asked.
+at_once() {
+  local most
+  most=$(curl -s "$at/most")
+  if [ "$most" -gt 8 ]; then echo "$most"; elif [ "$most" -gt 1 ]; then echo several; else echo one; fi
+}
 batch "$dir/new"
 good "$dir/new" "curl"
-most=$(curl -s "$at/most")
-check "$([ "$most" -gt 1 ] && [ "$most" -le 8 ] && echo ok || echo "$most")" ok "no more than 8 at once, and more than one"
+check "$(at_once)" several "no more than 8 at once, and more than one"
 
-# A curl from before --parallel, as old Windows has it: it ends with 2 when it is given an option it does not know.
-mkdir "$dir/bin"
-cat > "$dir/bin/curl" <<OLD
+# A curl that ends with 2 when it is given an option it does not know.
+older() {
+  local name=$1 unknown=$2
+  mkdir "$dir/bin $name"
+  cat > "$dir/bin $name/curl" <<OLD
 #!/bin/bash
-for a in "\$@"; do case "\$a" in --parallel*|--remove-on-error) echo refused >> "$dir/refused"; exit 2;; esac; done
+for a in "\$@"; do case "\$a" in $unknown) exit 2;; esac; done
 exec $(command -v curl) --remove-on-error "\$@"
 OLD
-chmod +x "$dir/bin/curl"
-PATH="$dir/bin:$PATH" batch "$dir/old"
-check "$(cat "$dir/refused")" refused "the old curl was asked once with the new options"
-good "$dir/old" "old curl"
+  chmod +x "$dir/bin $name/curl"
+  PATH="$dir/bin $name:$PATH" batch "$dir/$name"
+  good "$dir/$name" "$name"
+}
+older "curl before 7.83" "--remove-on-error"
+check "$(at_once)" several "a curl before 7.83 still loads more than one at once"
+older "curl before 7.66" "--remove-on-error|--parallel*"
+check "$(at_once)" one "a curl before 7.66 loads one after the other"
 
 # A folder that is not there: the batch ends, and nothing is written.
 "$tool" get "$dir/none" "$at/pic/x" x
