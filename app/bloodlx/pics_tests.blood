@@ -486,6 +486,32 @@ test "the folder of covers loses its oldest covers when it is too large, and no 
     }
 }
 
+test "the thread empties the folder when it is asked to, between the questions before and after, and leaves what is not ours" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-pics-wipe")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for name in [pic_file("a"), pic_file("b"), "mine.jpg"] { std.sys.write_text(std.path.join(dir, name), "x")? }
+        let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
+        defer asks.release()
+        let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+        defer got.release()
+        for (n, file) in [(1u64, "none.pic"), (2, ""), (3, "none.pic")] { let _ = asks.try_send(PicAsk { key: row(n), file: file.clone() }) }
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let thread = fork {
+                    provide { std.sys.Host } { pics_work(dir, asks, got) }
+                }
+                defer thread.join_ok()
+                defer asks.close()
+                assert got.recv()?.key == row(1) && got.recv()?.key == row(3)
+                let left = std.sys.Fs.list(dir)?
+                assert left.len() == 1 && left[0].name == "mine.jpg"
+            }
+        }
+    }
+}
+
 test "the thread keeps the folder small, once nothing was asked of it for two seconds" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-pics-rest")?
