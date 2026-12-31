@@ -70,13 +70,30 @@ pub fn Head.fill(mut h: Head, from: Head) {
     if !from.company.is_empty() { h.company = from.company.clone() }
 }
 
+/// What the page of an artist lists: the songs heard most, the newest ones, or the albums.
+@derive(Copy, Eq)
+pub enum ArtistTab { Hot, Newest, Albums }
+
 /// The playlist, chart, album or artist on its page.
 pub struct Shelf {
     pub head: Head = Head { kind: .List, id: "", name: "" }
     pub songs: Paged<Track> = Paged {}
-    /// An artist's albums, and whether the page shows them and not the songs.
+    /// An artist's newest songs and albums, which are asked for when their tab is opened first, and the tab open now.
+    pub newest: Paged<Track> = Paged {}
     pub albums: Paged<Head> = Paged {}
-    pub on_albums: bool = false
+    pub tab: ArtistTab = .Hot
+}
+
+/// What an artist's page lists now. While its id is looked up by its name, or was not found, that answer stands where the songs heard most do.
+pub fn open_tab(s: State) -> ArtistTab { if s.shelf.head.id.is_empty() { .Hot } else { s.shelf.tab } }
+
+/// Whether the page shows an artist's albums in place of songs.
+pub fn on_works(s: State) -> bool { s.page == .Shelf && open_tab(s) == .Albums }
+
+/// Runs `body` over the songs of the playlist, chart, album or artist: the day's are those of the page 首页, an artist's go by the tab, and over the
+/// albums the buttons play the songs heard most.
+pub fn with_shelf<R>(s: State, body: |Paged<Track>| -> R) -> R {
+    if s.shelf.head.kind == .Daily { body(s.net.daily) } else if open_tab(s) == .Newest { body(s.shelf.newest) } else { body(s.shelf.songs) }
 }
 
 /// A page the user can go back to, as it was left.
@@ -149,17 +166,38 @@ pub fn go_back(mut s: State) {
     s.shelf = p.shelf.clone()
     // Its question was dropped when the page was left (useful).
     if s.shelf.songs.load == .Coming { s.shelf.songs.reset() }
+    if s.shelf.newest.load == .Coming { s.shelf.newest.reset() }
     if s.shelf.albums.load == .Coming { s.shelf.albums.reset() }
     // How far it goes is not known before it is drawn, and it goes as far as when it was left.
     s.panes[Area.Page.ix()].y = p.y
 }
 
-/// Keeps the playlist, chart or album of the page as a list of the user's own, with its songs. A list of the same name is not saved twice.
-pub fn save_shelf(mut s: State) {
-    let name = s.shelf.head.name.clone()
-    if s.page != .Shelf || s.shelf.songs.list.is_empty() { return }
-    if named(s.mine.clone(), name) { return say(mut s, t(s.lang, "已有同名列表「$name」。", "A playlist named $name is already there.")) }
-    add_list(mut s, UserList { name: name.clone(), tracks: s.shelf.songs.list.clone() })
+/// Which of the user's playlists the playlist, chart or album of the page is kept as.
+/// shortcut: known by its name, upgrade when the lists of the user keep the id they came from.
+pub fn kept_at(s: State) -> Option<u64> {
+    for k in 0..s.mine.len() { if s.mine[k].name == s.shelf.head.name { return .Some(k) } }
+    .None
+}
+
+/// The heart of the page: keeps the playlist, chart or album with its songs as a playlist of the user's own, or lets that go. One that holds other
+/// songs by now may be the user's work, so letting it go is asked first.
+pub fn keep_shelf(mut s: State) needs { playback.Native } {
+    let songs = s.shelf.songs.list.clone()
+    if s.page != .Shelf || songs.is_empty() { return }
+    let album = s.shelf.head.kind is .Album
+    match kept_at(s) {
+        .None => {
+            add_list(mut s, UserList { name: s.shelf.head.name.clone(), tracks: songs })
+            say(mut s, if album { t(s.lang, "已收藏专辑", "Album saved") } else { t(s.lang, "已收藏歌单", "Playlist saved") })
+        }
+        .Some(k) => {
+            let kept = s.mine[k].tracks
+            let same = kept.len() == songs.len()
+            for i in 0..std.num.min(kept.len(), songs.len()) { if kept[i].id != songs[i].id { same = false } }
+            if !same { return take_layer(mut s, .Ask(.DeleteList(k))) }
+            remove_list(mut s, k)
+            say(mut s, t(s.lang, "已取消收藏", "Removed from your playlists"))
+        }
+    }
     s.config_dirty = true
-    say(mut s, t(s.lang, "已存成列表「$name」。", "Saved as the playlist $name."))
 }

@@ -47,9 +47,16 @@ test "songs still on their way when a page is left are asked for again when the 
         update(mut s, .Open(Head { kind: .Album, id: "2", name: "B" }))
         s.net.wants = Vec.new()
         update(mut s, .Back)
-        assert s.shelf.songs.load == .None && s.shelf.albums.load == .None
+        assert s.shelf.songs.load == .None
         need(mut s)
-        assert s.net.wants == [Want.Shelf(.Artist, "1", 1), Want.Works("1", 1)]
+        assert s.net.wants == [Want.Shelf(.Artist, "1", 1)]
+        // The same goes for the newest songs and the albums.
+        s.shelf.songs.take(many_songs(3), 1)
+        s.shelf.newest.load = .Coming
+        s.shelf.albums.load = .Coming
+        update(mut s, .Open(Head { kind: .Album, id: "2", name: "B" }))
+        update(mut s, .Back)
+        assert s.shelf.songs.load == .Here && s.shelf.newest.load == .None && s.shelf.albums.load == .None
     }
 }
 
@@ -73,32 +80,16 @@ test "a card plays its songs once they are here, and at once when they are here 
     }
 }
 
-test "the page of the day's songs shows what the home page drew, and waits for it when it is not here" {
+test "the page of the day's songs shows what the home page drew, and asks for it when it is not here" {
     provide { playback.Native } {
         let s = State { page: .Home }
         update(mut s, .Open(Head { kind: .Daily, id: "", name: "每日推荐" }))
-        need(mut s)
-        assert s.net.wants.is_empty() && s.shelf.songs.list.is_empty()
+        for _ in 0..2 { need(mut s) }
+        assert s.net.wants == [Want.Daily("26"), Want.Daily("27")] && page_waits(s)
+        s.net.wants = Vec.new()
         s.net.daily.take(many_songs(30), 1)
         need(mut s)
-        assert s.shelf.songs.list.len() == 30 && !s.shelf.songs.has_more()
-    }
-}
-
-test "an opened playlist is saved as a list of the user's own, once; one without songs saves nothing" {
-    provide { playback.Native } {
-        let s = State { page: .Shelf, shelf: Shelf { head: Head { kind: .List, id: "5", name: "夜" } } }
-        update(mut s, .ListSave)
-        assert s.mine.is_empty() && !s.config_dirty
-        let a = Track { id: "tx:1", name: "A", source: "tx", song_id: "77", tiers: "128k" }
-        let b = Track { id: "kg:2", name: "B", source: "kg", hash: "H2" }
-        s.shelf.songs.take([a.clone(), b.clone()], 1)
-        update(mut s, .ListSave)
-        assert s.mine.len() == 1 && s.mine[0].name == "夜" && s.mine[0].tracks == [a, b] && s.config_dirty
-        assert toasts_said(s) == "已存成列表「夜」。"
-        s.layers.toasts = Vec.new()
-        update(mut s, .ListSave)
-        assert s.mine.len() == 1 && toasts_said(s) == "已有同名列表「夜」。"
+        assert s.net.wants.is_empty() && table_len(s) == 30 && !page_waits(s)
     }
 }
 

@@ -11,11 +11,12 @@ priv fn over(seconds: f32) -> motion.Token {
 
 // ---- What scrolls ----
 
-/// A part of the window that scrolls by itself: the page, the sidebar's lists, the queue over the player bar, and the queue on the play page.
+/// A part of the window that scrolls by itself: the page, the sidebar's lists, the queue over the player bar, the queue on the play page, and the
+/// panel with the words of a page's head in full.
 @derive(Copy, Eq)
-pub enum Area { Page, Side, Queue, Now }
+pub enum Area { Page, Side, Queue, Now, Read }
 
-pub const AREAS: [Area; 4] = [Area.Page, Area.Side, Area.Queue, Area.Now]
+pub const AREAS: [Area; 5] = [Area.Page, Area.Side, Area.Queue, Area.Now, Area.Read]
 
 pub fn Area.ix(a: Area) -> u64 {
     match a {
@@ -23,6 +24,7 @@ pub fn Area.ix(a: Area) -> u64 {
         .Side => 1
         .Queue => 2
         .Now => 3
+        .Read => 4
     }
 }
 
@@ -34,6 +36,7 @@ pub fn Area.id(a: Area) -> ui.Id {
         .Side => window.child("root").child("sidebar").child("area")
         .Queue => window.child("queue-pop").child("queue-place").child("queue-box").child("area")
         .Now => now_id().child("now-pane-at").child("now-pane").child("songs").child("area")
+        .Read => reading_id().child("area")
     }
 }
 
@@ -269,6 +272,10 @@ pub fn black(alpha: f32) -> ui.Color {
     ui.Color.srgb(0u8, 0u8, 0u8, 1.0 - ui.Color.srgb(g, g, g, 1.0).r)
 }
 
+/// Marks that do not end a line, and marks that do not begin one.
+const OPENING: str = "（「『《〈【“‘"
+const CLOSING: str = "，。、；：？！）」』》〉】”’…"
+
 /// Words broken into lines `width` points wide, at most `most` of them; the last one holds what is left. A line breaks between two Chinese
 /// characters, or after a space.
 pub fn lines(mut v: ui.View<Msg>, text: str, face: ui.Font, width: f32, most: u64) -> Vec<str> {
@@ -279,9 +286,14 @@ pub fn lines(mut v: ui.View<Msg>, text: str, face: ui.Font, width: f32, most: u6
     let at = 0u64
     let wide: f32 = 0.0
     while at < text.len && out.len() + 1u64 < most {
-        let end = ui.next_utf8_cluster(bytes, at, text.len)
-        // A word of a language with spaces stays whole.
-        if bytes[at] < 0xE3u8 { while end < text.len && bytes[end] < 0xE3u8 && bytes[end - 1u64] != ' ' { end = ui.next_utf8_cluster(bytes, end, text.len) } }
+        let (last, end) = (at, at)
+        while end == at || end < text.len && (OPENING.contains(text[last..end]) || CLOSING.contains(text[end..ui.next_utf8_cluster(bytes, end, text.len)])) {
+            last = end
+            end = ui.next_utf8_cluster(bytes, end, text.len)
+            if bytes[last] >= 0xE3u8 { continue }
+            // A word of a language with spaces stays whole.
+            while end < text.len && bytes[end] < 0xE3u8 && bytes[end - 1u64] != ' ' { end = ui.next_utf8_cluster(bytes, end, text.len) }
+        }
         wide += v.measure_text(text[at..end], face)
         let blank = if bytes[end - 1u64] == ' ' { v.measure_text(" ", face) } else { 0.0 }
         if wide - blank > width && at > from {

@@ -1,0 +1,288 @@
+namespace bloodlx
+
+/// The page of a playlist, a chart, an album, an artist or the day with `n` songs.
+priv fn headed(kind: Kind, n: u64) -> State {
+    let s = State { page: .Shelf, lang: .En }
+    s.shelf.head = Head { kind, id: if kind == .Daily { "" } else { "1" }, name: "L" }
+    let songs = many_songs(n)
+    if kind == .Daily { s.net.daily.take(songs, 1) } else { s.shelf.songs.take(songs, 1) }
+    s
+}
+
+/// A button in the head of the page, and the choice of what an artist's page lists.
+priv fn head_part_id() -> ui.Id { Area.Page.id().child("list").child("body").child("head") }
+priv fn head_button(key: str) -> ui.Id { head_part_id().child("cover-head").child("words").child("actions").child(key) }
+priv fn tabs_id() -> ui.Id { head_part_id().child("listed").child("tabs") }
+
+/// The first `n` albums of an artist: a0 with the cover p0, and so on.
+priv fn some_albums(n: u64) -> Vec<Head> {
+    let out: Vec<Head> = []
+    for i in 0..n { out.push(Head { kind: .Album, id: "a$i", name: "A$i", pic: "p$i" }) }
+    out
+}
+
+/// The buttons the head shows, by their keys.
+priv fn head_shows(s0: State) -> str {
+    let s = s0.clone()
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    settle_page(mut w, mut sh, mut s)
+    let out: Vec<str> = []
+    for key in ["play", "shuffle", "pick", "keep", "more"] { if w.rect_of(head_button(key)) is .Some(_) { out.push(key.clone()) } }
+    std.text.join(out, " ")
+}
+
+test "the head of each page has the buttons of its kind, and the heart only once there are songs to keep" {
+    let all = "play shuffle pick"
+    for (kind, want) in [(Kind.List, "$all keep"), (Kind.Board, "$all keep"), (Kind.Album, "play pick keep"), (Kind.Artist, "$all"), (Kind.Daily, "$all")] {
+        assert head_shows(headed(kind, 3)) == want
+        assert head_shows(headed(kind, 0)) == want.replace(" keep", "")
+    }
+    assert head_shows(State { page: .Love, loved: many_songs(2) }) == "play shuffle pick"
+    assert head_shows(State { page: .Mine, mine: [UserList { name: "A", tracks: many_songs(2) }] }) == "play shuffle pick more"
+    // Albums cannot be ticked.
+    let s = headed(.Artist, 3)
+    s.shelf.tab = .Albums
+    assert head_shows(s) == "play shuffle"
+}
+
+test "the buttons of the head keep their whole width in the smallest window" {
+    // The stand-in for a font has wider Latin letters than a real one, so this is only for the Chinese labels.
+    let s = headed(.List, 3)
+    s.lang = .Zh
+    let wide: Vec<f32> = []
+    for (win_w, win_h) in [(WINDOW_W, WINDOW_H), (WIN_MIN_W, WIN_MIN_H)] {
+        let w: ui.Scene<Msg> = ui.Scene.new(win_w, win_h)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        for key in ["play", "shuffle", "pick", "keep"] {
+            let .Some(at) = w.rect_of(head_button(key)) else { assert false; return }
+            assert at.x + at.w < win_w
+            wide.push(at.w)
+        }
+    }
+    for i in 0..4 { assert wide[i] == wide[i + 4] }
+}
+
+test "the buttons of the head play the songs in their order or mixed and tick them, by the pointer and by the keyboard, and are off without songs" {
+    provide { playback.Native } {
+        for (keyed, n) in [(false, 5u64), (true, 5u64), (false, 0u64)] {
+            let s = headed(.List, n)
+            s.out = .Some(playback.Engine.offline(48000)?)
+            s.queue.shuffle = true
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            for key in ["play", "shuffle", "pick"] {
+                if keyed {
+                    tab_to(mut w, mut sh, mut s, head_button(key))
+                    live_key(mut w, mut sh, mut s, .Enter)
+                } else {
+                    click_id(mut w, mut s, head_button(key))
+                    settle_page(mut w, mut sh, mut s)
+                }
+                assert s.queue.tracks.len() == n && s.problem.is_empty()
+                if n > 0 && key == "play" { assert s.queue.at == .Some(0) && !s.queue.shuffle }
+                if n > 0 && key == "shuffle" { assert s.queue.at == .Some(0) && s.queue.shuffle && s.queue.given_at() == .Some(0) }
+            }
+            assert s.marks.on == (n > 0) && s.marks.ids.is_empty()
+            finish(mut s)
+        }
+    }
+}
+
+test "the heart keeps a playlist as the user's own and lets it go, and asks first when that holds other songs by now" {
+    provide { playback.Native } {
+        let s = headed(.List, 3)
+        s.lang = .Zh
+        update(mut s, .Head(.Keep))
+        assert s.mine.len() == 1 && s.mine[0].name == "L" && s.mine[0].tracks == many_songs(3) && kept_at(s) == .Some(0) && s.config_dirty
+        assert toasts_said(s) == "已收藏歌单"
+        s.layers.toasts = Vec.new()
+        s.config_dirty = false
+        update(mut s, .Head(.Keep))
+        assert s.mine.is_empty() && kept_at(s) is .None && s.page == .Shelf && s.config_dirty && toasts_said(s) == "已取消收藏"
+        update(mut s, .Head(.Keep))
+        s.mine[0].tracks = many_songs(2)
+        update(mut s, .Head(.Keep))
+        assert s.mine.len() == 1 && s.layers.dialog.open && s.layers.dialog.what is .DeleteList(0)
+        update(mut s, .Layer(.Yes))
+        assert s.mine.is_empty() && s.page == .Shelf
+        // Nothing is kept of a page whose songs are not here.
+        let none = headed(.Album, 0)
+        update(mut none, .Head(.Keep))
+        assert none.mine.is_empty() && !none.config_dirty
+    }
+}
+
+test "the dots of a playlist of the user's own open its menu under them, by the pointer and by the keyboard" {
+    provide { playback.Native } {
+        let s = State { page: .Mine, lang: .En, mine: [UserList { name: "A", tracks: [] }, UserList { name: "B", tracks: many_songs(2) }], mine_open: 1 }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        let .Some(at) = w.rect_of(head_button("more")) else { assert false; return }
+        for keyed in [false, true] {
+            if keyed {
+                tab_to(mut w, mut sh, mut s, head_button("more"))
+                live_key(mut w, mut sh, mut s, .Enter)
+            } else {
+                live(mut w, mut sh, mut s, ui.Input.Move { x: at.x + 17.0, y: at.y + 17.0 })
+                live(mut w, mut sh, mut s, ui.Input.Down { x: at.x + 17.0, y: at.y + 17.0 })
+            }
+            assert menu_line(s) == "Rename…, -, Delete playlist…"
+            let .Some(menu) = s.layers.menu else { assert false; return }
+            assert menu.at.x == at.x && menu.at.y == at.y + 34.0
+            live_key(mut w, mut sh, mut s, .Escape)
+            assert s.layers.menu is .None
+        }
+    }
+}
+
+test "an artist's page asks for each of its lists once, when it is opened, and plays the songs heard most over the albums" {
+    provide { playback.Native } {
+        let s = State { page: .Home, lang: .En }
+        update(mut s, .Open(Head { kind: .Artist, id: "m", name: "A" }))
+        for _ in 0..2 { need(mut s) }
+        assert s.net.wants == [Want.Shelf(.Artist, "m", 1)] && page_waits(s)
+        s.shelf.songs.take(pictured(0, 30), 1)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        s.panes[0].y = 120.0
+        settle_page(mut w, mut sh, mut s)
+        for (slot, tab) in [(1.5f32, ArtistTab.Newest), (2.5f32, ArtistTab.Albums), (1.5f32, ArtistTab.Newest), (0.5f32, ArtistTab.Hot)] {
+            let .Some(tabs) = w.rect_of(tabs_id()) else { assert false; return }
+            let (x, y) = (tabs.x + 3.0 + slot * (tabs.w - 6.0) / 3.0, tabs.y + 16.0)
+            send(mut w, mut s, ui.Input.Move { x, y })
+            send(mut w, mut s, ui.Input.Down { x, y })
+            send(mut w, mut s, ui.Input.Up { x, y })
+            // The head stays where it was.
+            assert s.shelf.tab == tab && s.panes[0].y == 120.0
+            for _ in 0..2 { need(mut s) }
+            if tab == .Newest && s.shelf.newest.page == 0 {
+                assert table_len(s) == 0 && page_waits(s)
+                s.shelf.newest.take(pictured(100, 130), 1)
+            }
+            if tab == .Albums {
+                assert on_works(s) && !page_waits(s) && table_len(s) == 30 && !can_mark(s)
+                s.shelf.albums.take(some_albums(30), 1)
+            }
+            let first = table_track(s, 0)
+            assert first is .Some(t) && t.id == (if tab == .Newest { "s100" } else { "s0" })
+            settle_page(mut w, mut sh, mut s)
+        }
+        assert s.net.wants == [Want.Shelf(.Artist, "m", 1), Want.Newest("m", 1), Want.Works("m", 1)] && !page_waits(s)
+        // An answer that comes after the page was left is for nobody.
+        update(mut s, .Open(Head { kind: .Album, id: "m", name: "A" }))
+        assert !useful(s, .Shelf(.Artist, "m", 2)) && !useful(s, .Newest("m", 2)) && !useful(s, .Works("m", 2))
+    }
+}
+
+test "Back returns to the list an artist's page showed, at its place" {
+    provide { playback.Native } {
+        let s = headed(.Artist, 30)
+        s.shelf.tab = .Albums
+        s.shelf.albums.take(some_albums(30), 1)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        s.panes[0].y = 700.0
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, work_id(12, WINDOW_W))
+        assert s.shelf.head.id == "a12" && s.shelf.tab == .Hot
+        update(mut s, .Back)
+        assert on_works(s) && s.panes[0].y == 700.0
+    }
+}
+
+/// The card of an artist's album in a window `win_w` points wide.
+priv fn work_id(i: u64, win_w: f32) -> ui.Id {
+    let g = works_grid(win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD, 1)
+    Area.Page.id().child("list").child("body").child("works").child("albums").child("row").index(i / g.cols).child("cell").index(i).child("card")
+}
+
+test "such a page asks for the cover of its head and of each row or album that shows, wherever it is scrolled to" {
+    for (kind, works) in [(Kind.List, false), (Kind.Artist, true), (Kind.Album, false)] {
+        for y in [0.0f32, 300.0, 900.0, 2600.0] {
+            let s = State { page: .Shelf }
+            s.shelf.head = Head { kind, id: "1", name: "L", pic: "head" }
+            s.shelf.songs.take(pictured(0, 100), 1)
+            s.shelf.albums.take(some_albums(100), 1)
+            if works { s.shelf.tab = .Albums }
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            w.prefer(ui.MotionPref.Instant)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            s.panes[0].y = y
+            lay_out(mut w, mut sh, s)
+            let wants = covers_shown(s, ui.Size { w: WINDOW_W, h: WINDOW_H })
+            assert wants.contains(Wanted { img: "head", size: .Card })
+            let seen: u64 = 0
+            for i in 0u64..100 {
+                let .Some(at) = w.rect_of(if works { work_id(i, WINDOW_W) } else { row_id(i) }) else { continue }
+                if at.y + at.h <= STRIP_H || at.y >= WINDOW_H - BAR_H { continue }
+                seen += 1
+                // An album's songs have no covers of their own.
+                assert wants.contains(Wanted { img: "p$i", size: if works { .Card } else { .Row } }) == (kind != .Album)
+            }
+            assert seen >= 4 && wants.len() < 60
+        }
+    }
+}
+
+test "songs that did not come are asked for again by the page's button, and so are the day's and an artist's albums" {
+    provide { playback.Native } {
+        for (kind, albums) in [(Kind.List, false), (Kind.Album, false), (Kind.Artist, false), (Kind.Daily, false), (Kind.Artist, true)] {
+            let s = headed(kind, if albums { 1 } else { 0 })
+            if kind == .Daily { s.net.daily = Paged { load: .Failed("x") } } else if !albums { s.shelf.songs = Paged { load: .Failed("x") } }
+            if albums {
+                s.shelf.tab = .Albums
+                s.shelf.albums = Paged { load: .Failed("x") }
+            }
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            let body = Area.Page.id().child("list").child("body")
+            click_id(mut w, mut s, (if albums { body.child("works").child("foot") } else { body.child("failed") }).child("again"))
+            need(mut s)
+            // For albums a line says that they come, for songs there are grey rows.
+            assert page_waits(s) == !albums
+            let songs: Vec<Want> = if kind == .Daily { [Want.Daily("26"), Want.Daily("27")] } else { [Want.Shelf(kind, "1", 1)] }
+            assert s.net.wants == if albums { [Want.Works("1", 1)] } else { songs }
+        }
+    }
+}
+
+test "the head of a page says who made what it shows, how much that is and how often it was played, and leaves out what is not known" {
+    let list = Head { kind: .List, id: "1", name: "L", by: "南岸", count: "12", plays: "56.6万" }
+    let album = Head { kind: .Album, id: "2", name: "A", by: "林间灯", count: "1", date: "2024-05-01", company: "夜航" }
+    let singer = Head { kind: .Artist, id: "3", name: "S", count: "118", albums: "9" }
+    for (h, zh, en) in [
+        (list.clone(), "南岸 · 12 首 · 57万 次播放", "南岸 · 12 songs · 566K plays")
+        (Head { count: "", plays: "0", ..list.clone() }, "南岸", "南岸")
+        (Head { count: "0", plays: "", ..list.clone() }, "南岸 · 0 首", "南岸 · 0 songs")
+        (Head { kind: .Board, by: "", plays: "", ..list.clone() }, "12 首", "12 songs")
+        // The singers of an album stand before this: they lead to their pages.
+        (album, "2024-05-01 · 1 首", "2024-05-01 · 1 song")
+        (singer.clone(), "118 首歌曲 · 9 张专辑", "118 songs · 9 albums")
+        (Head { count: "", albums: "1", ..singer.clone() }, "1 张专辑", "1 album")
+        (Head { count: "0", albums: "", ..singer.clone() }, "", "")
+    ] {
+        assert head_meta(h, .Zh) == zh
+        assert head_meta(h, .En) == en
+    }
+}
+
+test "each singer in the head of an album's page leads to that singer, by the pointer and by the keyboard" {
+    let s = State { lang: .En, query: "head" }
+    // The words end where the cover does, 212 points down; the line with the singers stands 46 points over the buttons.
+    let y = 212.0 - 36.0 - 10.0 - 8.0 - 8.0
+    assert pressed_card(s, 250.0, y) == "open A singer"
+    assert keyed_card(s, 1) == "open A singer" && keyed_card(s, 2) == "open Another" && keyed_card(s, 3) == "all"
+    // Names that do not fit are one line, without links.
+    s.query = "narrow head"
+    assert keyed_card(s, 1) == "all"
+}
