@@ -234,3 +234,78 @@ test "the fast IMDCT agrees with the direct cosine sum, for long and short windo
     }
     assert worst_s < 1e-6
 }
+
+test "a fragmented M4A with its edit list decodes to the same WAV as the plain M4A, and the same duration" {
+    provide { std.sys.Host } {
+        let plain = wav_of(std.sys.Fs.read(testdata("stereo48.m4a"))?)?
+        let frag = wav_of(std.sys.Fs.read(testdata("frag48_edts.m4a"))?)?
+        assert plain.len() > 44 && frag.len() == plain.len()
+        assert frag == plain
+    }
+}
+
+test "a fragmented M4A keeps its AAC setup, its samples, and the priming its edit list names" {
+    provide { std.sys.Host } {
+        let plain = m4a_audio(std.sys.Fs.read(testdata("stereo48.m4a"))?)?
+        let bytes = std.sys.Fs.read(testdata("frag48_edts.m4a"))?
+        let t = m4a_audio(bytes.clone())?
+        assert t.asc.rate == 48000 && t.asc.channels == 2 && t.asc.ext_aot == 0
+        assert t.sizes.len() == 25 && plain.sizes.len() == 25 && t.skip == 1024 && plain.skip == 1024
+        for i in 0..t.sizes.len() {
+            assert t.sizes[i] == plain.sizes[i] && t.offsets[i] + t.sizes[i] <= bytes.len()
+        }
+        let info = info_of(bytes)?
+        assert info.rate == 48000 && info.channels == 2
+    }
+}
+
+test "a fragmented M4A without an edit list keeps the encoder's priming, as its samples are" {
+    provide { std.sys.Host } {
+        let plain = wav_of(std.sys.Fs.read(testdata("stereo48.m4a"))?)?
+        let frag = wav_of(std.sys.Fs.read(testdata("frag48.m4a"))?)?
+        let nobase = wav_of(std.sys.Fs.read(testdata("frag48_nobase.m4a"))?)?
+        // The first 1024 frames (4096 bytes of stereo) are the priming the plain file's edit list drops.
+        assert frag.len() == plain.len() + 4096 && nobase == frag
+        assert frag.slice(44 + 4096, frag.len()) == plain.slice(44, plain.len())
+    }
+}
+
+test "a fragmented M4A cut short is refused, not decoded in part" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("frag48_edts.m4a"))?
+        match try wav_of(bytes.slice(0, bytes.len() - 100)) {
+            .Ok(_) => { assert false }
+            .Err(_) => { assert true }
+        }
+    }
+}
+
+test "a fragment run that claims more samples than its box holds is refused" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("frag48_edts.m4a"))?
+        // The first trun's sample_count (25) is at 837 in this file: its box starts at 825. Make it 1000000.
+        bytes[837] = 0
+        bytes[838] = 15
+        bytes[839] = 66
+        bytes[840] = 64
+        match try wav_of(bytes) {
+            .Ok(_) => { assert false }
+            .Err(_) => { assert true }
+        }
+    }
+}
+
+test "a fragmented M4A cut at any of many places is refused or decoded, and never crashes" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("frag48_edts.m4a"))?
+        let cut: u64 = 0
+        while cut < bytes.len() {
+            // Either outcome is fine here: a cut past the last sample decodes, one inside a box is refused.
+            match try wav_of(bytes.slice(0, cut)) {
+                .Ok(_) => { assert true }
+                .Err(_) => { assert true }
+            }
+            cut = cut + 37
+        }
+    }
+}

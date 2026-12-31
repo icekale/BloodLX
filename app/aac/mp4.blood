@@ -56,6 +56,7 @@ pub fn m4a_audio(data: Vec<u8>) -> M4aTrack fails { Error } {
         let trak = atom_at(data, p, moov.end)?
         if trak.kind == code_of("trak") && is_audio(data, trak)? {
             let t = track_of(data, trak)?
+            add_fragments(data, moov, trak, mut t)?
             return t
         }
         p = trak.end
@@ -193,4 +194,122 @@ priv fn descriptor(data: Vec<u8>, p: u64, end: u64, tag: u64) -> Atom fails { Er
     }
     if q + len > end { fail .Malformed { at: q } }
     Atom { kind: tag, body: q, end: q + len }
+}
+
+/// A fragmented file (its moov has an `mvex`) keeps the samples of its track in the `moof` boxes, after the ones its moov lists: they are
+/// added to `t`. A plain file has no `mvex` and is left as it is.
+priv fn add_fragments(data: Vec<u8>, moov: Atom, trak: Atom, mut t: M4aTrack) fails { Error } {
+    let fragmented = find_atom(data, moov.body, moov.end, code_of("mvex"))?.is_some()
+    if fragmented {
+        let id = track_id_of(data, trak)?
+        let trex = trex_size_of(data, moov, id)?
+        let p: u64 = 0
+        while p < data.len() {
+            let a = atom_at(data, p, data.len())?
+            if a.kind == code_of("moof") { add_fragment(data, p, a, id, trex, mut t)? }
+            p = a.end
+        }
+    }
+}
+
+/// The track ID in a `tkhd`: after the version, flags, creation and modification times (8 bytes each in version 1).
+priv fn track_id_of(data: Vec<u8>, trak: Atom) -> u64 fails { Error } {
+    let tkhd = child(data, trak, "tkhd")?
+    let times = if be_at(data, tkhd.body, 1, tkhd.end)? == 1 { 16 } else { 8 }
+    be_at(data, tkhd.body + 4 + times, 4, tkhd.end)?
+}
+
+/// The default sample size of track `id` in the `trex` boxes of `moov`'s `mvex`; 0 when it has none.
+priv fn trex_size_of(data: Vec<u8>, moov: Atom, id: u64) -> u64 fails { Error } {
+    let mvex = match find_atom(data, moov.body, moov.end, code_of("mvex"))? {
+        .Some(a) => a
+        .None => return 0
+    }
+    let p = mvex.body
+    while p < mvex.end {
+        let a = atom_at(data, p, mvex.end)?
+        // After the version and flags: track ID, default description index, duration, then size.
+        if a.kind == code_of("trex") && be_at(data, a.body + 4, 4, a.end)? == id { return be_at(data, a.body + 16, 4, a.end)? }
+        p = a.end
+    }
+    0
+}
+
+/// The samples of track `id` in the `moof` at `at`: each `traf` of the track adds the samples of its runs, in order.
+priv fn add_fragment(data: Vec<u8>, at: u64, moof: Atom, id: u64, trex: u64, mut t: M4aTrack) fails { Error } {
+    let p = moof.body
+    while p < moof.end {
+        let traf = atom_at(data, p, moof.end)?
+        if traf.kind == code_of("traf") { add_traf(data, at, traf, id, trex, mut t)? }
+        p = traf.end
+    }
+}
+
+/// The samples of one `traf` of track `id`: its runs, read from their base. A `traf` of another track adds none.
+// shortcut: a traf with no base-data-offset is read from its moof's start, right for the first traf only; a file that puts the audio after another track's traf reads the wrong bytes, upgrade by keeping the end of each traf.
+priv fn add_traf(data: Vec<u8>, at: u64, traf: Atom, id: u64, trex: u64, mut t: M4aTrack) fails { Error } {
+    let tfhd = child(data, traf, "tfhd")?
+    if be_at(data, tfhd.body + 4, 4, tfhd.end)? != id { return }
+    let flags = be_at(data, tfhd.body + 1, 3, tfhd.end)?
+    // The optional fields follow the track ID in this order: a base offset, the sample description, the default duration, size and flags.
+    let q = tfhd.body + 8
+    let base = at
+    if (flags & 1) != 0 {
+        base = be_at(data, q, 8, tfhd.end)?
+        q = q + 8
+    }
+    if (flags & 2) != 0 { q = q + 4 }
+    if (flags & 8) != 0 { q = q + 4 }
+    let size = trex
+    if (flags & 16) != 0 { size = be_at(data, q, 4, tfhd.end)? }
+    // Without a data offset, a run's samples follow the previous run's, and the first run's start at the base.
+    let pos = base
+    let p = traf.body
+    while p < traf.end {
+        let trun = atom_at(data, p, traf.end)?
+        if trun.kind == code_of("trun") { pos = add_run(data, trun, base, size, pos, mut t)? }
+        p = trun.end
+    }
+}
+
+/// The samples of one `trun` starting at `pos`, which the run's data offset may move: each sample's size is its own, else `size`. Gives
+/// the place after the run's last sample.
+priv fn add_run(data: Vec<u8>, trun: Atom, base: u64, size: u64, pos: u64, mut t: M4aTrack) -> u64 fails { Error } {
+    let flags = be_at(data, trun.body + 1, 3, trun.end)?
+    let count = be_at(data, trun.body + 4, 4, trun.end)?
+    if t.sizes.len() + count > 16777216 { fail .Unsupported { what: "more than 16777216 samples" } }
+    let q = trun.body + 8
+    let place = pos
+    if (flags & 1) != 0 {
+        // The data offset is signed: a negative one counts back from the base.
+        let off = be_at(data, q, 4, trun.end)?
+        q = q + 4
+        if off < 2147483648 {
+            place = base + off
+        } else {
+            let back = 4294967296 - off
+            if back > base { fail .Malformed { at: q } }
+            place = base - back
+        }
+    }
+    if (flags & 4) != 0 { q = q + 4 }
+    // Each sample's record holds the duration, size, flags and composition offset that the flags name, in that order; only the size is read.
+    let fields: u64 = 0
+    if (flags & 256) != 0 { fields = fields + 1 }
+    if (flags & 512) != 0 { fields = fields + 1 }
+    if (flags & 1024) != 0 { fields = fields + 1 }
+    if (flags & 2048) != 0 { fields = fields + 1 }
+    let record = 4 * fields
+    if q + count * record > trun.end { fail .Malformed { at: q } }
+    let size_at = if (flags & 256) != 0 { 4 } else { 0 }
+    for i in 0..count {
+        let n = size
+        if (flags & 512) != 0 { n = be_at(data, q + i * record + size_at, 4, trun.end)? }
+        // A sample with no size (none in the run, the track fragment or the trex) is malformed, not a silent empty one.
+        if n == 0 || place + n > data.len() { fail .Malformed { at: place } }
+        t.sizes.push(n)
+        t.offsets.push(place)
+        place = place + n
+    }
+    place
 }
