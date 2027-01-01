@@ -9,10 +9,9 @@ pub fn platform_id_at(i: u64) -> str {
 /// The platform a song's words and cover are searched on when its own has none: the one picked on the search page, else Kuwo.
 priv fn lookup_platform(s: State) -> str { if has_extras(s.platform_id) { s.platform_id.clone() } else { "kw" } }
 
-/// Asks for the words of the song on screen, when it has no .lrc beside it and no online lyric is known for it yet: by its id where its platform
-/// has words, else by a search, whose first matching song poll_online then asks for its words. False when nothing started, and the next message
-/// tries again.
-/// shortcut: the search is the file's name, which is not split into singer and name, so a file named "singer - name" rarely matches; upgrade when the tags are read.
+/// Asks for the words of the song on screen, when it has none of its own (refresh_lyric) and no online lyric is known for it yet: by its id where its
+/// platform has words, else by a search for its names, whose matching song poll_online then asks for its words. False when nothing started, and the
+/// next message tries again.
 pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     let key = s.lrc_key.clone()
     if key.is_empty() || s.lrc_local || s.job != 0 || s.online.contains(key.clone()) { return false }
@@ -27,7 +26,7 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     }
     let own = has_extras(track.source)
     let platform = if own { track.source.clone() } else { lookup_platform(s) }
-    let began = if own { lxsdk.begin_lyric(song_of_track(track)) } else { lxsdk.begin_search(platform, track.name) }
+    let began = if own { lxsdk.begin_lyric(song_of_track(track)) } else { lxsdk.begin_search(platform, song_query(track)) }
     if !began { return false }
     s.job = if own { 4 } else { 3 }
     s.job_platform = platform
@@ -50,13 +49,12 @@ pub fn cover_comes(s: State) -> bool { coverless(s) is .Some(_) }
 
 /// Asks for the address of that cover: by the song's id where its platform has pictures, else by a search, whose first matching song has it or is
 /// asked for it in turn (poll_cover). False when nothing started, and the next message tries again.
-/// shortcut: the search is the file's name, as the lyric's is, so a file named "singer - name" rarely matches, upgrade when the tags are read.
 pub fn begin_online_cover(mut s: State) -> bool needs { lxsdk.Native } {
     if s.job != 0 { return false }
     let .Some(tr) = coverless(s) else { return false }
     let own = has_extras(tr.source)
     let platform = if own { tr.source.clone() } else { lookup_platform(s) }
-    let began = if own { lxsdk.begin_picture(song_of_track(tr)) } else { lxsdk.begin_search(platform, tr.name) }
+    let began = if own { lxsdk.begin_picture(song_of_track(tr)) } else { lxsdk.begin_search(platform, song_query(tr)) }
     if !began { return false }
     s.job = if own { 6 } else { 5 }
     s.job_platform = platform
@@ -83,11 +81,8 @@ priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
     match lxsdk.poll(s.job_platform) {
         .Pending => return false
         .Songs { list } => {
-            let (name, singer) = match track_at(s.queue.tracks, key.clone()) {
-                .Some(t) => (t.name.clone(), t.singer.clone())
-                .None => ("", "")
-            }
-            match first_match(name, singer, list) {
+            let hit: Option<u64> = if track_at(s.queue.tracks, key) is .Some(tr) { first_match(tr, list) } else { .None }
+            match hit {
                 .Some(i) => {
                     if lxsdk.begin_lyric(list[i].clone()) {
                         s.job = 4
@@ -121,7 +116,7 @@ priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
     if s.job == 5 {
         match lxsdk.poll(s.job_platform) {
             .Pending => return false
-            .Songs { list } => if track_at(s.queue.tracks, key) is .Some(tr) && first_match(tr.name, tr.singer, list) is .Some(i) {
+            .Songs { list } => if track_at(s.queue.tracks, key) is .Some(tr) && first_match(tr, list) is .Some(i) {
                 img = list[i].img.clone()
                 // Not every platform's hits bring it.
                 if img.is_empty() && lxsdk.begin_picture(list[i].clone()) {
