@@ -602,6 +602,70 @@ pub fn soda_lyric_of(body: str) -> Option<lxsdk.Lyric> {
     .Some(lxsdk.Lyric { text: text, translated: translated, words: words })
 }
 
+/// NetEase's words with their times, in the form soda_lyric_lrcs reads: its `(at,long,0)` counts from the start of the song, Soda's `<off,long,0>`
+/// from the start of the line. Brackets that hold no time are letters.
+priv fn netease_timed(yrc: str) -> str {
+    let out = ""
+    for raw in yrc.lines() {
+        let line = raw.trim()
+        if !line.starts_with("[") { continue }
+        let begins: Option<u64> = try std.num.parse_u64(line[1..line.find_from(",", 0) ?? 1])
+        let start = begins ?? 0
+        let at: u64 = 0
+        while at < line.len() {
+            let open = line.find_from("(", at) ?? line.len()
+            out.push(line[at..open])
+            if open == line.len() { break }
+            let close = line.find_from(")", open + 1) ?? open + 1
+            let parts = line[open + 1..close].clone().split(",")
+            let from: Option<u64> = if parts.len() == 3 && is_digits(parts[0]) && is_digits(parts[1]) && is_digits(parts[2]) { try std.num.parse_u64(parts[0]) } else { .None }
+            if from is .Some(from) {
+                out.push("<${if from > start { from - start } else { 0 }},${parts[1]},0>")
+                at = close + 1
+            } else {
+                out.push("(")
+                at = open + 1
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn netease_part(doc: std.json.Value, key: str) -> str { match try doc.get(key) { .Ok(v) => lxsdk.text_of(v, "lyric"), .Err(_) => "" } }
+
+/// The words of a NetEase song out of `body`, the answer of its lyric address, with the times of the words where it has them and the Chinese
+/// translation. The lines that name who wrote the song are JSON of their own there and are no lines of it. A song that nobody sings has words
+/// without a line; None is for one whose words NetEase does not have.
+pub fn netease_lyric_of(body: str) -> Option<lxsdk.Lyric> {
+    let .Ok(doc) = try std.json.decode_value_bytes(std.bytes.of_str(body), 64) else { return .None }
+    if bool_of(doc, "pureMusic") ?? false { return .Some(lxsdk.Lyric { text: "", translated: "", words: "" }) }
+    if bool_of(doc, "uncollected") ?? false { return .None }
+    let (text, words) = soda_lyric_lrcs(netease_timed(netease_part(doc, "yrc")))
+    let cn = if words.is_empty() { "" } else { netease_part(doc, "ytlrc") }
+    if words.is_empty() {
+        let lines: Vec<str> = []
+        for line in netease_part(doc, "lrc").lines() { if !line.starts_with("{") { lines.push(line.clone()) } }
+        text = std.text.join(lines, "\n")
+    }
+    if parse_lrc(text).is_empty() { return .None }
+    .Some(lxsdk.Lyric { text, translated: soda_translation(text, if cn.is_empty() { netease_part(doc, "tlyric") } else { cn }), words })
+}
+
+/// The address that gives the words of song `id` of a platform that has them without a signature or a login, for `page_lyric_of` to read: the page of
+/// a Soda song and NetEase's lyric address. "" for the songs of other platforms.
+pub fn lyric_page(platform: str, id: str) -> str {
+    if !is_digits(id) { return "" }
+    match platform {
+        "qs" => soda_seo_request(id)
+        "wy" => "https://music.163.com/api/song/lyric/v1?id=${id}&cp=false&tv=0&lv=0&rv=0&kv=0&yv=0&ytv=0&yrv=0"
+        _ => ""
+    }
+}
+
+/// The words in `body`, the answer of the `lyric_page` of a song of `platform`.
+pub fn page_lyric_of(platform: str, body: str) -> Option<lxsdk.Lyric> { if platform == "wy" { netease_lyric_of(body) } else { soda_lyric_of(body) } }
+
 /// The address that reads Soda's web page of track `id`: its name, artists, length, lyric and the play address of its files. It needs no
 /// signature (music-lib's sodaSeoTrackURL). The play address expires, so the page is read again each time the song plays.
 /// shortcut: the beta host is the one music-lib reads; upgrade when it stops answering.
@@ -1207,7 +1271,8 @@ priv fn begin_extras(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Nativ
         progress(mut s, t(s.lang, "正在取歌词…", "Getting the lyric…"))
         return false
     }
-    if song.platform == "qs" && is_digits(song.songmid) && lxsdk.begin_fetch(soda_seo_request(song.songmid)) {
+    let page = lyric_page(song.platform, song.songmid)
+    if !page.is_empty() && lxsdk.begin_fetch(page) {
         s.play_hit = .Some(song.clone())
         s.job = 24
         progress(mut s, t(s.lang, "正在取歌词…", "Getting the lyric…"))
@@ -1238,13 +1303,13 @@ priv fn begin_picture_save(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk
 pub fn poll_extras(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
     let .Some(song) = s.play_hit.clone() else { return play_done(mut s, "") }
     if s.job == 24 {
-        if song.platform == "qs" {
+        if !lyric_page(song.platform, song.songmid).is_empty() {
             match lxsdk.poll_text() {
                 .Pending => return false
                 .Text { text } => {
                     let body: Option<str> = try std.sys.Fs.read_text(text)
                     let _ = lxsdk.delete_file(text)
-                    if soda_lyric_of(body ?? "") is .Some(lyric) {
+                    if page_lyric_of(song.platform, body ?? "") is .Some(lyric) {
                         let _ = keep_extra(s, song, "lrc", std.bytes.of_str(lrc_with_words(lyric.text, lyric.words)))
                     }
                 }

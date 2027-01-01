@@ -28,12 +28,11 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
         show_online_lyric(mut s, key, OnlineLyric { lines: Vec.new(), note: t(s.lang, "网盘里的歌不在网上查找歌词。", "The words of a song on your server are not looked up online.") })
         return false
     }
-    // Soda's unsigned seo_track page gives its own words, with word times, for free and member songs alike (job 7). When it has none,
-    // or the fetch fails, Kuwo's search by name is asked as for any other song without extras of its own.
-    if track.source == "qs" {
-        let id = song_of_track(track).songmid
-        if !is_digits(id) { return false }
-        if !lxsdk.begin_fetch(soda_seo_request(id), lxsdk.EXTRAS) { return false }
+    // Soda and NetEase give their own words without a signature, often with word times, for free and member songs alike (job 7). When they have
+    // none, or the fetch fails, Kuwo's search by name is asked as for any other song without extras of its own.
+    let page = lyric_page(track.source, song_of_track(track).songmid)
+    if !page.is_empty() {
+        if !lxsdk.begin_fetch(page, lxsdk.EXTRAS) { return false }
         s.extras_job = 7
         s.job_platform = "kw"
         s.extras_for = track
@@ -113,28 +112,26 @@ pub fn poll_online(mut s: State) needs { lxsdk.Native, std.sys.Fs } {
     }
     let _ = match s.extras_job {
         0 => true
-        7 => poll_soda_words(mut s)
+        7 => poll_page_words(mut s)
         6 => poll_cover(mut s)
         5 => covers_came(mut s, lxsdk.poll(s.job_platform, lxsdk.EXTRAS))
         _ => words_came(mut s, lxsdk.poll(s.job_platform, lxsdk.EXTRAS))
     }
 }
 
-/// The answer to a Soda song's own lyric (job 7). False while it is on its way, and also when it falls back to Kuwo's search (job 3).
-priv fn poll_soda_words(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+/// The answer to the own lyric of a Soda or NetEase song (job 7). False while it is on its way, and also when it falls back to Kuwo's search (job 3).
+priv fn poll_page_words(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     let failed = ""
     match lxsdk.poll_text(lxsdk.EXTRAS) {
         .Pending => return false
         .Text { text } => {
             let body: Option<str> = try std.sys.Fs.read_text(text)
             let _ = lxsdk.delete_file(text)
-            if soda_lyric_of(body ?? "") is .Some(lyric) {
-                let lines = online_lines(lyric.text, lyric.translated, lyric.words)
-                if !lines.is_empty() {
-                    show_online_lyric(mut s, song_key(s.extras_for), OnlineLyric { lines: lines, note: "" })
-                    s.extras_job = 0
-                    return true
-                }
+            if page_lyric_of(s.extras_for.source, body ?? "") is .Some(lyric) {
+                // Without a line it is a song that nobody sings, which the play page says.
+                show_online_lyric(mut s, song_key(s.extras_for), OnlineLyric { lines: online_lines(lyric.text, lyric.translated, lyric.words), note: "" })
+                s.extras_job = 0
+                return true
             }
         }
         .Failed { message } => { failed = message }
