@@ -352,21 +352,39 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return answer;
 }
 
+/* Whether the process runs from another file than this one: a version that was put beside it. False when the system does not say. */
+static bool other_file(DWORD pid) {
+    wchar_t theirs[1024], ours[1024];
+    DWORD n = 1024u, m = 1024u;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return false;
+    bool known = QueryFullProcessImageNameW(p, 0u, theirs, &n) && QueryFullProcessImageNameW(GetCurrentProcess(), 0u, ours, &m);
+    CloseHandle(p);
+    return known && CompareStringOrdinal(theirs, (int)n, ours, (int)m, TRUE) != CSTR_EQUAL;
+}
+
 /* Called at start. With another copy open, shows its window, gives it these paths (UTF-8, each with a 0 byte after it) and answers 1: this
  * copy is to end. 0 when this is the only copy. The first copy owns the mutex until it ends, so a copy that is just closing is waited for.
+ * A copy from another file is told to quit, as its own menu does, and this one goes on: an old version hidden in the tray would otherwise
+ * come up each time a person opens the new one. Every version since the first with the mutex knows ID_QUIT, so its number has to stay.
  * shortcut: when the other copy does not answer for 8 seconds (it hangs), this one starts beside it and the last to write its settings wins,
  * upgrade when the player can say so in a window. */
 uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
     HANDLE first = CreateMutexW(NULL, TRUE, L"Local\\BloodLX.OneCopy");
     if (!first || GetLastError() != ERROR_ALREADY_EXISTS) return 0u;
     ULONGLONG end = GetTickCount64() + 8000u;
+    bool told = false;
     while (GetTickCount64() < end) {
-        HWND hwnd = find_window(TRUE);
+        HWND hwnd = told ? NULL : find_window(TRUE);
         if (hwnd) {
             COPYDATASTRUCT data = { BL_COPY_PATHS, (DWORD)len, (void *)bytes };
             DWORD pid = 0u;
             DWORD_PTR answer = 0u;
             GetWindowThreadProcessId(hwnd, &pid);
+            if (other_file(pid) && PostMessageW(hwnd, WM_COMMAND, ID_QUIT, 0)) {
+                told = true;
+                continue;
+            }
             /* Lets the other copy come to the front: this one has that right, as the person just started it. */
             AllowSetForegroundWindow(pid);
             if (SendMessageTimeoutW(hwnd, WM_COPYDATA, 0u, (LPARAM)&data, SMTO_ABORTIFHUNG, 3000u, &answer) && answer == BL_COPY_PATHS) return 1u;
