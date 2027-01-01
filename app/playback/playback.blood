@@ -18,23 +18,23 @@ priv fn check(code: i32) fails { Error } {
 /// The output that sounds play through. `open` is the computer's sound output, exclusive when asked for. `offline`
 /// makes no sound and renders only when `read` is asked. A song is resampled to its engine's rate, except on an
 /// exclusive device: there `for_song` reopens the device at the song's own rate and format, and the song plays unchanged.
-pub struct Engine { h: u64, out_rate: u32, dev: bool, ex: bool, back: bool, fmt: u32 }
+pub struct Engine { h: u64, out_rate: u32, dev: bool, ex: bool, back: bool, fmt: u32, output: str }
 
 /// Sample formats, coded as the native layer has them: 1 is 16-bit, 2 is 24-bit, 3 is 32-bit integer, 4 is 32-bit
 /// float; 0 is not known.
-priv fn engine_from(h: u64, flags: u32, dev: bool) -> Engine needs { Native } {
-    Engine { h, out_rate: Native.engine_rate(h), dev, ex: flags % 2 == 1, back: (flags / 2) % 2 == 1, fmt: Native.engine_format(h) }
+priv fn engine_from(h: u64, flags: u32, dev: bool, output: str = "") -> Engine needs { Native } {
+    Engine { h, out_rate: Native.engine_rate(h), dev, ex: flags % 2 == 1, back: (flags / 2) % 2 == 1, fmt: Native.engine_format(h), output: output.clone() }
 }
 
 /// The computer's sound output. `exclusive` asks for exclusive mode (Windows only) at `rate` and `format`; when the
 /// device refuses, the output is shared at the device's own rate and `fell_back` is true. Shared, `rate` and `format`
-/// are ignored.
-pub fn Engine.open(exclusive: bool, rate: u32, format: u32) -> Engine needs { Native } fails { Error } {
+/// are ignored. `output` is the id of one of the `outputs`, and it fails when that one is not there; "" goes with the one the system uses.
+pub fn Engine.open(exclusive: bool, rate: u32, format: u32, output: str = "") -> Engine needs { Native } fails { Error } {
     let h: u64 = 0
     let flags: u32 = 0
     let want: u32 = if exclusive { 1 } else { 0 }
-    check(Native.engine_open(1, rate, want, format, mut h, mut flags))?
-    engine_from(h, flags, true)
+    check(Native.engine_open(1, rate, want, format, std.bytes.of_str(output), mut h, mut flags))?
+    engine_from(h, flags, true, output)
 }
 
 /// Test only: while `on`, every open of a sound output fails and every engine has `stopped`, so a caller can check what it says. The app never
@@ -47,7 +47,7 @@ pub fn fail_device_opens(on: bool) needs { Native } {
 pub fn Engine.offline(rate: u32) -> Engine needs { Native } fails { Error } {
     let h: u64 = 0
     let flags: u32 = 0
-    check(Native.engine_open(0, rate, 0, 0, mut h, mut flags))?
+    check(Native.engine_open(0, rate, 0, 0, [], mut h, mut flags))?
     engine_from(h, flags, false)
 }
 
@@ -99,8 +99,9 @@ pub fn Engine.read(e: Engine, mut out: [f32]) -> u64 needs { Native } fails { Er
 pub fn Engine.for_song(move e: Engine, path: str) -> Engine needs { Native } fails { Error } {
     let info = file_info(path)?
     if !e.back && (!e.ex || (e.out_rate == info.rate && e.fmt == info.format)) { return e }
+    let output = e.output.clone()
     e.close()
-    Engine.open(true, info.rate, info.format)?
+    Engine.open(true, info.rate, info.format, output)?
 }
 
 /// A file's sample rate and sample format from its header, coded as `Engine.output_format` codes them.
@@ -371,6 +372,24 @@ pub fn Decoder.read(d: Decoder, mut out: [f32]) -> u64 needs { Native } fails { 
     let got: u64 = 0
     check(Native.dec_read(d.h, mut out, mut got))?
     got
+}
+
+/// One of the computer's sound outputs. The id stays the same when the output goes and comes back, and with the next start of the computer.
+@derive(Eq)
+pub struct Output {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// The outputs there are now, in the system's order; none when it does not say. It takes some ms.
+pub fn outputs() -> Vec<Output> needs { Native } {
+    let b: Vec<u8> = Vec.filled(32768, 0)
+    let n: u32 = 0
+    let all: Vec<Output> = []
+    if Native.outputs(mut b, mut n) != 0 { return all }
+    let parts = std.text.from_utf8_lossy(b[0..n.to_u64()]).split("\0")
+    for i in 0..parts.len() / 2 { all.push(Output { id: parts[2 * i].clone(), name: parts[2 * i + 1].clone() }) }
+    all
 }
 
 /// The default output device's name and the formats it reports, one per line; the exclusive ones are marked.

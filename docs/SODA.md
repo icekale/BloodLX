@@ -24,8 +24,8 @@ BloodLX 的汽水支持分三层：
    - **非会员取整曲增强**：`can_try_pc_track` 在存在 Cookie **或** 实时签名器（`signer_url` / `command`）时即尝试 PC App `POST /luna/pc/track_v2`（签名按请求算、不绑定特定 Cookie）；网页/SEO 请求失败但可试 PC 时不再提前中断；`pick_stream` / `best_from_video_model_for` 在偏好上限内的候选全是试听片段时，会跨全部候选挑非试听整曲（含可解密的 `play_auth` 流）。若服务端对该非会员明确只下发试听片段，仍如实标记试听并回退换源，不把片段当整曲入库。
 3. **BloodLX 集成**：`app/bloodlx/soda_bridge.blood` 在 `main` 的 `provide { std.tasks.PoolTasks }` / `scope` 内启动纯 Blood worker 线程（搜索、取流下载解密、播放上报/收藏），通过 `std.sync.Channel` 收发请求、取消、进度与结果；UI 线程只做非阻塞 `try_send`/`try_recv`，不占 QuickJS 主 job、不卡界面。
    - 汽水搜索（`qs`）：界面运行时 `s.soda_live` 为真，`begin_songs` 投递 `SodaSearchReq` 到搜索 worker（HTTP 经 `IoChild` 的 `wait_within` 20ms 轮询并检查取消通道）；无 worker 的纯逻辑测试 State 保留旧 lxsdk 网页搜索路径。
-   - 汽水播放/下载（`begin_soda`）：投递 `SodaPlayReq`，播放 worker 取整曲/无损流，`download_stream_watch` 下载（curl `-o`，`IoChild.wait_within` 检查取消并周期性回传已下字节），`play_auth` 流再由纯 Blood CENC 解密（每 64 个样本回传进度/检查取消），完成后交 `add_and_play`；失败照原逻辑切换下一个音源（含 `find_copy`）。
-   - 播放成功把 track id 放入 `soda_reports`，主循环投递给杂项 worker 做最近播放/播放计数上报（未登录时上报失败静默忽略）；杂项 worker 也支持 collect/uncollect 请求。
+   - 汽水播放/下载（`begin_soda`）：投递 `SodaPlayReq`，播放 worker 取整曲/无损流。没有 `play_auth` 的地址交给 `fetch_link`，和其他平台一样边下边播；有 `play_auth` 的先整首下完再播：`download_stream_watch` 下载（curl `-o`，`IoChild.wait_within` 检查取消并周期性回传已下字节），`play_auth` 流再由纯 Blood CENC 解密（每 64 个样本回传进度/检查取消），完成后交 `add_and_play`；失败照原逻辑切换下一个音源（含 `find_copy`）。
+   - 播放成功把 track id 放入 `soda_reports`，主循环投递给杂项 worker 做最近播放/播放计数上报（没有登录 Cookie 时不上报）；杂项 worker 也支持 collect/uncollect 请求。
    - UI 取消/切歌：`play_runs` 把 job 31 视为播放任务，`leave_play` 清空 `play_hit` 后主循环立即发取消消息、清掉 job 并回收；worker 在 curl/解密轮询中 20–50ms 内 aborted 进程组/停止解密并清理 `.part`/临时文件。
    - 签名/收藏/歌单/登录接口均可用 `soda` API 与 `tools/soda-cli` 调起；完整设置页账号面板与本地歌单双向绑定尚未接 UI。
    - 纯 Blood CLI `tools/soda-cli` 是独立的可选命令行工具（`blood build soda_cli.main -o out/soda-cli`），BloodLX 运行不再需要它。

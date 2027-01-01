@@ -1,63 +1,81 @@
 namespace bloodlx
 
-/// The page of `n` charts, each with a picture of its own.
+/// The page of `n` charts, each with a picture of its own: five of the first group, four of a region, and the others of a style, as at QQ Music.
 priv fn charted(n: u64) -> State {
     let list: Vec<lxsdk.Board> = []
-    for i in 0..n { list.push(lxsdk.Board { bangid: "b$i", name: "B$i", img: "p$i", update: "daily", play_count: "12", desc: "D" }) }
+    for i in 0..n {
+        let group = if i < 5 { "巅峰榜" } else if i < 9 { "地区榜" } else { "特色榜" }
+        list.push(lxsdk.Board { bangid: "b$i", name: "B$i", group, img: "p$i", update: "daily", play_count: "12", desc: "D" })
+    }
     let s = State { page: .Charts, lang: .En }
     s.net.boards.take(list, 1)
     s
 }
 
+priv fn charts_w(win_w: f32) -> f32 { win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD }
+priv fn charts_id() -> ui.Id { Area.Page.id().child("list").child("body").child("charts") }
+
 /// The card of a chart on its page `win_w` points wide.
-priv fn chart_id(i: u64, win_w: f32) -> ui.Id {
-    let page = Area.Page.id().child("list").child("body").child("charts")
-    let cols = card_columns(win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD, CHART_MIN)
-    let boards = board_columns(win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD)
-    if i < 4 { return page.child("boards").child("row").index(i / boards).child("cell").index(i).child("card") }
-    page.child("others").child("row").index((i - 4) / cols).child("cell").index(i - 4).child("card")
+priv fn chart_id(s: State, i: u64, win_w: f32) -> ui.Id {
+    let parts = board_parts(s.net.boards.list, charts_w(win_w), s.lang)
+    for k in 0..parts.len() {
+        for j in 0..parts[k].at.len() {
+            if parts[k].at[j] == i { return charts_id().child("part-$k").child("row").index(j / parts[k].grid.cols).child("cell").index(j).child("card") }
+        }
+    }
+    charts_id()
 }
 
-test "the page of the charts asks for the cover of each card that shows, wherever it is scrolled to" {
-    for (w, h) in [(WINDOW_W, WINDOW_H), (WIN_MIN_W, WIN_MIN_H)] {
-        for y in [0.0f32, 260.0, 900.0, 2000.0] {
-            let s = charted(60)
-            let scene: ui.Scene<Msg> = ui.Scene.new(w, h)
-            scene.prefer(ui.MotionPref.Instant)
-            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
-            settle_page(mut scene, mut sh, mut s)
-            s.panes[0].y = y
-            lay_out(mut scene, mut sh, s)
-            let wants = covers_shown(s, ui.Size { w, h })
-            let seen: u64 = 0
-            for i in 0u64..60 {
-                let .Some(at) = scene.rect_of(chart_id(i, w)) else { continue }
-                if at.y + at.h <= STRIP_H || at.y >= h - BAR_H { continue }
-                seen += 1
-                assert wants.contains(Wanted { img: "p$i", size: .Card })
-            }
-            assert seen >= 4 && wants.len() < 45
+test "the first four charts stand alone, and the others by their groups, where what the first four leave of theirs is a special chart" {
+    let parts = board_parts(charted(28).net.boards.list, 862.0, .Zh)
+    assert [p.title.clone() for p in parts] == ["", "特色榜", "地区榜"]
+    assert parts[0].at == [0, 1, 2, 3] && parts[1].at[0] == 4 && parts[1].at[1] == 9 && parts[1].at.len() == 20 && parts[2].at == [5, 6, 7, 8]
+    // LX's own list has no groups, and a group that QQ Music adds keeps its name.
+    let plain = [lxsdk.Board { bangid: "b$i", name: "B" } for i in 0u64..6]
+    assert [p.title.clone() for p in board_parts(plain, 862.0, .En)] == ["", "All charts"]
+    for i in 0u64..6 { plain[i].group = if i < 4 { "巅峰榜" } else { "新榜" } }
+    assert [p.title.clone() for p in board_parts(plain, 862.0, .En)] == ["", "新榜"]
+    assert board_parts([], 862.0, .En).is_empty()
+}
+
+test "each part of the charts stands where the page reckons with it, and a chart that shows is drawn with its cover" {
+    for (w, h) in [(WINDOW_W, WINDOW_H), (WIN_MIN_W, WIN_MIN_H), (1900.0f32, 1000.0f32)] {
+        let s = charted(28)
+        let scene: ui.Scene<Msg> = ui.Scene.new(w, h)
+        scene.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut scene, mut sh, mut s)
+        let parts = board_parts(s.net.boards.list, charts_w(w), s.lang)
+        for k in 0..parts.len() {
+            let .Some(at) = scene.rect_of(charts_id().child("part-$k")) else { assert false; return }
+            assert std.f32.abs(at.y - STRIP_H - parts[k].y) < 0.6
         }
+        // Scrolled to the second part, its first chart is there.
+        s.panes[0].y = parts[1].y
+        lay_out(mut scene, mut sh, s)
+        assert scene.rect_of(chart_id(s, 4, w)) is .Some(at) && std.f32.abs(at.y - STRIP_H) < 0.6
+        let wants = covers_shown(s, ui.Size { w, h })
+        for i in 0u64..28 { assert wants.contains(Wanted { img: "p$i", size: .Card }) }
     }
 }
 
 test "a chart opens from its card by the pointer and by the keyboard, and Back returns to the same place of the page" {
     provide { playback.Native } {
-        let s = charted(60)
+        let s = charted(28)
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         settle_page(mut w, mut sh, mut s)
-        click_id(mut w, mut s, chart_id(2, WINDOW_W))
+        click_id(mut w, mut s, chart_id(s, 2, WINDOW_W))
         assert s.page == .Shelf && s.shelf.head == Head { kind: .Board, id: "b2", name: "B2", pic: "p2", words: "D", plays: "12", date: "daily" }
         update(mut s, .Back)
-        s.panes[0].y = 900.0
+        s.panes[0].y = 400.0
         lay_out(mut w, mut sh, s)
-        let card = chart_id(17, WINDOW_W)
+        let card = chart_id(s, 17, WINDOW_W)
         assert w.rect_of(card) is .Some(_)
         click_id(mut w, mut s, card)
         assert s.page == .Shelf && s.shelf.head.id == "b17"
         update(mut s, .Back)
-        assert s.page == .Charts && s.panes[0].y == 900.0
+        assert s.page == .Charts && s.panes[0].y == 400.0
         lay_out(mut w, mut sh, s)
         for _ in 0u64..80 {
             if w.focused() == card { break }

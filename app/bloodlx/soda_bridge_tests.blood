@@ -32,7 +32,8 @@ test "soda bridge converts search replies and coordinates requests/cancellation 
         s.soda_live = true
         assert soda_bridge_begin_search(mut s, "晴天", 1)
         s.net.asking = .Some(.Songs("qs", "晴天", 1))
-        assert s.job == SODA_SEARCH_JOB
+        // It leaves the place of a song's request free, and a song can be asked for at once.
+        assert s.job == 0u64 && !poll_want(mut s)
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
         let dispatched = match s_asks.try_recv() {
             .Ok(r) => r
@@ -42,7 +43,20 @@ test "soda bridge converts search replies and coordinates requests/cancellation 
         let search_id = s.soda_search_id
         let _ = s_got.try_send(SodaReply { kind: "search", id: search_id, ok: true, text: s_reply_text([song]) })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
-        assert s.job == 0u64 && s.net.find.songs.list.len() == 1 && s.net.find.songs.list[0].id == "qs:12345"
+        assert poll_want(mut s) && s.net.asking is .None && s.soda_search_id == 0u64
+        assert s.job == 0u64 && s.net.find.songs.ended && s.net.find.songs.list.len() == 1 && s.net.find.songs.list[0].id == "qs:12345"
+
+        // Another question stops a search that nobody waits for any more, by its worker.
+        assert soda_bridge_begin_search(mut s, "稻香", 1)
+        s.net.asking = .Some(.Songs("qs", "稻香", 1))
+        s.net.wants = [.Boards]
+        assert !begin_want(mut s) && s.net.halted && s.soda_search_cancel == s.soda_search_id
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s_cancel.try_recv() is .Ok(n) && n == s.soda_search_id
+        let _ = s_got.try_send(SodaReply { kind: "search", id: s.soda_search_id, cancelled: true })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert poll_want(mut s) && s.net.asking is .None && !s.net.halted && s.net.wants == [.Boards]
+        s.net.wants = []
 
         // A left playback job sends a cancellation message and frees the job slot immediately.
         assert soda_bridge_begin_play(mut s, converted_to_lxsdk())
@@ -139,16 +153,20 @@ test "soda worker bridge reports download progress through look_task, cleans sta
 
         let song = lxsdk.Song { platform: "qs", songmid: "998877", name: "整曲", singer: "歌手", album: "专辑", interval: "3:20", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", album_id: "", img: "" }
         // Download queue path (s.saving = true): job 31 must stay saving and keep s.local bytes.
-        let s = State { saving: true, soda_live: true, songs_dir: t.path() }
+        // It comes at the quality of the download, not at that of the plays.
+        let task = Task { track: track_of_song(song.clone()), quality: "128k", state: .Running }
+        let s = State { saving: true, soda_live: true, songs_dir: t.path(), play_qualitys: ["flac24bit"], downloads: [task] }
         assert begin_soda(mut s, song)
         assert s.job == SODA_PLAY_JOB && s.saving
         let req = match s.soda_play_req {
             .Some(r) => r
             .None => return
         }
+        assert req.quality == "medium"
         assert req.dest.starts_with(t.path()) && !req.dest.ends_with(".song")
         let _ = p_got.try_send(SodaReply { kind: "progress", id: req.id, bytes: 123456u64, total: 1000000u64 })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert !poll_reply(mut s)
         assert s.local.got == 123456u64 && s.local.whole == 1000000u64
         look_task(mut s)
         assert s.local.got == 123456u64 && s.local.whole == 1000000u64
@@ -165,5 +183,47 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         let _ = p_asks.try_recv()
         s.soda_play_id = 0u64
         s.job = 0u64
+
+        // A song that came starts with the message that takes it, which also starts its clock: between two messages nobody would see it start.
+        let heard = track_of_song(converted_to_lxsdk())
+        heard.interval_ms = 0
+        s = State { soda_live: true, songs_dir: t.path(), play_qualitys: ["128k"], queue: Queue { tracks: [heard.clone()], at: .Some(0) }, replay: .Some(0) }
+        s.out = .Some(playback.Engine.offline(48000)?)
+        assert begin_soda(mut s, song_of_track(heard))
+        // A copy, since tidy_up deletes the files that came.
+        let file = std.path.join(t.path(), "came.wav")
+        std.sys.Fs.write_atomic(file, std.sys.Fs.read("app/playback/testdata/tone.wav")?)?
+        let _ = p_got.try_send(SodaReply { kind: "play", id: s.soda_play_id, ok: true, path: file })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.job == SODA_PLAY_JOB && !s.playing
+        assert poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
+        finish(mut s)
+
+        // A file that is not encrypted is fetched as the other platforms' are, which plays it while it comes. Nothing listens on port 9.
+        s.replay = .Some(0)
+        assert begin_soda(mut s, song_of_track(heard))
+        let _ = p_got.try_send(SodaReply { kind: "link", id: s.soda_play_id, ok: true, text: "http://127.0.0.1:9/a.m4a" })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert !poll_reply(mut s) && s.job == 10 && s.soda_play_id == 0 && s.soda_reports == ["12345"]
+        tidy_up(mut s)
+    }
+}
+
+test "a play is told to Soda only from a login, never from someone who has none" {
+    // The signing command stands for the request: it runs first, leaves a mark and fails, so nothing goes out.
+    if std.os.target() is .Windows { return }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-told")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (cfg, mark) = (std.path.join(t.path(), "soda.json"), std.path.join(t.path(), "asked"))
+        for cookie in ["", "sessionid=1"] {
+            assert soda.client_save(cfg, soda.Client { command: "/bin/sh", command_args: "-c\ntouch $mark; exit 1", cookie: cookie.clone() })
+            let asks: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+            defer asks.release()
+            let _ = asks.try_send(SodaMiscReq { op: "play_report", body: "{\"track_id\":\"12345\"}", cfg: cfg.clone() })
+            let _ = asks.try_send(SodaMiscReq { stop: true })
+            soda_misc_worker(asks)
+            assert (std.sys.Fs.exists(mark) ?? false) == !cookie.is_empty()
+        }
     }
 }

@@ -2101,7 +2101,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       return requestDataObj.promise;
     },
     filterData(rawList) {
-      return rawList.filter((s) => s?.file && s.album).map((item) => {
+      return rawList.map((item) => {
         let types = [];
         let _types = {};
         if (item.file.size_128mp3 !== 0) {
@@ -2740,18 +2740,23 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     if (answer?.code !== 0) throw new Error(`QQ\u97F3\u4E50\u6CA1\u6709\u7ED9\u51FA\u7ED3\u679C\uFF08${answer?.code ?? status}\uFF09\u3002`);
     return answer.data || {};
   };
-  var ask = async (module, method, param, timeout) => {
+  var ask = async (module, method, param, { timeout, ct = 24 } = {}) => {
     const { statusCode, body } = await httpFetch("https://u.y.qq.com/cgi-bin/musicu.fcg", {
       method: "POST",
       timeout,
-      body: { comm: { ct: 24, cv: 0, format: "json", uin: 0 }, req: { module, method, param } }
+      body: { comm: { ct, cv: 0, format: "json", uin: 0 }, req: { module, method, param } }
     }).promise;
     return checked(body?.req, statusCode);
   };
   var search = async (type, keyword, page) => {
-    const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=${type}&p=${page}&n=${PAGE}&w=${encodeURIComponent(keyword)}&format=json&inCharset=utf8&outCharset=utf-8&cr=1&new_json=1`;
-    const { statusCode, body } = await httpFetch(url, { headers: { Referer: "https://y.qq.com/" } }).promise;
-    return checked(body, statusCode);
+    const param = { grp: 1, num_per_page: PAGE, page_num: page, query: keyword, search_type: type };
+    try {
+      return (await ask("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", param, { ct: 19 })).body ?? {};
+    } catch {
+      const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=${type === 1 ? 9 : 8}&p=${page}&n=${PAGE}&w=${encodeURIComponent(keyword)}&format=json&inCharset=utf8&outCharset=utf-8&cr=1&new_json=1`;
+      const { statusCode, body } = await httpFetch(url, { headers: { Referer: "https://y.qq.com/" } }).promise;
+      return checked(body, statusCode);
+    }
   };
   var each = (list, read) => Array.isArray(list) ? list.filter(Boolean).map(read) : void 0;
   var singers = (list) => each(list, (s) => s.name)?.join("\u3001");
@@ -2762,20 +2767,27 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     // The charts with their cards. When that fails, or takes 8 s, LX's own list, which has names only: the page is never empty.
     async boards() {
       try {
-        const { group } = await ask("musicToplist.ToplistInfoServer", "GetAll", {}, 8e3);
-        const list = group.flatMap((g) => g.toplist).filter((t) => t?.topId && t.title).map((t) => ({
+        const { group } = await ask("musicToplist.ToplistInfoServer", "GetAll", {}, { timeout: 8e3 });
+        const list = group.flatMap((g) => (g?.toplist ?? []).filter((t) => t?.topId && t.title).map((t) => ({
           bangid: t.topId,
           name: t.title,
-          img: t.headPicUrl,
+          group: g.groupName,
+          // The cover of its first song: the chart's own picture is its name once more.
+          img: t.topAlbumURL?.replace("300x300", "500x500") || t.headPicUrl,
           update: t.updateTips,
           play_count: t.listenNum,
           desc: t.intro?.replace(/<br>/g, "\n"),
           songs: each(t.song, (s) => ({ name: s.title, singer: s.singerName }))
-        }));
+        })));
         if (list.length) return { list };
       } catch {
       }
       return leaderboard_default.getBoards();
+    },
+    // The songs of a chart as it is now. LX reads a page of QQ's with the date of every chart first, and asks for the same.
+    async board(id) {
+      const { songInfoList } = await ask("musicToplist.ToplistInfoServer", "GetDetail", { topid: Number(id), num: 300 });
+      return { list: songs(songInfoList) };
     },
     // The tag groups, and the hot tags of QQ's web page: none when that page does not answer.
     async tags() {
@@ -2788,11 +2800,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
       return { list, info: { ...info, id, total } };
     },
     async artists(keyword, page) {
-      const { singer } = await search(9, keyword, page);
+      const { singer } = await search(1, keyword, page);
       return { list: each(singer?.list, (a) => ({ mid: a.singerMID, name: a.singerName, img: artistPicture(a.singerMID), song_count: a.songNum, album_count: a.albumNum })) };
     },
     async albums(keyword, page) {
-      const { album } = await search(8, keyword, page);
+      const { album } = await search(2, keyword, page);
       return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: singers(a.singer_list), date: a.publicTime, song_count: a.song_count })) };
     },
     // An artist with one page of the songs, the hottest or the latest first.
@@ -3792,7 +3804,7 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   // build/entry.js
   globalThis.lxSdk = {
     kw: { musicSearch: musicSearch_default, lyric: lyric_default, pic: pic_default },
-    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, leaderboard: leaderboard_default, songList: songList_default, pages: qq_default },
+    tx: { musicSearch: musicSearch_default2, lyric: lyric_default2, pic: tx_default, songList: songList_default, pages: qq_default },
     kg: { musicSearch: musicSearch_default3, lyric: lyric_default3, pic: pic_default2 },
     mg: { musicSearch: musicSearch_default4, lyric: lyric_default4, pic: pic_default3 },
     wy: { musicSearch: wy_search_default },

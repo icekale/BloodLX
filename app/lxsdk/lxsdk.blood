@@ -120,6 +120,9 @@ priv fn host_call(request: str) -> str needs { Native } fails { Error } {
 /// The line of requests for the words and the cover of a song: one runs on it beside the one on the first line (0), and neither waits for the other.
 pub const EXTRAS: i32 = 1
 
+/// The line of requests for what a page shows.
+pub const PAGES: i32 = 2
+
 /// Starts a request on a thread of the host. False when another one still runs on that line.
 priv fn host_start(request: str, line: i32 = 0) -> bool needs { Native } {
     provide { std.mem.Arena } {
@@ -214,10 +217,10 @@ priv fn answered<T>(move read: std.Result<T, Error>) -> Answer<T> {
 
 /// What the background request has come to, its answer read by `read`.
 priv fn polled<T>(read: str -> Answer<T>) -> Answer<T> needs { Native } {
-    if Native.sdk_poll(0) != 1 {
+    if Native.sdk_poll(PAGES) != 1 {
         return Answer.Pending
     }
-    read(Native.sdk_take(0).to_str() ?? "")
+    read(Native.sdk_take(PAGES).to_str() ?? "")
 }
 
 /// The qualities of a song, from its field `key`, joined with spaces: "types" in LX's answers, "qualitys" in its backups.
@@ -327,7 +330,7 @@ pub fn begin_search(platform: str, keyword: str, line: i32 = 0) -> bool needs { 
 /// Starts one page of a search, the first is 1; `poll` gives its songs, none after the last page. Kugou and Migu give more than the 30 songs
 /// asked for. False as with begin_search.
 pub fn begin_search_page(platform: str, keyword: str, page: u64) -> bool needs { Native } {
-    host_start(search_request(platform, keyword, page))
+    host_start(search_request(platform, keyword, page), PAGES)
 }
 
 /// Starts a song's lyric in the background. False when another request is still running, or the song has no lyric.
@@ -416,12 +419,13 @@ pub struct BoardSong {
     pub singer: str
 }
 
-/// One board of QQ Music's leaderboards: the id its songs are asked by and its name, and for its card the address of its picture, how often it
-/// is updated (每日更新) and was played, what it counts, and its first three songs. LX's own list, which stands in when QQ does not answer, has ids
-/// and names only.
+/// One board of QQ Music's leaderboards: the id its songs are asked by and its name, and for its card the group it stands in (地区榜), the address of
+/// its first song's cover, how often it is updated (每日更新) and was played, what it counts, and its first three songs. LX's own list, which stands in
+/// when QQ does not answer, has ids and names only.
 pub struct Board {
     pub bangid: str
     pub name: str
+    pub group: str = ""
     pub img: str = ""
     pub update: str = ""
     pub play_count: str = ""
@@ -438,12 +442,12 @@ pub enum BoardsReply {
 
 /// Starts the board list in the background. False when another request is still running.
 pub fn begin_boards() -> bool needs { Native } {
-    host_start(request("tx.pages", "boards", ""))
+    host_start(request("tx.pages", "boards", ""), PAGES)
 }
 
 /// Starts the songs of a board in the background, its first page, by its id. False when another request is still running.
 pub fn begin_board(bangid: str) -> bool needs { Native } {
-    host_start(request("tx.leaderboard", "getList", "${json_string(bangid)},1"))
+    host_start(request("tx.pages", "board", json_string(bangid)), PAGES)
 }
 
 /// The boards of a board list answer, or the reason it failed. Board 201 is left out: its entries are videos.
@@ -462,18 +466,18 @@ pub fn boards_of(answer: str) -> BoardsReply {
 
 /// What the background request for the board list has come to.
 pub fn poll_boards() -> BoardsReply needs { Native } {
-    if Native.sdk_poll(0) != 1 {
+    if Native.sdk_poll(PAGES) != 1 {
         return BoardsReply.Pending
     }
-    boards_of(Native.sdk_take(0).to_str() ?? "")
+    boards_of(Native.sdk_take(PAGES).to_str() ?? "")
 }
 
 priv fn read_board(v: std.json.Value) -> Board {
     let songs = [BoardSong { name: text_of(s, "name"), singer: text_of(s, "singer") } for s in items(field(v, "songs")) if !text_of(s, "name").is_empty()]
     songs.truncate(3)
     Board {
-        bangid: text_of(v, "bangid"), name: text_of(v, "name").replace("巅峰榜·", ""), img: text_of(v, "img"), update: text_of(v, "update"),
-        play_count: text_of(v, "play_count"), desc: text_of(v, "desc"), songs
+        bangid: text_of(v, "bangid"), name: text_of(v, "name").replace("巅峰榜·", ""), group: text_of(v, "group"), img: text_of(v, "img"),
+        update: text_of(v, "update"), play_count: text_of(v, "play_count"), desc: text_of(v, "desc"), songs
     }
 }
 
@@ -496,10 +500,10 @@ priv fn usable_songs(move songs: Vec<Song>) -> Vec<Song> {
 
 /// What the background request for a board's songs, or a song list's, has come to.
 pub fn poll_board_songs() -> Reply needs { Native } {
-    if Native.sdk_poll(0) != 1 {
+    if Native.sdk_poll(PAGES) != 1 {
         return Reply.Pending
     }
-    board_songs_of(Native.sdk_take(0).to_str() ?? "")
+    board_songs_of(Native.sdk_take(PAGES).to_str() ?? "")
 }
 
 /// What the page of one thing shows: its info, and the songs on it.
@@ -549,17 +553,17 @@ priv fn list_songs_request(id: str) -> str {
 /// is the recommended ones. LX has "3" for hottest and "2" for newest, but asks QQ for the tags of these numbers, English and Cantonese songs.
 /// False when another request is still running.
 pub fn begin_lists(sort: str, tag: str, page: u64) -> bool needs { Native } {
-    host_start(lists_request(sort, tag, page))
+    host_start(lists_request(sort, tag, page), PAGES)
 }
 
 /// Starts one page of a search for song lists in the background, the first is 1; poll_lists gives them. False as with begin_lists.
 pub fn begin_list_search(keyword: str, page: u64) -> bool needs { Native } {
-    host_start(request("tx.songList", "search", "${json_string(keyword)},$page"))
+    host_start(request("tx.songList", "search", "${json_string(keyword)},$page"), PAGES)
 }
 
 /// Starts a song list's songs and info in the background: poll_list_detail gives both, poll_board_songs the songs. False as with begin_lists.
 pub fn begin_list_songs(id: str) -> bool needs { Native } {
-    host_start(list_songs_request(id))
+    host_start(list_songs_request(id), PAGES)
 }
 
 /// The song lists of an answer, or the reason it failed. A page past the last one has none.
@@ -574,10 +578,10 @@ pub fn lists_of(answer: str) -> ListsReply {
 
 /// What the background request for song lists has come to.
 pub fn poll_lists() -> ListsReply needs { Native } {
-    if Native.sdk_poll(0) != 1 {
+    if Native.sdk_poll(PAGES) != 1 {
         return ListsReply.Pending
     }
-    lists_of(Native.sdk_take(0).to_str() ?? "")
+    lists_of(Native.sdk_take(PAGES).to_str() ?? "")
 }
 
 /// The info and the songs of a song list's answer, or the reason it failed.
@@ -612,7 +616,7 @@ pub struct ListTags {
 
 /// Starts the tags of the song lists in the background. False when another request is still running.
 pub fn begin_list_tags() -> bool needs { Native } {
-    host_start(request("tx.pages", "tags", ""))
+    host_start(request("tx.pages", "tags", ""), PAGES)
 }
 
 /// The tags of an answer, or the reason it failed.
@@ -648,13 +652,13 @@ pub struct RadioGroup {
 
 /// Starts the radios in the background. False when another request is still running.
 pub fn begin_radios() -> bool needs { Native } {
-    host_start(request("tx.pages", "radios", ""))
+    host_start(request("tx.pages", "radios", ""), PAGES)
 }
 
 /// Starts a few songs of a radio in the background, by its id: poll_board_songs gives them, sometimes none, and others at each call. `first`: the
 /// radio was just turned on. False as with begin_radios.
 pub fn begin_radio(id: str, first: bool) -> bool needs { Native } {
-    host_start(request("tx.pages", "radio", "${json_number(id)},$first"))
+    host_start(request("tx.pages", "radio", "${json_number(id)},$first"), PAGES)
 }
 
 /// The radios of an answer, or the reason it failed. 99 (猜你喜欢) is left out: it is the listener's own, and has no songs without an account.
@@ -675,7 +679,7 @@ priv fn radios_in(answer: str) -> Vec<RadioGroup> fails { Error } {
 
 /// Starts a platform's hot words in the background: kw, tx, kg, mg and wy have some. False when another request is still running.
 pub fn begin_hot_words(platform: str) -> bool needs { Native } {
-    host_start(request("search.words", "hot", json_string(platform)))
+    host_start(request("search.words", "hot", json_string(platform)), PAGES)
 }
 
 /// The hot words of an answer, or the reason it failed.
@@ -711,7 +715,7 @@ pub struct Suggestion {
 /// Starts a platform's suggestions for the text typed so far in the background: kw, tx, kg, mg and wy have some. False when another request
 /// is still running.
 pub fn begin_suggestions(platform: str, typed: str) -> bool needs { Native } {
-    host_start(request("search.words", "suggest", "${json_string(platform)},${json_string(typed)}"))
+    host_start(request("search.words", "suggest", "${json_string(platform)},${json_string(typed)}"), PAGES)
 }
 
 /// The suggestions of an answer, none when the platform knows none, or the reason it failed.
@@ -753,28 +757,28 @@ pub struct Album {
 
 /// Starts one page of a search for artists in the background, 30 of them, the first page is 1. False when another request is still running.
 pub fn begin_artists(keyword: str, page: u64) -> bool needs { Native } {
-    host_start(request("tx.pages", "artists", "${json_string(keyword)},$page"))
+    host_start(request("tx.pages", "artists", "${json_string(keyword)},$page"), PAGES)
 }
 
 /// Starts one page of a search for albums in the background, as begin_artists does; poll_albums gives them.
 pub fn begin_albums(keyword: str, page: u64) -> bool needs { Native } {
-    host_start(request("tx.pages", "albums", "${json_string(keyword)},$page"))
+    host_start(request("tx.pages", "albums", "${json_string(keyword)},$page"), PAGES)
 }
 
 /// Starts an artist's info and one page of its songs in the background, 30 of them, the first page is 1: the latest first, or the hottest.
 /// Past the last page QQ gives neither songs nor info: the first page's info is the one to keep. False when another request is still running.
 pub fn begin_artist(mid: str, latest: bool, page: u64) -> bool needs { Native } {
-    host_start(request("tx.pages", "artist", "${json_string(mid)},$latest,$page"))
+    host_start(request("tx.pages", "artist", "${json_string(mid)},$latest,$page"), PAGES)
 }
 
 /// Starts one page of an artist's albums in the background, the latest first, 30 of them; poll_albums gives them. False as with begin_artist.
 pub fn begin_artist_albums(mid: str, page: u64) -> bool needs { Native } {
-    host_start(request("tx.pages", "artistAlbums", "${json_string(mid)},$page"))
+    host_start(request("tx.pages", "artistAlbums", "${json_string(mid)},$page"), PAGES)
 }
 
 /// Starts an album's info and songs in the background. False when another request is still running.
 pub fn begin_album(mid: str) -> bool needs { Native } {
-    host_start(request("tx.pages", "album", json_string(mid)))
+    host_start(request("tx.pages", "album", json_string(mid)), PAGES)
 }
 
 /// The artists of a search's answer, none when it found none, or the reason it failed.
@@ -900,7 +904,7 @@ pub fn stop(line: i32 = 0) needs { Native } { Native.job_stop(line) }
 /// Lists a WebDAV folder in the background: `url` (the login in it) is asked by PROPFIND at Depth 1, and poll_text gives the server's XML.
 /// False when another request is still running.
 pub fn begin_webdav(url: str) -> bool needs { Native } {
-    host_start("{\"module\":\"webdav.folder\",\"method\":\"propfind\",\"args\":[${json_string(url)}]}")
+    host_start("{\"module\":\"webdav.folder\",\"method\":\"propfind\",\"args\":[${json_string(url)}]}", PAGES)
 }
 
 /// Deletes a file the SDK downloaded. False when it could not be deleted.

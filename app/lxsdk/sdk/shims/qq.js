@@ -12,20 +12,26 @@ const checked = (answer, status) => {
   return answer.data || {};
 };
 
-const ask = async (module, method, param, timeout) => {
+const ask = async (module, method, param, { timeout, ct = 24 } = {}) => {
   const { statusCode, body } = await httpFetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
     method: 'POST',
     timeout,
-    body: { comm: { ct: 24, cv: 0, format: 'json', uin: 0 }, req: { module, method, param } },
+    body: { comm: { ct, cv: 0, format: 'json', uin: 0 }, req: { module, method, param } },
   }).promise;
   return checked(body?.req, statusCode);
 };
 
-// One page of the search on QQ's web page: type 9 is artists, 8 is albums.
+// One page of the search: type 1 is artists, 2 is albums. It answers only the client number of QQ's desktop program (ct 19), and refuses who asks often
+// for about half a minute. Then the search of QQ's web page answers, which takes longer and finds no "G.E.M. 邓紫棋"; its types are 9 and 8.
 const search = async (type, keyword, page) => {
-  const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=${type}&p=${page}&n=${PAGE}&w=${encodeURIComponent(keyword)}&format=json&inCharset=utf8&outCharset=utf-8&cr=1&new_json=1`;
-  const { statusCode, body } = await httpFetch(url, { headers: { Referer: 'https://y.qq.com/' } }).promise;
-  return checked(body, statusCode);
+  const param = { grp: 1, num_per_page: PAGE, page_num: page, query: keyword, search_type: type };
+  try {
+    return (await ask('music.search.SearchCgiService', 'DoSearchForQQMusicDesktop', param, { ct: 19 })).body ?? {};
+  } catch {
+    const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=${type === 1 ? 9 : 8}&p=${page}&n=${PAGE}&w=${encodeURIComponent(keyword)}&format=json&inCharset=utf8&outCharset=utf-8&cr=1&new_json=1`;
+    const { statusCode, body } = await httpFetch(url, { headers: { Referer: 'https://y.qq.com/' } }).promise;
+    return checked(body, statusCode);
+  }
 };
 
 const each = (list, read) => (Array.isArray(list) ? list.filter(Boolean).map(read) : undefined);
@@ -44,19 +50,26 @@ export default {
   // The charts with their cards. When that fails, or takes 8 s, LX's own list, which has names only: the page is never empty.
   async boards() {
     try {
-      const { group } = await ask('musicToplist.ToplistInfoServer', 'GetAll', {}, 8000);
-      const list = group.flatMap((g) => g.toplist).filter((t) => t?.topId && t.title).map((t) => ({
+      const { group } = await ask('musicToplist.ToplistInfoServer', 'GetAll', {}, { timeout: 8000 });
+      const list = group.flatMap((g) => (g?.toplist ?? []).filter((t) => t?.topId && t.title).map((t) => ({
         bangid: t.topId,
         name: t.title,
-        img: t.headPicUrl,
+        group: g.groupName,
+        // The cover of its first song: the chart's own picture is its name once more.
+        img: t.topAlbumURL?.replace('300x300', '500x500') || t.headPicUrl,
         update: t.updateTips,
         play_count: t.listenNum,
         desc: t.intro?.replace(/<br>/g, '\n'),
         songs: each(t.song, (s) => ({ name: s.title, singer: s.singerName })),
-      }));
+      })));
       if (list.length) return { list };
     } catch {}
     return leaderboard.getBoards();
+  },
+  // The songs of a chart as it is now. LX reads a page of QQ's with the date of every chart first, and asks for the same.
+  async board(id) {
+    const { songInfoList } = await ask('musicToplist.ToplistInfoServer', 'GetDetail', { topid: Number(id), num: 300 });
+    return { list: songs(songInfoList) };
   },
   // The tag groups, and the hot tags of QQ's web page: none when that page does not answer.
   async tags() {
@@ -69,11 +82,11 @@ export default {
     return { list, info: { ...info, id, total } };
   },
   async artists(keyword, page) {
-    const { singer } = await search(9, keyword, page);
+    const { singer } = await search(1, keyword, page);
     return { list: each(singer?.list, (a) => ({ mid: a.singerMID, name: a.singerName, img: artistPicture(a.singerMID), song_count: a.songNum, album_count: a.albumNum })) };
   },
   async albums(keyword, page) {
-    const { album } = await search(8, keyword, page);
+    const { album } = await search(2, keyword, page);
     return { list: each(album?.list, (a) => ({ mid: a.albumMID, name: a.albumName, img: albumPicture(a.albumMID), singer: singers(a.singer_list), date: a.publicTime, song_count: a.song_count })) };
   },
   // An artist with one page of the songs, the hottest or the latest first.

@@ -249,10 +249,15 @@ pub struct State {
     pub length_ms: u64 = 0
     /// The quality of the loaded song's file, read from it.
     pub quality: playback.Quality = playback.Quality {}
+    /// The quality (tier_of) that the file of each platform's or server's song had when it last played, by the song's id; kept across runs.
+    /// shortcut: none is ever dropped, and 10,000 songs take 0.3 MB of the settings; upgrade when writing them is felt.
+    pub heard: Map<str, str> = Map.new()
     /// What was asked and found about where the songs' files came from.
     pub origins: Origins = Origins {}
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
+    /// Where the sound goes: to the system's own output, or to the one that was chosen, and then to no other. Its name is for when it is not there.
+    pub output: playback.Output = playback.Output {}
     /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
     pub theme: ThemeMode = .System
     pub is_dark: bool = true
@@ -311,15 +316,22 @@ pub struct State {
     pub find_tab: FindTab = .All
     pub searches: Vec<str> = Vec.new()
     /// What the background request is for: 0 none, 8 a source's handshake on import, 9 the link of a song to play, 10 its download,
-    /// 11 a source's script by its link, 12 what a page asks for (wants.blood), 18, 20, 22 and 23 the platforms' own links (musicdl.blood),
+    /// 11 a source's script by its link, 18, 20, 22 and 23 the platforms' own links (musicdl.blood),
     /// 24 to 26 a download's lyric and picture, 27 a NetEase, Kugou or QQ Music play address, 28 the search for the song on another platform
     /// (copies.blood); and the platform it was started on.
     pub job: u64 = 0
+    /// That request was stopped for a song to play (make_way): its answer is dropped.
+    pub stopped: bool = false
+    /// Soda's workers (soda_bridge.blood): whether they run, the number of their last request, the search and the play to hand to them, the search
+    /// whose answer a page waits for and that answer, and the songs whose play is told to Soda.
     pub soda_live: bool = false
     pub soda_epoch: u64 = 0
     pub soda_search_req: Option<SodaSearchReq> = .None
     pub soda_search_id: u64 = 0
     pub soda_search_cancel: u64 = 0
+    pub soda_found: Option<SodaReply> = .None
+    /// What its worker said of the song on its way and poll_reply has not taken yet.
+    pub soda_came: Vec<SodaReply> = Vec.new()
     pub soda_play_req: Option<SodaPlayReq> = .None
     pub soda_play_id: u64 = 0
     pub soda_play_dest: str = ""
@@ -470,6 +482,8 @@ pub struct State {
     /// Whether the next Beat is on its way, and whether nobody sees the window, so that none is needed (tray.away).
     pub beating: bool = false
     pub unseen: bool = false
+    /// Whether the processor draws the window (tray.soft): then what only decorates stands still, as each picture costs it dear.
+    pub soft: bool = false
     /// Whether the system held the last picture back, and until when the pictures come slowly because of that (note_wait).
     pub held: bool = false
     pub slow_until: u64 = 0
@@ -696,10 +710,18 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
 priv fn loaded(s: State) -> bool { s.song is .Some(_) }
 
 /// Shows a playback failure on the status line; the song stops.
-priv fn report(mut s: State, err: playback.Error) {
+priv fn report(mut s: State, err: playback.Error) needs { playback.Native } {
     s.playing = false
-    s.problem = t(s.lang, "输出设备打不开，这首歌无法播放。", "The output device could not be opened, so this song cannot play.")
+    s.problem = if !s.output.id.is_empty() && !playback.outputs().any(|o| o.id == s.output.id) {
+        no_output(s)
+    } else {
+        t(s.lang, "输出设备打不开，这首歌无法播放。", "The output device could not be opened, so this song cannot play.")
+    }
     log_line(mut s, s.problem.clone())
+}
+
+priv fn no_output(s: State) -> str {
+    t(s.lang, "找不到输出设备“${s.output.name}”，请接上它，或在设置里改选。", "No output device “${s.output.name}”. Connect it, or choose another in the settings.")
 }
 
 /// Shows that the song's file could not be opened as audio: its format is not supported, or the file cannot be read.
@@ -737,16 +759,16 @@ priv fn forget_remote(mut s: State) {
     if s.net.asking is .Some(w) && w is .Folder(_) { s.net.halted = true }
 }
 
-/// The output for a song: the open one, moved to the song's rate when exclusive; or a new one.
-priv fn output_for(move out: Option<playback.Engine>, exclusive: bool, path: str) -> playback.Engine needs { playback.Native } fails { playback.Error } {
+/// The output for a song: the open one, moved to the song's rate when exclusive; or a new one on `output`.
+priv fn output_for(move out: Option<playback.Engine>, exclusive: bool, output: str, path: str) -> playback.Engine needs { playback.Native } fails { playback.Error } {
     match out {
         .Some(e) => if exclusive { e.for_song(path)? } else { e }
         .None => {
             if exclusive {
                 let info = playback.file_info(path)?
-                playback.Engine.open(true, info.rate, info.format)?
+                playback.Engine.open(true, info.rate, info.format, output)?
             } else {
-                playback.Engine.open(false, 0, 0)?
+                playback.Engine.open(false, 0, 0, output)?
             }
         }
     }
@@ -804,17 +826,15 @@ priv fn play_from(snd: playback.Sound, ms: u64, fades: bool) needs { playback.Na
     set_playing(snd, true, fades)?
 }
 
-/// Puts the quality of the loaded song, when it is a server's, on it in every list: the server's own list doesn't say it.
+/// Remembers the quality of the loaded song's file, when it was fetched: its platform says only the best there is, and a server's list nothing. An AAC
+/// file may not tell its rate, and has its format remembered.
 priv fn learn_tier(mut s: State) {
-    let tier = tier_of(s.quality)
+    let named = tier_of(s.quality)
+    let tier = if named.is_empty() { s.quality.kind.clone() } else { named }
     let .Some(now) = s.queue.current() else { return }
-    if now.source != "webdav" || tier.is_empty() { return }
-    every_list(mut s, |mut list: Vec<Track>| -> () { put_tier(mut list, now.id, tier) })
-    put_tier(mut s.remote.songs, now.id, tier)
-}
-
-priv fn put_tier(mut list: Vec<Track>, id: str, tier: str) {
-    for i in 0..list.len() { if list[i].id == id { list[i].tiers = tier.clone() } }
+    if !is_fetched(now.source) || tier.is_empty() { return }
+    let _ = s.heard.insert(now.id, tier)
+    s.config_dirty = true
 }
 
 /// Puts the loaded song's length on its place in the queue, so the list shows it from then on. A file that doesn't tell its length leaves the list's.
@@ -928,7 +948,7 @@ priv fn start_track(mut s: State) needs { playback.Native } {
                 }
             }
             let out = s.out.take()
-            match try output_for(out, s.exclusive, track.path) {
+            match try output_for(out, s.exclusive, s.output.id, track.path) {
                 .Ok(engine) => {
                     let way = if engine.is_exclusive() { t(s.lang, "独占", "exclusive") } else if engine.fell_back() { t(s.lang, "共享（独占打不开）", "shared (exclusive did not open)") } else { t(s.lang, "共享", "shared") }
                     let output = t(s.lang, "输出设备 ${engine.rate()} Hz，$way", "Output ${engine.rate()} Hz, $way")
@@ -1264,11 +1284,30 @@ priv fn look_output(mut s: State) needs { playback.Native } {
     if s.still < 5 { return }
     s.still = 0
     log_line(mut s, t(s.lang, "输出设备停了，重新打开", "The output stopped and is opened again"))
-    let stood = s.position_ms
+    leave_output(mut s)
+    start_or_skip(mut s)
+}
+
+/// Closes the output. The song that was on it starts from where it stood.
+priv fn leave_output(mut s: State) needs { playback.Native } {
+    let stood = if s.song is .Some(snd) { snd.position_ms() } else { s.position_ms }
     unload(mut s)
     s.position_ms = stood
     if s.out.take() is .Some(e) { e.close() }
-    start_or_skip(mut s)
+}
+
+/// Sends the sound to another output. A song that played goes on there, and so does one that stopped because its output was not there.
+pub fn set_output(mut s: State, to: playback.Output) needs { playback.Native } {
+    let goes_on = s.playing || s.problem == no_output(s)
+    let same = to.id == s.output.id
+    s.output = to.clone()
+    if same { return }
+    leave_output(mut s)
+    s.playing = false
+    if goes_on {
+        s.skips = 0
+        start_or_skip(mut s)
+    }
 }
 
 /// After a song ends: the next one by the play mode, or stop when there is none. A song the user clicked that is still on its way is not left.
@@ -1536,11 +1575,12 @@ priv fn tell_time(mut s: State) needs { std.sys.Clock } {
     }
 }
 
-/// Starts the next request once none runs: a song to play first, then what an import and the page wait for, then the song after the one that plays,
-/// then the downloads, then the updates of the sources. The words and the cover of the song that plays wait for none of them.
+/// Starts the next request once none runs: a song to play first, then an import, then the song after the one that plays, then the downloads, then the
+/// updates of the sources. What the page shows, and the words and the cover of the song that plays, wait for none of them.
 priv fn begin_next(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     tend_ahead(mut s)
-    let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_want(mut s) || begin_ahead(mut s) || next_download(mut s) || begin_update(mut s)
+    let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_ahead(mut s) || next_download(mut s) || begin_update(mut s)
+    let _ = begin_want(mut s)
     let _ = begin_hits(mut s) || begin_online(mut s) || begin_online_cover(mut s) || begin_library(mut s)
 }
 
@@ -1653,7 +1693,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     tend_stream(mut st)
     touch_song(mut st)
     begin_next(mut st)
-    if (st.job != 0 || st.extras_job != 0 || st.fetch is .Some(_) || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
+    if (st.job != 0 || st.net.asking is .Some(_) || st.extras_job != 0 || st.fetch is .Some(_) || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
         st.polling = true
         c.after(std.time.millis(50), .Poll)
     }
@@ -1674,12 +1714,13 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         }
     }
     if side_row_of(st) is .Some(i) { st.side_row = i }
-    if msg == .Beat { st.daily.step(std.sys.Clock.now(), st.playing && day_ours(st)) }
+    if msg == .Beat { st.daily.step(std.sys.Clock.now(), st.playing && day_ours(st) && !st.soft) }
     // The wave of the progress bar and the play page move with every picture, and so do the card of the day and the light over what still loads. The
-    // toolkit draws them for a window nobody sees as well, hour after hour while the music plays from the tray.
-    if (st.playing || now_busy(st) || st.popped.at != 0 || st.finder.lit_at != 0 || st.daily.moves() || page_waits(st)) && !st.beating && !st.unseen {
+    // toolkit draws them for a window nobody sees as well, hour after hour while the music plays from the tray. Where the processor draws, a
+    // song that plays moves on with each Tick only.
+    if (st.playing && !st.soft || now_busy(st) || st.popped.at != 0 || st.finder.lit_at != 0 || st.daily.moves() || page_waits(st)) && !st.beating && !st.unseen {
         st.beating = true
-        c.after(std.time.millis(if ui.WindowHost.now_ns() < st.slow_until { 250 } else { 16 }), .Beat)
+        c.after(std.time.millis(if ui.WindowHost.now_ns() < st.slow_until { 250 } else if st.soft { 100 } else { 16 }), .Beat)
     }
     if st.playing && !was {
         st.timer += 1
@@ -1861,6 +1902,7 @@ pub fn main() -> u8 {
         provide { playback.Native } {
         provide { lxsdk.Native, folderpick.Native } {
         provide { tray.Native } {
+            tray.grey_letters()
             // The window is opened here, not by ui.run, so the callback has its handle: pictures are uploaded to this window.
             // On Windows it has no title bar: its caption buttons lie over the strip, and the app says where a press moves it (MoveWindow).
             let sh = ui.Window.open(WINDOW_W, WINDOW_H, app_name(), if s.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }, ui.SurfaceMode.Standard { unified_toolbar: std.os.target() is .Windows })
@@ -1877,6 +1919,7 @@ pub fn main() -> u8 {
                 let _ = ui.Window.register_hotkey(mut sh, MEDIA_PREV, 0xB1u32, ui.Mods {})
             }
             s.glass = tray.glass() || std.os.target() is .MacOs
+            s.soft = tray.soft()
             // macOS shows its material only behind as much of the window as it is told.
             if std.os.target() is .MacOs { sh.core.sidebar_w = SIDEBAR_W }
             // Closing the window can hide it to the tray, so the icon is the way back: it is taken off on the way out.
@@ -1957,12 +2000,16 @@ pub fn main() -> u8 {
                     let wanted: Vec<Wanted> = Vec.new()
                     let moving = false
                     let lettered = ""
+                    let listed: u64 = 0
                     let dark = s.is_dark
                     loop {
                         // What moves goes on with a message once the window is back (answer).
                         if tray.away() != s.unseen {
                             s.unseen = !s.unseen
-                            if !s.unseen { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
+                            if !s.unseen {
+                                let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
+                                scene.invalidate()
+                            }
                         }
                         // The window is dark under the play page too, for its buttons, and the material of the sidebar with it: it turns light before the
                         // picture that lets the material through, and dark after the one that no longer does (see_through).
@@ -1979,18 +2026,28 @@ pub fn main() -> u8 {
                             s.prefs.fonts = .Some(tray.fonts())
                             scene.invalidate()
                         }
-                        let kind = scene.step_host_with(s, mut sh, draw)
+                        // An output that is plugged in or pulled out meanwhile comes to the list, or goes. Windows tells them in about 1 ms.
+                        if s.page is .Settings && s.prefs.tab is .Playback && !s.unseen && ui.WindowHost.now_ns() - listed > 2_000_000_000 {
+                            listed = ui.WindowHost.now_ns()
+                            let there = playback.outputs()
+                            if there != s.prefs.outputs {
+                                s.prefs.outputs = there
+                                scene.invalidate()
+                            }
+                        }
+                        // What falls due while nobody sees the window is done without a picture.
+                        let kind = if s.unseen { scene.step_host_with_deferred(s, mut sh, draw) } else { scene.step_host_with(s, mut sh, draw) }
                         // Read right after the picture is made: once a message has turned to another page, the window still tells of the one before. What
                         // it changes is drawn before the picture shows, so a list opened at one of its songs does not show its top first.
                         if learn(mut s, scene) {
                             scene.invalidate()
-                            kind = scene.step_host_with(s, mut sh, draw)
+                            if !s.unseen { kind = scene.step_host_with(s, mut sh, draw) }
                         }
                         if s.layers.tab is .Some(back) {
                             let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
                         }
                         let more = scene.wants_frame()
-                        if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) {
+                        if !s.unseen && (!(kind is .Idle) || sh.has_pending_submit() || (moving && !more)) {
                             let asked = ui.WindowHost.now_ns()
                             let _ = sh.present(mut scene, kind, more)
                             note_wait(mut s, asked, ui.WindowHost.now_ns())

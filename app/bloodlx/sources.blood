@@ -781,8 +781,8 @@ pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native 
     false
 }
 
-/// Stops the request on its way, for a song to play. What it was for is asked again after that: a question of a page (poll_want), a download
-/// by its place in the line, an import and a self-test by begin_waiting.
+/// Stops the request on its way, for a song to play. What it was for is asked again after that: a download by its place in the line, an import and a
+/// self-test by begin_waiting.
 /// shortcut: the words and the cover of a song that was downloaded would be lost, so the play waits for them; upgrade when one takes long.
 priv fn make_way(mut s: State) needs { lxsdk.Native } {
     if s.saving {
@@ -793,7 +793,7 @@ priv fn make_way(mut s: State) needs { lxsdk.Native } {
         s.check_waits = s.play_from.clone()
         s.checking = false
     } else {
-        s.net.halted = true
+        s.stopped = true
         if s.job == 8 || s.job == 11 {
             s.importing = .None
             s.import_waits = true
@@ -802,7 +802,7 @@ priv fn make_way(mut s: State) needs { lxsdk.Native } {
     lxsdk.stop()
 }
 
-/// Drops the answer to a request that made way for a song to play, unless it is a page's question. False while it is on its way.
+/// Drops the answer to a request that made way for a song to play. False while it is on its way.
 pub fn drop_stopped(mut s: State) -> bool needs { lxsdk.Native } {
     match lxsdk.poll_text() {
         .Pending => return false
@@ -811,7 +811,7 @@ pub fn drop_stopped(mut s: State) -> bool needs { lxsdk.Native } {
         .Failed { message } => {}
     }
     s.job = 0
-    s.net.halted = false
+    s.stopped = false
     true
 }
 
@@ -895,7 +895,9 @@ pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs }
     if s.fetch.take() is .Some(f) { f.get.end() }
     if s.ahead.file.take() is .Some(f) { f.stream.get.end() }
     for _ in 0..100 { if lxsdk.songs_run() { playback.sleep_ms(10) } }
+    // Soda's workers have ended by now (soda_stop_workers), so neither answers any more.
     if s.job == SODA_PLAY_JOB { s.job = 0; s.play_hit = .None; s.soda_play_id = 0u64 }
+    if s.soda_search_id != 0 { s.soda_search_id = 0; s.net.asking = .None }
     if s.job != 0 {
         lxsdk.stop()
         for _ in 0..100 {
@@ -909,6 +911,13 @@ pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs }
                 .Failed { message } => break
             }
         }
+    }
+    for _ in 0..100 {
+        if s.net.asking is .None { break }
+        s.net.halted = true
+        lxsdk.stop(lxsdk.PAGES)
+        playback.sleep_ms(10)
+        let _ = poll_want(mut s)
     }
     for _ in 0..100 {
         if s.extras_job == 0 { break }

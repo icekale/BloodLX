@@ -468,12 +468,11 @@ test "the WebDAV fields keep the login, and a changed server forgets the old lis
         assert s.webdav.user == "u" && s.webdav.password == "p"
         assert saves_config(.WebdavUrl("x")) && saves_config(.WebdavUser("x")) && saves_config(.WebdavPassword("x"))
         // A listing on its way or in line is the old server's: its answer is dropped (poll_want), and the page asks for the new root.
-        s.job = 12
         s.net.asking = .Some(.Folder("/old/"))
         s.net.wants = [.Folder("/old/b/")]
         s.remote = Remote { path: "/old/", load: .Coming }
         update(mut s, .WebdavUrl("http://example.com:8384/new/"))
-        assert s.job == 12 && s.net.halted && s.net.wants.is_empty() && s.remote.path.is_empty() && s.remote.load == .None
+        assert s.net.halted && s.net.wants.is_empty() && s.remote.path.is_empty() && s.remote.load == .None
     }
 }
 
@@ -577,6 +576,21 @@ test "what moves slows down for two seconds once the system held two pictures in
     }
 }
 
+test "where the processor draws, a song that plays asks for no picture of its own, and what still loads asks for ten a second" {
+    provide { std.sys.Host, playback.Native, ui.WindowHost, lxsdk.Native, folderpick.Native, tray.Native } {
+        let s = with_two()?
+        s.page = .Love
+        s.job = 9
+        s.polling = true
+        s.soft = true
+        assert later(answer(mut s, .Toggle, ui.Cmds.new(), 0)) == [Msg.Tick(1)] && s.playing
+        s.now_open = true
+        s.now.flow_for = "of another song"
+        assert beat_after(answer(mut s, .Tick(1), ui.Cmds.new(), 0)) == .Some(100_000_000)
+        finish(mut s)
+    }
+}
+
 /// How long after the message the next Beat comes.
 priv fn beat_after(move c: ui.Cmds<Msg>) -> Option<u64> {
     while c.pop() is .Some(e) { if e is .After { delay_ns, msg } { if msg == .Beat { return .Some(delay_ns) } } }
@@ -609,6 +623,49 @@ test "an output that goes while a song plays is given up after a moment, and the
         assert s.playing && s.queue.at == .Some(1) && s.problem.is_empty()
         update(mut s, .Tick(s.timer))
         assert s.position_ms == stood
+        finish(mut s)
+    }
+}
+
+/// An output that no computer has.
+priv fn nowhere() -> playback.Output { playback.Output { id: "no-such-output", name: "USB DAC" } }
+
+test "an output that is not there is named, no other one plays in its place, and another choice goes on from there" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(1))
+        seek_to_ms(mut s, 500)
+        let _ = loud(mut s, 12)?
+        update(mut s, .Prefs(.Output(nowhere())))
+        let stood = s.position_ms
+        assert stood >= 620 && stood <= 630
+        assert !s.playing && !loaded(s) && s.out is .None && s.queue.at == .Some(1)
+        assert s.problem == "找不到输出设备“USB DAC”，请接上它，或在设置里改选。"
+        update(mut s, .Toggle)
+        assert !s.playing && s.position_ms == stood && s.problem.contains("USB DAC")
+        // The choice is the answer to what the bar says, so the song is tried again at once.
+        playback.fail_device_opens(true)
+        defer playback.fail_device_opens(false)
+        update(mut s, .Prefs(.Output(playback.Output {})))
+        assert s.position_ms == stood && s.problem == "输出设备打不开，这首歌无法播放。"
+        finish(mut s)
+    }
+}
+
+test "a paused song stays paused on another output, and plays on from where it stood" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .PlayAt(0))
+        seek_to_ms(mut s, 400)
+        update(mut s, .Toggle)
+        update(mut s, .Prefs(.Output(nowhere())))
+        assert !s.playing && s.out is .None && s.position_ms == 400 && s.problem.is_empty()
+        s.out = .Some(playback.Engine.offline(48000)?)
+        update(mut s, .Toggle)
+        assert s.playing && s.position_ms == 400
+        // The same one again changes nothing.
+        update(mut s, .Prefs(.Output(nowhere())))
+        assert s.playing && s.out is .Some(_)
         finish(mut s)
     }
 }

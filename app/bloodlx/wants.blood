@@ -1,5 +1,5 @@
-/// What the pages ask the network for. The SDK answers one question at a time, so they wait in line; the one on its way is job 12. A page only says
-/// what it lacks (need, need_more), and draws how far that has come (Load).
+/// What the pages ask the network for. One question runs at a time, on a line of its own (lxsdk.PAGES), so none waits for a song to play. A page only
+/// says what it lacks (need, need_more), and draws how far that has come (Load).
 namespace bloodlx
 
 /// How far the answer a page shows has come.
@@ -116,7 +116,7 @@ pub struct Seen { pub tag: str, pub square: Paged<Head> = Paged {}, pub y: f32 =
 pub struct Net {
     pub wants: Vec<Want> = Vec.new()
     pub asking: Option<Want> = .None
-    /// Whether the request on its way was stopped, for a song to play (make_way), or the question because nobody looks at its page any more.
+    /// Whether the question on its way was stopped, as nobody looks at its page any more.
     pub halted: bool = false
     /// The question that failed once and is asked again, and how many polls that waits: QQ Music refuses questions that come too fast.
     pub tried: Option<Want> = .None
@@ -451,30 +451,22 @@ priv fn useful(s: State, w: Want) -> bool {
 /// Whether a question may be stopped for another: nobody waits for it, or not now. A server of the user's own may take long to say nothing.
 priv fn stands_aside(s: State, w: Want) -> bool { !useful(s, w) || (w is .Folder(_) && !(s.page is .Remote)) }
 
-/// Starts the next question that somebody still waits for, when the SDK is free. True when one started.
+/// Starts the next question that somebody still waits for, once the one before it is answered. True when one started.
 pub fn begin_want(mut s: State) -> bool needs { lxsdk.Native } {
-    if s.job == SODA_SEARCH_JOB {
-        if s.net.asking is .Some(w) && (s.net.halted || stands_aside(s, w)) && !s.net.wants.is_empty() {
+    if s.net.asking is .Some(w) {
+        if (s.net.halted || stands_aside(s, w)) && !s.net.wants.is_empty() {
             s.net.halted = true
-            s.soda_search_cancel = s.soda_search_id
+            if s.soda_search_id != 0 { s.soda_search_cancel = s.soda_search_id } else { lxsdk.stop(lxsdk.PAGES) }
         }
         return false
     }
-    if s.job == 12 {
-        if s.net.asking is .Some(w) && (s.net.halted || stands_aside(s, w)) && !s.net.wants.is_empty() {
-            s.net.halted = true
-            lxsdk.stop()
-        }
-        return false
-    }
-    if s.job != 0 || s.net.rest > 0 { return false }
+    if s.net.rest > 0 { return false }
     while s.net.wants.try_remove(0) is .Some(w) {
         if !useful(s, w) { continue }
         if !start_want(mut s, w) {
             let _ = try s.net.wants.insert(0, w)
             return false
         }
-        if s.job != SODA_SEARCH_JOB { s.job = 12 }
         s.net.asking = .Some(w)
         s.net.halted = false
         return true
@@ -511,8 +503,8 @@ priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native
     if is_soda_shelf_id(id) {
         let raw = id[3..id.len()]
         return match kind {
-            .List => lxsdk.begin_fetch(soda_playlist_request(raw))
-            .Album => lxsdk.begin_fetch(soda_album_request(raw))
+            .List => lxsdk.begin_fetch(soda_playlist_request(raw), lxsdk.PAGES)
+            .Album => lxsdk.begin_fetch(soda_album_request(raw), lxsdk.PAGES)
             _ => false
         }
     }
@@ -531,31 +523,28 @@ priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native
 priv fn begin_songs(mut s: State, platform: str, words: str, page: u64) -> bool needs { lxsdk.Native } {
     if platform == "qs" {
         let id = soda_track_id(words)
-        if !id.is_empty() { return lxsdk.begin_fetch(soda_seo_request(id)) }
+        if !id.is_empty() { return lxsdk.begin_fetch(soda_seo_request(id), lxsdk.PAGES) }
         let short = soda_short_url(words)
-        if !short.is_empty() { return lxsdk.begin_fetch(short) }
-        // UI runtime with live std.tasks Soda workers runs signed/watchable search in-process.
-        // Keep field-free test States on the legacy lxsdk job-12 path.
-        // `s.soda_live` is set in main right after the worker scope starts.
+        if !short.is_empty() { return lxsdk.begin_fetch(short, lxsdk.PAGES) }
+        // Soda's worker runs the signed, watchable search; without it, as in most tests, the unsigned web search is asked.
         if s.soda_live { return soda_bridge_begin_search(mut s, words, page) }
-
-        return lxsdk.begin_fetch(soda_search_request(words))
+        return lxsdk.begin_fetch(soda_search_request(words), lxsdk.PAGES)
     }
-    if is_site_platform(platform) { return lxsdk.begin_fetch(site_search_request(platform, words)) }
+    if is_site_platform(platform) { return lxsdk.begin_fetch(site_search_request(platform, words), lxsdk.PAGES) }
     lxsdk.begin_search_page(platform.clone(), words.clone(), page)
 }
 
 /// The songs a search answered with.
 priv fn poll_songs(platform: str, words: str, lang: Lang) -> lxsdk.Answer<ShelfGot> needs { lxsdk.Native, std.sys.Fs } {
     if platform != "qs" && !is_site_platform(platform) {
-        return match lxsdk.poll(platform.clone()) {
+        return match lxsdk.poll(platform.clone(), lxsdk.PAGES) {
             .Pending => .Pending
             .Songs { list } => .Ready { value: ShelfGot { songs: tracks_of_songs(list) } }
             .Failed { message } => .Failed { message }
             _ => .Failed { message: "" }
         }
     }
-    match lxsdk.poll_text() {
+    match lxsdk.poll_text(lxsdk.PAGES) {
         .Pending => .Pending
         .Failed { message } => .Failed { message }
         .Text { text } => {
@@ -574,7 +563,7 @@ priv fn poll_songs(platform: str, words: str, lang: Lang) -> lxsdk.Answer<ShelfG
                         if head.is_some() { return .Ready { value: ShelfGot { head: head } } }
                         return .Failed { message: t(lang, "链接里没有找到歌曲、歌单或专辑。", "No song, playlist or album was found in this link.") }
                     }
-                    if lxsdk.begin_fetch(soda_seo_request(tid)) { return .Pending }
+                    if lxsdk.begin_fetch(soda_seo_request(tid), lxsdk.PAGES) { return .Pending }
                     return .Failed { message: t(lang, "取歌曲失败，请重试。", "Could not fetch the song. Try again.") }
                 }
             }
@@ -592,7 +581,7 @@ priv struct ShelfGot {
 
 priv fn poll_shelf(kind: Kind, id: str, lang: Lang) -> lxsdk.Answer<ShelfGot> needs { lxsdk.Native, std.sys.Fs } {
     if is_soda_shelf_id(id) {
-        return match lxsdk.poll_text() {
+        return match lxsdk.poll_text(lxsdk.PAGES) {
             .Pending => .Pending
             .Failed { message } => .Failed { message }
             .Text { text } => {
@@ -642,12 +631,9 @@ pub fn tracks_of_songs(songs: [lxsdk.Song]) -> Vec<Track> {
     out
 }
 
-/// Takes the answer of the question on its way (job 12). False while it is not here.
+/// Takes the answer of the question on its way, if there is one. False while it is not here.
 pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs } {
-    let .Some(w) = s.net.asking.clone() else {
-        s.job = 0
-        return true
-    }
+    let .Some(w) = s.net.asking.clone() else { return true }
     // The answer to a question that was stopped, or that nobody waits for any more, is read and dropped.
     let keep = !s.net.halted && useful(s, w)
     let why: Option<str> = .None
@@ -766,7 +752,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             }
             .Failed { message } => why = .Some(message)
         }
-        .Songs(p, words, page) => match poll_songs(p, words, s.lang) {
+        .Songs(p, words, page) => match if s.soda_search_id != 0 { soda_bridge_poll_search(mut s) } else { poll_songs(p, words, s.lang) } {
             .Pending => return false
             .Ready { value } => if keep && value.head is .Some(h) {
                 shared_arrived(mut s, h)
@@ -805,19 +791,18 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Failed { message } => why = .Some(message)
             _ => why = .Some("")
         }
-        .Folder(path) => match lxsdk.poll_text() {
+        .Folder(path) => match lxsdk.poll_text(lxsdk.PAGES) {
             .Pending => return false
             .Text { text } => if keep { folder_arrived(mut s, path, text) }
             .Failed { message } => why = .Some(message)
         }
     }
-    s.job = 0
     s.net.asking = .None
     s.net.grown = 2
     // The page may have more songs now than when they were ticked.
     count_marks(mut s)
     if s.net.halted {
-        // It made way for something more urgent, and is asked again after that.
+        // It made way for another one, and is asked again after that.
         s.net.halted = false
         if useful(s, w) && !waits(s, w) { let _ = try s.net.wants.insert(if stands_aside(s, w) { s.net.wants.len() } else { 0 }, w) }
         return true
