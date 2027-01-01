@@ -52,11 +52,12 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/charts.png` | 排行榜页：前四个榜单的卡片，流行指数榜有前三首歌；下面是「全部榜单」的五个榜单。固定数据，不联网，没有图片，所以封面是写着榜名的色块 |
 | `/tmp/bloodlx-shots/shot/lists.png` | 首页，只有歌单（固定数据，不联网）。这份数据没有可用音源，所以问候下面有「还没有可用的音源」的提示和「去设置音源」链接 |
 | `/tmp/bloodlx-shots/shot/lists-open.png` | 打开的一张歌单：页头有播放、随机播放、批量和收藏的心形，下面是三首歌（固定数据，不联网） |
-| `/tmp/bloodlx-shots/shot/settings.png` | 设置页的开头：外观组，和播放与音质组的前几行 |
-| `/tmp/bloodlx-shots/shot/settings-eq.png` | 设置页滚到「均衡器」：十段滑块和「全部归零」；下面是歌词组和音源组的开头 |
-| `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页滚到「网盘」：地址、账号和密码三个输入框，密码只显示为圆点（示例地址和假账号，不是真实的）；下面是应用与更新组 |
-| `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页滚到「快捷键」：每行是说明和按键，十五行中看得到前十一行 |
-| `/tmp/bloodlx-shots/shot/sources.png` | 设置页滚到「音源」：三个示例音源（示例名字），每行有版本、平台、文件、上次失败的原因、上移下移、删除和开关；下面是默认搜索平台 |
+| `/tmp/bloodlx-shots/shot/settings.png` | 设置页的「常规」：外观组和应用与更新组 |
+| `/tmp/bloodlx-shots/shot/settings-play.png` | 设置页的「播放」：播放与音质组和歌词组 |
+| `/tmp/bloodlx-shots/shot/settings-eq.png` | 设置页的「均衡器」：十段滑块和「全部归零」 |
+| `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页的「存储」：上面是存储与缓存组，下面是网盘组的地址、账号和密码三个输入框，密码只显示为圆点（示例地址和假账号，不是真实的） |
+| `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页的「快捷键」：每行是说明和按键，十五行中看得到前十行 |
+| `/tmp/bloodlx-shots/shot/sources.png` | 设置页的「音源」：三个示例音源（示例名字），每行有版本、平台、文件、上次失败的原因、上移下移、删除和开关；下面是默认搜索平台 |
 | `/tmp/bloodlx-shots/shot/sources-import.png` | 同上，导入中：六步停在第 3 步「确认」，示例音源 D 等待安装 |
 | `/tmp/bloodlx-shots/shot/sources-result.png` | 同上，导入结束：六步停在第 6 步「结果」 |
 | `/tmp/bloodlx-shots/shot/library-en.png` | 同 `library.png`，界面语言为 English（`lang` En） |
@@ -78,9 +79,9 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/narrow-toasts.png` | 两条短消息 |
 | `/tmp/bloodlx-shots/shot/narrow-lists.png` | 首页，问候下面有「还没有可用的音源」的提示 |
 | `/tmp/bloodlx-shots/shot/narrow-charts.png` | 排行榜页 |
-| `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的开头：外观组 |
+| `/tmp/bloodlx-shots/shot/narrow-settings.png` | 设置页的「常规」：外观组 |
 | `/tmp/bloodlx-shots/shot/narrow-settings-en.png` | 同上，English |
-| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 设置页滚到「快捷键」，看得到前七行 |
+| `/tmp/bloodlx-shots/shot/narrow-settings-keys.png` | 设置页的「快捷键」，看得到前五行 |
 | `/tmp/bloodlx-shots/shot/narrow-play-lyric.png` | 播放页，歌词：封面缩到 144 点，歌词窗格 384 点 |
 | `/tmp/bloodlx-shots/shot/narrow-play-stage.png` | 播放页，律动：舞台占满窗口 |
 | `/tmp/bloodlx-shots/shot/narrow-play-up-next.png` | 播放页，播放列表 |
