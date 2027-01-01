@@ -260,18 +260,17 @@ test "the singers and the album of a row open their pages, and only QQ Music's a
             Track { id: "jx:3", name: "J", singer: "E / AC/DC", source: "jx" }
         ]
         let start = State { page: .Love, loved: songs }
-        for (i, path, want) in [
-            (0u64, ("words", "singers", "singer-1"), Head { kind: .Artist, id: "", name: "B" })
-            (2u64, ("words", "singers", "singer-1"), Head { kind: .Artist, id: "", name: "AC/DC" })
-            (0u64, ("album", "album-link", ""), Head { kind: .Album, id: "am1", name: "Alb1", by: "A、B" })
-            (1u64, ("album", "album-link", ""), Head { kind: .Album, id: "", name: "D", by: "C" })
+        for (id, want) in [
+            (row_id(0).child("words").child("by").child("singers").child("singer-1"), Head { kind: .Artist, id: "", name: "B" })
+            (row_id(2).child("words").child("by").child("singers").child("singer-1"), Head { kind: .Artist, id: "", name: "AC/DC" })
+            (row_id(0).child("album").child("album-link"), Head { kind: .Album, id: "am1", name: "Alb1", by: "A、B" })
+            (row_id(1).child("album").child("album-link"), Head { kind: .Album, id: "", name: "D", by: "C" })
         ] {
             let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
             let sh = ui.Window.headless(ui.tokens.Theme.Dark)
             let s = start.clone()
             settle_page(mut w, mut sh, mut s)
-            let id = row_id(i).child(path.0).child(path.1)
-            click_id(mut w, mut s, if path.2.is_empty() { id } else { id.child(path.2) })
+            click_id(mut w, mut s, id)
             assert s.page == .Shelf && s.shelf.head == want && s.queue.tracks.is_empty()
         }
     }
@@ -285,7 +284,7 @@ test "the pointer is a hand over a link and over the bar of the song, the mark f
         settle_page(mut w, mut sh, mut s)
         let words = row_id(0).child("words")
         for (on, shape) in [
-            (words.child("singers").child("singer-1"), ui.PointerCursor.Pointer), (words.child("name"), .Default)
+            (words.child("by").child("singers").child("singer-1"), ui.PointerCursor.Pointer), (words.child("name"), .Default)
             (row_id(0).child("album").child("album-link"), .Pointer), (row_id(0).child("love"), .Default), (bar_id().child("center").child("seek").child("progress-track"), .Pointer)
         ] {
             let (x, y) = middle(w, on)
@@ -438,19 +437,49 @@ test "the ring round a control that is scrolled half out of sight ends at the ed
     }
 }
 
-test "a song found says the best quality its platform has, before its singers, and only on the search page" {
+test "a song says the best quality known of it before its singers, on every page that lists songs" {
     for (tiers, says) in [("", ""), ("128k", "128k"), ("128k 320k", "320k"), ("68k 128k 256k", "256k"), ("128k 320k flac", "无损"), ("128k 320k flac flac24bit", "Hi-Res")] { assert best_quality(tiers, .Zh) == says }
-    let cases = [(Page.Search, "128k flac", true), (.Search, "", false), (.Recent, "128k flac", false)]
-    for k in 0..cases.len() {
-        let (page, tiers, shows) = cases[k].clone()
-        let s = State { page, find_tab: .Songs, net: found(1), recent: [Track { id: "kw:1", name: "Lake", singer: "Al", source: "kw", tiers }] }
-        s.net.find.songs.list = s.recent.clone()
+    let by = row_id(0).child("words").child("by")
+    for page in [Page.Search, .Shelf, .Local, .Remote, .Love, .Recent, .Mine] {
+        for (tiers, shows) in [("128k flac", true), ("", false)] {
+            let list: Vec<Track> = [Track { tiers: tiers.clone(), ..qq_song(1) }]
+            let s = State { page, find_tab: .Songs, net: found(1), recent: list.clone(), loved: list.clone(), library: list.clone(), mine: [UserList { name: "m", tracks: list.clone() }] }
+            s.net.find.songs.list = list.clone()
+            s.remote.songs = list.clone()
+            s.remote.load = .Here
+            s.webdav = Webdav { url: "http://example.com/m/" }
+            s.shelf.head = Head { kind: .List, id: "1", name: "L" }
+            s.shelf.songs.take(list, 1)
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            assert (w.rect_of(by.child("best")) is .Some(_)) == shows
+            assert w.rect_of(by.child("singers").child("singer-0")) is .Some(_)
+        }
+    }
+}
+
+test "the queue, in its popover and on the play page, says the quality of its songs too" {
+    let list: Vec<Track> = [Track { tiers: "128k 320k", ..qq_song(0) }, qq_song(1)]
+    for now_open in [false, true] {
+        let s = State { page: .Love, pop: if now_open { .None } else { .Queue }, now_open, queue: Queue { tracks: list.clone(), at: .Some(0) } }
+        s.now.pane = .Queue
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         settle_page(mut w, mut sh, mut s)
-        let words = row_id(0).child("words")
-        assert w.rect_of(words) is .Some(_)
-        assert (w.rect_of(words.child("by").child("best")) is .Some(_)) == shows
-        assert (w.rect_of(words.child("singers")) is .Some(_)) != shows
+        assert drawn(w).contains("320k")
     }
+}
+
+test "a server's song goes by its file's ending until it has been played" {
+    for (file, tiers, says) in [("a.FLAC", "", "无损"), ("a.mp3", "", "MP3"), ("a.flac", "flac24bit", "Hi-Res"), ("a.mp3", "320k", "320k")] {
+        assert best_quality(known_tiers(Track { id: "webdav:/m/$file", name: "a", source: "webdav", tiers: tiers.clone() }), .Zh) == says
+    }
+    assert known_tiers(Track { id: "local:/m/a.flac", name: "a" }).is_empty()
+    for (q, says) in [(playback.Quality { bits: 24, rate: 96_000 }, "flac24bit"), (playback.Quality { bits: 24, rate: 44_100 }, "flac"), (playback.Quality { kbps: 320 }, "320k"), (playback.Quality {}, "")] { assert tier_of(q) == says }
+    let song = Track { id: "webdav:/m/a.mp3", name: "a", source: "webdav" }
+    let s = State { loved: [song.clone(), qq_song(1)], queue: Queue { tracks: [song.clone()], at: .Some(0) }, quality: playback.Quality { kind: "MP3", kbps: 320 } }
+    s.remote.songs = [song]
+    learn_tier(mut s)
+    assert s.loved[0].tiers == "320k" && s.loved[1].tiers.is_empty() && s.remote.songs[0].tiers == "320k" && s.queue.tracks[0].tiers == "320k"
 }

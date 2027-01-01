@@ -218,17 +218,7 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
         }
         v.col("words", ui.Box { w: .Fixed { pt: cols.name }, h: .Hug, gap: 3.0 }) { mut v =>
             words(mut v, "name", tr.name.clone(), 14.0, ui.FACE_MEDIUM, if live { c.live } else { c.text })
-            let best = if s.page == .Search { best_quality(tr.tiers, s.lang) } else { "" }
-            if best.is_empty() { singer_links(mut v, tr, 12.5, cols.name, c.muted, c.text, s.lang) } else {
-                v.row("by", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    let face = font(9.5, ui.FACE_SEMIBOLD)
-                    let wide = std.f32.ceil(v.measure_text(best, face)) + 10.0
-                    v.row("best", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(c.hover), radius: 4.0 }) }) { mut v =>
-                        v.text("words", best, v.style(ui.Style { font: face, color: .Some(c.muted) }))
-                    }
-                    singer_links(mut v, tr, 12.5, cols.name - wide - 6.0, c.muted, c.text, s.lang)
-                }
-            }
+            quality_line(mut v, tr, 12.5, cols.name, c.muted, c.text, c.hover, s.lang)
         }
         if cols.album > 0.0 {
             v.row("album", ui.Box { w: .Fixed { pt: cols.album }, h: .Hug }) { mut v =>
@@ -323,7 +313,42 @@ pub fn singers_line(tr: Track, lang: Lang) -> str {
     if tr.source == "webdav" { Page.Remote.title(lang) } else { t(lang, "本地文件", "Local file") }
 }
 
-/// What the best of the qualities `tiers` is called that a song's platform says it has; "" when it says none, as 5sing and JOOX.
+/// The line under a song's name in a list, `w` points long: its best quality on a label of the colour `plate`, and its singers (singer_links).
+priv fn quality_line(mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, rest: ui.Color, lit: ui.Color, plate: ui.Color, lang: Lang) {
+    v.row("by", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        let wide = quality_tag(mut v, tr, rest, plate, lang)
+        singer_links(mut v, tr, size, w - wide, rest, lit, lang)
+    }
+}
+
+/// The small label with the best quality of a song, in the row it stands in. Gives its width with the gap behind it, 0 where no quality is known.
+pub fn quality_tag(mut v: ui.View<Msg>, tr: Track, ink: ui.Color, plate: ui.Color, lang: Lang) -> f32 {
+    let best = best_quality(known_tiers(tr), lang)
+    if best.is_empty() { return 0.0 }
+    let face = font(9.5, ui.FACE_SEMIBOLD)
+    let wide = std.f32.ceil(v.measure_text(best, face)) + 10.0
+    v.row("best", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(plate), radius: 4.0 }) }) { mut v =>
+        v.text("words", best, v.style(ui.Style { font: face, color: .Some(ink) }))
+    }
+    v.spacer("best-gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+    wide + 6.0
+}
+
+/// The qualities of a song. A server's list says only the file's name, so until the song has been played (learn_tier) its ending has to do: a format
+/// that keeps all of the sound, or else the format's name.
+priv fn known_tiers(tr: Track) -> str {
+    if !tr.tiers.is_empty() || tr.source != "webdav" { return tr.tiers.clone() }
+    let ext = std.text.lower(extension_of(tr.id))
+    if ext == "flac" || ext == "wav" || ext == "aiff" || ext == "aif" { "flac" } else { std.text.upper(ext) }
+}
+
+/// The quality of a file as a platform names it: "flac24bit", "flac", "320k"; "" when it is not known. As on the play page, Hi-Res takes more than
+/// 48 kHz as well.
+pub fn tier_of(q: playback.Quality) -> str {
+    if q.bits >= 24 && q.rate > 48_000 { "flac24bit" } else if q.bits >= 16 { "flac" } else if q.kbps > 0 { "${q.kbps}k" } else { "" }
+}
+
+/// What the best of the qualities `tiers` is called; "" when there is none, as of 5sing's and JOOX's songs.
 priv fn best_quality(tiers: str, l: Lang) -> str {
     let all = tiers.split(" ")
     if all.contains("flac24bit") { "Hi-Res" } else if all.contains("flac") { t(l, "无损", "Lossless") } else { all[all.len() - 1].clone() }
