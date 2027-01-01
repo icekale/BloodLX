@@ -8,7 +8,7 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 
 ## 功能
 
-版本 0.1.3，Windows x64 和 macOS arm64。细节和已知限制见 [docs/SPEC.md](docs/SPEC.md)。
+版本 0.1.4，Windows x64 和 macOS arm64。细节和已知限制见 [docs/SPEC.md](docs/SPEC.md)。
 
 - **本地音乐**：“本地与下载”页有“导入文件”“导入文件夹”和“重新扫描”，导入的歌下次启动还在。歌名、歌手、专辑、时长、封面和歌词读自歌曲文件里的标签，没有歌名时用文件名。也可以在启动时传入文件，在 Windows 上还可以把文件或文件夹拖进窗口，或拖到 `BloodLX.exe` 上，这些会直接播放；启动时只给一个文件夹的话，它是这次的“本地音乐”，不自动播放。程序只开一个：再次启动会显示已经打开的窗口，并把文件交给它。更新后直接打开新版就行，还在运行的旧版会自动退出（Windows）。
 - **格式**：WAV、FLAC、MP3，以及 AAC-LC 的 M4A 和 AAC。OGG、ALAC、HE-AAC 不支持。
