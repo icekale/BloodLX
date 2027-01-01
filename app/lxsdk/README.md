@@ -27,6 +27,7 @@ The pages of a player have background requests of their own, each with its `poll
 |---|---|
 | more of a search | `begin_search_page` |
 | QQ Music's charts | `begin_boards`, `begin_board` |
+| QQ Music's public radios | `begin_radios`, `begin_radio` |
 | QQ Music's playlists | `begin_lists` (recommended, or by tag), `begin_list_tags`, `begin_list_search`, `begin_list_songs` |
 | QQ Music's artists and albums | `begin_artists`, `begin_artist`, `begin_artist_albums`, `begin_albums`, `begin_album` |
 | hot words and suggestions, all five platforms | `begin_hot_words`, `begin_suggestions` |

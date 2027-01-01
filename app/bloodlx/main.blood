@@ -6,6 +6,8 @@ pub enum Page {
     Home
     Search
     Charts
+    /// The public radio stations (radio.blood).
+    Radio
     Recent
     Local
     Remote
@@ -23,6 +25,7 @@ pub fn Page.title(p: Page, lang: Lang) -> str {
     match p {
         .Home => t(lang, "首页", "Home")
         .Charts => t(lang, "排行榜", "Charts")
+        .Radio => t(lang, "电台", "Radio")
         .Search => t(lang, "搜索", "Search")
         .Local => t(lang, "本地与下载", "Local & downloads")
         .Remote => t(lang, "网盘", "Cloud drive")
@@ -40,6 +43,7 @@ pub fn Page.icon(p: Page, lit: bool) -> Icon {
     match p {
         .Home => if lit { .HomeOn } else { .Home }
         .Charts => if lit { .ChartsOn } else { .Charts }
+        .Radio => if lit { .RadioOn } else { .Radio }
         .Search => if lit { .SearchOn } else { .Search }
         .Local => if lit { .DownloadOn } else { .Download }
         .Remote => if lit { .CloudOn } else { .Cloud }
@@ -474,6 +478,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         }
         .Toggle => {
             if loaded(s) {
+                if s.playing { end_wait(mut s) }
                 toggle_playing(mut s)
             } else {
                 if s.queue.at is .None { s.queue.next(false) }
@@ -484,8 +489,13 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Next => {
             if s.queue.next(false) is .Some(_) {
                 start_current(mut s)
-            } else {
+            } else if s.queue.radio.is_empty() {
                 no_song(mut s)
+            } else {
+                // The song playing goes on until the next one is here.
+                s.skips = 0
+                wait_radio(mut s)
+                say(mut s, t(s.lang, "正在取更多电台歌曲…", "Getting more of the radio…"))
             }
         }
         .Prev => if s.queue.prev() is .Some(_) { start_current(mut s) }
@@ -599,7 +609,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.download_note = ""
             for i in 0..s.downloads.len() { s.downloads[i].why = "" }
             // What a page says in place of what did not come goes as well: it is asked for again.
-            for p in [Page.Home, .Charts, .Search, .Square, .Shelf, .Remote] { again(mut s, p) }
+            for p in [Page.Home, .Charts, .Radio, .Search, .Square, .Shelf, .Remote] { again(mut s, p) }
         }
         .Prefs(m) => update_prefs(mut s, m)
         .SetStartPage(k) => s.start_page = k
@@ -774,6 +784,7 @@ pub fn start_current(mut s: State) needs { playback.Native } {
 /// is left, and so is a playlist whose play button was pressed before (play_head), so neither can play over this one.
 priv fn start_from_bar(mut s: State) needs { playback.Native } {
     s.net.play = .None
+    end_wait(mut s)
     // The song already on its way goes on when it is started again (start_track).
     if !(s.queue.current() is .Some(t) && needs_link(t) && coming(s) == .Some(t.id)) { leave_play(mut s) }
     s.skips = 0
@@ -792,10 +803,20 @@ pub fn start_or_skip(mut s: State) needs { playback.Native } {
     if loaded(s) && s.skips > 0 { say(mut s, t(s.lang, "${s.skips} 首歌放不出来，已跳过。", "Skipped ${s.skips} that will not play.")) }
 }
 
-/// Goes to the next song after one that will not play, unless the user turned that off. False when it stays: the queue has ended, or each song had its turn.
+/// How many songs of a radio may fail in a row: it has always more, so no round of the queue would end them.
+priv const RADIO_SKIPS: u64 = 10
+
+/// Goes to the next song after one that will not play, unless the user turned that off. False when it stays: the queue has ended, each song had its turn,
+/// or the next one of a radio is still to come.
 pub fn skip_failed(mut s: State) -> bool {
     s.skips += 1
-    if !s.next_on_error || s.skips >= s.queue.tracks.len() || s.queue.next(false) is .None { return false }
+    let radio = !s.queue.radio.is_empty()
+    if !s.next_on_error || s.skips >= if radio { RADIO_SKIPS } else { s.queue.tracks.len() } { return false }
+    if s.queue.next(false) is .None {
+        if radio { wait_radio(mut s) }
+        return false
+    }
+    end_wait(mut s)
     s.position_ms = 0
     true
 }
@@ -1173,12 +1194,14 @@ priv fn look_output(mut s: State) needs { playback.Native } {
 
 /// After a song ends: the next one by the play mode, or stop when there is none. A song the user clicked that is still on its way is not left.
 priv fn advance(mut s: State) needs { playback.Native } {
+    s.skips = 0
     if s.queue.next(true) is .Some(_) {
-        s.skips = 0
+        end_wait(mut s)
         start_or_skip(mut s)
     } else {
         unload(mut s)
         s.playing = false
+        if !s.queue.radio.is_empty() { wait_radio(mut s) }
     }
 }
 
@@ -1236,7 +1259,7 @@ pub fn with_songs<R>(s: State, body: |[Track]| -> R) -> R {
         .Love => body(s.loved.view_of())
         .Recent => body(s.recent.view_of())
         .Mine => if s.mine_open < s.mine.len() { body(s.mine[s.mine_open].tracks.view_of()) } else { body([]) }
-        .Home | .Charts | .Square | .Settings => body([])
+        .Home | .Charts | .Radio | .Square | .Settings => body([])
     }
 }
 
@@ -1365,6 +1388,7 @@ priv fn page(s: State, mut v: ui.View<Msg>, c: Palette) {
         match s.page {
             .Home => home_page(s, mut v, c)
             .Charts => charts_page(s, mut v, c)
+            .Radio => radio_page(s, mut v, c)
             .Square => square_page(s, mut v, c)
             .Shelf | .Love | .Mine => heads_page(s, mut v, c)
             .Recent => recent_page(s, mut v, c)
@@ -1542,6 +1566,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     if tips_wait(mut st) is .Some(run) { c.after(std.time.millis(220), .Find(.Rest(run))) }
     // What the page shows is asked for by itself, however the page was opened.
     need(mut st)
+    need_radio(mut st)
     if near_end(st) { need_more(mut st) }
     tend_stream(mut st)
     touch_song(mut st)

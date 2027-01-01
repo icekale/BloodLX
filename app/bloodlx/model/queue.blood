@@ -21,6 +21,8 @@ pub struct Queue {
     /// While shuffle is on, the place each song has in the list it was mixed from; else empty.
     pub home: Vec<u64> = []
     pub repeat: Repeat = .Off
+    /// The id of the radio the songs come from, "" for none. Near its end more of them are fetched (need_radio), so it does not go round.
+    pub radio: str = ""
     /// State of the random order; any nonzero value. main sets it from the system at each start.
     pub seed: u64 = 0x9e3779b97f4a7c15
 }
@@ -30,13 +32,41 @@ pub fn Queue.current(q: Queue) -> Option<Track> {
     q.tracks.get_cloned(i)
 }
 
-/// Takes `songs` as the queue, standing at song `i` of them. With shuffle on that one comes first and the others are mixed behind it.
+/// Takes `songs` as the queue, standing at song `i` of them. With shuffle on that one comes first and the others are mixed behind it. A radio ends here.
 pub fn Queue.start(mut q: Queue, move songs: Vec<Track>, i: u64) {
+    q.radio = ""
     q.at = if i < songs.len() { .Some(i) } else { .None }
     q.tracks = songs
     q.home = Vec.new()
     if q.shuffle { q.mix() }
 }
+
+/// Takes the songs of a radio as the queue, from the first one. They play as they came with shuffle on too: a radio is mixed already.
+pub fn Queue.tune(mut q: Queue, radio: str, move songs: Vec<Track>) {
+    q.start(Vec.new(), 0)
+    q.add(songs)
+    q.at = if q.tracks.is_empty() { .None } else { .Some(0) }
+    q.radio = radio.clone()
+}
+
+/// A song of a radio is not added again while it is one of the last this many of the queue.
+const RADIO_APART: u64 = 50
+
+/// Puts more songs of a radio behind the last one, and says how many were new.
+pub fn Queue.add(mut q: Queue, songs: Vec<Track>) -> u64 {
+    let n = q.tracks.len()
+    let ids: Set<str> = Set.new()
+    for i in n - std.num.min(n, RADIO_APART)..n { ids.insert(q.tracks[i].id.clone()) }
+    for t in songs {
+        if !ids.insert(t.id.clone()) { continue }
+        if q.shuffle { q.home.push(q.tracks.len()) }
+        q.tracks.push(t.clone())
+    }
+    q.tracks.len() - n
+}
+
+/// Whether the radio has no more than one song left behind the one playing.
+pub fn Queue.runs_out(q: Queue) -> bool { !q.radio.is_empty() && q.at is .Some(i) && i + 2 >= q.tracks.len() }
 
 /// Shuffle on mixes the songs behind the one playing, which comes first; off puts them back in their order. The song playing stays the same.
 pub fn Queue.set_shuffle(mut q: Queue, on: bool) {
@@ -128,19 +158,20 @@ pub fn Queue.remove(mut q: Queue, i: u64) {
         for k in 0..q.home.len() { if q.home[k] > gone { q.home[k] -= 1 } }
     }
     let n = q.tracks.len()
+    if n == 0 { q.radio = "" }
     let .Some(at) = q.at else { return }
     q.at = if n == 0 { .None } else if i < at { .Some(at - 1) } else { .Some(at % n) }
 }
 
 /// The next song; with none playing, the first one. `ended` is true when the last one played to its end, false when the person asked: then the
-/// first song follows the last whatever `repeat` says.
+/// first song follows the last whatever `repeat` says. After the last one of a radio there is none until more have come.
 pub fn Queue.next(mut q: Queue, ended: bool) -> Option<u64> {
     let n = q.tracks.len()
     let i = match q.at {
         .Some(at) => if ended && q.repeat == .One { at } else { at + 1 }
         .None => 0
     }
-    if ended && q.repeat == .Off && i >= n { return .None }
+    if i >= n && (ended && q.repeat == .Off || !q.radio.is_empty()) { return .None }
     q.at = if n == 0 { .None } else { .Some(i % n) }
     q.at
 }
