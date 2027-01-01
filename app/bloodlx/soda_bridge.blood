@@ -225,6 +225,53 @@ pub fn soda_bridge_poll_search(mut s: State) -> lxsdk.Answer<ShelfGot> {
     if found.ok { .Ready { value: ShelfGot { songs: soda_tracks_from_json(found.text) } } } else { .Failed { message: found.message.clone() } }
 }
 
+/// A result that came after the user left the song: any temporary file it wrote goes.
+fn drop_reply(msg: SodaReply) needs { std.sys.Fs } {
+    if msg.kind == "play" && msg.ok && !msg.path.is_empty() && !msg.path.ends_with(".song") {
+        let _ = try std.sys.Fs.remove(msg.path)
+    }
+}
+
+/// Takes what the worker said of the song on its way: how far it is, that it is there, or why it did not come.
+pub fn soda_bridge_poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    let came = s.soda_came.clone()
+    s.soda_came = Vec.new()
+    let done = false
+    for msg in came {
+        if msg.id != s.soda_play_id || s.job != SODA_PLAY_JOB {
+            drop_reply(msg)
+            continue
+        }
+        if msg.kind == "progress" {
+            s.local.got = msg.bytes
+            if msg.total > 0u64 { s.local.whole = msg.total }
+            let mb = msg.bytes / 1_000_000u64
+            progress(mut s, t(s.lang, "正在取汽水整曲（已下载 $mb MB）…", "Getting Soda full track ($mb MB)…"))
+            continue
+        }
+        done = true
+        s.soda_play_id = 0u64
+        s.soda_play_dest = ""
+        s.local.got = 0u64
+        s.local.whole = 0u64
+        if msg.cancelled {
+            let _ = play_done(mut s, "")
+        } else if msg.ok && !msg.path.is_empty() {
+            let track_id = match s.play_hit {
+                .Some(sg) => sg.songmid.clone()
+                .None => ""
+            }
+            let can_report = !s.saving && !s.ahead.runs && !s.checking
+            let done_ok = add_and_play(mut s, msg.path.clone())
+            if done_ok && can_report && !track_id.is_empty() { s.soda_reports.push(track_id) }
+        } else {
+            let why = if msg.message.is_empty() { "没有拿到汽水整曲（检查 Cookie 和签名器配置）" } else { msg.message.clone() }
+            let _ = attempt_failed(mut s, t(s.lang, "汽水整曲", "Soda full track"), why)
+        }
+    }
+    done
+}
+
 fn sb_send_misc(misc: std.sync.Channel<SodaMiscReq>, op: str, body: str) needs { std.sys.Env } {
     let _ = misc.try_send(SodaMiscReq { op: op.clone(), body: body.clone(), cfg: sb_cfg_file(), stop: false })
 }
@@ -274,51 +321,11 @@ pub fn soda_live_tick(mut s: State, p_asks: std.sync.Channel<SodaPlayReq>, p_can
         if msg.id == s.soda_search_id { s.soda_found = .Some(msg) }
     }
 
-    // Drain playback progress/results.
+    // So do the replies for the song on its way: poll_reply takes them, as what starts a song has to run with a message (answer), which sets its clock.
     loop {
-        let msg = match p_got.try_recv() {
-            .Ok(m) => m
+        match p_got.try_recv() {
+            .Ok(msg) => if msg.id == s.soda_play_id && s.job == SODA_PLAY_JOB { s.soda_came.push(msg) } else { drop_reply(msg) }
             .Err(_) => break
-        }
-        if msg.kind == "progress" {
-            if msg.id == s.soda_play_id && s.job == SODA_PLAY_JOB {
-                s.local.got = msg.bytes
-                if msg.total > 0u64 { s.local.whole = msg.total }
-                let mb = msg.bytes / 1_000_000u64
-                progress(mut s, t(s.lang, "正在取汽水整曲（已下载 $mb MB）…", "Getting Soda full track ($mb MB)…"))
-                changed = true
-            }
-            continue
-        }
-        if msg.id != s.soda_play_id || s.job != SODA_PLAY_JOB {
-            // A result that arrived after the user left this job: discard any temporary file it wrote.
-            if msg.kind == "play" && msg.ok && !msg.path.is_empty() && !msg.path.ends_with(".song") {
-                let _ = try std.sys.Fs.remove(msg.path)
-            }
-            continue
-        }
-        s.soda_play_id = 0u64
-        s.soda_play_dest = ""
-        s.local.got = 0u64
-        s.local.whole = 0u64
-        if msg.cancelled {
-            let _ = play_done(mut s, "")
-            changed = true
-            continue
-        }
-        if msg.ok && !msg.path.is_empty() {
-            let track_id = match s.play_hit {
-                .Some(sg) => sg.songmid.clone()
-                .None => ""
-            }
-            let can_report = !s.saving && !s.ahead.runs && !s.checking
-            let done_ok = add_and_play(mut s, msg.path.clone())
-            if done_ok && can_report && !track_id.is_empty() { s.soda_reports.push(track_id) }
-            changed = true
-        } else {
-            let why = if msg.message.is_empty() { "没有拿到汽水整曲（检查 Cookie 和签名器配置）" } else { msg.message.clone() }
-            let _ = attempt_failed(mut s, t(s.lang, "汽水整曲", "Soda full track"), why)
-            changed = true
         }
     }
 

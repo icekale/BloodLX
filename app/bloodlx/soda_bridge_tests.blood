@@ -166,6 +166,7 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         assert req.dest.starts_with(t.path()) && !req.dest.ends_with(".song")
         let _ = p_got.try_send(SodaReply { kind: "progress", id: req.id, bytes: 123456u64, total: 1000000u64 })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert !poll_reply(mut s)
         assert s.local.got == 123456u64 && s.local.whole == 1000000u64
         look_task(mut s)
         assert s.local.got == 123456u64 && s.local.whole == 1000000u64
@@ -182,6 +183,18 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         let _ = p_asks.try_recv()
         s.soda_play_id = 0u64
         s.job = 0u64
+
+        // A song that came starts with the message that takes it, which also starts its clock: between two messages nobody would see it start.
+        let heard = track_of_song(converted_to_lxsdk())
+        heard.interval_ms = 0
+        s = State { soda_live: true, songs_dir: t.path(), play_qualitys: ["128k"], queue: Queue { tracks: [heard.clone()], at: .Some(0) }, replay: .Some(0) }
+        s.out = .Some(playback.Engine.offline(48000)?)
+        assert begin_soda(mut s, song_of_track(heard))
+        let _ = p_got.try_send(SodaReply { kind: "play", id: s.soda_play_id, ok: true, path: "app/playback/testdata/tone.wav" })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.job == SODA_PLAY_JOB && !s.playing
+        assert poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
+        if s.out.take() is .Some(e) { e.close() }
     }
 }
 
