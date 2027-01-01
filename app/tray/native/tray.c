@@ -26,6 +26,7 @@
 #define BL_HOTKEY_NEXT 2u
 #define BL_HOTKEY_PREV 3u
 #define BL_HOTKEY_WAKE 4u
+#define BL_HOTKEY_LOOK 5u
 
 #define BL_TRAY_MSG (WM_APP + 0x51)
 #define BL_TRAY_UID 1u
@@ -235,6 +236,7 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             default: break;
         }
     }
+    if (msg == WM_SETTINGCHANGE && lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0) PostMessageW(hwnd, WM_HOTKEY, BL_HOTKEY_LOOK, 0);
     LRESULT answer = CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
     /* The toolkit knows Mica only, and lays it again in these three. */
     if (acrylic && (msg == WM_NCACTIVATE || msg == WM_ACTIVATE || msg == WM_SETTINGCHANGE)) lay_material(hwnd);
