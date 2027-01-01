@@ -262,6 +262,8 @@ static int bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
             bl_pb_src_later(s, s->grow.whole);
             continue;
         }
+        /* A file of floats can hold any: one that is no number would stay in the equalizer for good, and silence every song after this one. */
+        for (float *v = s->buf + s->buf_len * BL_PB_CHANNELS, *end = v + got * BL_PB_CHANNELS; v < end; v++) if (!(fabsf(*v) < 1e6f)) *v = 0.0f;
         s->buf_len += got;
         if (r != MA_SUCCESS || got == 0) s->eof = 1;
     }

@@ -496,6 +496,33 @@ test "a band at or above half the engine rate is left out, so a low-rate song st
     }
 }
 
+test "a file whose samples are no number, or far too large, does not silence the songs after it while the equalizer is on" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // The tone with its samples said to be floats of 32 bits: no number, without end, and 1e38, in turn.
+        let (path, song) = (std.path.join(t.path(), "a.wav"), std.sys.Fs.read(fixture("tone.wav"))?)
+        for (i, b) in [(20u64, 3u8), (28, 0x20), (29, 0x62), (30, 5), (32, 8), (34, 32)] { song[i] = b }
+        let bad: Vec<u8> = [0, 0, 0xC0, 0x7F, 0, 0, 0x80, 0x7F, 0x99, 0x76, 0x96, 0x7E]
+        for i in 44..song.len() { song[i] = bad[(i - 44) % 12] }
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(44100)?
+        for band in 0u64..10 { e.set_eq(band, 12.0)? }
+        for file in [path.clone(), fixture("sine62.wav")] {
+            let s = Sound.open(e, file)?
+            s.play()?
+            let most: f32 = 0.0
+            for x in heard(e, 20)? {
+                assert x > -1000.0 && x < 1000.0
+                if x > most { most = x }
+            }
+            assert (most > 0.1) == (file != path)
+            s.close()
+        }
+        e.close()
+    }
+}
+
 test "the equalizer refuses a band that does not exist, or a gain past 12 dB" {
     provide { playback.Native } {
         let e = Engine.offline(44100)?
