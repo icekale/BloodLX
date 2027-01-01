@@ -58,28 +58,35 @@ pub struct Pics {
     priv pass: u64 = 0
     /// Whether a batch was running when the pass began.
     priv batch: bool = false
-    /// Whether the folder is to be emptied: the next pass has the thread do it.
-    pub wipe: bool = false
+    /// How many MB the folder may take from now on, or 0 to empty it, for the next pass to tell the thread. It counts the folder then.
+    pub tidy: Option<u64> = .None
+    /// How many bytes the folder took when it was counted last.
+    pub used: Option<u64> = .None
     /// A tile of the grain (backdrop.blood), which is no cover but lives as long as they do, and the pixels it is across.
     pub grain: Option<ui.ImageId> = .None
     priv grain_px: u32 = 0
 }
 
-/// A question for the thread: the picture in this file of the folder, or of the song after `file:`. Without a file it empties the folder, and that has
-/// no answer.
+/// A question for the thread: the picture in this file of the folder, or of the song after `file:`. Without a file it is about the folder, which may
+/// take `keep` MB from now on, or is emptied for 0.
 pub struct PicAsk {
     key: Wanted
     file: str
+    keep: u64 = 0
 }
 
 /// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file; its colours, for `.Tones`; and its few pixels
-/// for the frosted edges.
+/// for the frosted edges. For a question about the folder, the bytes it takes now.
 pub struct PicGot {
     key: Wanted
     pic: Option<image.Image>
     tones: Vec<Tones> = Vec.new()
     few: Option<image.Image> = .None
+    used: Option<u64> = .None
 }
+
+/// The limits there are for the folder, in MB.
+pub const CACHE_MBS: [u64; 4] = [256, 512, 1024, 2048]
 
 /// The window holds at most 256 pictures for all of the app, and can bring back 64 MB of them when the graphics card is reset. A large window shows
 /// some 190 covers of the wall at once.
@@ -368,17 +375,23 @@ pub fn pics_upload(mut p: Pics, host: u64, pic: Option<image.Image>) -> Option<u
     id
 }
 
-/// Takes the pictures the thread has ready into the window, for some milliseconds at most: the graphics card is waited for at each. Whether one came.
+/// Takes the pictures the thread has ready into the window, for some milliseconds at most: the graphics card is waited for at each. Whether one came, or
+/// a new count of the folder.
 priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u64) -> bool needs { std.sys.Clock, ui.WindowHost } {
     let start = std.time.Timer.start()
     let came = false
-    while pics_open(p) > 0 && start.elapsed_ms() < 6 {
+    while pics_open(p) + got.len() > 0 && start.elapsed_ms() < 6 {
         // Waiting for a moment, not only looking, lets the thread run on a computer with one processor.
         let answer = match got.recv_timeout(100_000) {
             .Ok(a) => a
             .Err(_) => return came
         }
-        let PicGot { key, pic: got_pic, tones, few } = answer
+        let PicGot { key, pic: got_pic, tones, few, used } = answer
+        if used is .Some(_) {
+            p.used = used
+            came = true
+            continue
+        }
         let old = match p.held.get_view(key) {
             .Some(e) => e.step
             .None => PicStep.Look
@@ -425,10 +438,7 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
     let grained = keep_grain(mut p, host)
     let list = pics_want(mut p, wanted, now)
     let came = pics_take(mut p, got, now, host)
-    if p.wipe {
-        p.wipe = false
-        let _ = asks.try_send(PicAsk { key: Wanted { img: "", size: .Row }, file: "" })
-    }
+    pics_tell(mut p, asks)
     // A batch waits for the answers that are open, so that it is a full one.
     let start = !running && pics_open(p) == 0
     for ask in move pics_ask(mut p, list, running) { let _ = asks.try_send(ask) }
@@ -448,6 +458,14 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
     }
     came || grained
 }
+
+/// Tells the thread what the folder may take from now on, once.
+priv fn pics_tell(mut p: Pics, asks: std.sync.Channel<PicAsk>) {
+    if p.tidy is .Some(mb) { let _ = asks.try_send(about_folder(mb)) }
+    p.tidy = .None
+}
+
+priv fn about_folder(mb: u64) -> PicAsk { PicAsk { key: Wanted { img: "", size: .Row }, file: "", keep: mb } }
 
 /// Holds a tile of the grain whose pixels are as large as the screen's; the window may have been moved to another screen. True when it is a new one.
 /// A window without a screen is drawn into a picture `bare` times its size.
@@ -544,11 +562,11 @@ priv struct PicFile {
 }
 
 /// Deletes the oldest covers of the folder `dir` when they take more than `most` bytes, down to three quarters of that, so that it is not done again at
-/// once. A file whose name is not one of ours is left alone.
-priv fn tidy_pics(dir: str, most: u64) needs { std.sys.Fs } {
+/// once. A file whose name is not one of ours is left alone. Returns the bytes that the covers take then.
+priv fn tidy_pics(dir: str, most: u64) -> u64 needs { std.sys.Fs } {
     let entries = match try std.sys.Fs.list(dir) {
         .Ok(list) => list
-        .Err(_) => return
+        .Err(_) => return 0
     }
     let files: Vec<PicFile> = Vec.new()
     let total: u64 = 0
@@ -562,36 +580,39 @@ priv fn tidy_pics(dir: str, most: u64) needs { std.sys.Fs } {
             .Err(_) => {}
         }
     }
-    if total <= most { return }
+    if total <= most { return total }
     files.sort_by_key(|f| f.at)
     for f in files {
-        if total <= most / 4 * 3 { return }
-        let _ = try std.sys.Fs.remove(std.path.join(dir, f.name))
-        total -= f.bytes
+        if total <= most / 4 * 3 { break }
+        if (try std.sys.Fs.remove(std.path.join(dir, f.name))).is_ok() { total -= f.bytes }
     }
+    total
 }
 
-/// The thread beside the window: makes the folder `dir`, and answers questions until `asks` is closed. When none came for two seconds it tidies the
-/// folder, once after the start and once after each 250 covers: those add less than 64 MB, so the folder stays under 256 MB.
-pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs, tray.Native } {
+/// The thread beside the window: makes the folder `dir`, which may take `most` MB, and answers questions until `asks` is closed. It tidies the folder
+/// when it is told a new limit, and when nothing was asked for two seconds, once after the start and once after each 250 covers: those add less than
+/// 64 MB, so the folder stays under its limit.
+/// shortcut: covers wait while the folder is counted, upgrade when that is seen with a folder of 2 GB.
+pub fn pics_work(dir: str, most: u64, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs, tray.Native } {
     // A failure here shows as covers that do not come.
     let _ = try std.sys.Fs.make_dir_all(dir)
+    let limit = most
     let read: u64 = 250
     loop {
         let ask = match asks.recv_timeout(if read < 250 { 3_600_000_000_000 } else { 2_000_000_000 }) {
             .Ok(ask) => ask
             .Err(end) => {
                 if end is .Closed { return }
-                if read >= 250 {
-                    tidy_pics(dir, 192 * 1024 * 1024)
-                    read = 0
-                }
-                continue
+                if read < 250 { continue }
+                read = 0
+                about_folder(limit)
             }
         }
         if asks.is_closed() { return }
         if ask.file.is_empty() {
-            tidy_pics(dir, 0)
+            if ask.keep > 0 { limit = ask.keep }
+            let used = tidy_pics(dir, if ask.keep > 0 { (limit - 64) * 1024 * 1024 } else { 0 })
+            let _ = got.try_send(PicGot { key: ask.key, pic: .None, used: .Some(used) })
             continue
         }
         let answer = read_ask(if ask.file.starts_with("file:") { ask.file } else { std.path.join(dir, ask.file) }, ask.key)
