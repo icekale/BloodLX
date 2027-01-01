@@ -1,6 +1,7 @@
 /// The sources: LX Music's custom source scripts, imported from a file on this computer. A source offers platforms, and gives the link of a
 /// song on them; a search hit plays through the first enabled source that offers its platform.
-/// shortcut: a saved source keeps the platforms it had when imported, so a script edited later needs importing again; a saved file that is gone stays listed, and its play says why.
+/// shortcut: a source imported from a file keeps the platforms it had then, so a script edited later needs importing again (one from a web address is
+/// updated, updates.blood); a saved file that is gone stays listed, and its play says why.
 namespace bloodlx
 
 /// A source script imported: its file, the name it gives itself, whether it is on, and the platforms it offers.
@@ -13,6 +14,8 @@ pub struct Source {
     pub offers: Vec<lxsdk.Offer> = []
     /// The reason the last play that asked this source failed; "" once one of its plays went through.
     pub last_error: str = ""
+    /// The web address it was downloaded from, where its updates come from; "" for a file of the user's.
+    pub url: str = ""
 }
 
 /// The value of a header field of a script, as `name` for `* @name 星海音乐源 v3.2.23`; "" when it has none. Only the comment block at the
@@ -152,7 +155,7 @@ pub fn save_sources(path: str, s: State) -> bool needs { std.sys.Fs } {
             offers = if offers.is_empty() { o } else { "$offers,$o" }
         }
         let on = if sources[i].enabled { "true" } else { "false" }
-        let one = "{\"name\":${lxsdk.json_string(sources[i].name.clone())},\"version\":${lxsdk.json_string(sources[i].version.clone())},\"path\":${lxsdk.json_string(sources[i].path.clone())},\"enabled\":$on,\"offers\":[$offers],\"last_error\":${lxsdk.json_string(sources[i].last_error.clone())}}"
+        let one = "{\"name\":${lxsdk.json_string(sources[i].name.clone())},\"version\":${lxsdk.json_string(sources[i].version.clone())},\"path\":${lxsdk.json_string(sources[i].path.clone())},\"enabled\":$on,\"offers\":[$offers],\"last_error\":${lxsdk.json_string(sources[i].last_error.clone())},\"url\":${lxsdk.json_string(sources[i].url)}}"
         items = if items.is_empty() { one } else { "$items,$one" }
     }
     write_json(path, "[$items]")
@@ -197,7 +200,7 @@ priv fn source_of(v: std.json.Value) -> Option<Source> {
         .Ok(b) => match b.as_bool() { .Some(on) => on, .None => true }
         .Err(_) => true
     }
-    .Some(Source { path: path, name: lxsdk.text_of(v.clone(), "name"), version: lxsdk.text_of(v.clone(), "version"), enabled: enabled, offers: offers_json(v.clone()), last_error: lxsdk.text_of(v, "last_error") })
+    .Some(Source { path: path, name: lxsdk.text_of(v.clone(), "name"), version: lxsdk.text_of(v.clone(), "version"), enabled: enabled, offers: offers_json(v.clone()), last_error: lxsdk.text_of(v, "last_error"), url: lxsdk.text_of(v, "url") })
 }
 
 /// The platforms of a saved source, each with its qualities.
@@ -314,13 +317,21 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
         s.source_note = t(s.lang, "等上一个请求结束后导入…", "The import waits for the request before it…")
         return false
     }
-    // shortcut: the same URL downloads a new copy and imports twice (only paths are compared, and each copy has a new path); upgrade when sources keep their URL.
+    s.import_url = ""
     if path.starts_with("http://") || path.starts_with("https://") {
+        for src in s.sources {
+            if src.url == path {
+                s.updates.more.push(src.path.clone())
+                tell_asked(mut s)
+                return begin_update(mut s)
+            }
+        }
         if !lxsdk.begin_fetch(path.clone()) {
             s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
             return false
         }
         s.job = 11
+        s.import_url = path
         s.import_step = 2
         s.source_note = t(s.lang, "正在下载音源…", "Downloading the source…")
         return true
@@ -401,7 +412,7 @@ priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native,
         s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
         return false
     }
-    s.importing = .Some(Source { path: path, name: name, version: script_header(head, "version") })
+    s.importing = .Some(Source { path: path, name: name, version: script_header(head, "version"), url: s.import_url.clone() })
     s.job = 8
     s.import_step = 2
     s.source_note = t(s.lang, "正在校验…", "Checking…")
@@ -541,6 +552,7 @@ pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native,
     if s.job >= 24 && s.job <= 26 { return poll_extras(mut s) }
     if s.job == 27 { return poll_builtin(mut s) }
     if s.job == 28 { return poll_copy(mut s) }
+    if s.job == 29 || s.job == 30 { return poll_update(mut s) }
     poll_play(mut s)
 }
 
@@ -566,6 +578,13 @@ priv fn poll_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, st
                     s.source_note = t(s.lang, "读不到下载的音源。", "The downloaded source cannot be read.")
                 }
                 .Some(b) => {
+                    if old_copy(s, script_header(b, "name")) is .Some(i) {
+                        s.sources[i].url = s.import_url.clone()
+                        s.sources_dirty = true
+                        s.updates.now = s.sources[i].path.clone()
+                        tell_asked(mut s)
+                        return take_script(mut s, b)
+                    }
                     let dest = free_script_path(s.sources.clone())
                     if dest.is_empty() || !write_json(dest.clone(), b) {
                         s.source_note = t(s.lang, "下载的音源没有保存下来。", "The downloaded source was not saved.")
@@ -708,7 +727,7 @@ priv fn make_way(mut s: State) needs { lxsdk.Native } {
         if s.job == 8 || s.job == 11 {
             s.importing = .None
             s.import_waits = true
-        }
+        } else if s.job == 29 || s.job == 30 { s.updates.more.push(s.updates.now.clone()) }
     }
     lxsdk.stop()
 }
@@ -718,7 +737,7 @@ pub fn drop_stopped(mut s: State) -> bool needs { lxsdk.Native } {
     match lxsdk.poll_text() {
         .Pending => return false
         // It came just before the stop.
-        .Text { text } => if s.job == 11 { let _ = lxsdk.delete_file(text) }
+        .Text { text } => if s.job == 11 || s.job == 29 { let _ = lxsdk.delete_file(text) }
         .Failed { message } => {}
     }
     s.job = 0

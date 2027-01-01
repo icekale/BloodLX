@@ -1,0 +1,90 @@
+namespace bloodlx
+
+test "the sources from a web address are due once the chosen hours have gone by, or the clock was set back, and a file of the user's never is" {
+    let s = State { sources: [Source { path: "a.js", name: "甲" }] }
+    updates_due(mut s, 1_000_000)
+    assert !s.updates.run
+    s.sources.push(Source { path: "b.js", name: "乙", url: "http://127.0.0.1/b.js" })
+    for (hours, checked, due) in [(24u64, 913_601u64, false), (24, 913_600, true), (168, 395_200, true), (168, 395_201, false), (6, 2_000_000, true), (0, 0, false)] {
+        s.source_hours = hours
+        s.sources_checked = checked
+        s.updates = Updates {}
+        updates_due(mut s, 1_000_000)
+        assert s.updates.run == due && !s.updates.asked && s.source_note.is_empty()
+        if due { assert s.updates.more == ["b.js"] }
+    }
+}
+
+test "what came of an update is told, nothing new only when it was asked for, and without the net the next one is an hour later" {
+    provide { lxsdk.Native, playback.Native } {
+        let s = State { wall_s: 1_000_000, sources: [Source { path: "a.js", name: "甲" }] }
+        update(mut s, .Prefs(.CheckSources))
+        assert s.source_note == "正在检查音源更新…" && !begin_update(mut s)
+        assert s.source_note == "没有从网址导入的音源，不用更新。" && s.sources_checked == 1_000_000 && s.config_dirty && !s.updates.run
+        let cases = [
+            (false, true, "", "之前", 1_000_000u64), (true, true, "", "音源都是最新的。", 1_000_000)
+            (false, true, "甲 已更新。", "甲 已更新。", 1_000_000), (false, false, "甲 没有更新：连不上服务器。", "甲 没有更新：连不上服务器。", 917_200)
+        ]
+        for k in 0u64..cases.len() {
+            let (asked, reached, said, note, checked) = cases[k]
+            s.source_note = "之前"
+            s.updates = Updates { run: true, asked, reached, said: if said.is_empty() { [] } else { [said.clone()] } }
+            assert !begin_update(mut s) && s.source_note == note && s.sources_checked == checked
+        }
+        // A song to play goes first, and the source is looked at again after it.
+        for job in [29u64, 30] {
+            s.job = job
+            s.updates = Updates { run: true, now: "b.js", more: ["c.js"] }
+            make_way(mut s)
+            assert s.updates.more == ["c.js", "b.js"] && s.net.halted
+        }
+    }
+}
+
+priv fn script(name: str, version: str, platform: str) -> str {
+    "/*!\n * @name $name\n * @version $version\n */\nlx.on(lx.EVENT_NAMES.request, function () {});\nlx.send(lx.EVENT_NAMES.inited, { sources: { $platform: { name: '$platform', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } });\n"
+}
+
+@tag("sdk-engine")
+test "a new script takes the place of the old one once its handshake went through, and one that does not work leaves the old one" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-update")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("APPDATA", t.path())
+            let file = std.path.join(std.path.join(t.path(), "sources"), "url-1.js")
+            let url = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/a.js"
+            let one = script("甲", "1", "tx")
+            assert write_json(file, one)
+            let s = State { sources: [Source { path: "x.js", name: "乙" }, Source { path: file.clone(), name: "甲", version: "1", enabled: false, last_error: "旧", url: url.clone() }] }
+            let broken = "/*!\n * @name 甲\n * @version 9\n */\n"
+            let cases = [
+                (one, "1", "音源都是最新的。"), (script("甲", "2", "kg"), "2", "甲 已更新到 2。")
+                ("<html></html>", "2", "甲 没有更新：网址给的不是 LX 音源脚本。"), (broken, "2", "甲 没有更新：脚本没有注册请求处理函数。")
+                (script("甲", "3", "kg"), "3", "甲 已更新到 3。"), (script("甲", "4", "tx"), "4", "甲 已更新到 4。")
+            ]
+            for k in 0u64..cases.len() {
+                let (body, version, note) = cases[k]
+                if k < 4 { check_updates(mut s, true) } else {
+                    // Its address imported once more is an update too, also for a copy that an older version downloaded, which kept no address.
+                    if k == 5 { s.sources[1].url = "" }
+                    s.source_path = url.clone()
+                    assert begin_import(mut s)
+                }
+                assert k >= 4 || begin_update(mut s)
+                assert s.job == if k == 5 { 11 } else { 29 }
+                let peer = std.sys.Net.accept(door)?
+                defer std.sys.Net.close_quiet(move peer)
+                let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+                std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+                for _ in 0..1000 { if poll_sources(mut s) { break } else { playback.sleep_ms(10) } }
+                assert s.job == 0 && !begin_update(mut s) && s.source_note == note
+                assert s.sources.len() == 2 && s.sources[1].version == version && s.sources[1].url == url && !s.sources[1].enabled
+                assert script_header(std.sys.Fs.read_text(file)?, "version") == version && !std.sys.Fs.exists("$file.new")?
+            }
+            assert s.sources[1].offers[0].platform == "tx" && s.sources[1].last_error.is_empty()
+        }
+    }
+}
