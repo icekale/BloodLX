@@ -811,6 +811,8 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     argvc[n++] = "-L";
     argvc[n++] = "--max-time";
     argvc[n++] = secs;
+    argvc[n++] = "--connect-timeout"; /* on a network that lets nothing through, the song is given up in time */
+    argvc[n++] = "10";
     argvc[n++] = "--max-filesize"; /* 64 MB: the whole answer is read into memory */
     argvc[n++] = "67108864";
     /* HEAD must be sent with -I: with -X HEAD curl keeps waiting for a body that never comes. */
@@ -1101,7 +1103,7 @@ static const char *lx_fetch(const char *url) {
     snprintf(fetch_file, sizeof fetch_file, "%s", path);
     snprintf(fetch_head, sizeof fetch_head, "%s", head);
     JOB_UNLOCK();
-    char *argv[] = {"curl", "-gfsSL", "--max-time", "120", "--max-filesize", "209715200", "-D", head, "-o", path, "-K", cfg, NULL};
+    char *argv[] = {"curl", "-gfsSL", "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "209715200", "-D", head, "-o", path, "-K", cfg, NULL};
     char sink[256];
     int rc = run_curl(argv, sink, sizeof sink, NULL, &job_stop);
     /* From here on lx_fetched opens neither file: Windows does not delete one that is open. */
