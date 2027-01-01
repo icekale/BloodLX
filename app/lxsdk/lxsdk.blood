@@ -127,27 +127,20 @@ priv fn host_start(request: str) -> bool needs { Native } {
     }
 }
 
-/// The value field of a successful answer, or the SDK's own error message as Error.
+/// The value field of a successful answer, or the SDK's own error message as Error. Only this field is made into a Value: an answer can hold
+/// thousands of songs, and each copy of them holds the window up.
 priv fn value_of(answer: str) -> std.json.Value fails { Error } {
-    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(answer), 64) {
+    let doc = match try std.json.Doc.parse_bytes_with(std.bytes.of_str(answer), std.json.ParseOptions { max_depth: 64 }) {
         .Ok(d) => d
         .Err(_) => fail Error.Failed { message: "the SDK's answer is not JSON" }
     }
-    let ok = match try doc.get("ok") {
-        .Ok(v) => match v.as_bool() { .Some(b) => b, .None => false }
-        .Err(_) => false
+    let top = doc.root()
+    if !(top.get("ok") is .Some(ok) && ok.as_bool() == .Some(true)) {
+        let .Some(said) = top.get("error") else { fail Error.Failed { message: "the SDK failed" } }
+        fail Error.Failed { message: said.as_str() ?? "the SDK failed" }
     }
-    if !ok {
-        let message = match try doc.get("error") {
-            .Ok(v) => match v.as_str() { .Some(s) => s, .None => "the SDK failed" }
-            .Err(_) => "the SDK failed"
-        }
-        fail Error.Failed { message }
-    }
-    match try doc.get("value") {
-        .Ok(v) => v
-        .Err(_) => fail Error.Failed { message: "the SDK's answer has no value" }
-    }
+    let .Some(value) = top.get("value") else { fail Error.Failed { message: "the SDK's answer has no value" } }
+    value.to_value()
 }
 
 /// The text of a field of an object: a string as it is, a number in decimal, anything else as "".
@@ -167,13 +160,13 @@ pub fn text_of(v: std.json.Value, key: str) -> str {
 /// The field `key` of an object; null when it has none.
 priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
 
-/// The entries of an array; none when `v` is not one.
-priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = Vec.new()
+/// The entries of an array, each where it stands; none when `v` is not one.
+priv fn items(v: std.json.Value) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = Vec.new()
     for i in 0..v.len() {
-        match try v.at(i) {
-            .Ok(item) => out.push(item)
-            .Err(_) => {}
+        match v.at_view(i) {
+            .Some(item) => out.push(move item)
+            .None => {}
         }
     }
     out
@@ -199,7 +192,8 @@ priv fn named(item: std.json.Value, id: str) -> bool {
 /// The named entries of an answer's `list`, each read by `read`. An empty list is a page past the last one, or a search that found nothing;
 /// no list, or one without a usable entry, fails with `none`.
 priv fn list_in<T>(answer: str, id: str, none: str, read: std.json.Value -> T) -> Vec<T> fails { Error } {
-    let list = field(value_of(answer)?, "list")
+    let value = value_of(answer)?
+    let .Some(list) = value.get_view("list") else { fail Error.Failed { message: none.clone() } }
     let out = [read(item) for item in items(list) if named(item, id)]
     if !list.is_array() || (out.is_empty() && list.len() > 0) { fail Error.Failed { message: none.clone() } }
     out
@@ -403,9 +397,9 @@ pub fn poll(platform: str) -> Reply needs { Native } {
         return Reply.Pending
     }
     match try value_of(Native.sdk_take().to_str() ?? "") {
-        .Ok(value) => match try value.get("list") {
-            .Ok(list) => Reply.Songs { list: songs_from(platform, list) }
-            .Err(_) => Reply.Lyrics { lyric: lyric_of(value) }
+        .Ok(value) => match value.get_view("list") {
+            .Some(list) => Reply.Songs { list: songs_from(platform, list) }
+            .None => Reply.Lyrics { lyric: lyric_of(value) }
         }
         .Err(err) => match err {
             Error.Failed { message } => Reply.Failed { message }
@@ -492,13 +486,9 @@ pub fn board_songs_of(answer: str) -> Reply {
 }
 
 /// The songs with a song id and a name.
-priv fn usable_songs(songs: Vec<Song>) -> Vec<Song> {
-    let kept: Vec<Song> = Vec.new()
-    for i in 0..songs.len() {
-        let song = songs[i].clone()
-        if !song.songmid.is_empty() && !song.name.is_empty() { kept.push(song) }
-    }
-    kept
+priv fn usable_songs(move songs: Vec<Song>) -> Vec<Song> {
+    songs.retain(|song| !song.songmid.is_empty() && !song.name.is_empty())
+    songs
 }
 
 /// What the background request for a board's songs, or a song list's, has come to.
@@ -518,7 +508,7 @@ pub struct Detail<T> {
 /// The info of a detail answer, read by `read`, and its songs.
 priv fn detail_in<T>(answer: str, read: std.json.Value -> T) -> Detail<T> fails { Error } {
     let value = value_of(answer)?
-    let list = field(value, "list")
+    let .Some(list) = value.get_view("list") else { fail Error.Failed { message: "没有歌曲列表。" } }
     if !list.is_array() { fail Error.Failed { message: "没有歌曲列表。" } }
     Detail { info: read(field(value, "info")), songs: usable_songs(songs_from("tx", list)) }
 }
