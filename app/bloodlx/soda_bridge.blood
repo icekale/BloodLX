@@ -141,6 +141,11 @@ pub fn soda_play_worker(asks: std.sync.Channel<SodaPlayReq>, cancel: std.sync.Ch
             }
             .Ok(i) => i
         }
+        // A file that is not encrypted comes like the other platforms' (fetch_link), which plays while it comes.
+        if info.play_auth.trim().is_empty() {
+            let _ = got.try_send(SodaReply { kind: "link", id, ok: true, text: info.url })
+            continue
+        }
         let target: str = if req.dest.is_empty() { soda.temp_file_path("soda-media.m4a") } else { req.dest.clone() }
         let total_size: u64 = if info.size > 0 { info.size.to_u64() } else { 0u64 }
         let dl: Result<soda.DownloadReport, soda.Error> = try soda.download_stream_watch(mut_c, info, target, cancel, id, { bytes_done =>
@@ -232,7 +237,7 @@ fn drop_reply(msg: SodaReply) needs { std.sys.Fs } {
     }
 }
 
-/// Takes what the worker said of the song on its way: how far it is, that it is there, or why it did not come.
+/// Takes what the worker said of the song on its way: how far it is, its link or its file, or why it did not come. False while it is on its way.
 pub fn soda_bridge_poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
     let came = s.soda_came.clone()
     s.soda_came = Vec.new()
@@ -249,24 +254,18 @@ pub fn soda_bridge_poll_play(mut s: State) -> bool needs { lxsdk.Native, playbac
             progress(mut s, t(s.lang, "正在取汽水整曲（已下载 $mb MB）…", "Getting Soda full track ($mb MB)…"))
             continue
         }
-        done = true
         s.soda_play_id = 0u64
         s.soda_play_dest = ""
         s.local.got = 0u64
         s.local.whole = 0u64
-        if msg.cancelled {
-            let _ = play_done(mut s, "")
-        } else if msg.ok && !msg.path.is_empty() {
-            let track_id = match s.play_hit {
-                .Some(sg) => sg.songmid.clone()
-                .None => ""
-            }
-            let can_report = !s.saving && !s.ahead.runs && !s.checking
-            let done_ok = add_and_play(mut s, msg.path.clone())
-            if done_ok && can_report && !track_id.is_empty() { s.soda_reports.push(track_id) }
+        done = if msg.cancelled {
+            play_done(mut s, "")
+        } else if msg.ok {
+            if s.play_hit is .Some(song) && !s.saving && !s.ahead.runs && !s.checking { s.soda_reports.push(song.songmid.clone()) }
+            if msg.kind == "link" { fetch_link(mut s, msg.text) } else { add_and_play(mut s, msg.path.clone()) }
         } else {
             let why = if msg.message.is_empty() { "没有拿到汽水整曲（检查 Cookie 和签名器配置）" } else { msg.message.clone() }
-            let _ = attempt_failed(mut s, t(s.lang, "汽水整曲", "Soda full track"), why)
+            attempt_failed(mut s, t(s.lang, "汽水整曲", "Soda full track"), why)
         }
     }
     done

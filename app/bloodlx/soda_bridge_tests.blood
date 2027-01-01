@@ -190,11 +190,22 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         s = State { soda_live: true, songs_dir: t.path(), play_qualitys: ["128k"], queue: Queue { tracks: [heard.clone()], at: .Some(0) }, replay: .Some(0) }
         s.out = .Some(playback.Engine.offline(48000)?)
         assert begin_soda(mut s, song_of_track(heard))
-        let _ = p_got.try_send(SodaReply { kind: "play", id: s.soda_play_id, ok: true, path: "app/playback/testdata/tone.wav" })
+        // A copy, since tidy_up deletes the files that came.
+        let file = std.path.join(t.path(), "came.wav")
+        std.sys.Fs.write_atomic(file, std.sys.Fs.read("app/playback/testdata/tone.wav")?)?
+        let _ = p_got.try_send(SodaReply { kind: "play", id: s.soda_play_id, ok: true, path: file })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
         assert s.job == SODA_PLAY_JOB && !s.playing
         assert poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
-        if s.out.take() is .Some(e) { e.close() }
+        finish(mut s)
+
+        // A file that is not encrypted is fetched as the other platforms' are, which plays it while it comes. Nothing listens on port 9.
+        s.replay = .Some(0)
+        assert begin_soda(mut s, song_of_track(heard))
+        let _ = p_got.try_send(SodaReply { kind: "link", id: s.soda_play_id, ok: true, text: "http://127.0.0.1:9/a.m4a" })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert !poll_reply(mut s) && s.job == 10 && s.soda_play_id == 0 && s.soda_reports == ["12345"]
+        tidy_up(mut s)
     }
 }
 
