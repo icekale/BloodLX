@@ -22,6 +22,9 @@ pub struct Local {
     pub opened: Vec<Track> = Vec.new()
     /// The ids of the songs taken off the list: reading the music folder at a start leaves them out. Kept across runs, until the user has it read again.
     pub hidden: Set<str> = Set.new()
+    /// The files whose tags are to be read, and how many the thread was asked for and has not answered yet (tags_tick).
+    pub unread: Vec<str> = Vec.new()
+    pub reading: u64 = 0
     /// How many songs of the library have been measured so far, and their bytes.
     pub sized: u64 = 0
     pub bytes: u64 = 0
@@ -76,7 +79,7 @@ pub fn path_key(path: str) -> str { std.text.replace_ascii_byte(path, '\\', '/')
 
 /// Makes the music folder's songs the music on this computer, and the files opened from elsewhere after them.
 pub fn set_library(mut s: State, move songs: Vec<Track>) {
-    keep_lengths(mut songs, s.library)
+    keep_known(mut songs, s.library)
     let known: Set<str> = Set.new()
     for tr in songs { let _ = known.insert(path_key(tr.path)) }
     for tr in s.local.opened { if known.insert(path_key(tr.path)) { songs.push(tr.clone()) } }
@@ -86,11 +89,13 @@ pub fn set_library(mut s: State, move songs: Vec<Track>) {
     count_marks(mut s)
 }
 
-/// Gives the songs of `list` the lengths known `before`: a file tells its length only when it plays.
-priv fn keep_lengths(mut list: Vec<Track>, before: [Track]) {
+/// Gives the songs of `list` all that was known of them `before`. Each keeps its path, as a server's song has a temporary file only where it played.
+priv fn keep_known(mut list: Vec<Track>, before: [Track]) {
     let known: Map<str, u64> = Map.new()
-    for tr in before { if tr.interval_ms > 0 { let _ = known.insert(tr.id.clone(), tr.interval_ms) } }
-    for i in 0..list.len() { if (try known.get(list[i].id)) is .Ok(ms) { list[i].interval_ms = ms } }
+    for i in 0..before.len() { let _ = known.insert(before[i].id.clone(), i) }
+    for i in 0..list.len() {
+        if (try known.get(list[i].id)) is .Ok(k) { list[i] = Track { path: list[i].path.clone(), ..before[k].clone() } }
+    }
 }
 
 /// Adds music files, and those in folders, to the music on this computer. Gives the songs found, and how many of them are new there.
@@ -110,6 +115,7 @@ pub fn add_files(mut s: State, paths: [str]) -> (Vec<Track>, u64) needs { std.sy
         if !known.insert(path_key(tr.path)) { continue }
         s.library.push(tr.clone())
         s.local.opened.push(tr.clone())
+        s.local.unread.push(tr.path.clone())
         n += 1
     }
     if n > 0 { s.config_dirty = true }
@@ -133,7 +139,8 @@ priv fn still_there(songs: [Track]) -> Vec<Track> needs { std.sys.Fs } {
     out
 }
 
-/// Reads the music folder again, and looks which other files are still there. A folder just `picked` tells how many songs it brought.
+/// Reads the music folder and what stands in its songs again, and looks which other files are still there. A folder just `picked` tells how many songs
+/// it brought.
 pub fn rescan(mut s: State, picked: bool) needs { std.sys.Fs } {
     let was: Set<str> = Set.new()
     for tr in s.library { let _ = was.insert(tr.id.clone()) }
@@ -142,6 +149,9 @@ pub fn rescan(mut s: State, picked: bool) needs { std.sys.Fs } {
     s.config_dirty = true
     // Without a music folder there can still be the one given at this start.
     if s.music_dir.is_empty() { set_library(mut s, still_there(s.library)) } else if !load_music_dir(mut s) { return }
+    read_again(mut s)
+    own_pics_again(mut s.pics)
+    s.lrc_key = ""
     let n = 0u64
     for tr in s.library { if !was.contains(tr.id) { n += 1 } }
     let same = n == 0 && s.library.len() == was.len()
@@ -154,16 +164,6 @@ pub fn clear_library(mut s: State) {
     s.local.opened = Vec.new()
     set_library(mut s, Vec.new())
     say(mut s, t(s.lang, "已清空本地音乐", "Local music cleared"))
-}
-
-/// A song of the download folder: its name there is "singer - name" (download_name).
-priv fn saved_track(path: str, file: str) -> Track {
-    let tr = local_track(path, file)
-    if (try tr.name.find(" - ")) is .Ok(at) {
-        tr.singer = tr.name[0..at].clone()
-        tr.name = tr.name[at + 3..tr.name.len()].clone()
-    }
-    tr
 }
 
 /// Reads the download folder. The folders in it are not read, as no download goes there, and what is listed here can be deleted.
@@ -182,8 +182,10 @@ priv fn read_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     found.sort_by { a, b => b.0.cmp(a.0) }
     let songs: Vec<Track> = Vec.new()
     for (_at, tr) in found { songs.push(tr.clone()) }
-    keep_lengths(mut songs, s.library)
-    keep_lengths(mut songs, s.local.saved)
+    keep_known(mut songs, s.library)
+    keep_known(mut songs, s.local.saved)
+    // A song whose file has been read has a length.
+    for tr in songs { if tr.interval_ms == 0 { s.local.unread.push(tr.path.clone()) } }
     s.local.saved = songs
     s.local.saved_bytes = bytes
     count_marks(mut s)
@@ -204,6 +206,104 @@ pub fn look_local(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys
     }
     s.local.sized = i
     i < s.library.len()
+}
+
+// ---- What the files say ----
+
+/// Does `act` to every list of songs the app keeps or shows. The downloads are no such list.
+pub fn every_list(mut s: State, act: |mut Vec<Track>| -> ()) {
+    act(mut s.queue.tracks)
+    act(mut s.library)
+    act(mut s.local.saved)
+    act(mut s.local.opened)
+    act(mut s.loved)
+    act(mut s.recent)
+    for k in 0..s.mine.len() { act(mut s.mine[k].tracks) }
+    act(mut s.shelf.songs.list)
+    act(mut s.net.find.songs.list)
+    act(mut s.finder.mine)
+    act(mut s.finder.own)
+    act(mut s.layers.songs)
+}
+
+/// Has the tags of all songs on this computer read once more, whatever list they are in. 5,000 songs took 0.04 s, and 1.7 s when the SSD was needed.
+/// shortcut: they are read at each start and not kept, upgrade when a slow disk has the files' names stand there for long.
+pub fn read_again(mut s: State) {
+    let paths: Vec<str> = Vec.new()
+    let known: Set<str> = Set.new()
+    every_list(mut s, |mut list: Vec<Track>| -> () {
+        for tr in list { if !tr.path.is_empty() && !is_fetched(tr.source) && known.insert(tr.path.clone()) { paths.push(tr.path.clone()) } }
+    })
+    s.local.unread = paths
+}
+
+/// Puts on the songs of these files what the files say: their names, singers, album and length, in every list. As in Lilt, a file without a title has the
+/// names its own name tells, and a picture inside comes before one found online. A song of a platform keeps the names it has there.
+pub fn take_tags(mut s: State, read: [(str, Option<Tags>)]) needs { std.sys.Env } {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..read.len() { let _ = at.insert(read[i].0.clone(), i) }
+    let downloads = download_folder(s.download_dir)
+    every_list(mut s, |mut list: Vec<Track>| -> () {
+        for i in 0..list.len() {
+            if is_fetched(list[i].source) { continue }
+            let .Ok(k) = try at.get(list[i].path) else { continue }
+            if read[k].1 is .Some(tags) { put_tags(mut list[i], tags, downloads) }
+        }
+    })
+}
+
+priv fn put_tags(mut tr: Track, tags: Tags, downloads: str) {
+    tr.name = tags.title.clone()
+    tr.singer = tags.singer.clone()
+    tr.album = tags.album.clone()
+    if tr.name.is_empty() {
+        let file = std.path.file_name_in(std.path.host_flavor(), tr.path) ?? tr.path
+        let named = if path_key(std.path.join(downloads, file)) == path_key(tr.path) { saved_track(tr.path, file) } else { local_track(tr.path, file) }
+        tr.name = named.name
+        if tr.singer.is_empty() { tr.singer = named.singer }
+    }
+    if tags.ms > 0 { tr.interval_ms = tags.ms }
+    if tags.picture { tr.img = "" }
+}
+
+/// The thread that reads the files, until `asks` is closed. The list that came last goes first, as its songs are on screen. The answers go out in parts,
+/// ten a second at most, so that a large folder has the window draw few pictures more; a file that cannot be read has none.
+pub fn tags_work(asks: std.sync.Channel<Vec<str>>, got: std.sync.Channel<Vec<(str, Option<Tags>)>>) needs { std.sys.Fs, std.sys.Clock, tray.Native } {
+    // The next file is the last one here.
+    let todo: Vec<str> = Vec.new()
+    let read: Vec<(str, Option<Tags>)> = Vec.new()
+    let since = std.time.Timer.start()
+    loop {
+        if asks.recv_timeout(if todo.is_empty() { 3_600_000_000_000 } else { 0 }) is .Ok(paths) {
+            for i in 0..paths.len() { todo.push(paths[paths.len() - 1 - i].clone()) }
+        }
+        if asks.is_closed() { return }
+        let path = todo.pop() ?? continue
+        let tags = read_tags(path, .Length)
+        read.push((path, tags))
+        if todo.is_empty() || since.elapsed_ms() >= 100 {
+            let _ = got.try_send(std.mem.take(mut read))
+            since = std.time.Timer.start()
+        }
+    }
+}
+
+/// One pass of the window's loop: asks the thread for the files that are to be read, and takes what it has read. True when some came, so that the page must
+/// be drawn anew.
+pub fn tags_tick(mut s: State, asks: std.sync.Channel<Vec<str>>, got: std.sync.Channel<Vec<(str, Option<Tags>)>>) -> bool needs { std.sys.Env } {
+    if !s.local.unread.is_empty() {
+        s.local.reading += s.local.unread.len()
+        let _ = asks.try_send(std.mem.take(mut s.local.unread))
+    }
+    let came = false
+    while s.local.reading > 0 {
+        // It waits for a moment for the reason pics_take does.
+        let .Ok(read) = got.recv_timeout(100_000) else { return came }
+        s.local.reading -= read.len()
+        take_tags(mut s, read)
+        came = true
+    }
+    came
 }
 
 // ---- The page ----

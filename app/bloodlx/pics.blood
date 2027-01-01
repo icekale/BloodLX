@@ -1,7 +1,7 @@
 /// The covers of rows, cards and the play page. Each pass of the window's loop names the covers the page shows, the most important first (covers_shown),
 /// and takes their next step (pics_tick); the page draws those that are there (picture_of). A cover comes from the folder of covers beside
-/// config.json, else from the network, 32 to a batch; that of a file on this computer lies beside the file. A thread of its own reads and shrinks
-/// the pictures (pics_work): a large one takes longer than a frame has.
+/// config.json, else from the network, 32 to a batch; that of a song on this computer is in its file or beside it. A thread of its own reads and
+/// shrinks the pictures (pics_work): a large one takes longer than a frame has.
 namespace bloodlx
 
 /// How a cover is shown: in a row, on the wall of covers, on a card or on the play page. The card of the day shows it turned, an artist's card round, and
@@ -9,7 +9,7 @@ namespace bloodlx
 @derive(Copy, Eq, Hash)
 pub enum PicSize { Row, Tile, Card, Large, Turned(Turn), Tones }
 
-/// A cover to show: its address as the platform's list gave it, or `file:` and the path of the song it lies beside (cover_of), and how large.
+/// A cover to show: its address as the platform's list gave it, or `file:` and the path of the song it belongs to (cover_of), and how large.
 @derive(Eq, Hash)
 pub struct Wanted {
     pub img: str
@@ -40,6 +40,8 @@ priv struct Pic {
     file: str
     /// Whether the thread was asked for it and has not answered yet.
     asked: bool = false
+    /// Whether it is to be read again though the window holds it, and shows it until then.
+    stale: bool = false
     /// The last pass it was wanted in.
     seen: u64 = 0
     /// The one thing there is instead of a picture for `.Tones`; a Vec, as that can be lent out.
@@ -49,8 +51,8 @@ priv struct Pic {
 /// The covers the window holds, and those on their way.
 pub struct Pics {
     priv held: Map<Wanted, Pic> = Map.new()
-    /// The covers of rows and cards on the page once more, shrunk to a few pixels, by the number the window gave the picture: for the frosted edges, as
-    /// the window does not give back what it holds.
+    /// The covers of rows, cards and the wall once more, shrunk to a few pixels, by the number the window gave the picture: for the frosted edges, as the
+    /// window does not give back what it holds.
     priv few: Map<u32, image.Image> = Map.new()
     /// The pass of the loop, counted.
     priv pass: u64 = 0
@@ -63,8 +65,8 @@ pub struct Pics {
     priv grain_px: u32 = 0
 }
 
-/// A question for the thread: the picture in this file of the folder, or beside the song after `file:`. Without a file it empties the folder, and
-/// that has no answer.
+/// A question for the thread: the picture in this file of the folder, or of the song after `file:`. Without a file it empties the folder, and that has
+/// no answer.
 pub struct PicAsk {
     key: Wanted
     file: str
@@ -201,9 +203,9 @@ pub fn tones_come(p: Pics, img: str) -> bool {
     }
 }
 
-/// Takes in the cover in the file at `path` as the one at the address `img`, at once: for pictures of the app that are made without its loop.
-pub fn pics_load(mut p: Pics, path: str, img: str, size: PicSize, host: u64) needs { std.sys.Fs, ui.WindowHost } {
-    let got = read_ask(path, Wanted { img: img.clone(), size: size })
+/// Takes in the cover `img`, which is a file's path or `file:` and a song's, at once: for pictures of the app that are made without its loop.
+pub fn pics_load(mut p: Pics, img: str, size: PicSize, host: u64) needs { std.sys.Fs, tray.Native, ui.WindowHost } {
+    let got = read_ask(img, Wanted { img: img.clone(), size: size })
     let .Some(pic) = got.pic else { return }
     let step = pic_step(mut p, host, pic, !got.tones.is_empty(), got.few) ?? return
     let _ = p.held.insert(got.key, Pic { url: img.clone(), file: pic_file(img), step: step, tones: got.tones })
@@ -250,6 +252,11 @@ priv fn pics_want(mut p: Pics, wanted: [Wanted], now: u64) -> Vec<Wanted> {
     list
 }
 
+/// Has the pictures of the songs on this computer read again, as their files may have changed.
+pub fn own_pics_again(mut p: Pics) {
+    p.held.for_each_mut(|key, mut e| { if key.img.starts_with("file:") { e.stale = true } })
+}
+
 /// How many questions the thread has not answered.
 priv fn pics_open(p: Pics) -> u64 {
     let n: u64 = 0
@@ -266,9 +273,10 @@ priv fn pics_ask(mut p: Pics, list: [Wanted], running: bool) -> Vec<PicAsk> {
         for w in list {
             if open + asks.len() >= PICS_ASKED { return asks }
             p.held.modify(w, |mut e| {
-                if !e.asked && (if coming { e.step == .Coming } else { e.step == .Look }) {
+                if !e.asked && (if coming { e.step == .Coming } else { e.step == .Look || e.stale }) {
                     if coming && !running { e.step = .Came }
                     e.asked = true
+                    e.stale = false
                     asks.push(PicAsk { key: w.clone(), file: e.file.clone() })
                 }
             })
@@ -339,13 +347,16 @@ priv fn pic_to_drop(p: Pics, bytes: u64) -> Option<Wanted> {
 /// Lets the window go of the cover pic_to_drop names. False when it names none.
 priv fn drop_pic(mut p: Pics, bytes: u64, host: u64) -> bool needs { ui.WindowHost } {
     let .Some(old) = pic_to_drop(p, bytes) else { return false }
-    if p.held.remove(old) is .Some(e) {
-        if e.step is .Ready(id, _) && !id.is_none() {
-            release_picture(host, id)
-            let _ = p.few.remove(id.raw)
-        }
-    }
+    if p.held.remove(old) is .Some(e) { let_go(mut p, e.step, host) }
     true
+}
+
+/// Lets the window go of a cover's picture, when it holds one.
+priv fn let_go(mut p: Pics, step: PicStep, host: u64) needs { ui.WindowHost } {
+    if step is .Ready(id, _) && !id.is_none() {
+        release_picture(host, id)
+        let _ = p.few.remove(id.raw)
+    }
 }
 
 /// Uploads a picture as upload_picture does. In a full window the covers the page does not show go, one after the other, until it takes this picture.
@@ -367,6 +378,10 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
             .Err(_) => return came
         }
         let PicGot { key, pic: got_pic, tones, few } = answer
+        let old = match p.held.get_view(key) {
+            .Some(e) => e.step
+            .None => PicStep.Look
+        }
         match got_pic {
             .None => pic_missing(mut p, key, now)
             .Some(pic) => {
@@ -389,6 +404,11 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
                     e.tones = tones.clone()
                 })
             }
+        }
+        // The picture before this one, of a song's file that was read again.
+        if old is .Ready(_, _) {
+            let_go(mut p, old, host)
+            came = true
         }
     }
     came
@@ -429,11 +449,11 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
 }
 
 /// Holds a tile of the grain whose pixels are as large as the screen's; the window may have been moved to another screen. True when it is a new one.
-pub fn keep_grain(mut p: Pics, host: u64) -> bool needs { ui.WindowHost } {
+/// A window without a screen is drawn into a picture `bare` times its size.
+pub fn keep_grain(mut p: Pics, host: u64, bare: f32 = 2.0) -> bool needs { ui.WindowHost } {
     if host == 0 { return false }
     let screen: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
-    // A window without a screen is drawn into a picture twice its size.
-    let scale: f32 = if ui.WindowHost.window_display(host, mut screen) == 1 { screen[0].scale } else { 2.0 }
+    let scale = if ui.WindowHost.window_display(host, mut screen) == 1 { screen[0].scale } else { bare }
     let px = (GRAIN_SIDE * scale).round().to_u32()
     if px == p.grain_px { return false }
     p.grain_px = px
@@ -472,30 +492,31 @@ priv fn square_of(move pic: image.Image, px: u32) -> Option<image.Image> {
     }
 }
 
-/// The path of a picture the thread is asked for; "" when a song has none beside it.
-priv fn pic_path(dir: str, file: str) -> str needs { std.sys.Fs } {
-    if file.starts_with("file:") { cover_file(file[5..].clone()) } else { std.path.join(dir, file) }
-}
-
-/// The cover in the file at `path` as it is shown; None when there is none, or only a part of one.
-priv fn read_pic(path: str, size: PicSize) -> Option<image.Image> needs { std.sys.Fs } {
+/// The whole picture in the file at `path`. After `file:` stands a song: its picture is the one inside its file, else the one beside it, as in Lilt.
+priv fn whole_pic(path: str) -> Option<image.Image> needs { std.sys.Fs, tray.Native } {
+    if path.starts_with("file:") {
+        let song = path[5..].clone()
+        if read_tags(song, .Picture) is .Some(tags) && decode_cover(tags.pic) is .Some(pic) { return .Some(pic) }
+        return whole_pic(cover_file(song))
+    }
     match try std.sys.Fs.read_regular_bounded(path, 32 * 1024 * 1024) {
-        .Ok(bytes) => match decode_cover(bytes) {
-            .Some(pic) => match square_of(pic, pic_px(size).to_u32()) {
-                .Some(square) => match size {
-                    .Turned(t) => .Some(turned_of(square, t))
-                    _ => .Some(square)
-                }
-                .None => .None
-            }
-            .None => .None
-        }
+        .Ok(bytes) => decode_cover(bytes)
         .Err(_) => .None
     }
 }
 
-/// The answer to the question about the cover `key`, whose file is at `path`.
-priv fn read_ask(path: str, move key: Wanted) -> PicGot needs { std.sys.Fs } {
+/// The cover at `path` as it is shown; None when there is none, or only a part of one.
+priv fn read_pic(path: str, size: PicSize) -> Option<image.Image> needs { std.sys.Fs, tray.Native } {
+    let .Some(pic) = whole_pic(path) else { return .None }
+    let .Some(square) = square_of(pic, pic_px(size).to_u32()) else { return .None }
+    match size {
+        .Turned(t) => .Some(turned_of(square, t))
+        _ => .Some(square)
+    }
+}
+
+/// The answer to the question about the cover `key`, which is at `path`.
+priv fn read_ask(path: str, move key: Wanted) -> PicGot needs { std.sys.Fs, tray.Native } {
     let pic = read_pic(path, key.size)
     let tones: Vec<Tones> = Vec.new()
     if key.size == .Tones && pic is .Some(small) && tones_of(small) is .Some(of) { tones.push(of) }
@@ -503,10 +524,11 @@ priv fn read_ask(path: str, move key: Wanted) -> PicGot needs { std.sys.Fs } {
     PicGot { key: key, pic: pic, tones: tones, few: few }
 }
 
-/// A cover with so few pixels that each stands for about one cell of the frosted edges' map (frost.blood), None for one that never lies behind them.
+/// A cover with so few pixels that each stands for about one cell of the frosted edges' map (frost.blood) or one pixel of the blurred wall (now_wall.blood),
+/// None for one that never lies behind such an edge.
 priv fn few_of(pic: Option<image.Image>, size: PicSize) -> Option<image.Image> {
     let .Some(p) = pic else { return .None }
-    let w: u32 = match size { .Row => 8, .Card | .Turned(.Sleeve) | .Turned(.Behind) | .Turned(.Far) | .Turned(.Round) => 32, _ => return .None }
+    let w: u32 = match size { .Row | .Tile => 8, .Card | .Turned(.Sleeve) | .Turned(.Behind) | .Turned(.Far) | .Turned(.Round) => 32, _ => return .None }
     match try image.resize(p, w, w * p.h / p.w) {
         .Ok(few) => .Some(few)
         .Err(_) => .None
@@ -550,7 +572,7 @@ priv fn tidy_pics(dir: str, most: u64) needs { std.sys.Fs } {
 
 /// The thread beside the window: makes the folder `dir`, and answers questions until `asks` is closed. When none came for two seconds it tidies the
 /// folder, once after the start and once after each 250 covers: those add less than 64 MB, so the folder stays under 256 MB.
-pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs } {
+pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs, tray.Native } {
     // A failure here shows as covers that do not come.
     let _ = try std.sys.Fs.make_dir_all(dir)
     let read: u64 = 250
@@ -571,7 +593,7 @@ pub fn pics_work(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel
             tidy_pics(dir, 0)
             continue
         }
-        let answer = read_ask(pic_path(dir, ask.file), ask.key)
+        let answer = read_ask(if ask.file.starts_with("file:") { ask.file } else { std.path.join(dir, ask.file) }, ask.key)
         if answer.pic is .Some(_) { read += 1 }
         let _ = got.try_send(answer)
     }

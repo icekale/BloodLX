@@ -274,15 +274,15 @@ priv fn on_the_way(p: Pics) -> bool {
 }
 
 /// Answers one of the questions that are open, as the thread does.
-priv fn answer_one(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs } {
-    if asks.try_recv() is .Ok(ask) { let _ = got.try_send(PicGot { key: ask.key.clone(), pic: read_pic(pic_path(dir, ask.file), ask.key.size) }) }
+priv fn answer_one(dir: str, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs, tray.Native } {
+    if asks.try_recv() is .Ok(ask) { let _ = got.try_send(read_ask(std.path.join(dir, ask.file), ask.key)) }
 }
 
 @tag("sdk-engine")
 test "covers come from their server into the window, a page that was left loads them when it comes back, and one the server lacks is not asked for again" {
     provide { std.sys.Host } {
         provide { ui.WindowHost } {
-            provide { lxsdk.Native } {
+            provide { lxsdk.Native, tray.Native } {
                 let t = std.r#test.TempDir.with_prefix("bloodlx-pics-net")?
                 defer std.r#test.TempDir.close_quiet(move t)
                 let sh = ui.Window.open(200.0, 200.0, "pics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
@@ -374,7 +374,7 @@ test "the thread gives a cover cut to its middle square and as small as it is sh
         provide { std.tasks.PoolTasks } {
             scope {
                 let thread = fork {
-                    provide { std.sys.Host } { pics_work(dir, asks, got) }
+                    provide { std.sys.Host, tray.Native } { pics_work(dir, asks, got) }
                 }
                 defer thread.join_ok()
                 defer asks.close()
@@ -411,7 +411,15 @@ test "the thread gives a cover cut to its middle square and as small as it is sh
     }
 }
 
-test "the cover of a song on this computer is the picture beside it, and it is never asked for on the network" {
+/// The pixels the cover in the row of the song at `path` is across; 0 for none.
+priv fn cover_width(path: str) -> u32 needs { std.sys.Fs, tray.Native } {
+    match read_pic("file:$path", .Row) {
+        .Some(pic) => pic.w
+        .None => 0
+    }
+}
+
+test "the cover of a song on this computer is the picture in its file, else the one beside it, and it is never asked for on the network" {
     let tr = Track { id: "a", name: "A", path: "/music/a/song.m4a" }
     assert cover_of(tr) == "file:/music/a/song.m4a"
     assert cover_of(Track { img: "http://a/b.jpg", ..tr.clone() }) == "http://a/b.jpg" && cover_of(Track { path: "", ..tr.clone() }) == ""
@@ -425,19 +433,54 @@ test "the cover of a song on this computer is the picture beside it, and it is n
     pic_missing(mut p, key, 5)
     assert pics_batch(mut p, list).is_empty()
     assert match p.held.get_view(key) { .Some(e) => e.step == .Failed(5 + PIC_AGAIN_NS), .None => false }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tray.Native } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-pics-own")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let there = std.path.join(t.path(), "song.jpg")
-        std.sys.Fs.write(there, Vec.new())?
-        assert pic_path("/covers", "file:${std.path.join(t.path(), "song.m4a")}") == there
-        assert pic_path("/covers", "file:${std.path.join(t.path(), "none/other.m4a")}") == ""
-        assert pic_path("/covers", "a.pic") == std.path.join("/covers", "a.pic")
+        let song = std.path.join(t.path(), "song.mp3")
+        assert cover_width(song) == 0
+        // The picture beside it has 2 by 2 pixels, that inside it 8 by 8.
+        std.sys.Fs.write(std.path.join(t.path(), "song.png"), std.sys.Fs.read("app/bloodlx/testdata/cover.png")?)?
+        for (inside, want) in [("", 2u32), ("cover.jpg", 8), ("broken.ogg", 2)] {
+            let pic = if inside.is_empty() { Vec.new() } else { std.sys.Fs.read("app/bloodlx/testdata/$inside")? }
+            std.sys.Fs.write(song, id3_tag(4, [("APIC", put([[0u8], utf("image/jpeg"), [0u8, 3u8, 0u8], pic]))]))?
+            assert "$inside ${cover_width(song)}" == "$inside $want"
+        }
+    }
+}
+
+test "a song's picture stays until the one that is read again is there, and the window lets go of it then" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let sh = ui.Window.open(200.0, 200.0, "pics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+        defer sh.close()
+        let host = sh.host_handle()
+        let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+        defer got.release()
+        let pic: Option<image.Image> = .Some(image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] })
+        let own = Wanted { img: "file:/a.mp3", size: .Row }
+        let p = Pics {}
+        let list = pics_want(mut p, [own.clone(), row(1)], 0)
+        assert pics_ask(mut p, list, false).len() == 2
+        let shown = ui.ImageId.none()
+        // It comes, another one comes, there is none any more, and there is one again.
+        for there in [true, true, false, true] {
+            let _ = got.try_send(PicGot { key: own.clone(), pic: if there { pic.clone() } else { .None } })
+            assert picture_of(p, own.img, .Row) == shown && pics_take(mut p, got, 0, host)
+            assert picture_of(p, own.img, .Row) != shown && picture_of(p, own.img, .Row).is_none() == !there
+            shown = picture_of(p, own.img, .Row)
+            assert pics_ask(mut p, list, false).is_empty()
+            own_pics_again(mut p)
+            let asks = pics_ask(mut p, list, false)
+            assert asks.len() == 1 && asks[0].key == own
+        }
+        // The window has room for all but the one it shows.
+        let others: u64 = 0
+        while upload_picture(host, pic) is .Some(_) { others += 1 }
+        assert others == 255
     }
 }
 
 test "the thread leaves its open questions when the window has closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tray.Native } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-pics-end")?
         defer std.r#test.TempDir.close_quiet(move t)
         let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
@@ -492,7 +535,7 @@ test "the thread empties the folder when it is asked to, between the questions b
         provide { std.tasks.PoolTasks } {
             scope {
                 let thread = fork {
-                    provide { std.sys.Host } { pics_work(dir, asks, got) }
+                    provide { std.sys.Host, tray.Native } { pics_work(dir, asks, got) }
                 }
                 defer thread.join_ok()
                 defer asks.close()
@@ -522,7 +565,7 @@ test "the thread keeps the folder small, once nothing was asked of it for two se
         provide { std.tasks.PoolTasks } {
             scope {
                 let thread = fork {
-                    provide { std.sys.Host } { pics_work(dir, asks, got) }
+                    provide { std.sys.Host, tray.Native } { pics_work(dir, asks, got) }
                 }
                 defer thread.join_ok()
                 defer asks.close()
