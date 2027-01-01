@@ -692,12 +692,13 @@ priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
     }
 }
 
-/// Downloads the link of the song to play. False while the download is on its way.
+/// Downloads the link of the song to play, or to save. False while the download is on its way as a request.
 priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
     if !valid_link(url.clone()) { return attempt_failed(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "没有返回可用的播放地址。", "No usable play address was returned.")) }
+    progress(mut s, t(s.lang, "正在下载…", "Downloading…"))
+    if begin_file(mut s, url) { return true }
     if !begin_stream(mut s, url) && !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
     s.job = 10
-    progress(mut s, t(s.lang, "正在下载…", "Downloading…"))
     false
 }
 
@@ -818,14 +819,10 @@ pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs }
     unload(mut s)
     if s.stream.clone() is .Some(st) {
         if s.job == 10 { s.job = 0 }
-        if st.get.state() is .Whole {
-            let _ = finish_stream(mut s, st)
-        } else {
-            drop_stream(mut s)
-            // Its curl would go on after the app.
-            for _ in 0..100 { if playback.file_len(st.path) > 0 { playback.sleep_ms(10) } }
-        }
+        if st.get.state() is .Whole { let _ = finish_stream(mut s, st) } else { drop_stream(mut s) }
     }
+    if s.fetch.take() is .Some(f) { f.get.end() }
+    for _ in 0..100 { if lxsdk.songs_run() { playback.sleep_ms(10) } }
     if s.job != 0 {
         lxsdk.stop()
         for _ in 0..100 {
