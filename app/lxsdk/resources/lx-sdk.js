@@ -2750,7 +2750,13 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
   };
   var search = async (type, keyword, page) => {
     const param = { grp: 1, num_per_page: PAGE, page_num: page, query: keyword, search_type: type };
-    return (await ask("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", param, { ct: 19 })).body ?? {};
+    try {
+      return (await ask("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", param, { ct: 19 })).body ?? {};
+    } catch {
+      const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=${type === 1 ? 9 : 8}&p=${page}&n=${PAGE}&w=${encodeURIComponent(keyword)}&format=json&inCharset=utf8&outCharset=utf-8&cr=1&new_json=1`;
+      const { statusCode, body } = await httpFetch(url, { headers: { Referer: "https://y.qq.com/" } }).promise;
+      return checked(body, statusCode);
+    }
   };
   var each = (list, read) => Array.isArray(list) ? list.filter(Boolean).map(read) : void 0;
   var singers = (list) => each(list, (s) => s.name)?.join("\u3001");

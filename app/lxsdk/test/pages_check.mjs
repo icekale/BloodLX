@@ -66,6 +66,11 @@ const hits = (body) => ({ req: { code: 0, data: { body } } });
 const amei = { mid: '003JGrNQ3RjelA', name: '张惠妹', img: 'https://y.gtimg.cn/music/photo_new/T001R500x500M000003JGrNQ3RjelA.jpg', song_count: 686, album_count: 59 };
 const hit = { singerMID: '003JGrNQ3RjelA', singerName: '张惠妹', songNum: 686, albumNum: 59 };
 assert.deepEqual(await call({ [second(1)]: hits({ singer: { list: [hit, null] } }) }, 'tx.pages', 'artists', '张惠妹', 2), page({ list: [amei] }));
+// The quick search refuses who asks often: the one of QQ's web page answers then, with the same list.
+for (const [method, type, list] of [['artists', 9, { singer: { list: [hit] } }], ['albums', 8, { album: { list: [{ albumMID: '1', albumName: '叶惠美' }] } }]]) {
+  const answers = { DoSearchForQQMusicDesktop: { req: { code: 2001 } }, [`t=${type}&p=2&n=30&w=${encodeURIComponent('张惠妹')}&`]: { code: 0, data: list } };
+  assert.equal((await call(answers, 'tx.pages', method, '张惠妹', 2)).value?.list.length, 1);
+}
 const about = { singer_info: { name: '张惠妹' }, singer_brief: '张惠妹（A Mei）', total_song: 686, total_album: 59, songlist: [song, odd] };
 const artist = await call({ '"sort":2,"sin":30,"num":30': { req: { code: 0, data: about } } }, 'tx.pages', 'artist', '003JGrNQ3RjelA', true, 2);
 assert.deepEqual([artist.value.info, artist.value.list.length], [{ ...amei, desc: '张惠妹（A Mei）' }, 1]);
