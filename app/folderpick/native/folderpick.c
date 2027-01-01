@@ -58,7 +58,8 @@ int32_t bl_pick_paths(const uint8_t *start, size_t start_len, const uint8_t *pat
     HRESULT shown = IFileOpenDialog_Show(dlg, GetActiveWindow());
     if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) rc = 0;
     if (FAILED(shown) || FAILED(IFileOpenDialog_GetResults(dlg, &items)) || FAILED(IShellItemArray_GetCount(items, &count))) goto done;
-    for (DWORD i = 0; i < count; i++) {
+    /* Without room WideCharToMultiByte would say how much it needs, and write nothing. */
+    for (DWORD i = 0; i < count && *got < cap; i++) {
         IShellItem *item = NULL;
         PWSTR path = NULL;
         int n = 0;
