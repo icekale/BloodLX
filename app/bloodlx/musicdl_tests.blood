@@ -575,3 +575,69 @@ test "a length or a size that no song has counts as not said in an answer of 5si
         assert soda_plain_link(soda, 133594).is_empty()
     }
 }
+
+test "Soda share links, short links and ids come out of share text without trailing punctuation" {
+    assert soda_short_url("复制打开汽水音乐 https://qishui.douyin.com/s/iQeFw9cE/ 快来听") == "https://qishui.douyin.com/s/iQeFw9cE/"
+    assert soda_short_url("【歌名】https://qishui.douyin.com/s/iQeFw9cE/（分享）") == "https://qishui.douyin.com/s/iQeFw9cE/"
+    assert soda_short_url("https://www.qishui.com/s/abc123/") == "https://www.qishui.com/s/abc123/"
+    assert soda_short_url("https://example.com/s/abc123") == ""
+    assert first_qishui_url("https://www.qishui.com/track/7654496187366426641?track_id=7654496187366426641") == "https://www.qishui.com/track/7654496187366426641?track_id=7654496187366426641"
+    assert soda_track_id("https://www.qishui.com/song/7654496187366426641") == "7654496187366426641"
+    assert soda_track_id("来听 https://www.qishui.com/share/track?track_id=7654496187366426641 （好歌）") == "7654496187366426641"
+    assert soda_track_id("{\"track_id\":\"7654496187366426641\"}") == "7654496187366426641"
+    assert soda_track_id_in_page("\"track_id\":\"7304719759323564095\",\"track_id\":\"7690945482873306478\"") == "7304719759323564095"
+    assert soda_track_id_in_page("track_id=7304719759323564095&x=1") == "7304719759323564095"
+    assert soda_track_id_in_page("\"track_id\": \"7654496187366426641\"") == "7654496187366426641"
+    assert soda_track_id_in_page("{\"track_id\":\"short\"}") == "" && soda_track_id_in_page("no ids") == ""
+    assert soda_list_id("https://www.qishui.com/share/playlist?playlist_id=7145673767388186999&x=1") == "7145673767388186999"
+    assert soda_list_id("https://www.qishui.com/playlist/7145673767388186999") == "7145673767388186999"
+    assert soda_album_id("https://www.qishui.com/share/album?album_id=7145673767388186662") == "7145673767388186662"
+    assert soda_album_id("https://www.qishui.com/album/7145673767388186662") == "7145673767388186662"
+    assert soda_list_id("https://www.qishui.com/share/album?album_id=7145673767388186662") == ""
+    assert soda_album_id("https://example.com/album/123456789012345") == "" && soda_list_id("plain text") == ""
+    assert is_soda_shelf_id("qs:123") && !is_soda_shelf_id("123") && !is_soda_shelf_id("kw:123")
+    assert soda_playlist_request("123").contains("playlist_id=123") && soda_playlist_request("123").contains("device_platform=web")
+    assert soda_album_request("456") == "https://www.qishui.com/share/album?album_id=456"
+}
+
+test "Soda's native lyric gives timed lines, word times, and plain lines, and survives the saved .lrc round-trip" {
+    let content = "[790,1690]<0,150,0>一<150,40,0>滴\\n[2000,1000]纯文本行\\n[4000,1000]<0,200,0>Hello <200,300,0>world\\n[6000,1000]<-20,100,0>早<99999999999,5,0>x"
+    let body = "{\"lyric\":{\"content\":\"${content}\"}}"
+    let l = match soda_lyric_of(body) {
+        .Some(v) => v
+        .None => lxsdk.Lyric { text: "", translated: "", words: "" }
+    }
+    let lines = online_lines(l.text, "", l.words)
+    assert lines.len() == 4
+    assert lines[0].start == 790 && lines[0].text == "一滴" && lines[0].words.len() == 2
+    assert lines[0].words[0].from == 0 && lines[0].words[0].to == 3 && lines[0].words[0].start == 790 && lines[0].words[0].end == 940
+    assert lines[0].words[1].from == 3 && lines[0].words[1].to == 6 && lines[0].words[1].start == 940 && lines[0].words[1].end == 980
+    assert lines[1].text == "纯文本行" && lines[1].words.is_empty()
+    assert lines[2].text == "Hello world" && lines[2].words.len() == 2 && lines[2].words[1].from == 6 && lines[2].words[1].to == 11 && lines[2].words[1].start == 4200 && lines[2].words[1].end == 4500
+    assert lines[3].text == "早x" && lines[3].words.len() == 1 && lines[3].words[0].from == 0 && lines[3].words[0].to == 4 && lines[3].words[0].start == 6000 && lines[3].words[0].end == 6100
+    let file = lrc_with_words(l.text, l.words)
+    assert file.contains("[awlrc:awlrc:")
+    let back = online_lines(file, "", word_times_in(file))
+    assert back.len() == 4 && back[0].words.len() == 2 && back[0].words[1].start == 940 && back[2].words[1].end == 4500
+    assert soda_lyric_of("{}").is_none() && soda_lyric_of("{\"lyric\":{\"content\":\"\"}}").is_none() && soda_lyric_of("not json").is_none()
+}
+
+test "Soda's playlist answer gives its head and its distinct tracks only" {
+    let body = "{\"playlist\":{\"title\":\"我的歌单\",\"owner\":{\"nickname\":\"小明\"},\"desc\":\"简介\",\"count_tracks\":2,\"url_cover\":{\"uri\":\"tos/a1\",\"urls\":[\"https://p3.example/img/\"]}},\"media_resources\":[{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000,\"artists\":[{\"name\":\"甲\"}]}}}},{\"type\":\"video\",\"entity\":{}},{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000}}}}]}"
+    assert soda_playlist_songs(body).len() == 1 && soda_playlist_songs(body)[0].songmid == "7654496187366426641"
+    let h = soda_playlist_head("777", body)
+    assert h.kind == .List && h.id == "qs:777" && h.name == "我的歌单" && h.by == "小明" && h.words == "简介" && h.count == "2"
+    assert h.pic == "https://p3.example/img/tos/a1~c5_400x400.jpg"
+    assert soda_playlist_songs("{}").is_empty() && soda_playlist_head("1", "{}").name == ""
+}
+
+test "Soda's album share page gives _ROUTER_DATA's album and tracks, and router_data stops at its closing brace" {
+    let json = "{\"loaderData\":{\"album_page\":{\"albumInfo\":{\"name\":\"专}\\\"辑\",\"count_tracks\":1,\"artists\":[{\"name\":\"甲\"},{\"name\":\"乙\"}],\"pclines\":[\"℗ 唱片公司\"],\"url_cover\":{\"uri\":\"tos/b2\",\"urls\":[\"https://p3.example/img/\"]}},\"trackList\":[{\"id\":\"7654496187366426641\",\"name\":\"一\",\"duration\":61000,\"artists\":[{\"name\":\"甲\"}]}]}}}"
+    let html = "<script>window._ROUTER_DATA = ${json};</script><script>function x() { return \"}\"; }</script>"
+    assert router_data(html) == json && router_data("<p>none</p>") == "" && router_data("window._ROUTER_DATA = {broken") == ""
+    assert soda_album_songs(html).len() == 1 && soda_album_songs(html)[0].name == "一"
+    let h = soda_album_head("888", html)
+    assert h.kind == .Album && h.id == "qs:888" && h.name == "专}\"辑" && h.by == "甲 / 乙" && h.company == "℗ 唱片公司" && h.count == "1"
+    assert h.pic == "https://p3.example/img/tos/b2~c5_400x400.jpg"
+    assert soda_album_songs("<p>none</p>").is_empty() && soda_album_head("1", "<p>none</p>").name == ""
+}

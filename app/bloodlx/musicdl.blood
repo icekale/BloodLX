@@ -269,23 +269,322 @@ priv fn poll_fivesing(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     }
 }
 
-/// The track id in `text`: the text itself when it is digits, else the digits after "/track/" in a link such as https://www.qishui.com/track/<id>.
-/// "" for anything else.
-/// shortcut: a short share link (qishui.douyin.com/s/...) is not opened, since it needs a redirect; upgrade by following the redirect once.
+/// The digits at `at` in `s` when there are at least 10 of them (a Soda track, album or playlist id is 18 or 19); "" otherwise.
+priv fn long_id_at(s: str, at: u64) -> str {
+    let id: Vec<u8> = Vec.new()
+    let bytes = std.bytes.of_str(s)
+    for i in at..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { break }
+        id.push(b)
+    }
+    if id.len() < 10 { return "" }
+    std.text.from_utf8_lossy(id)
+}
+
+/// The digits right after one of `marks` in `s`; "" when none is followed by an id.
+priv fn id_after(s: str, marks: [str]) -> str {
+    for m in marks {
+        let parts = s.split(m)
+        for i in 1..parts.len() {
+            let id = long_id_at(parts[i], 0)
+            if !id.is_empty() { return id }
+        }
+    }
+    ""
+}
+
+/// The track id in `text`: the text itself when it is digits, else the id in a link such as https://www.qishui.com/track/<id>,
+/// .../song/<id> or ?track_id=<id>, also inside a share text. "" for anything else, including a short link (soda_short_url).
 pub fn soda_track_id(text: str) -> str {
     let typed = text.trim()
     if is_digits(typed) { return typed }
-    let at = match try typed.find("/track/") {
-        .Ok(i) => i + 7
+    let url = first_qishui_url(typed)
+    let from_url = id_after(if url.is_empty() { typed } else { url }, ["track_id=", "/track/", "/song/"])
+    if !from_url.is_empty() { return from_url }
+    if text.contains("track_id") { return soda_track_id_in_page(text) }
+    ""
+}
+
+/// Where a link pasted into `text` ends: at whitespace, a quote, a bracket, or any non-ASCII character such as "）" or "，".
+priv fn url_end(piece: str) -> u64 {
+    let bytes = std.bytes.of_str(piece)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b >= 128u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 41u8 || b == 93u8 || b == 96u8 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn qishui_link(text: str, hosts: [str]) -> str {
+    for piece in text.split("http") {
+        let at: u64 = if piece.starts_with("://") { 3 } else if piece.starts_with("s://") { 4 } else { 0 }
+        if at == 0 { continue }
+        for host in hosts {
+            if piece[at..piece.len()].starts_with(host) {
+                let out = "http"
+                out.push(piece[0..url_end(piece)])
+                return out
+            }
+        }
+    }
+    ""
+}
+
+/// The first Soda short share link in `text` (http(s)://qishui.douyin.com/s/... or www.qishui.com/s/...), without trailing share-text
+/// punctuation; "" when there is none.
+pub fn soda_short_url(text: str) -> str {
+    qishui_link(text, ["qishui.douyin.com/s/", "www.qishui.com/s/"])
+}
+
+/// The first http(s) link in `text` on one of Soda's web hosts; "" when none.
+pub fn first_qishui_url(text: str) -> str {
+    qishui_link(text, ["www.qishui.com/", "qishui.com/", "qishui.douyin.com/", "music.douyin.com/qishui/", "beta-luna.douyin.com/"])
+}
+
+/// The track id of the first track named in the web page `body` that a short share link led to (track_id=... or "track_id":"...").
+/// The shared song stands above the recommendation links further down the page. "" when the page names none.
+pub fn soda_track_id_in_page(body: str) -> str {
+    let parts = body.split("track_id")
+    for i in 1..parts.len() {
+        let piece = parts[i]
+        let bytes = std.bytes.of_str(piece)
+        let at: u64 = 0
+        while at < bytes.len() && at < 6 {
+            let b = bytes[at]
+            if b != 32u8 && b != 61u8 && b != 58u8 && b != 34u8 && b != 39u8 && b != 92u8 { break }
+            at += 1
+        }
+        let id = long_id_at(piece, at)
+        if !id.is_empty() { return id }
+    }
+    ""
+}
+
+/// Whether `id` names a Soda shelf: a playlist or album opened from a link ("qs:<id>").
+pub fn is_soda_shelf_id(id: str) -> bool { id.starts_with("qs:") }
+
+/// The Soda playlist id (`playlist_id=`, `/playlist/<id>`) in a qishui link in `text`; "" when there is none.
+pub fn soda_list_id(text: str) -> str {
+    let url = first_qishui_url(text)
+    if url.is_empty() { return "" }
+    id_after(url, ["playlist_id=", "/playlist/"])
+}
+
+/// The Soda album id in a qishui link in `text`; "" when there is none.
+pub fn soda_album_id(text: str) -> str {
+    let url = first_qishui_url(text)
+    if url.is_empty() { return "" }
+    id_after(url, ["album_id=", "/album/"])
+}
+
+/// The playlist on Soda's unsigned web page; its web page sends cnt=20, and the answer's media_resources still held every song (188 of 188 in a live check).
+pub fn soda_playlist_request(id: str) -> str {
+    "https://api.qishui.com/luna/pc/playlist/detail?playlist_id=${id}&cursor=0&cnt=20&aid=386088&device_platform=web&channel=pc_web"
+}
+
+/// The public album share page www.qishui.com/share/album serves; its _ROUTER_DATA holds the album and all of its songs.
+pub fn soda_album_request(id: str) -> str {
+    "https://www.qishui.com/share/album?album_id=${id}"
+}
+
+/// A Soda playlist answer's songs (`media_resources` of `type` "track"), without repeats.
+pub fn soda_playlist_songs(body: str) -> Vec<lxsdk.Song> {
+    let out: Vec<lxsdk.Song> = Vec.new()
+    let .Ok(doc) = try std.json.decode_value_bytes(std.bytes.of_str(body), 64) else { return out }
+    let seen: Set<str> = Set.new()
+    for m in items(doc, "media_resources") {
+        if lxsdk.text_of(m, "type") != "track" { continue }
+        let .Ok(e) = try m.get("entity") else { continue }
+        let .Ok(w) = try e.get("track_wrapper") else { continue }
+        let .Ok(tr) = try w.get("track") else { continue }
+        let .Some(song) = soda_track_song(tr) else { continue }
+        if seen.contains(song.songmid) { continue }
+        let _ = seen.insert(song.songmid.clone())
+        out.push(song)
+    }
+    out
+}
+
+/// The header of the Soda playlist `id` from its answer `body`; its `id` is "qs:<id>" so it never meets another platform's list of the same number.
+pub fn soda_playlist_head(id: str, body: str) -> Head {
+    let .Ok(doc) = try std.json.decode_value_bytes(std.bytes.of_str(body), 64) else { return Head { kind: .List, id: "qs:${id}", name: "" } }
+    let .Ok(p) = try doc.get("playlist") else { return Head { kind: .List, id: "qs:${id}", name: "" } }
+    let pic = match try p.get("url_cover") {
+        .Ok(c) => soda_cover(c)
+        .Err(_) => ""
+    }
+    let by = match try p.get("owner") {
+        .Ok(o) => lxsdk.text_of(o, "nickname")
+        .Err(_) => ""
+    }
+    Head { kind: .List, id: "qs:${id}", name: lxsdk.text_of(p, "title"), by: by, pic: pic, words: lxsdk.text_of(p, "desc"), count: lxsdk.text_of(p, "count_tracks") }
+}
+
+/// The JSON object of `window._ROUTER_DATA = {...}` in the album page `body`, found by counting braces outside strings. "" when the page has none.
+pub fn router_data(body: str) -> str {
+    let at = match try body.find("_ROUTER_DATA") {
+        .Ok(i) => i
         .Err(_) => return ""
     }
-    let rest = typed[at..typed.len()].clone()
-    let id: Vec<u8> = Vec.new()
-    for b in std.bytes.of_str(rest) {
-        if b < 48 || b > 57 { break }
-        id.push(b)
+    let after = body[at + 12..body.len()]
+    let start: u64 = 0
+    while start < after.len() && after.byte(start) != 123u8 { start += 1 }
+    if start >= after.len() { return "" }
+    let depth: i64 = 0
+    let in_string = false
+    let escaped = false
+    let i = start
+    while i < after.len() {
+        let b = after.byte(i)
+        if in_string {
+            if escaped { escaped = false } else if b == 92u8 { escaped = true } else if b == 34u8 { in_string = false }
+        } else if b == 34u8 { in_string = true } else if b == 123u8 { depth += 1 } else if b == 125u8 {
+            depth -= 1
+            if depth == 0 { return after[start..i + 1].clone() }
+        }
+        i += 1
     }
-    std.text.from_utf8_lossy(id)
+    ""
+}
+
+priv fn album_page_of(body: str) -> Option<std.json.Value> {
+    let slice = router_data(body)
+    if slice.is_empty() { return .None }
+    let .Ok(doc) = try std.json.decode_value_bytes(std.bytes.of_str(slice), 64) else { return .None }
+    let .Ok(l) = try doc.get("loaderData") else { return .None }
+    match try l.get("album_page") {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+/// The songs in `trackList` of the album page `body`, without repeats.
+pub fn soda_album_songs(body: str) -> Vec<lxsdk.Song> {
+    let out: Vec<lxsdk.Song> = Vec.new()
+    let .Some(page) = album_page_of(body) else { return out }
+    let seen: Set<str> = Set.new()
+    for tr in items(page, "trackList") {
+        let .Some(song) = soda_track_song(tr) else { continue }
+        if seen.contains(song.songmid) { continue }
+        let _ = seen.insert(song.songmid.clone())
+        out.push(song)
+    }
+    out
+}
+
+/// The header of the Soda album `id` from its album page `body` ("qs:<id>").
+pub fn soda_album_head(id: str, body: str) -> Head {
+    let .Some(page) = album_page_of(body) else { return Head { kind: .Album, id: "qs:${id}", name: "" } }
+    let .Ok(info) = try page.get("albumInfo") else { return Head { kind: .Album, id: "qs:${id}", name: "" } }
+    let singer = ""
+    for a in items(info, "artists") {
+        let name = lxsdk.text_of(a, "name")
+        singer = if singer.is_empty() { name } else { "$singer / $name" }
+    }
+    let pic = match try info.get("url_cover") {
+        .Ok(c) => soda_cover(c)
+        .Err(_) => ""
+    }
+    let company = ""
+    for line in items(info, "pclines") {
+        match line.as_str() {
+            .Some(text) => { company = text; break }
+            .None => {}
+        }
+    }
+    Head { kind: .Album, id: "qs:${id}", name: lxsdk.text_of(info, "name"), by: singer, pic: pic, count: lxsdk.text_of(info, "count_tracks"), company: company }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+priv fn three_digits(n: u64) -> str { if n < 10 { "00${n}" } else if n < 100 { "0${n}" } else { "${n}" } }
+priv fn stamp_mmss(ms: u64) -> str { "${two_digits(ms / 60000)}:${two_digits((ms / 1000) % 60)}.${three_digits(ms % 1000)}" }
+
+/// A word tag `<off,dur>` as its offset in ms and length in ms; None for a malformed or huge tag. A negative offset is clamped to 0.
+priv fn word_tag(tag: str) -> Option<(u64, u64)> {
+    let parts = tag.split(",")
+    if parts.len() < 2 { return .None }
+    let ftxt = parts[0].trim()
+    let neg = ftxt.starts_with("-")
+    let digits = if neg { ftxt[1..ftxt.len()].clone() } else { ftxt.clone() }
+    if !is_digits(digits) { return .None }
+    let ltxt = parts[1].trim()
+    if !is_digits(ltxt) { return .None }
+    let f: Option<u64> = try std.num.parse_u64(digits)
+    let l: Option<u64> = try std.num.parse_u64(ltxt)
+    if f is .None || l is .None { return .None }
+    let f = f ?? 0
+    let l = l ?? 0
+    if f > 9999999 || l > 9999999 { return .None }
+    .Some((if neg || f == 0 { 0 } else { f }, l))
+}
+
+/// Soda's `lyric.content` as two LRC strings: its plain text lines, and the same lines with `<from,long>` word tags for `online_lines` and
+/// `lrc_with_words`. Raw lines are `[startMs,durMs]<off,dur,0>字...`; a line without `<` keeps plain text with no word times. Lines are stamped
+/// to the millisecond so none merge, and `timed_words` builds the plain text so the two always pair by time and text.
+pub fn soda_lyric_lrcs(raw: str) -> (str, str) {
+    let plain_lines: Vec<str> = Vec.new()
+    let word_lines: Vec<str> = Vec.new()
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.starts_with("[") { continue }
+        let close = match try t.find("]") {
+            .Ok(i) => i
+            .Err(_) => continue
+        }
+        let head = t[1..close]
+        let comma = match try head.find(",") {
+            .Ok(i) => i
+            .Err(_) => head.len()
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(head[0..comma])
+        if parsed is .None { continue }
+        let start = parsed ?? 0
+        let bt = t[close + 1..t.len()].trim()
+        let stamp = stamp_mmss(start)
+        if !bt.contains("<") {
+            if !bt.is_empty() { plain_lines.push("[${stamp}]${bt}") }
+            continue
+        }
+        let timed_body = ""
+        let pos: u64 = 0
+        while pos < bt.len() {
+            if bt.byte(pos) != 60u8 {
+                let next = bt.find_from("<", pos) ?? bt.len()
+                timed_body.push(bt[pos..next])
+                pos = next
+                continue
+            }
+            let gt = bt.find_from(">", pos + 1) ?? bt.len()
+            if gt == bt.len() {
+                timed_body.push(bt[pos + 1..bt.len()])
+                break
+            }
+            if word_tag(bt[pos + 1..gt]) is .Some(tag) {
+                timed_body.push("<${tag.0},${tag.1}>")
+            }
+            pos = gt + 1
+        }
+        let (plain_text, ws) = timed_words(timed_body, start)
+        if plain_text.is_empty() { continue }
+        plain_lines.push("[${stamp}]${plain_text}")
+        if !ws.is_empty() { word_lines.push("[${stamp}]${timed_body}") }
+    }
+    (std.text.join(plain_lines, "\n"), std.text.join(word_lines, "\n"))
+}
+
+/// The native lyric of a Soda song from `seo_track` `body` (top-level `lyric.content`), as `lxsdk.Lyric` with `text` and `words` LRCs and no
+/// translation. None when the page has no lyric. It works for free songs and member songs alike (the page gives the words either way).
+pub fn soda_lyric_of(body: str) -> Option<lxsdk.Lyric> {
+    let .Ok(doc) = try std.json.decode_value_bytes(std.bytes.of_str(body), 64) else { return .None }
+    let .Ok(l) = try doc.get("lyric") else { return .None }
+    let content = lxsdk.text_of(l, "content")
+    if content.is_empty() { return .None }
+    let (text, words) = soda_lyric_lrcs(content)
+    if text.is_empty() { return .None }
+    .Some(lxsdk.Lyric { text: text, translated: "", words: words })
 }
 
 /// The address that reads Soda's web page of track `id`: its name, artists, length, lyric and the play address of its files. It needs no
@@ -877,6 +1176,12 @@ priv fn begin_extras(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Nativ
         progress(mut s, t(s.lang, "正在取歌词…", "Getting the lyric…"))
         return false
     }
+    if song.platform == "qs" && is_digits(song.songmid) && lxsdk.begin_fetch(soda_seo_request(song.songmid)) {
+        s.play_hit = .Some(song.clone())
+        s.job = 24
+        progress(mut s, t(s.lang, "正在取歌词…", "Getting the lyric…"))
+        return false
+    }
     begin_picture_save(mut s, song)
 }
 
@@ -888,6 +1193,12 @@ priv fn begin_picture_save(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk
         progress(mut s, t(s.lang, "正在取封面…", "Getting the cover…"))
         return false
     }
+    if song.platform == "qs" && song.img.starts_with("https://") && lxsdk.begin_image(song.img) {
+        s.play_hit = .Some(song.clone())
+        s.job = 26
+        progress(mut s, t(s.lang, "正在取封面…", "Getting the cover…"))
+        return false
+    }
     play_done(mut s, "")
 }
 
@@ -896,6 +1207,20 @@ priv fn begin_picture_save(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk
 pub fn poll_extras(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
     let .Some(song) = s.play_hit.clone() else { return play_done(mut s, "") }
     if s.job == 24 {
+        if song.platform == "qs" {
+            match lxsdk.poll_text() {
+                .Pending => return false
+                .Text { text } => {
+                    let body: Option<str> = try std.sys.Fs.read_text(text)
+                    let _ = lxsdk.delete_file(text)
+                    if soda_lyric_of(body ?? "") is .Some(lyric) {
+                        let _ = keep_extra(s, song, "lrc", std.bytes.of_str(lrc_with_words(lyric.text, lyric.words)))
+                    }
+                }
+                .Failed { message } => {}
+            }
+            return begin_picture_save(mut s, song)
+        }
         match lxsdk.poll(song.platform) {
             .Pending => return false
             .Lyrics { lyric } => { let _ = keep_extra(s, song, "lrc", std.bytes.of_str(lrc_with_words(lyric.text, lyric.words))) }
