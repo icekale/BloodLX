@@ -208,8 +208,9 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
         }
         if cols.cover {
             v.stack("cover", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 } }) { mut v =>
-                art(mut v, c, "art", song_pic(s, tr, live), 38.0, 6.0)
-                if !cols.ranked && !s.marks.on && (live || shown && plays) {
+                let veil = !cols.ranked && !s.marks.on && (live || shown && plays)
+                art(mut v, c, "art", song_pic(s, tr, live), 38.0, 6.0, !veil)
+                if veil {
                     v.row("veil", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(black(0.5)), radius: 6.0 }) }) { mut v =>
                         if live && s.playing && !shown { playing_bars(s, mut v, 16.0, 14.0, rgb(WHITE)) } else { draw_icon(mut v, c, "icon", if live && s.playing { .Pause } else { .Play }, 15.0, rgb(WHITE)) }
                     }
@@ -218,7 +219,7 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
         }
         v.col("words", ui.Box { w: .Fixed { pt: cols.name }, h: .Hug, gap: 3.0 }) { mut v =>
             words(mut v, "name", tr.name.clone(), 14.0, ui.FACE_MEDIUM, if live { c.live } else { c.text })
-            quality_line(s, mut v, tr, 12.5, cols.name, c.muted, c.text, c.sage(10))
+            quality_line(s, mut v, tr, 12.5, cols.name, c.muted, c.text)
         }
         if cols.album > 0.0 {
             v.row("album", ui.Box { w: .Fixed { pt: cols.album }, h: .Hug }) { mut v =>
@@ -229,11 +230,11 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
         v.row("love", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
             let loved = s.loves(tr)
             if s.marks.on {
-                if loved { draw_icon(mut v, c, "loved", .HeartFilled, 15.0, c.red(9)) }
+                if loved { draw_icon(mut v, c, "loved", .HeartFilled, 16.0, c.red(9)) }
             } else {
                 let k = v.spring("love-k", if loved || shown { 1.0 } else { 0.0 }, over(0.12))
                 if k > 0.01 {
-                    v.row("love-in", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: k, transition: .Snap }) }) { mut v => heart(s, mut v, c, "heart", 15.0, loved, c.muted, .LoveShelf(i)) }
+                    v.row("love-in", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: k, transition: .Snap }) }) { mut v => heart(s, mut v, c, "heart", 16.0, loved, c.muted, .LoveShelf(i)) }
                 }
             }
         }
@@ -324,22 +325,39 @@ pub fn singers_width(mut v: ui.View<Msg>, tr: Track, size: f32, lang: Lang) -> f
 }
 
 /// The line under a song's name in a list, `w` points long: its singers, each a link (singer_links), and its quality.
-priv fn quality_line(s: State, mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, rest: ui.Color, lit: ui.Color, faint: ui.Color) {
-    with_quality(s, mut v, tr, size, w, faint) { mut v, room => singer_links(mut v, tr, size, room, rest, lit, s.lang) }
+priv fn quality_line(s: State, mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, rest: ui.Color, lit: ui.Color, ink: Option<ui.Color> = .None) {
+    with_quality(s, mut v, tr, size, w, ink) { mut v, room => singer_links(mut v, tr, size, room, rest, lit, s.lang) }
 }
 
-/// A line `w` points long with what `singers` draws of a song, and behind it the song's quality in small letters of the colour `faint`. Where there is
-/// no room for both, the singers are cut short.
-pub fn with_quality(s: State, mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, faint: ui.Color, singers: |mut ui.View<Msg>, f32| -> ()) {
+/// The gap before a song's quality, and the frame round its words.
+priv const BADGE_GAP: f32 = 7.0
+priv const BADGE_PAD: f32 = 4.0
+
+/// How wide a song's quality stands behind its singers, with the gap before it; 0 where none is known.
+pub fn quality_width(s: State, mut v: ui.View<Msg>, tr: Track) -> f32 {
     let best = best_quality(known_tiers(s, tr))
-    let face = font(10.5, ui.FACE_REGULAR)
+    if best.is_empty() { 0.0 } else { BADGE_GAP + 2.0 * BADGE_PAD + std.f32.ceil(v.measure_text(best, font(10.0, ui.FACE_MEDIUM))) }
+}
+
+/// A line `w` points long with what `singers` draws of a song, and behind it the song's quality in a small frame: gold for 24 bits, green for lossless,
+/// else grey, or all of it in `ink` on a ground with colours of its own. Where there is no room for both, the singers are cut short, and where that
+/// would leave hardly any of them, the quality goes.
+pub fn with_quality(s: State, mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, ink: Option<ui.Color>, singers: |mut ui.View<Msg>, f32| -> ()) {
     let names = std.f32.ceil(singers_width(mut v, tr, size, s.lang))
-    let gap = if best.is_empty() || names == 0.0 { 0.0 } else { 8.0 }
-    let wide = if best.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(best, face)) + 1.0 }
-    let room = std.num.min(names, w - wide - gap)
+    let gap = if names == 0.0 { 0.0 } else { BADGE_GAP }
+    let wide = quality_width(s, mut v, tr) - BADGE_GAP
+    let shows = wide > 0.0 && w - wide - gap >= std.num.min(names, 40.0)
+    let room = std.num.min(names, if shows { w - wide - gap } else { w })
     v.row("by", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap, align: .Center }) { mut v =>
         v.row("who", ui.Box { w: .Fixed { pt: room }, h: .Hug }) { mut v => singers(mut v, room) }
-        if !best.is_empty() { v.text_box("best", best, .Fixed { pt: wide }, .Fixed { pt: 14.0 }, v.style(ui.Style { font: face, color: .Some(faint) })) }
+        if !shows { return }
+        let (tiers, c) = (known_tiers(s, tr), palette(s.is_dark))
+        let tint = ink ?? (if tiers.contains("24bit") { c.amber(11) } else if tiers.contains("flac") { c.green(11) } else { c.muted })
+        let edge = if ink is .Some(pale) { pale.with_alpha(0.35 * pale.a) } else { wash(c.bg, tint, 0.45) }
+        let look = v.style(ui.Style { border: .Some(edge), border_w: hair(s, 1.0), radius: 4.0 })
+        v.row("best", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 15.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+            v.text("words", best_quality(tiers), v.style(ui.Style { font: font(10.0, ui.FACE_MEDIUM), color: .Some(tint) }))
+        }
     }
 }
 
@@ -358,11 +376,11 @@ pub fn tier_of(q: playback.Quality) -> str {
     if q.bits >= 24 { if q.rate > 48_000 { "flac24bit" } else { "24bit" } } else if q.bits >= 16 { "flac" } else if q.kbps > 0 { "${q.kbps}k" } else { "" }
 }
 
-/// What a list says of a song with the qualities `tiers`: the best of them, but "" for plain lossless. Most songs are that, so it would tell none
-/// from another.
+/// What a list says of a song with the qualities `tiers`: the best of them, by the names LX Music has for them.
 priv fn best_quality(tiers: str) -> str {
     let all = tiers.split(" ")
-    if all.contains("flac24bit") { "Hi-Res" } else if all.contains("flac") { "" } else { all[all.len() - 1].clone() }
+    let best = all[all.len() - 1].clone()
+    if tiers.contains("24bit") { "24bit" } else if all.contains("flac") { "SQ" } else if best == "320k" { "HQ" } else { best }
 }
 
 /// The singers of a song, each a link to its page, on a line of `w` points. Where the next has no room to begin in, the rest is cut as one with the
