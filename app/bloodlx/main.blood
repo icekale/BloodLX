@@ -343,10 +343,11 @@ pub struct State {
     /// The folder the online songs are kept in (open_songs); "" when there is none.
     pub songs_dir: str = ""
     /// The song that is downloaded beside the other requests (songs.blood); whether it plays already, and whether it stands still there, as no more of
-    /// it has come.
+    /// it has come. And how much of it is there, 0 to 1, for its bar; 0 for a song that was there before it played.
     pub stream: Option<Stream> = .None
     pub streams: bool = false
     pub starves: bool = false
+    pub came: f32 = 0.0
     /// The id of the song whose download broke off and was asked for once more, and the file of the kept song that was made the newest last.
     pub broke: str = ""
     pub touched: str = ""
@@ -379,8 +380,9 @@ pub struct State {
     pub kuwo_try: u64 = 0
     /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
     pub import_step: u64 = 0
-    /// Whether the settings changed since they were saved; the window loop saves them.
+    /// Whether a message changed the settings, and when the window loop saves them, a moment later (config_due).
     pub config_dirty: bool = false
+    pub config_at: Option<u64> = .None
     /// Whether the settings file could be neither read nor set aside; it is then left as it is, and nothing is saved in this run.
     pub config_off: bool = false
     /// Files and folders to open, given at start, dropped on the window or sent by a second start; the window's loop opens them (open_paths).
@@ -540,7 +542,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         }
         .StageStyle(k) => {
             s.stage_style = k
-            s.now.show_pop(false)
+            shut_head(mut s)
         }
         .SourcePath(p) => s.source_path = p.clone()
         .WebdavUrl(u) => {
@@ -748,6 +750,7 @@ priv fn unload(mut s: State) needs { playback.Native } {
     s.bits = 0
     s.streams = false
     s.starves = false
+    s.came = 0.0
 }
 
 /// Plays the song at the queue's place from its beginning, as the user chose.
@@ -882,9 +885,10 @@ pub fn ratio_ms(s: State, r: f32) -> u64 {
     (r * song_length(s).to_f32()).to_u64()
 }
 
-/// Moves the song to the bar position the drag ended at.
+/// Moves the song to the bar position a drag ended at or a key chose.
 priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
-    s.scrub = .None
+    // After a key the time before the bar is the song's, though the pointer may still lie on the bar.
+    if s.scrub.take() is .None { s.now.peek = .None }
     // The next song would start at once from the last second of this one.
     seek_to_ms(mut s, before_end(song_length(s), ratio_ms(s, r)))
 }
@@ -892,6 +896,7 @@ priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
 /// Jumps `delta` ms from where the song is, within the song. Nothing when its length is not known.
 priv fn seek_by(mut s: State, delta: i64) needs { playback.Native } {
     let len = song_length(s)
+    s.now.peek = .None
     if len > 0 { seek_to_ms(mut s, seek_target(s.position_ms, len, delta)) }
 }
 
@@ -981,9 +986,10 @@ fn left_out(e: ui.engine.HostEvent) -> bool {
 
 /// Whether the place `x`, `y` in the window lies beside the open popover, and not on the button it opened from either.
 fn beside_pop(s: State, w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
-    if s.pop is .None || s.layers.dialog.open { return false }
-    let .Some(box) = w.rect_of(s.pop.id()) else { return false }
-    let on_button = match w.rect_of(s.pop.button()) {
+    if s.pop is .None && !s.now.pop || s.layers.dialog.open { return false }
+    let (pop, button) = if s.now.pop { (head_pop_id(s), head_tool_id()) } else { (s.pop.id(), s.pop.button()) }
+    let .Some(box) = w.rect_of(pop) else { return false }
+    let on_button = match w.rect_of(button) {
         .Some(b) => b.contains(x, y)
         .None => false
     }
@@ -1009,6 +1015,7 @@ priv fn route(
     let down = e.kind == ui.engine.EV_DOWN
     if down && !menu && beside_pop(s, w, e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) {
         s.pop = .None
+        s.now.show_pop(false)
         w.invalidate()
     }
     let open = sh.route_event_with(e, mut w, mut s, draw, on)
@@ -1111,6 +1118,7 @@ priv fn tick(mut s: State) needs { playback.Native } {
             if s.scrub.is_none() { s.position_ms = snd.position_ms() }
             s.length_ms = snd.length_ms()
             s.starves = snd.waiting()
+            if s.streams && s.stream is .Some(st) { s.came = clamp01(playback.file_len(st.path).to_f32() / st.whole.to_f32()) }
             let done = snd.at_end()
             s.song = .Some(snd)
             if done { advance(mut s) }
@@ -1481,10 +1489,6 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         st.sources_dirty = false
         persist(mut st)
     }
-    if st.config_dirty {
-        st.config_dirty = false
-        persist_config(mut st)
-    }
     refresh_lyric(mut st)
     now_tick(mut st, host, ui.WindowHost.now_ns())
     st.popped.tick(ui.WindowHost.now_ns())
@@ -1552,13 +1556,19 @@ pub fn pointer_on(scene: ui.Scene<Msg>) -> ui.PointerCursor {
 /// What only the window knows between two pictures: the control that is held down, the one Tab has come to, and how the parts that scroll lie.
 /// True when that changes the picture.
 pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    let was = s.ring
+    let (was, stood) = (s.ring, s.layers.focused)
     past_link(mut s, scene)
     let pressed = learn_press(mut s, scene.pressed())
     let news = learn_focus(mut s, scene.focused(), scene.focus_visible()) || pressed
     // A press on segments or a select is over, however it ended.
     if s.prefs.held && scene.eph.input_grip is .None {
         s.prefs.held = false
+        news = true
+    }
+    // So is what the pointer holds on the play page, and the song's bar: they may have gone while it held them, and nobody tells that it let go.
+    if s.now.held is .Some(h) && !h.swipe && scene.eph.input_grip is .None || s.scrub is .Some(_) && scene.eph.drag is .None {
+        s.now.held = .None
+        s.scrub = .None
         news = true
     }
     // An open menu goes when the window changes its size, as Windows' own do.
@@ -1570,7 +1580,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         s.layers.win = scene.vp()
     }
     let ring = s.ring
-    let came = ring != was && !ring.is_none()
+    // Not when it stood there since a press with the pointer, and a key only makes its ring show.
+    let came = ring != was && ring != stood && !ring.is_none()
     let at = scene.rect_of(ring)
     // The sidebar's pill goes to the row Tab came to, as to the one the pointer came to, and leaves with it.
     if ring != was {
@@ -1584,6 +1595,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     if s.daily.on is .Some(card) && scene.rect_of(card) is .None { s.daily.on = .None }
     for a in AREAS {
         let .Some(view) = scene.rect_of(a.id()) else { continue }
+        // The thumb of its scrollbar, too, may have gone while it was held, with the page.
+        if scene.eph.drag is .None { s.panes[a.ix()].grip = .None }
         let list = a.id().child("list").child("body")
         let .Some(body) = scene.rect_of(list) else { continue }
         let p = s.panes[a.ix()]
@@ -1635,6 +1648,11 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         s.ring_at = ring_at
         s.ring_in = ring_in
         s.ring_round = ring_round(scene, ring)
+        news = true
+    }
+    // A button that is gone does not say that the pointer or the keyboard has left it: its hint goes with it.
+    if !s.hint.words.is_empty() && (if s.hint.keyed { ring.is_none() } else { scene.eph.input_hover is .None }) {
+        s.hint = Hint { run: s.hint.run + 1 }
         news = true
     }
     // The hint of a button Tab came to shows at once, and goes along with it.
@@ -1774,6 +1792,10 @@ pub fn main() -> u8 {
                             })
                             // A tap goes down and up between two pictures, and what it presses asks which control that was.
                             if learn_press(mut s, scene.pressed()) { scene.invalidate() }
+                        }
+                        if config_due(mut s, ui.WindowHost.now_ns(), !open) {
+                            persist_config(mut s)
+                            scene.invalidate()
                         }
                         if !open {
                             // The music may take a moment to fade out (tidy_up), the window goes at once.
