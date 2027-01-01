@@ -27,7 +27,7 @@ BloodLX 的汽水支持分三层：
    - 汽水播放/下载（`begin_soda`）：投递 `SodaPlayReq`，播放 worker 取整曲/无损流。没有 `play_auth` 的地址交给 `fetch_link`，和其他平台一样边下边播；有 `play_auth` 的先整首下完再播：`download_stream_watch` 下载（curl `-o`，`IoChild.wait_within` 检查取消并周期性回传已下字节），`play_auth` 流再由纯 Blood CENC 解密（每 64 个样本回传进度/检查取消），完成后交 `add_and_play`；失败照原逻辑切换下一个音源（含 `find_copy`）。
    - 播放成功把 track id 放入 `soda_reports`，主循环投递给杂项 worker 做最近播放/播放计数上报（没有登录 Cookie 时不上报）；杂项 worker 也支持 collect/uncollect 请求。
    - UI 取消/切歌：`play_runs` 把 job 31 视为播放任务，`leave_play` 清空 `play_hit` 后主循环立即发取消消息、清掉 job 并回收；worker 在 curl/解密轮询中 20–50ms 内 aborted 进程组/停止解密并清理 `.part`/临时文件。
-   - 签名/收藏/歌单/登录接口均可用 `soda` API 与 `tools/soda-cli` 调起；完整设置页账号面板与本地歌单双向绑定尚未接 UI。
+   - **设置 › 账号（汽水音乐）**：设置页「账号」标签内可直接扫码登录（纯 Blood Passport `get_qrcode`/`check_qrconnect` worker 轮询、二维码显示、取消/重扫/过期提示），确认后自动把 Cookie 保存到 `<配置目录>/soda.json`（0600）；Cookie 不进 UI State，后台任务每次重读该文件立即生效。密码登录与歌单双向管理面板尚未接 UI。
    - 纯 Blood CLI `tools/soda-cli` 是独立的可选命令行工具（`blood build soda_cli.main -o out/soda-cli`），BloodLX 运行不再需要它。
 
 ## 配置
@@ -91,7 +91,8 @@ node tools/qishui-signer/check-no-vendored-security.mjs
   CommandSignature 真子进程（正常/不读 stdin/非 0 退出/超时杀进程）、HttpSignature 本地服务器（500 重试一次 + Bearer，
   401 不重试）、请求体/搜索去重/音质/歌单/收藏/登录状态机/JS 工具鉴权与路径策略。
 - 纯 Blood 版本已实测：soda 包与 BloodLX worker 桥测试全部通过（NIST AES-128-CTR、spade 向量、CENC subsample、CommandSignature 真管道/超时/BrokenPipe、HttpSignature 本机重试/401、编解码/登录状态/歌单等）；`soda-cli` 纯 Blood 构建并跑通匿名搜索/免费整曲下载。
-- 未实测（需用户账号/凭据）：会员无损整曲（真实 `play_auth` 流解密后播放/下载）、扫码确认与密码登录的服务端风控/二次验证、
+- 实测（匿名）：修正 Passport JS-SDK 公共参数（`version_code=3.5.2`、`device_platform=PC` 等）与 `data.error_code` 解析后，纯 Blood 直连 `get_qrcode` 出真实二维码 PNG 并可 `check_qrconnect` 轮询。
+- 未实测（需用户账号/凭据）：会员无损整曲（真实 `play_auth` 流解密后播放/下载）、真人扫码确认后的完整 Cookie 落盘与密码登录二次验证、
   收藏/歌单写操作真实账号回包。密码登录仅适用于 Web Passport；汽水 Android/PC App aid=8478 密码登录被官方拒绝（`error_code=16`）。
 - 2027-01-01 起的扫码 URL 有版本差异：优先使用 `get_qrcode` 返回的 `qrcode_index_url` 与 `qrcode` PNG，
   同时给出 `fallback_scan_url`（`bff-pc.qishui.com/light/invoke/scan_login?token=…`）。浏览器模式需本机 Chrome/Chromium + Node 22+。

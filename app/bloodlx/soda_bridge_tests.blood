@@ -227,3 +227,51 @@ test "a play is told to Soda only from a login, never from someone who has none"
         }
     }
 }
+
+test "soda QR panel reducer ignores stale/after-terminal events, keeps cookie out of state, and decodes QR PNG base64" {
+    provide { playback.Native } {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgo="), .Standard)?
+        assert bytes.len() == 8 && bytes[0] == 137u8 && bytes[1] == 80u8
+        assert sb_qr_base64_png("data:image/png;base64,iVBORw0KGgo=").len() == 8
+        assert sb_qr_base64_png("not a data url").is_empty()
+        assert sb_qr_base64_png("data:image/png;base64,%%%").is_empty()
+
+        let s = State {}
+        update(mut s, .Prefs(.SodaLoginStart))
+        let id = s.prefs.soda_qr.id
+        assert s.prefs.soda_qr.phase == "creating" && id == 1u64
+        assert !soda_qr_absorb(mut s, SodaQrEvent { id: id + 1u64, kind: "status", phase: "success" })
+        assert soda_qr_absorb(mut s, SodaQrEvent { id, kind: "qr", png: [137u8, 80u8, 78u8, 71u8], scan_url: "https://scan" })
+        assert s.prefs.soda_qr.phase == "waiting" && s.prefs.soda_qr.png.len() == 4
+        assert soda_qr_absorb(mut s, SodaQrEvent { id, kind: "status", phase: "scanned", message: "scanned" })
+        assert s.prefs.soda_qr.phase == "scanned"
+        assert soda_qr_absorb(mut s, SodaQrEvent { id, kind: "status", phase: "success" })
+        assert s.prefs.soda_qr.phase == "success" && s.prefs.soda_qr.has_cookie && s.prefs.soda_qr.png.is_empty()
+        // Cookie string was never sent or stored in State panel; a late failed event cannot overwrite success.
+        assert !soda_qr_absorb(mut s, SodaQrEvent { id, kind: "status", phase: "failed", message: "late" })
+        assert s.prefs.soda_qr.phase == "success"
+        update(mut s, .Prefs(.SodaLoginCancel))
+        assert s.prefs.soda_qr.phase == "success" // no active session to cancel
+    }
+}
+
+test "soda QR worker stops cleanly on cancel and close without touching network for a pre-cancelled request" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        scope {
+            let asks: std.sync.Channel<SodaQrReq> = std.sync.Channel.unbounded()
+            defer asks.release()
+            let cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            defer cancel.release()
+            let got: std.sync.Channel<SodaQrEvent> = std.sync.Channel.unbounded()
+            defer got.release()
+            let _ = cancel.try_send(5u64)
+            let _ = asks.try_send(SodaQrReq { id: 5u64, cfg: "/nonexistent/soda.json", device_path: "" })
+            let t0 = std.perf.now_ns()
+            let worker = fork { provide { std.sys.Host } { soda_qr_worker(asks, cancel, got) } }
+            soda_qr_stop(asks, cancel)
+            worker.join_ok()
+            assert std.perf.now_ns() - t0 < 5_000_000_000u64
+            assert got.try_recv() is .Err(_)
+        }
+    }
+}
