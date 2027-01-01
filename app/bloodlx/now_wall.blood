@@ -35,6 +35,12 @@ pub enum WallMsg {
     To(WallAt)
 }
 
+/// The wall is seen anew: with the song that plays in its middle, and its rows as they are then.
+pub fn Now.new_wall(mut n: Now) {
+    n.wall = Wall {}
+    for i in 0..n.soft.len() { n.soft[i].row = NO_ROW }
+}
+
 pub fn move_wall(mut s: State, move msg: WallMsg) needs { playback.Native } {
     match msg {
         .Over(at) => s.now.wall.over = at
@@ -89,13 +95,17 @@ pub fn wall_rest(s: State, p: WallPlan) -> WallAt {
     }
 }
 
+/// Where it lies: under the hand that holds it, or where it rests or glides to.
+priv fn wall_to(s: State, p: WallPlan) -> WallAt {
+    match (s.now.wall.hand, s.now.wall.at) { (.Some(h), .Some(at)) => pulled(p, at, h), _ => wall_rest(s, p) }
+}
+
 /// The songs of the wall whose covers a window of `win` points shows, and after them those one cover further on all sides.
 /// shortcut: the store holds no more than PICS_HELD of them, so in a window of 4K at 100 % and a queue of 300 songs the last ones show a note; upgrade when
 /// pkg/ui holds more than 256 pictures.
 pub fn wall_songs(s: State, win: ui.Size) -> Vec<u64> {
     let p = wall_in(s, win.w, win.h)
-    let at = match (s.now.wall.hand, s.now.wall.at) { (.Some(h), .Some(at)) => pulled(p, at, h), _ => wall_rest(s, p) }
-    let (top, foot, left, right) = p.sight(at)
+    let (top, foot, left, right) = p.sight(wall_to(s, p))
     let order = wall_order(s.queue)
     let out: Vec<u64> = Vec.new()
     for more in [0u64, 1] {
@@ -106,6 +116,81 @@ pub fn wall_songs(s: State, win: ui.Size) -> Vec<u64> {
         }
     }
     out
+}
+
+// ---- Its rows, blurred ----
+
+/// A row of the wall as Lilt's blur leaves it, for what goes by under the frost and the controls: one small picture, drawn so large that its pixels run
+/// into one another. It is made anew when a cover changes, not while the wall moves.
+pub struct SoftRow {
+    row: u64
+    /// What it was made of: the picture of each cover, twice its number and one more for a song that can play.
+    of: Vec<u32>
+    pic: ui.ImageId
+}
+priv const NO_ROW: u64 = std.u64.MAX
+/// Rows out of sight are kept until there are more than the largest window shows, for a wall that glides or comes back.
+priv const SOFT_ROWS: u64 = 16
+
+/// A pixel is as wide as the gap between two covers, 14 points, which blurs about as much as Lilt does at the edge of the window. A cover takes 8 of them.
+priv const SOFT_PX: f32 = WALL_PITCH - WALL_TILE
+
+/// The picture of a row of these covers, see SoftRow, with the gap on all four sides.
+priv fn soft_row(pics: Pics, of: [u32]) -> image.Image {
+    let wide = 9 * of.len() + 1
+    let sum: Vec<[f32; 4]> = Vec.filled(10 * wide, [0.0, 0.0, 0.0, 0.0])
+    for i in 0..of.len() {
+        let .Some(few) = pics.few.get_view(of[i] / 2) else { continue }
+        let (across, down) = (few.w.to_f32() / 8.0, few.h.to_f32() / 8.0)
+        for y in 0u64..10 {
+            for x in 0u64..10 {
+                let ink = few_at(few, (x.to_f32() - 0.5) * across, (y.to_f32() - 0.5) * down)
+                // The window mixes the colour of a clear pixel in with its neighbours', so the clear ones of the gap have theirs.
+                let k = if x % 9 == 0 || y % 9 == 0 { 0.001 } else { 1.0 } * if of[i] % 2 == 1 { 1.0 } else { 0.4 }
+                let at = y * wide + 9 * i + x
+                for n in 0u64..3 { sum[at][n] += k * ink[n] }
+                sum[at][3] += k
+            }
+        }
+    }
+    let pixels: Vec<u8> = Vec.with_capacity(4 * sum.len())
+    for p in sum {
+        for n in 0u64..3 { pixels.push((255.0 * p[n] / std.num.max(p[3], 0.0001) + 0.5).to_u8()) }
+        pixels.push((255.0 * p[3] + 0.5).to_u8())
+    }
+    image.Image { w: wide.to_u32(), h: 10, pixels }
+}
+
+/// One pass of the window's loop, after a frame: blurs the next row of the wall in sight that has not been, or not with the covers it has now. True when
+/// it did, so that the next frame shows it.
+pub fn wall_step(mut s: State, host: u64, win: ui.Size) -> bool needs { ui.WindowHost } {
+    if !s.now_open || s.now.pane != .Wall { return false }
+    let p = wall_in(s, win.w, win.h)
+    let (top, foot, _, _) = p.sight(wall_to(s, p))
+    let order = wall_order(s.queue)
+    for row in top..foot {
+        let of: Vec<u32> = Vec.new()
+        for k in row * p.cols..std.num.min((row + 1) * p.cols, p.n) {
+            let i = order[k]
+            let pic = wall_pic(s, s.queue.tracks[i], s.queue.at == .Some(i)) ?? ui.ImageId.none()
+            of.push(2 * pic.raw + if can_play(s, s.queue.tracks[i]) { 1 } else { 0 })
+        }
+        let at = s.now.soft.len()
+        for i in 0..s.now.soft.len() {
+            let r = s.now.soft[i].row
+            if r == row { at = i; break }
+            if r == NO_ROW || s.now.soft.len() >= SOFT_ROWS && (r < top || r >= foot) { at = i }
+        }
+        if at < s.now.soft.len() {
+            if s.now.soft[at].row == row && s.now.soft[at].of == of { continue }
+            release_picture(host, s.now.soft[at].pic)
+        }
+        let pic = pics_upload(mut s.pics, host, .Some(soft_row(s.pics, of))) ?? ui.ImageId.none()
+        let made = SoftRow { row, of, pic }
+        if at < s.now.soft.len() { s.now.soft[at] = made } else { s.now.soft.push(made) }
+        return true
+    }
+    false
 }
 
 // ---- Where the parts lie ----
@@ -123,13 +208,52 @@ pub fn wall_in(s: State, w: f32, h: f32) -> WallPlan { wall_plan(s.queue.tracks.
 pub fn wall_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     let p = wall_in(s, z.w, z.h)
     let top = z.h - p.h
-    part(mut v, z, 2, "wall", 0.0, top, p.w, p.h) { mut v => covers(s, mut v, p, z.h) }
-    // shortcut: Lilt blurs what goes by under the frost and the controls, here it only fades into the backdrop, under the controls more than Lilt's 0.7;
-    // upgrade when pkg/ui blurs what lies under a box.
+    let w = s.now.wall
+    let (to, how) = (wall_to(s, p), if w.hand is .Some(_) { HAND } else { over(0.8) })
+    // In a window of another size, and for another queue, it does not glide but lies where it belongs.
+    let name = "${p.n}-${p.w}-${p.h}"
+    let at = if w.hand is .Some(_) || w.glides { WallAt { x: v.spring("wall-x-$name", to.x, how), y: v.spring("wall-y-$name", to.y, how) } } else { to }
+    let sway = v.spring("wall-sway", if sounds(s) { 1.0 } else { 0.0 }, over(7.0))
+    part(mut v, z, 2, "wall", 0.0, top, p.w, p.h) { mut v => covers(s, mut v, p, z.h, at, sway) }
+    // Lilt blurs what goes by under the frost and the controls, more and more towards the edge. Here the blurred rows come in over the sharp ones where that
+    // blur is about 2 points wide, and where they are all there the sharp ones end.
+    veil(s, mut v, z, "frost-end", top, 32.0, |t| 1.0 - f32.smoothstep(0.5, 0.9, t))
+    veil(s, mut v, z, "foot-end", z.h - 56.0, 56.0, |t| f32.smoothstep(0.0, 0.45, t))
+    part(mut v, z, 2, "blurred", 0.0, top, p.w, p.h) { mut v =>
+        v.col("bands", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            blurred(s, mut v, p, at, sway, 0.0, 28.0, 1.0)
+            for n in 0u64..6 { blurred(s, mut v, p, at, sway, 28.0 + 4.0 * n.to_f32(), 4.0, 1.0 - (n.to_f32() + 0.5) / 6.0) }
+            v.rect("clear", ui.Box { w: .Fill, h: .Fill })
+            for n in 0u64..10 { blurred(s, mut v, p, at, sway, p.h - 92.0 + 4.0 * n.to_f32(), 4.0, (n.to_f32() + 0.5) / 10.0) }
+            blurred(s, mut v, p, at, sway, p.h - 52.0, 52.0, 1.0)
+        }
+    }
     veil(s, mut v, z, "wall-frost", top, WALL_FROST, |t| 1.0 - f32.smoothstep(0.1, 0.85, t))
-    veil(s, mut v, z, "wall-foot", z.h - WALL_FOOT, WALL_FOOT, |t| 0.85 * f32.smoothstep(0.0, 0.9, t))
+    veil(s, mut v, z, "wall-foot", z.h - WALL_FOOT, WALL_FOOT, |t| 0.7 * f32.smoothstep(0.0, 0.9, t))
     wall_song(s, mut v, z)
     wall_bar(s, mut v, z)
+}
+
+/// The blurred rows of a wall that lies at `at`, as far as they show in a band of the pane `high` points high from `from` down, as strong as `k`.
+priv fn blurred(s: State, mut v: ui.View<Msg>, p: WallPlan, at: WallAt, sway: f32, from: f32, high: f32, k: f32) {
+    let look = v.style(ui.Style { clip_children: true, opacity: k, transition: .Snap })
+    let now = v.now_ns
+    v.row_at("band", from.to_u64(), ui.Box { w: .Fill, h: .Fixed { pt: high }, justify: .Center, style: look }) { mut v =>
+        // In a reel, as the covers are.
+        let (aside, above) = (p.w + p.cols.to_f32() * WALL_PITCH, 200.0f32)
+        v.col("reel", ui.Box { w: .Fixed { pt: p.w + 2.0 * aside }, h: .Fill, justify: .Center }) { mut v =>
+            v.stack("reel-in", ui.Box { w: .Fill, h: .Fixed { pt: high + 2.0 * above } }) { mut v =>
+                for r in s.now.soft {
+                    let y = at.y + r.row.to_f32() * WALL_PITCH - SOFT_PX - from
+                    if r.row >= p.rows || y >= high || y <= -10.0 * SOFT_PX { continue }
+                    let x = at.x + sway * wall_sway(r.row, now) - SOFT_PX
+                    v.row_at("soft", r.row, ui.Box { w: .Hug, h: .Hug, pad: at_point(aside + x, above + y) }) { mut v =>
+                        v.image("row", ui.Size { w: (9 * r.of.len() + 1).to_f32() * SOFT_PX, h: 10.0 * SOFT_PX }, r.pic)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The backdrop once more, over the covers from `top` down for `high` points, as strong as `seen` says for each height, 0 to 1.
@@ -143,15 +267,11 @@ priv fn veil(s: State, mut v: ui.View<Msg>, z: NowSheet, key: str, top: f32, hig
     }
 }
 
-/// The covers, in a window `high` points high. The pane takes the pointer for all of them, as they move under it.
-priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32) {
+/// The covers of a wall that lies at `at` and sways by `sway`, in a window `high` points high. The pane takes the pointer for all of them, as they move
+/// under it.
+priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32, at: WallAt, sway: f32) {
     let w = s.now.wall
-    let rest = wall_rest(s, p)
-    let (to, how) = match (w.hand, w.at) { (.Some(h), .Some(at)) => (pulled(p, at, h), HAND), _ => (rest, over(0.8)) }
-    // In a window of another size, and for another queue, it does not glide but lies where it belongs.
-    let name = "${p.n}-${p.w}-${p.h}"
-    let at = if w.hand is .Some(_) || w.glides { WallAt { x: v.spring("wall-x-$name", to.x, how), y: v.spring("wall-y-$name", to.y, how) } } else { rest }
-    let (now, sway) = (v.now_ns, v.spring("wall-sway", if sounds(s) { 1.0 } else { 0.0 }, over(7.0)))
+    let now = v.now_ns
     let pulls = w.hand is .Some(h) && h.far
     let hot = match w.over {
         .Some(o) if !pulls => p.pick(at, o, now, sway)
@@ -200,18 +320,22 @@ priv fn covers(s: State, mut v: ui.View<Msg>, p: WallPlan, high: f32) {
     })
 }
 
+/// The picture of a song's cover on the wall: its own, else the small one of the lists.
+priv fn wall_pic(s: State, tr: Track, on: bool) -> Option<ui.ImageId> {
+    let own = picture_of(s.pics, cover_of(tr), .Tile)
+    if own.is_none() { song_pic(s, tr, on) } else { .Some(own) }
+}
+
 /// Cover `k` of the wall, of the song at `i` in the queue. The one that plays stands out; the one under the pointer says what it is.
 priv fn wall_cover(s: State, mut v: ui.View<Msg>, k: u64, i: u64, hot: bool, down: bool) {
     let .Some(tr) = s.queue.tracks.get_cloned(i) else { return }
     let on = s.queue.at == .Some(i)
     let lift = v.spring("cover-lift-$k", if on { 1.08 } else if !hot { 1.0 } else if down { 0.96 } else { 1.04 }, springy(0.4, 0.2))
-    let own = picture_of(s.pics, cover_of(tr), .Tile)
-    let pic = if own.is_none() { song_pic(s, tr, on) } else { Option.Some(own) }
     let look = v.style(ui.Style { scale: lift, anchor_x: 0.5, anchor_y: 0.5, opacity: if can_play(s, tr) { 1.0 } else { 0.4 }, transition: .Snap })
     v.stack_at("cover", k, ui.Box { w: .Fixed { pt: WALL_TILE }, h: .Fixed { pt: WALL_TILE }, style: look }) { mut v =>
         v.describe_image(tr.name)
         if on { cast(mut v, "shade", 14.0, 30.0, 8.0, 12.0, 0.6) }
-        art(mut v, palette(s.is_dark), "art", pic, WALL_TILE, 12.0)
+        art(mut v, palette(s.is_dark), "art", wall_pic(s, tr, on), WALL_TILE, 12.0)
         if hot { caption(mut v, tr) }
         if on {
             let ring = v.style(ui.Style { border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.9)), border_w: 2.0, radius: 12.0 })
