@@ -1,4 +1,4 @@
-<img src="app/bloodlx/icon/logo.svg" width="112" alt="BloodLX 的图标：一滴血，也是一个音符">
+<img src="app/bloodlx/icon/logo.svg" width="112" alt="BloodLX 的图标：一滴血，也是字母 b，中间是播放键">
 
 # BloodLX
 
