@@ -373,9 +373,11 @@ pub struct State {
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
     pub pressed: ui.Id = ui.Id.none()
-    /// The control the keyboard is on (learn), none after a click, and the ring round it: the control's place in the window, and how round its corners are.
+    /// The control the keyboard is on (learn), none after a click, and the ring round it: the control's place in the window, that of the part it scrolls
+    /// in, and how round its corners are.
     pub ring: ui.Id = ui.Id.none()
     pub ring_at: Option<ui.Rect> = .None
+    pub ring_in: Option<ui.Rect> = .None
     pub ring_round: f32 = 3.0
     /// The heart that swells after a press (kit.blood).
     pub popped: Popped = Popped {}
@@ -465,13 +467,19 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Pop(.None) => shut_pop(mut s)
         .Pop(p) => {
             s.pop = p
-            s.layers.opener = s.layers.focused
-            // The list of all tags opens at its top.
-            if p == .Tags { s.panes[Area.Tags.ix()] = Pane { visit: s.panes[Area.Tags.ix()].visit + 1 } }
+            // The arrows move the volume at once. The list of all tags opens at its top, and Tab goes from it to its first one.
+            if p is .Volume { give_focus(mut s, p.id().child("panel").child("volume-slider")) }
+            if p is .Tags {
+                s.panes[Area.Tags.ix()] = Pane { visit: s.panes[Area.Tags.ix()].visit + 1 }
+                if s.net.tags.load is .Here {
+                    let list = Area.Tags.id().child("list").child("body")
+                    give_focus(mut s, list)
+                    s.layers.quiet = list
+                }
+            }
         }
         .ShowQueue(y, most) => {
             s.pop = .Queue
-            s.layers.opener = s.layers.focused
             s.panes[Area.Queue.ix()] = Pane { y: std.num.clamp(y, 0.0, most), most, visit: s.panes[Area.Queue.ix()].visit + 1 }
         }
         .Hint(words, x, y, w, h, keyed) => s.hint = Hint { words: words.clone(), at: ui.Rect { x, y, w, h }, keyed, shown: s.hint.shown || s.hint.warm, run: s.hint.run + 1 }
@@ -867,8 +875,12 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         let digits: [u32; 4] = ['1', '2', '3', '4']
         for i in 0u64..4 { v.key(.Char { ch: digits[i] }, cmd, .Now(.Pane(NOW_PANES[i]))) }
     } else {
-        // Words that are open in full and longer than their panel scroll in place of the page.
-        let a = if s.reading.open && s.panes[Area.Read.ix()].most > 0.5 { Area.Read } else { Area.Page }
+        // The list of an open popover scrolls in place of the page, and so do words that are open in full and longer than their panel.
+        let a = match s.pop {
+            .Queue => Area.Queue
+            .Tags => Area.Tags
+            _ => if s.reading.open && s.panes[Area.Read.ix()].most > 0.5 { Area.Read } else { Area.Page }
+        }
         let p = s.panes[a.ix()]
         let screen = std.num.max(p.view - 40.0, p.view / 2.0)
         v.key(.Up, plain, .Pane(a, .By(-40.0)))
@@ -906,8 +918,19 @@ fn left_out(e: ui.engine.HostEvent) -> bool {
     }
 }
 
-/// Hands an event of the system to what stands in the window. As on Windows, the press that closes a menu counts for what lies
-/// under the menu too: a right press on another song opens that song's menu at once.
+/// Whether the place `x`, `y` in the window lies beside the open popover, and not on the button it opened from either.
+fn beside_pop(s: State, w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    if s.pop is .None || s.layers.dialog.open { return false }
+    let .Some(box) = w.rect_of(s.pop.id()) else { return false }
+    let on_button = match w.rect_of(s.pop.button()) {
+        .Some(b) => b.contains(x, y)
+        .None => false
+    }
+    !box.contains(x, y) && !on_button
+}
+
+/// Hands an event of the system to what stands in the window. As in Lilt, the press that closes a menu or a popover counts for what lies
+/// beside it too: a right press on another song opens that song's menu at once.
 priv fn route(
     mut sh: ui.Window,
     e: ui.engine.HostEvent,
@@ -916,10 +939,15 @@ priv fn route(
     on: |mut State, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) -> bool needs { ui.WindowHost } {
     let menu = s.layers.menu is .Some(_)
+    let down = e.kind == ui.engine.EV_DOWN
+    if down && !menu && beside_pop(s, w, e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) {
+        s.pop = .None
+        w.invalidate()
+    }
     let open = sh.route_event_with(e, mut w, mut s, draw, on)
-    if !(menu && s.layers.menu is .None && e.kind == ui.engine.EV_DOWN) { return open }
+    if !(down && menu && s.layers.menu is .None) { return open }
     let _ = w.step_host_with(s, mut sh, draw)
-    open && sh.route_event_with(e, mut w, mut s, draw, on)
+    open && route(mut sh, e, mut w, mut s, on)
 }
 
 /// Moves the song to `ms`; one that is not loaded yet starts there (start_or_skip).
@@ -1468,6 +1496,7 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         if side_row_in(s, scene, ring) is .Some(i) { p.take(.Over(i)) }
         s.panes[Area.Side.ix()] = p
     }
+    let ring_in: Option<ui.Rect> = .None
     // A card that is gone with its page does not say that the pointer has left it.
     if s.daily.on is .Some(card) && scene.rect_of(card) is .None { s.daily.on = .None }
     for a in AREAS {
@@ -1487,9 +1516,11 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
             p.take(.Fits(most))
             news = true
         }
+        let inside = at is .Some(_) && stands_in(scene, ring, list)
+        if inside { ring_in = .Some(view) }
         // Tab came to a control near the part's edge, or half behind it: the part jumps until the one after it shows too, as Tab finds only what
         // shows. It does not glide there, so a Tab held down does not run ahead of it.
-        if came && at is .Some(r) && r.h < view.h && stands_in(scene, ring, list) {
+        if came && inside && at is .Some(r) && r.h < view.h {
             // How far the next control is off: on the settings it is far, elsewhere as far as this one is high. A card in a small window comes to the middle.
             let room = std.num.min(if a is .Page && s.page == .Settings { REVEAL } else { r.h }, (view.h - r.h) / 2.0)
             let (above, below) = (r.y - room - view.y, r.y + r.h + room - view.y - view.h)
@@ -1502,7 +1533,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         // The queue goes along with the song that plays, as far as it must.
         if a is .Queue && s.queue_row != s.queue.at {
             s.queue_row = s.queue.at
-            if s.queue.at is .Some(i) { p.take(.To(songs_reveal(p.y, i, view.h, 4.0))) }
+            // It keeps 4 points free above that row, and 8 below it.
+            if s.queue.at is .Some(i) { p.take(.To(songs_reveal(p.y, i, view.h - 12.0, 0.0))) }
             news = true
         }
         if a is .Now && s.now.reveal && s.queue.at is .Some(i) && scene.rect_of(now_id()) is .Some(r) {
@@ -1516,8 +1548,9 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     }
     let bare = is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
     let ring_at = if bare { Option<ui.Rect>.None } else { at }
-    if ring_at != s.ring_at {
+    if ring_at != s.ring_at || ring_in != s.ring_in {
         s.ring_at = ring_at
+        s.ring_in = ring_in
         s.ring_round = ring_round(scene, ring)
         news = true
     }
@@ -1594,21 +1627,33 @@ pub fn main() -> u8 {
             defer asks.release()
             let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
             defer got.release()
+            read_again(mut s)
+            let files: std.sync.Channel<Vec<str>> = std.sync.Channel.unbounded()
+            defer files.release()
+            let said: std.sync.Channel<Vec<(str, Option<Tags>)>> = std.sync.Channel.unbounded()
+            defer said.release()
             provide { std.tasks.PoolTasks } {
                 scope {
-                    let thread = fork { provide { std.sys.Host } { pics_work(covers, asks, got) } }
+                    let thread = fork { provide { std.sys.Host, tray.Native } { pics_work(covers, asks, got) } }
                     defer thread.join_ok()
                     defer pics_end(asks)
+                    let reader = fork { provide { std.sys.Host, tray.Native } { tags_work(files, said) } }
+                    defer reader.join_ok()
+                    defer files.close()
                     // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are
                     // (learn), gets the covers the window shows, and leaves some events out. Without anything to do it comes round 60 times a second.
                     let wanted: Vec<Wanted> = Vec.new()
                     let moving = false
                     loop {
                         let kind = scene.step_host_with(s, mut sh, draw)
-                        // A list that is opened at one of its songs does not show its top first.
-                        if (!s.finder.jump.is_empty() || s.now.reveal && s.now_open && s.now.pane is .Queue) && learn(mut s, scene) {
+                        // Read right after the picture is made: once a message has turned to another page, the window still tells of the one before. What
+                        // it changes is drawn before the picture shows, so a list opened at one of its songs does not show its top first.
+                        if learn(mut s, scene) {
                             scene.invalidate()
-                            continue
+                            kind = scene.step_host_with(s, mut sh, draw)
+                        }
+                        if s.layers.tab is .Some(back) {
+                            let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
                         }
                         let more = scene.wants_frame()
                         if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) {
@@ -1635,13 +1680,11 @@ pub fn main() -> u8 {
                             if learn_press(mut s, scene.pressed()) { scene.invalidate() }
                         }
                         if !open { break }
-                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)
+                        let named = tags_tick(mut s, files, said)
+                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
-                        if learn(mut s, scene) || read || came { scene.invalidate() }
+                        if read || came { scene.invalidate() }
                         if wants_clock(s) { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
-                        if s.layers.tab is .Some(back) {
-                            let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
-                        }
                     }
                 }
             }
