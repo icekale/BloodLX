@@ -9,7 +9,7 @@ BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.2
 - `native.blood`：这些 C 函数在 Blood 里的声明（`extern service Native`）。
 - `playback.blood`：Blood 的接口，`Engine`、`Sound`、`Decoder`，位置和时长都用毫秒。
   `Sound.open_growing` 播放还在下载的文件：播到文件末尾就静音等待，数据到了接着放，逐样本一致；拖到还没下载的位置也会等。
-  AAC 要整个解码，不能这样播。没有 Xing 头的 MP3 边下边播时按码率估算时长。
+  AAC 的文件要整个读进来，不能这样播。没有 Xing 头的 MP3 边下边播时按码率估算时长。
 - `bench.blood`：基准和真实输出测试，见下。
 - `testdata/`：1 秒的 WAV、FLAC、MP3，供测试使用。
 
@@ -109,9 +109,9 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 
 - Windows（WASAPI）的真实出声还没有验证；CI 只证明它能编译、链接和通过测试。
 - macOS 上重采样后的听感还没有确认。
-- ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。AAC-LC（M4A 或 ADTS）由 `aac` 包整首解成内存中的
-  16 位 WAV，再交给 miniaudio 播放（`Sound.open`、`file_info`）。4 分钟的歌在 release 构建下打开约 0.5 秒（实测），
-  解成的 WAV 约 42 MB，开歌时 C 侧还会复制一份；HE-AAC 会报错。
+- ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。AAC-LC（M4A 或 ADTS）由 `aac` 包解成内存中的
+  16 位 WAV，再交给 miniaudio 播放。`Sound.open` 只解开头约 3 秒，其余由 `Sound.decode_on` 边播边解，窗口每转一圈调一次；
+  播到或拖到还没解的地方会静音等待。4 分钟的歌解成的 WAV 约 42 MB；HE-AAC 会报错。
 - 只测了 1 秒和 10 秒的素材，长歌的跳转精度和首尾边界没有专门测。
 
 ## 复现质量对照
