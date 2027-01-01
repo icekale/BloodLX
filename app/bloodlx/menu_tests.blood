@@ -77,7 +77,7 @@ test "a song's menu holds what can be done with it: a platform's, a file's, one 
     let head = "Play next, Download, -, Copy name, Copy name and artist, -, Go to artist [A, B], Go to album, -, "
     assert menu_line(with_menu(s, [net_song(1)], .Net)) == "${head}Add to playlist [New playlist…, -, Drive, Work]"
     // The list the song is in is not offered again.
-    assert menu_line(with_menu(s, [net_song(1)], .Mine(0))) == "${head}Add to playlist [New playlist…, -, Work], Remove from this playlist"
+    assert menu_line(with_menu(s, [net_song(1)], .Mine(0))) == "${head}Add to playlist [New playlist…, -, Work], Move up x, Move down x, Remove from this playlist"
     assert menu_line(with_menu(s, [net_song(1)], .Queue(0))) == "${head}Add to playlist [New playlist…, -, Drive, Work], -, Remove from the queue"
     let file = Track { id: "f", name: "F", singer: "A", path: "/music/f.mp3" }
     let own = "Play next, -, Copy name, Copy name and artist, -, Go to artist, -, Add to playlist [New playlist…], -, "
@@ -564,5 +564,26 @@ test "a screen reader hears that a menu or a submenu is open, and its entries" {
         for key in [ui.KeyIn.End, .Right] { live_key(mut w, mut sh, mut s, key) }
         assert w.a11y.speak(menu_id(false)) == "group, Menu" && w.a11y.speak(menu_id(true)) == "group, Add to playlist"
         assert w.a11y.speak(menu_row_id(false, 0)) == "button, Play next" && w.a11y.speak(w.focused()).contains("New playlist")
+    }
+}
+
+test "a song of a playlist of the user's own moves up and down by its menu, no further than the list, and the keyboard goes with it" {
+    provide { playback.Native } {
+        let s = State { page: .Mine, mine: [UserList { name: "L", tracks: many_songs(3) }] }
+        s.layers.focus = row_id(2)
+        for (i, act, want) in [(2u64, Act.MoveUp, "t0 t2 t1"), (0, .MoveDown, "t2 t0 t1"), (0, .MoveUp, "t2 t0 t1"), (2, .MoveDown, "t2 t0 t1")] {
+            s.config_dirty = false
+            row_menu(mut s, .Page, i, 300.0, 200.0)
+            let before = ids_of(s.mine[0].tracks)
+            update(mut s, .Layer(.Menu(.Do(act))))
+            assert ids_of(s.mine[0].tracks) == want
+            assert s.config_dirty == (ids_of(s.mine[0].tracks) != before)
+            if i == 2 && act is .MoveUp { assert s.layers.errands.contains(.Focus(row_id(1))) }
+        }
+        // A menu that stayed open while its list went does nothing.
+        row_menu(mut s, .Page, 1, 300.0, 200.0)
+        s.mine = Vec.new()
+        update(mut s, .Layer(.Menu(.Do(.MoveDown))))
+        assert s.mine.is_empty()
     }
 }
