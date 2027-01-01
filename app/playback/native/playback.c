@@ -45,10 +45,12 @@
 /* Once it has run dry it waits for this many, so that a slow line does not stop it again at once. */
 #define BL_PB_REFILL (512 * 1024)
 
-/* ---- a file that is still being downloaded ---------------------------------- */
+/* ---- a file that is still being downloaded, or decoded ---------------------- */
 
 /* The decoder is told nothing of how far the file has come: it would take the end of what is there for the end of the song. */
 typedef struct {
+    uint8_t *mem; /* the file, when it is one in memory (the WAV that Blood decodes an AAC song to, while it plays); else NULL */
+    _Atomic uint64_t come; /* the bytes that are in `mem` */
 #ifdef _WIN32
     HANDLE file;
 #else
@@ -81,6 +83,10 @@ static ma_result bl_pb_growing_open(bl_pb_growing *g, const char *path, uint64_t
 
 static void bl_pb_growing_close(bl_pb_growing *g) {
     if (g->whole == 0) return;
+    if (g->mem != NULL) {
+        free(g->mem);
+        return;
+    }
 #ifdef _WIN32
     CloseHandle(g->file);
 #else
@@ -90,7 +96,9 @@ static void bl_pb_growing_close(bl_pb_growing *g) {
 
 /* Whether the first `upto` bytes have come, or the file is whole. */
 static int bl_pb_growing_has(bl_pb_growing *g, uint64_t upto) {
-    if (g->here < g->whole && g->here < upto) {
+    if (g->mem != NULL) {
+        g->here = atomic_load(&g->come);
+    } else if (g->here < g->whole && g->here < upto) {
 #ifdef _WIN32
         LARGE_INTEGER size;
         if (GetFileSizeEx(g->file, &size)) g->here = (uint64_t)size.QuadPart;
@@ -105,6 +113,14 @@ static int bl_pb_growing_has(bl_pb_growing *g, uint64_t upto) {
 /* Reads the next `n` bytes, or as many as are there, and returns how many. */
 static size_t bl_pb_growing_get(bl_pb_growing *g, void *out, size_t n) {
     size_t done = 0;
+    if (g->mem != NULL) {
+        uint64_t come = atomic_load(&g->come);
+        if (g->pos >= come) return 0;
+        done = come - g->pos < n ? (size_t)(come - g->pos) : n;
+        memcpy(out, g->mem + g->pos, done);
+        g->pos += done;
+        return done;
+    }
     while (done < n) {
 #ifdef _WIN32
         OVERLAPPED at;
@@ -159,8 +175,7 @@ static double bl_pb_weight(double d, double cut) {
 typedef struct {
     ma_data_source_base base; /* must stay first: miniaudio hands this struct back to us */
     ma_decoder decoder;
-    void *mem;          /* the whole file, when the decoder reads it from memory (a WAV that Blood decoded); else NULL */
-    bl_pb_growing grow; /* the file, when it is still being downloaded; what follows belongs to such a song, and but for `waiting` to the audio thread */
+    bl_pb_growing grow; /* the file, when it is still being downloaded or decoded; what follows belongs to such a song, and but for `waiting` to the audio thread */
     _Atomic int waiting;    /* 1 while the song stands still because bytes are missing */
     int moved;          /* the song was moved to out_pos and the decoder is not there yet: it goes once `moved_at` bytes are there */
     uint64_t moved_at;
@@ -406,27 +421,24 @@ static ma_data_source_vtable bl_pb_source_vtable = {
     bl_pb_src_read, bl_pb_src_seek, bl_pb_src_format, bl_pb_src_cursor, bl_pb_src_length, NULL, 0,
 };
 
-/* Lets go of what the source reads from, behind the decoder. */
-static void bl_pb_source_drop(bl_pb_source *s) {
-    bl_pb_growing_close(&s->grow);
-    free(s->mem);
-}
-
-/* Opens `path`, or the `size` bytes of a whole file at `data` (copied) when `data` is not NULL, as a source at `out_rate`. Only
- * the first frames are read now; the rest is decoded as it is asked for. With `whole` the file at `path` is still being downloaded and will
+/* Opens `path`, or the file in memory that begins with the `size` bytes at `data` (copied) when `data` is not NULL, as a source at `out_rate`. Only
+ * the first frames are read now; the rest is decoded as it is asked for. With `whole` the file is still being downloaded, or decoded, and will
  * have that many bytes: MA_BUSY says that too few of them are there. */
 static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint8_t *data, size_t size, uint64_t whole, uint32_t out_rate) {
     memset(s, 0, sizeof *s);
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, BL_PB_CHANNELS, 0);
     ma_result r;
-    if (data != NULL) {
-        s->mem = malloc(size);
-        if (s->mem == NULL) return MA_OUT_OF_MEMORY;
-        memcpy(s->mem, data, size);
-        r = ma_decoder_init_memory(s->mem, size, &cfg, &s->decoder);
-    } else if (whole != 0) {
-        r = bl_pb_growing_open(&s->grow, path, whole);
-        if (r != MA_SUCCESS) return r;
+    if (whole != 0) {
+        if (data != NULL) {
+            s->grow.mem = (uint8_t *)malloc((size_t)whole);
+            if (s->grow.mem == NULL) return MA_OUT_OF_MEMORY;
+            memcpy(s->grow.mem, data, size);
+            s->grow.come = size;
+            s->grow.whole = whole;
+        } else {
+            r = bl_pb_growing_open(&s->grow, path, whole);
+            if (r != MA_SUCCESS) return r;
+        }
         r = ma_decoder_init(bl_pb_growing_read, bl_pb_growing_seek, &s->grow, &cfg, &s->decoder);
         if (s->grow.dry) {
             if (r == MA_SUCCESS) ma_decoder_uninit(&s->decoder);
@@ -441,7 +453,7 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
         r = MA_INVALID_FILE;
     }
     if (r != MA_SUCCESS) {
-        bl_pb_source_drop(s);
+        bl_pb_growing_close(&s->grow);
         return r;
     }
     ma_data_source_config base = ma_data_source_config_init();
@@ -449,7 +461,7 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
     r = ma_data_source_init(&base, &s->base);
     if (r != MA_SUCCESS) {
         ma_decoder_uninit(&s->decoder);
-        bl_pb_source_drop(s);
+        bl_pb_growing_close(&s->grow);
         return r;
     }
     s->in_rate = s->decoder.outputSampleRate;
@@ -475,7 +487,7 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
         free(s->buf);
         ma_data_source_uninit(&s->base);
         ma_decoder_uninit(&s->decoder);
-        bl_pb_source_drop(s);
+        bl_pb_growing_close(&s->grow);
         return MA_OUT_OF_MEMORY;
     }
     for (int p = 0; p <= BL_PB_PHASES; p++) {
@@ -492,7 +504,7 @@ static void bl_pb_source_close(bl_pb_source *s) {
     ma_decoder_uninit(&s->decoder);
     free(s->table);
     free(s->buf);
-    bl_pb_source_drop(s);
+    bl_pb_growing_close(&s->grow);
 }
 
 /* ---- handles -------------------------------------------------------------- */
@@ -875,7 +887,7 @@ int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
 
 /* ---- sound: one song, resampled as it is read ------------------------------ */
 
-/* A sound of the file at `path`, which may still be growing to `whole` bytes, or of the whole file in memory at `data` (see bl_pb_source_open). */
+/* A sound of the file at `path`, which may still be growing to `whole` bytes, or of one in memory that does (see bl_pb_source_open). */
 static int32_t bl_pb_sound_make(uint64_t engine, const char *path, const uint8_t *data, size_t len, uint64_t whole, uint64_t *out) {
     ma_engine *e = &bl_pb_engine_of(engine)->engine;
     bl_pb_sound *s = (bl_pb_sound *)calloc(1, sizeof *s);
@@ -909,10 +921,19 @@ int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, 
     return r;
 }
 
-/* A song given as a whole file in memory, such as the WAV that Blood decodes an AAC song to. The bytes are copied. */
-int32_t bl_pb_sound_open_mem(uint64_t engine, const uint8_t *data, size_t len, uint64_t *out) {
-    if (len == 0) return MA_INVALID_ARGS;
-    return bl_pb_sound_make(engine, NULL, data, len, 0, out);
+/* A song given as a file in memory: its first `len` bytes of `whole`, which are copied. bl_pb_sound_more gives the others. */
+int32_t bl_pb_sound_open_mem(uint64_t engine, const uint8_t *data, size_t len, uint64_t whole, uint64_t *out) {
+    if (len == 0 || len > whole) return MA_INVALID_ARGS;
+    return bl_pb_sound_make(engine, NULL, data, len, whole, out);
+}
+
+/* The next bytes of such a song, which may play meanwhile. */
+void bl_pb_sound_more(uint64_t h, const uint8_t *data, size_t len) {
+    bl_pb_growing *g = &bl_pb_sound_of(h)->source.grow;
+    uint64_t come = atomic_load(&g->come);
+    if (g->mem == NULL || len > g->whole - come) return;
+    memcpy(g->mem + come, data, len);
+    atomic_store(&g->come, come + len);
 }
 
 void bl_pb_sound_close(uint64_t h) {

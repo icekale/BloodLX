@@ -138,52 +138,72 @@ priv fn blocks_of(data: Vec<u8>) -> Blocks fails { Error } {
     m4a_blocks(data)?
 }
 
-/// A song's sample rate and channel count.
-@derive(Copy, Show)
-pub struct Info { rate: u64, channels: u64 }
+/// An AAC-LC song on its way to 16-bit PCM, block after block (1 to 8 channels, as channel_configuration 1 to 7 give them). `size` is the bytes of sound
+/// it has in all and `left` those still to come, `skip` the samples of an M4A track's priming still to drop, and `bad` counts the blocks that did not
+/// decode. Its end is cut at the first edit's duration.
+pub struct Song { data: Vec<u8>, bl: Blocks, st: Decoder, fs: u64, at: u64, bad: u64, skip: u64, size: u64, left: u64 }
 
-/// The rate and channels of the AAC-LC song in an ADTS stream or an M4A file, from its headers and its first block only. Fails as
-/// `wav_of` would on that much: other object types, layouts past channel_configuration 7, and HE-AAC, which a header may not name
-/// (its SBR data rides in the blocks).
-pub fn info_of(data: Vec<u8>) -> Info fails { Error } {
+/// The song in an ADTS stream or an M4A file. Nothing is decoded yet: see `next`.
+pub fn Song.open(move data: Vec<u8>) -> Song fails { Error } {
     let bl = blocks_of(data)?
     if bl.at.len() == 0 { fail .Missing { what: "audio block" } }
-    let b = Bits.new(move data.slice(bl.at[0], bl.at[0] + bl.len[0]))
-    let st = Decoder.new()
-    let _ = block_pcm(mut b, mut st, index_of(bl.rate), bl.channels)?
-    Info { rate: bl.rate, channels: bl.channels }
+    let frames = (bl.at.len() * 1024).saturating_sub(bl.skip)
+    if bl.keep > 0 { frames = std.num.min(frames, bl.keep) }
+    let size = frames * bl.channels * 2
+    Song { fs: index_of(bl.rate), st: Decoder.new(), at: 0, bad: 0, skip: bl.skip * bl.channels, size, left: size, bl, data }
 }
 
-/// The AAC-LC song in an ADTS stream or an M4A file (1 to 8 channels, as channel_configuration 1 to 7 give them) as a 16-bit PCM
-/// WAV file. Channels are interleaved in lavc's default order (see `planes_of`), which is also the WAV default. Samples past full
-/// scale are clipped, as any 16-bit decoder does. An M4A track's priming is dropped, and its end is cut at the first edit's duration.
-pub fn wav_of(data: Vec<u8>) -> Vec<u8> fails { Error } {
-    let bl = blocks_of(data)?
-    let st = Decoder.new()
-    let fs = index_of(bl.rate)
-    let out: Vec<u8> = Vec.filled(44, 0)
-    // The priming is counted in frames; each frame holds one sample per channel.
-    let skip = bl.skip * bl.channels
-    for i in 0..bl.at.len() {
-        let b = Bits.new(move data.slice(bl.at[i], bl.at[i] + bl.len[i]))
-        // The synthesis gives 16-bit PCM units (the standard's scale).
-        let pcm = block_pcm(mut b, mut st, fs, bl.channels)?
-        for j in 0..pcm.len() {
-            if skip > 0 {
-                skip = skip - 1
-            } else {
-                let v = std.f64.round(pcm[j]).to_i64()
-                if v > 32767 { v = 32767 }
-                if v < -32768 { v = -32768 }
-                let u = if v < 0 { (v + 65536).to_u64() } else { v.to_u64() }
-                out.push((u % 256).to_u8())
-                out.push((u / 256).to_u8())
-            }
+/// The song's sample rate.
+pub fn Song.rate(s: Song) -> u64 { s.bl.rate }
+
+/// How many channels the song has.
+pub fn Song.channels(s: Song) -> u64 { s.bl.channels }
+
+/// The bytes of sound the whole song has.
+pub fn Song.size(s: Song) -> u64 { s.size }
+
+/// Decodes the next block and puts its samples behind `out`, interleaved in lavc's default order (see `planes_of`), which is also the WAV default.
+/// Samples past full scale are clipped, as any 16-bit decoder does. A block that does not decode is silent. Returns whether there is more.
+pub fn Song.next(mut s: Song, mut out: Vec<u8>) -> bool {
+    let at = s.bl.at[s.at]
+    let b = Bits.new(move s.data.slice(at, at + s.bl.len[s.at]))
+    let pcm = match try block_pcm(mut b, mut s.st, s.fs, s.bl.channels) {
+        .Ok(p) => p
+        .Err(_) => {
+            s.bad += 1
+            Vec.filled(s.bl.channels * 1024, 0.0)
         }
     }
-    let end = 44 + bl.keep * bl.channels * 2
-    if bl.keep > 0 && out.len() > end { out = out.slice(0, end) }
-    wav_head(mut out, bl.rate, bl.channels)
+    s.at += 1
+    let skip = std.num.min(s.skip, pcm.len())
+    let end = std.num.min(pcm.len(), skip + s.left / 2)
+    // The synthesis gives 16-bit PCM units (the standard's scale).
+    for j in skip..end { out.push_u16_le(std.f64.round(pcm[j]).clamp(-32768.0, 32767.0).to_i16().to_u16()) }
+    s.skip -= skip
+    s.left -= (end - skip) * 2
+    s.left > 0 && s.at < s.bl.at.len()
+}
+
+/// Whether most of the blocks so far did not decode: so it is with HE-AAC, which a header may not name (its SBR data rides in the blocks).
+pub fn Song.broken(s: Song) -> bool { s.bad * 2 > s.at }
+
+/// The 44-byte header of the 16-bit PCM WAV file that the song's samples make behind it.
+pub fn Song.wav_head(s: Song) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(44, 0)
+    let (rate, channels) = (s.bl.rate, s.bl.channels)
+    let at = put_le(mut out, 0, 0x46464952, 4) // "RIFF"
+    at = put_le(mut out, at, s.size + 36, 4)
+    at = put_le(mut out, at, 0x45564157, 4) // "WAVE"
+    at = put_le(mut out, at, 0x20746D66, 4) // "fmt "
+    at = put_le(mut out, at, 16, 4)
+    at = put_le(mut out, at, 1, 2) // integer PCM
+    at = put_le(mut out, at, channels, 2)
+    at = put_le(mut out, at, rate, 4)
+    at = put_le(mut out, at, rate * channels * 2, 4)
+    at = put_le(mut out, at, channels * 2, 2)
+    at = put_le(mut out, at, 16, 2)
+    at = put_le(mut out, at, 0x61746164, 4) // "data"
+    let _ = put_le(mut out, at, s.size, 4)
     out
 }
 
@@ -195,22 +215,4 @@ priv fn put_le(mut out: Vec<u8>, at: u64, v: u64, n: u64) -> u64 {
         x = x / 256
     }
     at + n
-}
-
-/// Writes the 44-byte header of a 16-bit PCM WAV file over the start of `out`, whose bytes after it are the samples.
-priv fn wav_head(mut out: Vec<u8>, rate: u64, channels: u64) {
-    let size = out.len() - 44
-    let at = put_le(mut out, 0, 0x46464952, 4) // "RIFF"
-    at = put_le(mut out, at, size + 36, 4)
-    at = put_le(mut out, at, 0x45564157, 4) // "WAVE"
-    at = put_le(mut out, at, 0x20746D66, 4) // "fmt "
-    at = put_le(mut out, at, 16, 4)
-    at = put_le(mut out, at, 1, 2) // integer PCM
-    at = put_le(mut out, at, channels, 2)
-    at = put_le(mut out, at, rate, 4)
-    at = put_le(mut out, at, rate * channels * 2, 4)
-    at = put_le(mut out, at, channels * 2, 2)
-    at = put_le(mut out, at, 16, 2)
-    at = put_le(mut out, at, 0x61746164, 4) // "data"
-    let _ = put_le(mut out, at, size, 4)
 }
