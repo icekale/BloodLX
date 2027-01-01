@@ -1,0 +1,92 @@
+/// The song that comes by itself after the one that plays is fetched ahead, into the folder of songs (kept_file), so that it plays at once. It goes the
+/// way of any play, with its five seconds for each source (waits.blood), but says nothing, and everything else the user does goes first. When its turn
+/// comes before it is whole, what runs for it goes on as the play. One song is fetched ahead, so leaving the one that plays may cost one song of data.
+/// A song of the user's own server is not, nor any when no songs are kept.
+namespace bloodlx
+
+pub struct Ahead {
+    /// The file the next song is to be kept in, once that one was tried: it is not tried again while it stays the next.
+    key: str = ""
+    /// Whether the request that runs now is for it, and what that would have said in the player bar (set_note).
+    runs: bool = false
+    note: str = ""
+    /// Its download, which comes beside the other requests.
+    file: Option<Aside> = .None
+}
+
+priv struct Aside { stream: Stream, asked: Asked }
+
+/// Fetches the next song once all of the one that plays is there and nobody waits for another request; or goes on with its file, which has come or
+/// did not (poll_stream). True when a request runs.
+pub fn begin_ahead(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
+    if s.job != 0 || s.stream is .Some(_) || !s.net.wants.is_empty() { return false }
+    if s.ahead.file is .Some(f) {
+        if f.stream.get.state() is .Coming { return false }
+        s.ahead.runs = true
+        resume(mut s)
+        return true
+    }
+    let (key, next) = next_up(s)
+    if !s.playing || key.is_empty() || key == s.ahead.key { return false }
+    s.ahead.key = key
+    if next is .Some(tr) && song_file(s, tr).is_empty() {
+        s.ahead.runs = true
+        s.ahead.note = ""
+        if play_song(mut s, song_of_track(tr)) { return true }
+        s.ahead.runs = false
+    }
+    false
+}
+
+/// Lets go of a song fetched ahead that is no longer the next one. Its request also makes way for another song to play and for a question of a page,
+/// and is made again after that.
+/// shortcut: a question waits while a source is asked, five seconds for each at most, as a script that is stopped has to load again; upgrade when
+/// lxsdk runs several requests.
+pub fn tend_ahead(mut s: State) needs { lxsdk.Native, std.sys.Fs } {
+    if !s.ahead.runs && s.ahead.file is .None || ahead_waits(s) { return }
+    let (key, _) = next_up(s)
+    let stays = key == s.ahead.key
+    if stays && (!s.ahead.runs || s.replay_wait is .None && (s.job == 9 || s.net.wants.is_empty())) { return }
+    // Its answer is dropped like that of a play the user has left (begin_replay).
+    if s.ahead.runs { s.play_hit = .None }
+    s.ahead.key = ""
+    if !stays && s.ahead.file.take() is .Some(f) {
+        if f.stream.get.state() is .Whole { remove_song(f.stream.path) }
+        f.stream.get.end()
+    }
+}
+
+/// Whether the song that waits to play (replay_wait) is the one that is fetched ahead.
+pub fn ahead_waits(s: State) -> bool {
+    s.replay_wait is .Some(at) && s.queue.tracks.get_cloned(at) is .Some(tr) && !s.ahead.key.is_empty() && kept_file(s, tr) == s.ahead.key
+}
+
+/// The turn of `tr` has come: its download goes on as that of the play, if it was fetched ahead.
+pub fn take_ahead(mut s: State, tr: Track) -> bool {
+    if s.ahead.file is .None || kept_file(s, tr) != s.ahead.key { return false }
+    resume(mut s)
+    wait_from_now(mut s)
+    true
+}
+
+/// The download of the song fetched ahead has started: it comes beside the other requests. One that could not be kept would be downloaded twice.
+pub fn fetch_aside(mut s: State) -> bool needs { lxsdk.Native } {
+    if s.stream.take() is .Some(stream) {
+        if stream.keep.is_empty() { stream.get.end() } else { s.ahead.file = .Some(Aside { stream, asked: asked_now(s) }) }
+    }
+    play_done(mut s, "")
+}
+
+/// Makes the download that was set aside the request that runs (job 10).
+priv fn resume(mut s: State) {
+    let .Some(f) = s.ahead.file.take() else { return }
+    ask_on(mut s, f.asked)
+    s.stream = .Some(f.stream)
+}
+
+/// The song the queue goes to by itself, and the file it is to be kept in; "" when there is none, or it is not one that is kept.
+priv fn next_up(s: State) -> (str, Option<Track>) {
+    let .Some(i) = s.queue.after(true) else { return ("", .None) }
+    let tr = s.queue.tracks[i].clone()
+    (kept_file(s, tr), .Some(tr))
+}

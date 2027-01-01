@@ -1,0 +1,83 @@
+/// Whether the file of a song is as lossless as it says (playback.origin_of). It is asked for in the song's menu, and told in a toast and beside the
+/// quality on the play page.
+namespace bloodlx
+
+pub struct Origins {
+    /// The files to be looked at, with the names of their songs, and how many the thread has.
+    pub asked: Vec<(str, str)> = Vec.new()
+    pub out: u64 = 0
+    /// What was found since the app opened, by file.
+    pub found: Map<str, playback.Origin> = Map.new()
+}
+
+/// Has the file of `tr` looked at, or says why it can't be.
+pub fn ask_origin(mut s: State, tr: Track) needs { playback.Native } {
+    let (l, path) = (s.lang, song_file(s, tr))
+    if path.is_empty() {
+        return say(mut s, if tr.source == "local" { t(l, "读不了这个文件", "This file can't be read") } else { t(l, "先播放或下载这首歌，再检测", "Play or download the song first, then check it") })
+    }
+    if grows(s, path) { return say(mut s, t(l, "这首歌还在下载，下完再检测", "The song is still downloading. Check it once it is whole.")) }
+    let q = playback.quality_of(path, 0, 0)
+    if q.bits == 0 {
+        let kind = if q.kind.is_empty() { t(l, "这种格式", "This format") } else { q.kind.clone() }
+        return say(mut s, t(l, "$kind 本来就是有损格式，不用检测", "$kind is lossy by itself, so there is nothing to check"))
+    }
+    s.origins.asked.push((path, tr.name.clone()))
+}
+
+/// The thread that looks at the files, until `asks` is closed. A song takes it a fifth of a second. None for a file that can't be read.
+pub fn origin_work(asks: std.sync.Channel<(str, str)>, got: std.sync.Channel<(str, str, Option<playback.Origin>)>) needs { playback.Native } {
+    while (try asks.recv()) is .Ok(ask) {
+        let (path, name) = ask
+        let found = (try playback.origin_of(path)).ok()
+        let _ = got.try_send((path, name, found))
+    }
+}
+
+/// One pass of the window's loop: gives the thread its files, and tells what it found. True when something came.
+pub fn origin_tick(mut s: State, asks: std.sync.Channel<(str, str)>, got: std.sync.Channel<(str, str, Option<playback.Origin>)>) -> bool {
+    for ask in std.mem.take(mut s.origins.asked) {
+        let _ = asks.try_send(ask.clone())
+        s.origins.out += 1
+    }
+    let came = false
+    while s.origins.out > 0 {
+        let .Ok(answer) = got.try_recv() else { return came }
+        s.origins.out -= 1
+        came = true
+        take_origin(mut s, answer.0, answer.1, answer.2)
+    }
+    came
+}
+
+pub fn take_origin(mut s: State, path: str, name: str, found: Option<playback.Origin>) {
+    let .Some(o) = found else { return say(mut s, t(s.lang, "读不了这个文件", "This file can't be read")) }
+    let _ = s.origins.found.insert(path.clone(), o)
+    say(mut s, origin_words(o, name, s.lang))
+}
+
+/// What was found, in a sentence. It claims no more than the sound shows.
+pub fn origin_words(o: playback.Origin, name: str, l: Lang) -> str {
+    match o {
+        .Clean => t(l, "《$name》没有发现有损转码的痕迹", "“$name” shows no trace of a lossy copy")
+        .Cut { hz } => t(l, "《$name》疑似由有损文件转成：高频在 ${in_khz(hz)} 处整齐断掉", "“$name” looks made from a lossy file: its highest tones end at once at ${in_khz(hz)}")
+        .Raised { hz } => t(l, "《$name》疑似升频：高频在 ${in_khz(hz)} 处整齐断掉，和 CD 一样", "“$name” looks upsampled: its highest tones end at once at ${in_khz(hz)}, as a CD's do")
+        .Padded => t(l, "《$name》写着 24bit，实际只有 16bit", "“$name” says 24 bits but keeps only 16")
+        .Unclear => t(l, "《$name》太短、太轻或高频太少，判断不了", "“$name” is too short, too quiet or too low to tell")
+    }
+}
+
+/// The same in the few words beside the quality of the song that plays; "" when its file was not looked at.
+pub fn origin_mark(s: State) -> str {
+    let .Some(tr) = s.queue.current() else { return "" }
+    let .Some(o) = s.origins.found.lookup(tr.path) else { return "" }
+    match o {
+        .Clean => t(s.lang, "未见有损痕迹", "No lossy trace")
+        .Cut { .. } => t(s.lang, "疑似有损", "Likely lossy")
+        .Raised { .. } => t(s.lang, "疑似升频", "Likely upsampled")
+        .Padded => t(s.lang, "实为 16bit", "Really 16bit")
+        .Unclear => t(s.lang, "判断不了真假", "Can't tell")
+    }
+}
+
+priv fn in_khz(hz: u32) -> str { "${hz / 1000}.${hz % 1000 / 100}kHz" }
