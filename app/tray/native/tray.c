@@ -87,22 +87,22 @@ static HWND find_window(BOOL other) {
     return c.found;
 }
 
-/* BloodLX's icon, in the size of a system metric. build-windows.ps1 puts it into the exe as resource 1; a plain `blood build` has none and gets
- * the generic one. */
-static HICON app_icon(int metric) {
-    int size = GetSystemMetrics(metric);
-    HICON icon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, 0u);
-    return icon ? icon : LoadIconW(NULL, MAKEINTRESOURCEW(32512));
-}
-
+/* Shows the icon in the notification area, in the size for the taskbar's scale. build-windows.ps1 puts it into the exe as resource 1; a plain
+ * `blood build` has none and gets the generic one. */
 static BOOL tray_icon_add(void) {
+    HWND bar = FindWindowW(L"Shell_TrayWnd", NULL);
+    int size = GetSystemMetricsForDpi(SM_CXSMICON, bar ? GetDpiForWindow(bar) : GetDpiForSystem());
+    HICON old = nid.hIcon;
+    nid.hIcon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, 0u);
+    if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
     nid.cbSize = sizeof nid;
     nid.hWnd = main_hwnd;
     nid.uID = BL_TRAY_UID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = BL_TRAY_MSG;
     lstrcpynW(nid.szTip, L"BloodLX", (int)(sizeof nid.szTip / sizeof nid.szTip[0]));
-    added = Shell_NotifyIconW(NIM_ADD, &nid);
+    added = Shell_NotifyIconW(NIM_ADD, &nid) || Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (old) DestroyIcon(old);
     return added;
 }
 
@@ -301,7 +301,7 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (taskbar_created != 0u && msg == taskbar_created) {
-        /* The shell restarted and took the icon with it. */
+        /* The shell restarted and took the icon with it, or the main screen has another scale now and the icon is still there. */
         (void)tray_icon_add();
     }
     if (button_created != 0u && msg == button_created) {
@@ -376,7 +376,7 @@ uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
     return 0u;
 }
 
-/* Gives the window its icon, shows it in the notification area and takes over the window's messages. 1 when the icon is shown, 0 when it is not; the close button then closes the window as usual. */
+/* Shows the icon in the notification area and takes over the window's messages. 1 when the icon is shown, 0 when it is not; the close button then closes the window as usual. */
 uint32_t bl_tray_add(uint32_t en) {
     english = en != 0u;
     main_hwnd = find_window(FALSE);
@@ -386,9 +386,6 @@ uint32_t bl_tray_add(uint32_t en) {
     prev_proc = (WNDPROC)SetWindowLongPtrW(main_hwnd, GWLP_WNDPROC, (LONG_PTR)tray_proc);
     if (!prev_proc) return 0u;
     DragAcceptFiles(main_hwnd, TRUE);
-    nid.hIcon = app_icon(SM_CXSMICON);
-    SendMessageW(main_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)nid.hIcon);
-    SendMessageW(main_hwnd, WM_SETICON, ICON_BIG, (LPARAM)app_icon(SM_CXICON));
     return tray_icon_add() ? 1u : 0u;
 }
 
