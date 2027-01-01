@@ -8,6 +8,8 @@ BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.2
 - `native/playback.c`：把 miniaudio 包成 `bl_pb_*` 函数，句柄是 u64，失败时返回 miniaudio 的结果码。
 - `native.blood`：这些 C 函数在 Blood 里的声明（`extern service Native`）。
 - `playback.blood`：Blood 的接口，`Engine`、`Sound`、`Decoder`，位置和时长都用毫秒。
+  `Sound.open_growing` 播放还在下载的文件：播到文件末尾就静音等待，数据到了接着放，逐样本一致；拖到还没下载的位置也会等。
+  AAC 要整个解码，不能这样播。没有 Xing 头的 MP3 边下边播时按码率估算时长。
 - `bench.blood`：基准和真实输出测试，见下。
 - `testdata/`：1 秒的 WAV、FLAC、MP3，供测试使用。
 

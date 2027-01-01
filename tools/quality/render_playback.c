@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
     uint32_t flags = 0;
     if (bl_pb_engine_open(0, (uint32_t)atoi(argv[3]), 0, 0, &engine, &flags) != MA_SUCCESS) return 1;
     uint64_t sound = 0;
-    if (bl_pb_sound_open(engine, (const uint8_t *)argv[1], strlen(argv[1]), &sound) != MA_SUCCESS) return 1;
+    if (bl_pb_sound_open(engine, (const uint8_t *)argv[1], strlen(argv[1]), 0, &sound) != MA_SUCCESS) return 1;
     FILE *out = fopen(argv[2], "wb");
     if (out == NULL) return 1;
     bl_pb_sound_play(sound, 0);
