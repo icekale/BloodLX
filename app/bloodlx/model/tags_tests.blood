@@ -28,6 +28,13 @@ priv fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
 
 priv fn utf(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
+/// Latin-1: one byte for each character.
+priv fn latin(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() { out.push(c.to_u8()) }
+    out
+}
+
 /// UTF-16 with its mark in front, the low byte first.
 priv fn wide(s: str) -> Vec<u8> {
     let out: Vec<u8> = [0xFFu8, 0xFEu8]
@@ -103,12 +110,7 @@ priv fn ogg_song(head: Vec<u8>, front: str, samples: u64) -> Vec<u8> {
 }
 
 /// A box, whose name has one byte for each character.
-priv fn atom(name: str, body: Vec<u8>) -> Vec<u8> {
-    let out = big(body.len() + 8, 4)
-    for c in name.chars() { out.push(c.to_u8()) }
-    out.push_bytes(body)
-    out
-}
+priv fn atom(name: str, body: Vec<u8>) -> Vec<u8> { put([big(body.len() + 8, 4), latin(name), body.clone()]) }
 
 /// A box with a value of `kind`: 1 is UTF-8, 13 a picture.
 priv fn item(name: str, kind: u64, value: Vec<u8>) -> Vec<u8> { atom(name, atom("data", put([big(kind, 4), big(0, 4), value.clone()]))) }
@@ -228,9 +230,30 @@ test "text without a word on how it is written is read by its mark, as UTF-8, as
         // The old tag cuts a long name, here in the middle of its last character.
         assert text_of(gbk[..7].to_vec()) == "测试歌"
         assert text_of([0x42u8, 0x6Au8, 0xF6u8, 0x72u8, 0x6Bu8, 0x20u8, 0xE9u8]) == "Björk é"
+        // Two accents in a row, or one with a sign behind it, are no Chinese character; one between capitals or behind a western word is.
+        for name in ["Coração", "EMOÇÃO", "Größe", "Süß", "Hyvää yötä", "één", "É o Amor", "Halo [feat. Beyoncé]"] { assert text_of(latin(name)) == name }
+        assert text_of(put([utf("L"), [0x92u8], latin("été")])) == "L’été"
+        assert text_of([0x47u8, 0xCFu8, 0xD2u8]) == "G弦" && text_of(put([utf("Live"), [0xB0u8, 0xE6u8]])) == "Live版"
+        assert text_of([0xEFu8, 0x4Cu8, 0xC0u8, 0x5Eu8, 0xC0u8, 0x6Du8, 0xB4u8, 0xB5u8]) == "風繼續吹" && text_of([0x96u8, 0x7Cu8, 0xEFu8, 0x4Cu8]) == "東風"
+        // A damaged line leaves the others as they are.
+        let lost = put([gbk.clone(), utf("\n"), [0xB2u8], utf(" a\n"), gbk.clone()])
+        assert text_of(lost) == "测试歌手\n² a\n测试歌手" && text_of(put([utf("é好\n"), [0xE5u8], utf("\n好")])) == "é好\nå\n好"
         assert text_of([]) == "" && tray.from_gbk([0xFFu8, 0xFFu8]) is .None
         assert name_line("\u{FEFF} a\tb\n\0") == "a b" && name_line("好".repeat(500)).len() == 600
         assert clean_words("\u{FEFF}[00:01.00]a\n[00:02.00]b\0\n") == "[00:01.00]a\n[00:02.00]b"
+    }
+}
+
+test "UTF-16 without its mark is read with the high byte first, or the low one when that makes the letters" {
+    provide { tray.Native } {
+        for name in ["Hotel California", "测试歌手", "さくら", "Live 现场版 2"] {
+            let low = wide(name)[2..].to_vec()
+            let high: Vec<u8> = []
+            for i in 0..low.len() { high.push(low[i ^ 1]) }
+            assert id3_text(1u8, low) == name && id3_text(1u8, high.clone()) == name && id3_text(2u8, high) == name
+        }
+        // The second kind never has a mark, and its high byte is always first.
+        assert id3_text(2u8, [0x4Eu8, 0u8]) == "一"
     }
 }
 
