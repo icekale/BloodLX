@@ -149,4 +149,4 @@ python3 -I tools/bloodlx-shot/png.py --self-test
 
 `.Path` 依赖必须指向同一工作区的成员，而这个仓库只有根目录一个工作区，`tools/bloodlx-shot` 不是成员。
 所以入口放在 `app/bloodlx/shot/`，命名空间 `bloodlx_shot`，和应用同属 `bloodlx` 包；`bloodlx.main` 不变。
-为此，`app/bloodlx/main.blood` 里的 `draw` 改为 `pub`。
+为此，`app/bloodlx/shell.blood` 里的 `draw` 是 `pub`。
