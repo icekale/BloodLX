@@ -536,28 +536,45 @@ priv fn check_decoded(mut s: State, path: str) -> bool needs { playback.Native }
     }
 }
 
-/// Starts the link of `song`, from the first enabled source that offers its platform, else from the platform itself. poll_sources then downloads the
-/// link, and plays or saves the file. False when nothing started, and set_note said why.
+/// Starts the link of `song` (begin_link), or where its platform gives none, the search for the same song on another one (find_copy). poll_sources
+/// then downloads the link, and plays or saves the file. False when nothing started, and set_note said why.
 pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
     if s.job != 0 { return false }
     if song.platform == "webdav" { return begin_webdav_song(mut s, song) }
-    let asked = asked_qualitys(s)
-    let k = match source_offering(s.sources, song.platform.clone(), asked) {
-        .Some(k) => k
-        .None => {
-            // With no source for Kuwo, 5sing, Soda, NetEase, Kugou or QQ Music, its own link (ported from go-music-dl) is asked. JOOX's link needs a login BloodLX does not have.
-            if song.platform == "wy" || song.platform == "kg" || song.platform == "tx" { return begin_builtin(mut s, song) }
-            if song.platform == "kw" { return begin_kuwo(mut s, song) }
-            if song.platform == "fs" { return begin_fivesing(mut s, song) }
-            if song.platform == "qs" { return begin_soda(mut s, song) }
-            if song.platform == "jx" {
-                set_note(mut s, t(s.lang, "JOOX 的播放地址需要它的账号登录，BloodLX 暂不取，可以搜索和查看。", "JOOX's play address needs its login, which BloodLX does not have. You can search and view JOOX songs."))
-                return false
-            }
+    if begin_link(mut s, song) { return true }
+    let why = if s.saving { s.download_note.clone() } else { s.problem.clone() }
+    s.play_hit = .Some(song.clone())
+    if find_copy(mut s, why) { return true }
+    s.play_hit = .None
+    s.play_for = .None
+    s.copy_next = 0
+    false
+}
+
+/// Asks the platform of `song` itself for its link, by what is ported from go-music-dl. False when it has none here, and set_note said why: Migu's
+/// comes from a source only, and JOOX's needs a login BloodLX does not have.
+priv fn begin_own(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    match song.platform {
+        "wy" | "kg" | "tx" => begin_builtin(mut s, song)
+        "kw" => begin_kuwo(mut s, song)
+        "fs" => begin_fivesing(mut s, song)
+        "qs" => begin_soda(mut s, song)
+        "jx" => {
+            set_note(mut s, t(s.lang, "JOOX 的播放地址需要它的账号登录，BloodLX 暂不取，可以搜索和查看。", "JOOX's play address needs its login, which BloodLX does not have. You can search and view JOOX songs."))
+            false
+        }
+        _ => {
             set_note(mut s, t(s.lang, "没有启用的音源提供${platform_label(song.platform.clone(), s.lang)}的所选音质，请先在设置 › 音源中导入或启用，或调整音质。", "No enabled source offers the chosen qualities for ${platform_label(song.platform.clone(), s.lang)}. Import or enable one in Settings › Sources, or change the quality."))
-            return false
+            false
         }
     }
+}
+
+/// Asks for the link of `song`: the first enabled source that offers its platform, else the platform itself. False when neither can be asked, and
+/// set_note said why.
+priv fn begin_link(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    let asked = asked_qualitys(s)
+    let .Some(k) = source_offering(s.sources, song.platform.clone(), asked) else { return begin_own(mut s, song) }
     let quality = quality_on(s.sources[k].offers, song.platform.clone(), asked)
     if !lxsdk.begin_resolve(s.sources[k].path.clone(), song.clone(), quality) {
         set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
@@ -583,6 +600,7 @@ pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native,
     if s.job == 23 { return poll_soda_link(mut s) }
     if s.job >= 24 && s.job <= 26 { return poll_extras(mut s) }
     if s.job == 27 { return poll_builtin(mut s) }
+    if s.job == 28 { return poll_copy(mut s) }
     poll_play(mut s)
 }
 
@@ -769,7 +787,10 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
         }
     }
     s.fetched.push(path.clone())
-    match s.play_hit.take() {
+    let song = asked_song(s)
+    // It is no longer on its way: the same song further down the queue is asked for anew when this one does not play.
+    s.play_hit = .None
+    match song {
         .Some(song) => {
             match s.replay.take() {
                 .Some(at) => keep_replay(mut s, at, song, path.clone())
@@ -831,6 +852,9 @@ priv fn play_done(mut s: State, note: str) -> bool {
     }
     s.job = 0
     s.play_hit = .None
+    s.play_for = .None
+    s.play_why = ""
+    s.copy_next = 0
     s.play_from = ""
     s.saving = false
     s.checking = false
@@ -849,30 +873,33 @@ priv fn failed_at(mut s: State, step: str, why: str) -> bool {
     play_done(mut s, note)
 }
 
-/// A step of a play that asked a source failed. The source keeps why as its own last error, and the next enabled source that offers the
-/// platform is asked (ask_next); the play fails only when none is left, and then says why each source failed. A self-test never asks another source.
+/// A step of a play failed. The source that was asked keeps why as its own last error, and the next enabled source that offers the platform is
+/// asked (ask_next), then the platform itself (begin_own), then the other platforms (give_up); the play fails only when none is left, and then says
+/// why each one of the song's own platform failed. A self-test never asks another one.
 priv fn attempt_failed(mut s: State, step: str, why: str) -> bool needs { lxsdk.Native } {
     let why = net_words(why, s.lang)
-    if s.checking || s.play_from.is_empty() { return failed_at(mut s, step, why) }
+    if s.checking { return failed_at(mut s, step, why) }
     let kind = if s.saving { t(s.lang, "下载", "Download") } else { t(s.lang, "播放", "Play") }
-    let name = source_name(s.sources.clone(), s.play_from.clone())
+    let .Some(song) = s.play_hit.clone() else { return failed_at(mut s, step, why) }
+    let own = s.play_from.is_empty()
+    let name = if own { t(s.lang, "内置${platform_label(song.platform, s.lang)}", "Built-in ${platform_label(song.platform, s.lang)}") } else { source_name(s.sources.clone(), s.play_from.clone()) }
     let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
     set_source_error(mut s, note.clone())
     s.play_fails.push(t(s.lang, "${name}（${step}：${why}）", "${name} (${step}: ${why})"))
-    if ask_next(mut s) { return false }
+    if !own && (ask_next(mut s) || begin_own(mut s, song)) { return false }
     let text = if s.play_fails.len() > 1 { t(s.lang, "${kind}失败：${std.text.join(s.play_fails.clone(), "；")}", "${kind} failed: ${std.text.join(s.play_fails.clone(), "; ")}") } else { note }
-    play_done(mut s, text)
+    give_up(mut s, text)
 }
 
 /// Whether the request running now is for a song to play, not for a self-test or a download to the folder.
 priv fn play_runs(s: State) -> bool {
-    !s.checking && !s.saving && (s.job == 9 || s.job == 10 || s.job == 18 || s.job == 20 || s.job == 22 || s.job == 23 || s.job == 27)
+    !s.checking && !s.saving && (s.job == 9 || s.job == 10 || s.job == 18 || s.job == 20 || s.job == 22 || s.job == 23 || s.job == 27 || s.job == 28)
 }
 
 /// The id of the song on its way to play, if any.
 pub fn coming(s: State) -> Option<str> {
-    if !play_runs(s) { return .None }
-    let .Some(song) = s.play_hit else { return .None }
+    if !play_runs(s) || s.play_hit is .None { return .None }
+    let .Some(song) = asked_song(s) else { return .None }
     .Some("${song.platform}:${song.songmid}")
 }
 
@@ -888,8 +915,8 @@ priv fn play_left(s: State) -> bool { play_runs(s) && s.play_hit.is_none() }
 priv fn drop_answer(mut s: State, reply: lxsdk.TextReply) -> bool needs { lxsdk.Native } {
     match reply {
         .Pending => return false
-        // The answer to job 9 is a link from a source script, not a file of ours.
-        .Text { text } => if s.job != 9 { let _ = lxsdk.delete_file(text) }
+        // The answer to job 9 is a link from a source script, not a file of ours, and the one to job 28 is a list of songs.
+        .Text { text } => if s.job != 9 && s.job != 28 { let _ = lxsdk.delete_file(text) }
         .Failed { message } => {}
     }
     play_done(mut s, "")
