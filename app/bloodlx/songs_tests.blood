@@ -25,10 +25,12 @@ priv fn streaming(dir: str, url: str) -> State needs { std.sys.Fs, lxsdk.Native,
 }
 
 /// The link of the song at the queue's place was `url`.
-priv fn come_from(mut s: State, url: str) needs { lxsdk.Native } {
+priv fn come_from(mut s: State, url: str) needs { lxsdk.Native } { song_comes(mut s, platform_song("a"), url) }
+
+priv fn song_comes(mut s: State, song: lxsdk.Song, url: str) needs { lxsdk.Native } {
     s.replay = .Some(0)
     s.replay_wait = .None
-    s.play_hit = .Some(platform_song("a"))
+    s.play_hit = .Some(song.clone())
     s.job = 9
     assert !fetch_link(mut s, url) && s.job == 10 && s.stream is .Some(_)
 }
@@ -144,6 +146,54 @@ test "a song plays before all of it is there, other requests go on beside it, an
         tidy_up(mut s)
         assert std.sys.Fs.exists(kept)?
         finish(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a clip, and a copy of a song whose length is not known, play once and are not kept, and a song that was kept at other qualities is asked for again" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (url, bytes) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}/a.wav", six_seconds()?)
+        // The file has six seconds.
+        for (length, copy, stays) in [("0:10", false, false), ("", true, false), ("0:07", true, true), ("0:07", false, true)] {
+            let song = lxsdk.Song { interval: length.clone(), ..platform_song("a") }
+            let s = State { songs_dir: open_songs(t.path()), queue: Queue { tracks: [track_of_song(song)], at: .Some(0) } }
+            s.out = .Some(playback.Engine.offline(44100)?)
+            if copy { s.play_for = .Some(song.clone()) }
+            song_comes(mut s, if copy { platform_song("b") } else { song.clone() }, url)
+            serve(door, "HTTP/1.1 200 OK\r\nContent-Length: ${bytes.len()}\r\n\r\n", bytes)?
+            assert runs(mut s, |s| s.playing && s.stream is .None) && s.length_ms == 6000
+            let (path, kept) = (s.queue.tracks[0].path.clone(), kept_file(s, track_of_song(song)))
+            assert std.sys.Fs.exists(kept)? == stays && s.fetched.contains(path) != stays
+            // Its platform's word for the length stays, so the next clip is known too.
+            assert s.queue.tracks[0].interval_ms == if length.is_empty() { 6000 } else { interval_ms_of(length) }
+            update(mut s, .PlayAt(0))
+            assert s.playing && s.queue.tracks[0].path == path
+            s.play_qualitys = ["flac"]
+            update(mut s, .PlayAt(0))
+            assert s.playing != stays && (s.replay_wait == .Some(0)) == stays
+            finish(mut s)
+            if stays { std.sys.Fs.remove(kept)? }
+        }
+    }
+}
+
+@tag("sdk-engine")
+test "of the songs that are not kept the files of the last five stay" {
+    provide { std.sys.Host, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = State {}
+        for i in 0u64..7 {
+            let path = std.path.join(t.path(), "$i.part")
+            std.sys.write_text(path, "")?
+            hold_file(mut s, path)
+            hold_file(mut s, path)
+        }
+        assert s.fetched.len() == 5 && std.sys.Fs.list(t.path())?.len() == 5 && !std.sys.Fs.exists(std.path.join(t.path(), "1.part"))?
     }
 }
 
