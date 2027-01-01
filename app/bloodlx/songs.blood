@@ -150,16 +150,24 @@ priv fn finish_stream(mut s: State, st: Stream) -> str needs { lxsdk.Native, std
     st.keep.clone()
 }
 
-/// Ends the download under way, if any. Its file goes soon after.
+/// Ends the download under way, if any. Its file goes soon after, or with the next song that plays when all of it was there already.
 pub fn drop_stream(mut s: State) needs { lxsdk.Native } {
-    if s.stream.take() is .Some(st) { st.get.end() }
+    let .Some(st) = s.stream.take() else { return }
+    if st.get.state() is .Whole { s.fetched.push(st.path.clone()) }
+    st.get.end()
 }
 
-/// A song that plays from the file it is kept in is the newest again, as the oldest go first.
-pub fn touch_song(mut s: State) needs { std.sys.Fs } {
+/// Once for each song that has begun to play. Of the online ones that are not kept no other has its file any longer, as they would fill the disk in a
+/// day of music: one that is played again is asked for again. One that is kept is the newest again, as the oldest go first.
+pub fn touch_song(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs } {
     let .Some(now) = s.queue.current() else { return }
-    if s.song is .None || now.path == s.touched || !now.path.ends_with(".song") { return }
+    if s.song is .None || now.path == s.touched { return }
     s.touched = now.path.clone()
+    for path in std.mem.take(mut s.fetched) {
+        if path != now.path { remove_song(path) }
+        // Windows does not delete a file that is open somewhere: it goes with a later song.
+        if playback.file_len(path) > 0 { s.fetched.push(path.clone()) }
+    }
     // shortcut: where the time cannot be set the songs go in the order they came, upgrade when a system refuses it.
-    let _ = try std.sys.Fs.set_times(now.path, .Now, .Now)
+    if now.path.ends_with(".song") { let _ = try std.sys.Fs.set_times(now.path, .Now, .Now) }
 }

@@ -100,6 +100,30 @@ test "an online song plays from its own file or the one it is kept in, and not f
     }
 }
 
+test "of the online songs that are not kept only the one that plays has its file, and one before it is asked for again" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let tone = std.sys.Fs.read("app/playback/testdata/tone.wav")?
+        let s = State { songs_dir: t.path().clone(), queue: Queue { at: .Some(0) } }
+        s.out = .Some(playback.Engine.offline(44100)?)
+        for (i, name) in [(0u64, "1.part"), (1u64, "歌.mp3")] {
+            let path = std.path.join(t.path(), name)
+            std.sys.Fs.write(path, tone)?
+            s.fetched.push(path.clone())
+            s.queue.tracks.push(Track { path: path.clone(), ..track_of_song(dav_song(name)) })
+            update(mut s, .PlayAt(i))
+            touch_song(mut s)
+            assert s.playing && s.queue.tracks[i].path == path && std.sys.Fs.list(t.path())?.len() == 1
+        }
+        update(mut s, .PlayAt(0))
+        assert !s.playing && s.replay_wait == .Some(0) && s.queue.tracks[0].path == ""
+        tidy_up(mut s)
+        assert std.sys.Fs.list(t.path())?.is_empty()
+        finish(mut s)
+    }
+}
+
 @tag("sdk-engine")
 test "a song plays before all of it is there, other requests go on beside it, and the next time it plays at once from the file it is kept in" {
     provide { std.sys.Host, playback.Native, lxsdk.Native } {
@@ -219,6 +243,18 @@ test "a song that is left takes its download with it, before it plays and after,
         assert runs(mut s, |s| s.streams)
         update(mut s, .PlayAt(2))
         assert s.playing && !s.streams && runs(mut s, |s| s.stream is .None)
+
+        // One that is whole by then goes with the next song that plays.
+        s.queue.at = .Some(0)
+        come_from(mut s, "$at/a.wav")
+        serve(door, "HTTP/1.1 200 OK\r\nContent-Length: ${song.len()}\r\n\r\n", song)?
+        while s.stream is .Some(st) && !(st.get.state() is .Whole) { playback.sleep_ms(5) }
+        update(mut s, .PlayAt(2))
+        assert runs(mut s, |s| s.stream is .None) && s.job == 0
+        while lxsdk.songs_run() { playback.sleep_ms(5) }
+        assert std.sys.Fs.list(t.path())?.len() == 1
+        touch_song(mut s)
+        assert s.playing && std.sys.Fs.list(t.path())?.is_empty()
 
         update(mut s, .PlayAt(0))
         assert s.replay_wait == .Some(0) && s.queue.tracks[0].path == ""
