@@ -244,6 +244,27 @@ test "an import and a self-test wait for the request before them" {
 }
 
 @tag("sdk-engine")
+test "files picked together are imported one after the other, and one that is no source is told and passed over" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = State { job: 4 }
+        let paths: Vec<str> = []
+        for name in ["甲", "", "乙"] {
+            paths.push(std.path.join(t.path(), "${paths.len()}.js"))
+            let head = if name.is_empty() { "" } else { "/*!\n * @name $name\n */\n" }
+            std.sys.write_text(paths[paths.len() - 1], "${head}lx.on(lx.EVENT_NAMES.request, function () {});\nlx.send(lx.EVENT_NAMES.inited, { sources: { tx: { name: 'tx', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } });\n")?
+        }
+        import_all(mut s, paths)
+        assert !begin_waiting(mut s) && s.import_more.len() == 3
+        s.job = 0
+        while begin_waiting(mut s) { settle(mut s) }
+        assert s.sources.len() == 2 && s.sources[0].name == "甲" && s.sources[1].name == "乙" && s.sources[1].path == paths[2]
+        assert toasts_said(s) == "1.js：这个文件没有 @name 头部，不是 LX 音源脚本，不能导入。" && s.import_more.is_empty() && s.job == 0
+    }
+}
+
+@tag("sdk-engine")
 test "whatever a server lets wait makes way for a song to play, and is asked for again after it" {
     provide { std.sys.Host, lxsdk.Native, playback.Native } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

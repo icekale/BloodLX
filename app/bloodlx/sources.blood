@@ -263,14 +263,29 @@ pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) -> bool {
     let .Some(source) = s.importing.take() else { return false }
     if list.is_empty() {
         s.import_step = 5
-        s.source_note = t(s.lang, "${source.name} 没有声明支持的平台，没有导入。", "${source.name} declares no platforms and was not imported.")
-        return false
+        return import_failed(mut s, t(s.lang, "${source.name} 没有声明支持的平台，没有导入。", "${source.name} declares no platforms and was not imported."))
     }
     s.import_step = 3
     s.source_note = t(s.lang, "已导入 ${source.name}，提供 ${list.len()} 个平台。", "Imported ${source.name}, offering ${list.len()} platforms.")
     s.sources.push(Source { offers: list, ..source })
     s.sources_dirty = true
     true
+}
+
+/// The files an import takes, as a file dialog's pattern: source scripts and LX backups.
+pub const IMPORT_PATTERN: str = "*.js;*.lxmc"
+
+/// Whether the file at `path` is one to import, by its name.
+pub fn is_import(path: str) -> bool { IMPORT_PATTERN.split(";").contains("*.${std.text.lower(extension_of(path))}") }
+
+/// Puts files that were picked or dropped in line to be imported, one after the other (begin_waiting).
+pub fn import_all(mut s: State, paths: [str]) { for path in paths { s.import_more.push(path.clone()) } }
+
+/// An import that failed: the sources page says why, and a toast does too while more files wait, as the next one's words take the place of these.
+priv fn import_failed(mut s: State, why: str) -> bool {
+    s.source_note = why.clone()
+    if !s.import_more.is_empty() { say_failed(mut s, "${std.path.file_name(s.source_path) ?? s.source_path}：$why") }
+    false
 }
 
 /// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy;
@@ -291,7 +306,7 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
         s.source_note = t(s.lang, "先输入音源文件、LX 备份的路径或 http(s) 地址。", "Enter the path of a source file or LX backup, or an http(s) address.")
         return false
     }
-    if path.ends_with(".lxmc") {
+    if std.text.lower(extension_of(path)) == "lxmc" {
         return import_backup(mut s, path)
     }
     if s.job != 0 {
@@ -321,8 +336,7 @@ priv fn import_backup(mut s: State, path: str) -> bool needs { std.sys.Fs } {
     let loved = lxmc_loved(path.clone())
     let lists = lxmc_lists(path, s.lang)
     if loved.is_none() && lists.is_none() {
-        s.source_note = t(s.lang, "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。", "This is not an LX backup, or it has no usable “My Favorites” list.")
-        return false
+        return import_failed(mut s, t(s.lang, "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。", "This is not an LX backup, or it has no usable “My Favorites” list."))
     }
     let added: u64 = 0
     match loved {
@@ -370,23 +384,18 @@ priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native,
     for i in 0..s.sources.len() {
         // shortcut: the same file typed two ways (a/b and a/./b) imports twice; upgrade when the path is normalized.
         if s.sources[i].path == path {
-            s.source_note = t(s.lang, "这个音源已经导入。", "This source is already imported.")
-            return false
+            return import_failed(mut s, t(s.lang, "这个音源已经导入。", "This source is already imported."))
         }
     }
     let text: Option<str> = try std.sys.Fs.read_text(path)
     let head = match text {
         .Some(t) => t
-        .None => {
-            s.source_note = t(s.lang, "读不到这个文件。", "This file cannot be read.")
-            return false
-        }
+        .None => return import_failed(mut s, t(s.lang, "读不到这个文件。", "This file cannot be read."))
     }
     // The LX header is the one format: a script without @name is not a source.
     let name = script_header(head.clone(), "name")
     if name.is_empty() {
-        s.source_note = t(s.lang, "这个文件没有 @name 头部，不是 LX 音源脚本，不能导入。", "This file has no @name header. It is not an LX source script and cannot be imported.")
-        return false
+        return import_failed(mut s, t(s.lang, "这个文件没有 @name 头部，不是 LX 音源脚本，不能导入。", "This file has no @name header. It is not an LX source script and cannot be imported."))
     }
     if !lxsdk.begin_probe(path.clone()) {
         s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
@@ -402,7 +411,11 @@ priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native,
 /// Starts the import or the self-test that waited for another request, once none runs. True when a request started.
 pub fn begin_waiting(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     if s.job != 0 { return false }
-    if s.import_waits { return begin_import(mut s) }
+    while s.import_waits || !s.import_more.is_empty() {
+        if !s.import_waits { s.source_path = s.import_more.remove(0) ?? "" }
+        // A backup is taken in at once, and what is no source starts nothing.
+        if begin_import(mut s) && s.job != 0 { return true }
+    }
     let path = s.check_waits.clone()
     s.check_waits = ""
     for i in 0..s.sources.len() { if s.sources[i].path == path { return begin_check(mut s, i) } }
@@ -602,7 +615,7 @@ priv fn poll_import(mut s: State) -> bool needs { lxsdk.Native } {
         .Failed { message } => {
             s.importing = .None
             s.import_step = 5
-            s.source_note = t(s.lang, "导入失败：${message}", "Import failed: ${message}")
+            let _ = import_failed(mut s, t(s.lang, "导入失败：${message}", "Import failed: ${message}"))
         }
     }
     s.job = 0
