@@ -52,6 +52,15 @@ assert.deepEqual(album.value.info, { mid: '000MkMni19ClKG', name: '叶惠美', i
 assert.deepEqual(await call({ GetAlbum: { req: { code: 2001 } } }, 'tx.pages', 'album', '1'), failed('QQ音乐没有给出结果（2001）。'));
 assert.deepEqual(await call({}, 'tx.pages', 'artists', '张惠妹', 1), failed('curl: (7) no answer'));
 
+// The radios in their groups, and the songs of one: its first ones and those that follow are asked for differently.
+const radio = { id: 199, title: '热歌', listenNum: 34272, pic_url: 'https://y.gtimg.cn/r.jpg' };
+assert.deepEqual(await call({ GetRadiolist: { req: { code: 0, data: { radio_list: [{ title: '热门', list: [radio, null] }, { title: '最近', list: [] }] } } } }, 'tx.pages', 'radios'), page({ groups: [{ name: '热门', list: [{ id: 199, name: '热歌', img: 'https://y.gtimg.cn/r.jpg', play_count: 34272 }] }, { name: '最近', list: [] }] }));
+for (const [first, asked] of [[true, 1], [false, 0]]) {
+  const { value } = await call({ [`"id":199,"firstplay":${asked},`]: { req: { code: 0, data: { tracks: [song, null, odd] } } } }, 'tx.pages', 'radio', 199, first);
+  assert.deepEqual(value.list.map((s) => s.songmid), ['001n4C3p1yv0FU']);
+}
+assert.deepEqual(await call({ get_radio_track: { req: { code: 1000, data: { tracks: [] } } } }, 'tx.pages', 'radio', 99, true), failed('QQ音乐没有给出结果（1000）。'));
+
 // The second page of a search and of an artist: the numbers that ask for it are the key of the answer.
 const second = (type) => `t=${type}&p=2&n=30&w=${encodeURIComponent('张惠妹')}&`;
 const amei = { mid: '003JGrNQ3RjelA', name: '张惠妹', img: 'https://y.gtimg.cn/music/photo_new/T001R500x500M000003JGrNQ3RjelA.jpg', song_count: 686, album_count: 59 };

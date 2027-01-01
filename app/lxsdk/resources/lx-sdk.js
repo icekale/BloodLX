@@ -2824,6 +2824,16 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
           song_count: tracks.totalNum
         }
       };
+    },
+    // The radios, in their groups.
+    async radios() {
+      const d = await ask("pf.radiosvr", "GetRadiolist", { ct: "24" });
+      return { groups: each(d.radio_list, (g) => ({ name: g.title, list: each(g.list, (r) => ({ id: r.id, name: r.title, img: r.pic_url, play_count: r.listenNum })) })) };
+    },
+    // The next few songs of a radio, others at each call: five as a rule, whatever `num` says, and sometimes none. `first`: it was just turned on.
+    async radio(id, first) {
+      const { tracks } = await ask("mb_track_radio_svr", "get_radio_track", { id, firstplay: first ? 1 : 0, num: 15 });
+      return { list: songs(tracks) };
     }
   };
 
