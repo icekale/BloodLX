@@ -268,3 +268,144 @@ test "without songs the page says so and how to add some, and emptying the downl
         assert erases
     }
 }
+
+// ---- What the files say ----
+
+/// Writes a song with these names in its tags, of 1 s.
+priv fn write_song(path: str, title: str, singer: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tag = id3_tag(4, [("TIT2", put([[3u8], utf(title)])), ("TPE1", put([[3u8], utf(singer)])), ("TALB", put([[3u8], utf("Album")]))])
+    std.sys.Fs.write(path, put([tag, mp3_frames(39)]))?
+}
+
+/// Goes round as the window's loop does until the thread has read the files of `s`.
+priv fn read_files(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, tray.Native, std.tasks.Tasks } {
+    let asks: std.sync.Channel<Vec<str>> = std.sync.Channel.unbounded()
+    defer asks.release()
+    let got: std.sync.Channel<Vec<(str, Option<Tags>)>> = std.sync.Channel.unbounded()
+    defer got.release()
+    scope {
+        let thread = fork { tags_work(asks, got) }
+        defer thread.join_ok()
+        defer asks.close()
+        let _ = tags_tick(mut s, asks, got)
+        while s.local.reading > 0 { let _ = tags_tick(mut s, asks, got) }
+    }
+}
+
+priv fn names_in(list: [Track]) -> str {
+    let out: Vec<str> = []
+    for tr in list { out.push("${tr.singer}: ${tr.name} (${tr.album}) ${format_interval(tr.interval_ms)}") }
+    std.text.join(out, " | ")
+}
+
+test "what the files say comes to their songs in every list, while the rows, the ticks and the song that plays stay where they are" {
+    provide { std.sys.Host, tray.Native, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-names")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Sorted by their titles they would stand the other way round.
+        for (file, title, singer) in [("1", "夜曲", "甲/乙"), ("2", "Mike", ""), ("3. Some - One", "", "")] {
+            write_song(std.path.join(t.path(), "$file.mp3"), title, singer)?
+        }
+        let s = State { page: .Local, music_dir: t.path() }
+        assert load_music_dir(mut s) && names_in(s.library) == ": 1 () --:-- | : 2 () --:-- | Some: One () --:--"
+        // The first one is in every list, and so is a song of a platform that was fetched to the same file.
+        let (first, ids) = (s.library[0].clone(), ids_of(s.library))
+        s.mine = [UserList { name: "m", tracks: Vec.new() }]
+        every_list(mut s, |mut list: Vec<Track>| -> () {
+            list.push(first.clone())
+            list.push(Track { id: "kw:1", name: "Named there", source: "kw", path: first.path.clone() })
+        })
+        s.library.truncate(3)
+        s.queue.at = .Some(0)
+        take_mark(mut s, .Row(2))
+        read_again(mut s)
+        assert s.local.unread.len() == 3
+        read_files(mut s)
+        assert ids_of(s.library) == ids && names_in(s.library) == "甲、乙: 夜曲 (Album) 0:01 | : Mike (Album) 0:01 | Some: One (Album) 0:01"
+        assert ids_of(marked(s)) == "local:${std.path.join(t.path(), "3. Some - One.mp3")}"
+        let n = 0u64
+        every_list(mut s, |mut list: Vec<Track>| -> () {
+            if list.len() == 2 && names_in(list) == "甲、乙: 夜曲 (Album) 0:01 | : Named there () --:--" { n += 1 }
+        })
+        assert n == 11 && s.queue.at == .Some(0)
+        // The search finds the songs of the user's lists by these names.
+        for words in ["夜曲", "乙 album"] { assert own_songs(s, words, false, 9).0.len() == 1 }
+        assert own_songs(s, "mike", false, 9).0.is_empty()
+    }
+}
+
+test "a file that changed is read again when the user has the folder read again, and one opened anew after the list was emptied is read too" {
+    provide { std.sys.Host, tray.Native, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-reread")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "a.mp3")
+        write_song(path, "One", "")?
+        let s = State { page: .Local }
+        import_files(mut s, [path.clone()])
+        read_files(mut s)
+        assert names_in(s.library) == ": One (Album) 0:01" && names_in(s.local.opened) == names_in(s.library)
+        write_song(path, "Two", "Singer")?
+        let cover = Wanted { img: cover_of(s.library[0]), size: .Row }
+        let shown = pics_want(mut s.pics, [cover.clone()], 0)
+        hold(mut s.pics, cover, 7, 100)
+        assert pics_ask(mut s.pics, shown, false).is_empty()
+        rescan(mut s, false)
+        // The row says what it said until then, and its picture is read again as well.
+        assert s.library[0].name == "One" && pics_ask(mut s.pics, shown, false).len() == 1
+        read_files(mut s)
+        assert names_in(s.library) == "Singer: Two (Album) 0:01"
+        clear_library(mut s)
+        import_files(mut s, [path])
+        assert names_in(s.library) == ": a () --:--"
+        read_files(mut s)
+        assert names_in(s.library) == "Singer: Two (Album) 0:01"
+        // What is known of a file that is gone stays with its song.
+        std.sys.Fs.remove(s.library[0].path)?
+        read_again(mut s)
+        read_files(mut s)
+        assert names_in(s.library) == "Singer: Two (Album) 0:01"
+    }
+}
+
+test "a downloaded song has the length its file says, and where that says no title the names the download gave it" {
+    provide { std.sys.Host, tray.Native, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-saved-names")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        write_song(std.path.join(t.path(), "50 Cent - Song.mp3"), "", "")?
+        let s = State { page: .Local, download_dir: t.path() }
+        s.local.tab = .Saved
+        let _ = look_local(mut s)
+        read_files(mut s)
+        assert names_in(s.local.saved) == "50 Cent: Song (Album) 0:01"
+        // The page shown again does not have it read again.
+        for page in [Page.Home, .Local] {
+            s.page = page
+            let _ = look_local(mut s)
+        }
+        assert names_in(s.local.saved) == "50 Cent: Song (Album) 0:01" && s.local.unread.is_empty()
+    }
+}
+
+test "the thread reads the songs asked for last first, and ends with the window though files are left" {
+    provide { std.sys.Host, tray.Native, std.tasks.PoolTasks } {
+        let asks: std.sync.Channel<Vec<str>> = std.sync.Channel.unbounded()
+        defer asks.release()
+        let got: std.sync.Channel<Vec<(str, Option<Tags>)>> = std.sync.Channel.unbounded()
+        defer got.release()
+        let _ = asks.try_send(["a", "b", "c"])
+        let _ = asks.try_send(["x", "y"])
+        scope {
+            let thread = fork { tags_work(asks, got) }
+            defer thread.join_ok()
+            defer asks.close()
+            let out: Vec<str> = []
+            while out.len() < 5 { for (path, tags) in got.recv()? { out.push(if tags is .None { path.clone() } else { "" }) } }
+            assert std.text.join(out, " ") == "a x y b c"
+            let _ = asks.try_send(Vec.filled(1_000_000, "z"))
+            let _ = got.recv()?
+        }
+        let n = 0u64
+        while got.try_recv() is .Ok(more) { n += more.len() }
+        assert n < 900_000
+    }
+}

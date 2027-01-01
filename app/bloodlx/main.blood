@@ -1619,11 +1619,19 @@ pub fn main() -> u8 {
             defer asks.release()
             let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
             defer got.release()
+            read_again(mut s)
+            let files: std.sync.Channel<Vec<str>> = std.sync.Channel.unbounded()
+            defer files.release()
+            let said: std.sync.Channel<Vec<(str, Option<Tags>)>> = std.sync.Channel.unbounded()
+            defer said.release()
             provide { std.tasks.PoolTasks } {
                 scope {
-                    let thread = fork { provide { std.sys.Host } { pics_work(covers, asks, got) } }
+                    let thread = fork { provide { std.sys.Host, tray.Native } { pics_work(covers, asks, got) } }
                     defer thread.join_ok()
                     defer pics_end(asks)
+                    let reader = fork { provide { std.sys.Host, tray.Native } { tags_work(files, said) } }
+                    defer reader.join_ok()
+                    defer files.close()
                     // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are
                     // (learn), gets the covers the window shows, and leaves some events out. Without anything to do it comes round 60 times a second.
                     let wanted: Vec<Wanted> = Vec.new()
@@ -1660,7 +1668,8 @@ pub fn main() -> u8 {
                             if learn_press(mut s, scene.pressed()) { scene.invalidate() }
                         }
                         if !open { break }
-                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host)
+                        let named = tags_tick(mut s, files, said)
+                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
                         if learn(mut s, scene) || read || came { scene.invalidate() }
                         if wants_clock(s) { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
