@@ -8,7 +8,7 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 
 ## 功能
 
-版本 0.1.0，Windows x64 和 macOS arm64。细节和已知限制见 [docs/SPEC.md](docs/SPEC.md)。
+版本 0.1.1，Windows x64 和 macOS arm64。细节和已知限制见 [docs/SPEC.md](docs/SPEC.md)。
 
 - **本地音乐**：“本地与下载”页有“导入文件”“导入文件夹”和“重新扫描”，导入的歌下次启动还在。歌名、歌手、专辑、时长、封面和歌词读自歌曲文件里的标签，没有歌名时用文件名。也可以在启动时传入文件，在 Windows 上还可以把文件或文件夹拖进窗口，或拖到 `BloodLX.exe` 上，这些会直接播放；启动时只给一个文件夹的话，它是这次的“本地音乐”，不自动播放。程序只开一个：再次启动会显示已经打开的窗口，并把文件交给它。
 - **格式**：WAV、FLAC、MP3，以及 AAC-LC 的 M4A 和 AAC。OGG、ALAC、HE-AAC 不支持。
@@ -22,7 +22,7 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 
 设置和音源记录保存在 `Bloodlx` 文件夹里（Windows 在 `%APPDATA%`，其它系统在 `~/.config`）。文件损坏读不了时，原文件改名为 `config.json.broken-1`（或 `sources.json.broken-1`）留在原处，不会被覆盖；连改名也不行时（例如被别的程序占用），这次运行的更改不保存，原文件不动。哪一种都在播放栏里说。
 
-安装包没有签名：Windows 可能提示“Windows 已保护你的电脑”，点“更多信息”›“仍要运行”；如果提示缺少 `VCRUNTIME140.dll`，先装微软的 [Visual C++ 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)；macOS 第一次打开会被拦下，在“系统设置 › 隐私与安全性”里点“仍要打开”。
+安装包没有签名：Windows 可能提示“Windows 已保护你的电脑”，点“更多信息”›“仍要运行”；macOS 第一次打开会被拦下，在“系统设置 › 隐私与安全性”里点“仍要打开”。
 
 ```sh
 bloodlx ~/Music      # 扫描该文件夹下的音乐并打开窗口

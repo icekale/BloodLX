@@ -1000,7 +1000,7 @@ const char *lx_probe(const char *script_path) {
 
 /* Calls the script's musicUrl for one song. `request_json` is {"source", "quality", "musicInfo"}.
  * Prints {"ok":true,"value":...} with the script's answer, or {"ok":false,"error":...}. */
-const char *lx_resolve(const char *script_path, const char *request_json) {
+static const char *lx_resolve(const char *script_path, const char *request_json) {
     g_out[0] = 0;
     g_err[0] = 0;
     JSContext *ctx = NULL;
