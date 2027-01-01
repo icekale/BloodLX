@@ -37,7 +37,7 @@ app/bloodlx/             桌面应用包
   package.blood          包清单和版本号
   main.blood             入口：窗口的循环、状态和消息
   shell.blood            侧栏、播放栏和页面外的框；每个页面在自己的文件里
-  model/                 曲目、队列、歌词、标签、本地曲库扫描（不依赖 ui，可单测）
+  model/                 曲目、队列、歌词、标签、封面的颜色、本地曲库扫描（可单测）
 app/playback/            播放和独占输出（miniaudio）
 app/aac/                 AAC 解码
 app/lxsdk/               LX 自定义音源、平台搜索和下载（QuickJS-ng、系统 curl）
