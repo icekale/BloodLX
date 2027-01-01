@@ -1,0 +1,248 @@
+/// Playlists, charts, albums and artists of the network: what their cards show, and what their pages hold.
+namespace bloodlx
+
+/// What a card opens.
+@derive(Copy, Eq)
+pub enum Kind {
+    List
+    Board
+    Album
+    Artist
+    /// The songs of the day, which the home page drew (Net.daily).
+    Daily
+}
+
+/// What a card knows of its playlist, chart, album or artist. The page opened from the card shows it at once, before the songs have come.
+/// Texts the platform did not give are "".
+@derive(Eq)
+pub struct Head {
+    pub kind: Kind
+    /// The platform's id: a playlist's or a chart's number, the mid of an album or an artist.
+    pub id: str
+    pub name: str
+    /// Who made it: a playlist's author, an album's singers.
+    pub by: str = ""
+    /// The address of its picture.
+    pub pic: str = ""
+    /// Its description.
+    pub words: str = ""
+    /// How often it was played, as the platform writes it (158.8万).
+    pub plays: str = ""
+    /// How many songs it has.
+    pub count: str = ""
+    /// How many albums an artist has.
+    pub albums: str = ""
+    /// The day an album came out (2003-07-31), or how often a chart is renewed (每日更新).
+    pub date: str = ""
+    /// An album's record company.
+    pub company: str = ""
+}
+
+/// Whether two cards open the same page: a card may know less than the page's own answer.
+pub fn Head.same(h: Head, other: Head) -> bool { h.kind == other.kind && h.id == other.id }
+
+pub fn head_of_list(l: lxsdk.SongList) -> Head {
+    Head { kind: .List, id: l.id.clone(), name: l.name.clone(), by: l.author.clone(), pic: l.img.clone(), words: l.desc.clone(), plays: l.play_count.clone(), count: l.song_count.clone() }
+}
+
+pub fn head_of_board(b: lxsdk.Board) -> Head {
+    Head { kind: .Board, id: b.bangid.clone(), name: b.name.clone(), pic: b.img.clone(), words: b.desc.clone(), plays: b.play_count.clone(), date: b.update.clone() }
+}
+
+pub fn head_of_album(a: lxsdk.Album) -> Head {
+    Head { kind: .Album, id: a.mid.clone(), name: a.name.clone(), by: a.singer.clone(), pic: a.img.clone(), words: a.desc.clone(), count: a.song_count.clone(), date: a.date.clone(), company: a.company.clone() }
+}
+
+pub fn head_of_artist(a: lxsdk.Artist) -> Head {
+    Head { kind: .Artist, id: a.mid.clone(), name: a.name.clone(), pic: a.img.clone(), words: a.desc.clone(), count: a.song_count.clone(), albums: a.album_count.clone() }
+}
+
+/// Takes over what the page's own answer says. What it leaves out stays as the card had it.
+pub fn Head.fill(mut h: Head, from: Head) {
+    if !from.name.is_empty() { h.name = from.name.clone() }
+    if !from.by.is_empty() { h.by = from.by.clone() }
+    if !from.pic.is_empty() { h.pic = from.pic.clone() }
+    if !from.words.is_empty() { h.words = from.words.clone() }
+    if !from.plays.is_empty() { h.plays = from.plays.clone() }
+    if !from.count.is_empty() { h.count = from.count.clone() }
+    if !from.albums.is_empty() { h.albums = from.albums.clone() }
+    if !from.date.is_empty() { h.date = from.date.clone() }
+    if !from.company.is_empty() { h.company = from.company.clone() }
+}
+
+/// What the page of an artist lists: the songs heard most, the newest ones, or the albums.
+@derive(Copy, Eq)
+pub enum ArtistTab { Hot, Newest, Albums }
+
+/// The playlist, chart, album or artist on its page.
+pub struct Shelf {
+    pub head: Head = Head { kind: .List, id: "", name: "" }
+    pub songs: Paged<Track> = Paged {}
+    /// An artist's newest songs and albums, which are asked for when their tab is opened first, and the tab chosen last: the next artist's page opens
+    /// on it.
+    pub newest: Paged<Track> = Paged {}
+    pub albums: Paged<Head> = Paged {}
+    pub tab: ArtistTab = .Hot
+}
+
+/// What an artist's page lists now. While its id is looked up by its name, or was not found, that answer stands where the songs heard most do, and so do
+/// the songs of every other page.
+pub fn open_tab(s: State) -> ArtistTab { if s.shelf.head.kind != .Artist || s.shelf.head.id.is_empty() { .Hot } else { s.shelf.tab } }
+
+/// Whether the page shows an artist's albums in place of songs.
+pub fn on_works(s: State) -> bool { s.page == .Shelf && open_tab(s) == .Albums }
+
+/// Runs `body` over the songs of the playlist, chart, album or artist: the day's are those of the page 首页, and an artist's go by the tab.
+pub fn with_shelf<R>(s: State, body: |Paged<Track>| -> R) -> R {
+    if s.shelf.head.kind == .Daily { body(s.net.daily) } else if open_tab(s) == .Newest { body(s.shelf.newest) } else { body(s.shelf.songs) }
+}
+
+/// What the buttons 播放 and 随机播放 play: the songs of the page's rows, and an artist's songs heard most over the albums and while the newest are not here.
+pub fn head_songs(s: State) -> Vec<Track> {
+    let songs = table_list(s)
+    if songs.is_empty() && s.page == .Shelf { s.shelf.songs.list.clone() } else { songs }
+}
+
+/// A page the user can go back to, as it was left.
+pub struct Place {
+    pub page: Page
+    pub mine: u64 = 0
+    pub tab: FindTab = .All
+    pub shelf: Shelf = Shelf {}
+    pub y: f32 = 0.0
+}
+
+/// How many pages can be gone back to.
+const TRAIL: u64 = 64
+
+/// Goes to page `p` on top of the one shown, which Back returns to.
+pub fn go_on(mut s: State, p: Page) {
+    let left = Place { page: s.page, mine: s.mine_open, tab: s.find_tab, shelf: s.shelf.clone(), y: s.panes[Area.Page.ix()].y }
+    s.trail.push(left)
+    // The first page stays, as its row in the sidebar is lit.
+    if s.trail.len() > TRAIL { let _ = s.trail.try_remove(1) }
+    turn_to(mut s, p)
+}
+
+/// The page the sidebar opened, which the ones since were opened from, and which of the user's playlists it is when it shows one.
+pub fn root_page(s: State) -> (Page, u64) { if s.trail.is_empty() { (s.page, s.mine_open) } else { (s.trail[0].page, s.trail[0].mine) } }
+
+/// Opens page `p` from the sidebar. The one that shows already (`there`) stays as it was left, as in Lilt: only what lies over it closes.
+pub fn go_to(mut s: State, p: Page, there: bool) { if there && s.page == p && s.trail.is_empty() { uncover(mut s) } else { root_to(mut s, p) } }
+
+/// Shows page `p` as the sidebar does: the pages before it are forgotten, and how far down the tabs of the search and of the square were left.
+pub fn root_to(mut s: State, p: Page) {
+    s.trail = Vec.new()
+    s.finder.ys = [0.0; 6]
+    for i in 0..s.net.seen.len() { s.net.seen[i].y = 0.0 }
+    s.net.square_y = 0.0
+    turn_to(mut s, p)
+}
+
+/// Closes what lies over the page.
+pub fn uncover(mut s: State) {
+    s.now_open = false
+    s.pop = .None
+}
+
+/// Shows page `p` from its top, with nothing ticked or open on it.
+pub fn turn_to(mut s: State, p: Page) {
+    s.page = p
+    // The next start opens the page that was open last.
+    if s.start_page == 2 { s.config_dirty = true }
+    uncover(mut s)
+    s.finder.jump = ""
+    s.finder.lit_at = 0
+    shut_tips(mut s)
+    if p == .Search { back_to_find(mut s) }
+    // The settings say what the songs and covers from the net take now.
+    if p == .Settings { s.pics.tidy = .Some(s.cache_mb) }
+    fresh(mut s)
+    // Its end may be in sight already; nothing else is on its way that would ask for more.
+    s.net.grown = 2
+}
+
+/// The page shows other songs than before: nothing on it is ticked, picked or open, and it starts at its top.
+pub fn fresh(mut s: State) {
+    s.marks = Marks {}
+    s.panes[Area.Page.ix()] = Pane { visit: s.panes[Area.Page.ix()].visit + 1 }
+    // A hot search that was pressed went with its list, and does not say that the pointer has left it.
+    s.panes[Area.Hot.ix()].hot = false
+    s.prefs.to_group = ""
+    // The keyboard may be where the words of the new page's head stand now: they stay shut until it comes there anew.
+    s.reading = Reading { of: s.ring, shut: true }
+}
+
+/// Opens the playlist, chart, album or artist of a card. One whose id is not known is looked up by its name (need_shelf). If its page shows already
+/// only what lies over that closes.
+pub fn open_head(mut s: State, h: Head) {
+    let on = s.shelf.head
+    let known = if h.id.is_empty() { h.kind == on.kind && h.name == on.name && h.by == on.by } else { on.same(h) }
+    if s.page == .Shelf && known { return uncover(mut s) }
+    go_on(mut s, .Shelf)
+    s.shelf = Shelf { head: h.clone(), tab: s.shelf.tab }
+}
+
+/// Plays a playlist, chart, album or artist from its first song. What is not here is asked for first, before all else.
+pub fn play_head(mut s: State, h: Head) needs { playback.Native } {
+    if h.kind == .Daily { return play_list(mut s, s.net.daily.list.clone()) }
+    if s.page == .Shelf && s.shelf.head.same(h) && !s.shelf.songs.list.is_empty() { return play_list(mut s, s.shelf.songs.list.clone()) }
+    s.net.play = .Some(h.clone())
+    let w: Want = .Play(h.kind, h.id.clone())
+    s.net.wants.retain(|x| !(x is .Play(_, _)))
+    if !(s.net.asking == .Some(w.clone()) && !s.net.halted) { let _ = try s.net.wants.insert(0, w) }
+}
+
+pub fn can_go_back(s: State) -> bool { s.now_open || !s.trail.is_empty() }
+
+/// Closes the play page, or goes back to the page before this one, at the place it was left.
+pub fn go_back(mut s: State) {
+    if s.now_open {
+        s.now_open = false
+        return
+    }
+    let .Ok(p) = try s.trail.pop() else { return }
+    if s.page == .Square { s.net.square_y = s.panes[Area.Page.ix()].y }
+    turn_to(mut s, p.page)
+    s.mine_open = std.num.min(p.mine, if s.mine.is_empty() { 0 } else { s.mine.len() - 1 })
+    s.find_tab = p.tab
+    let tab = s.shelf.tab
+    s.shelf = p.shelf.clone()
+    if s.shelf.head.kind != .Artist { s.shelf.tab = tab }
+    // Its question was dropped when the page was left (useful).
+    if s.shelf.songs.load == .Coming { s.shelf.songs.reset() }
+    if s.shelf.newest.load == .Coming { s.shelf.newest.reset() }
+    if s.shelf.albums.load == .Coming { s.shelf.albums.reset() }
+    // How far it goes is not known before it is drawn, and it goes as far as when it was left.
+    s.panes[Area.Page.ix()].y = p.y
+}
+
+/// Which of the user's playlists the playlist, chart or album of the page is kept as.
+/// shortcut: known by its name, upgrade when the lists of the user keep the id they came from.
+pub fn kept_at(s: State) -> Option<u64> {
+    for k in 0..s.mine.len() { if s.mine[k].name == s.shelf.head.name { return .Some(k) } }
+    .None
+}
+
+/// The heart of the page: keeps the playlist, chart or album with its songs as a playlist of the user's own, or lets that go. One that holds other
+/// songs by now may be the user's work, so letting it go is asked first.
+pub fn keep_shelf(mut s: State) needs { playback.Native } {
+    let songs = s.shelf.songs.list.clone()
+    if s.page != .Shelf || songs.is_empty() { return }
+    let album = s.shelf.head.kind is .Album
+    match kept_at(s) {
+        .None => {
+            add_list(mut s, UserList { name: s.shelf.head.name.clone(), tracks: songs })
+            say(mut s, if album { t(s.lang, "已收藏专辑", "Album saved") } else { t(s.lang, "已收藏歌单", "Playlist saved") })
+        }
+        .Some(k) => {
+            let kept = s.mine[k].tracks
+            let same = kept.len() == songs.len()
+            for i in 0..std.num.min(kept.len(), songs.len()) { if kept[i].id != songs[i].id { same = false } }
+            if !same { return take_layer(mut s, .Ask(.DeleteList(k))) }
+            remove_list(mut s, k)
+            say(mut s, t(s.lang, "已取消收藏", "Removed from your playlists"))
+        }
+    }
+    s.config_dirty = true
+}

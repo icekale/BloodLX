@@ -1,4 +1,4 @@
-/// The online lyric of a song with no .lrc beside it: which hit of the platform's search is the song, and the lines of its lyric.
+/// The online lyric of a song without words of its own: which hit of the platform's search is the song, and the lines of its lyric.
 /// The rule is pure and tested in lyric_online_tests.blood; the requests are in search.blood.
 namespace bloodlx
 
@@ -9,17 +9,20 @@ pub struct OnlineLyric {
 }
 
 /// A name or singer as the match compares it: full-width forms are folded to ASCII, a bracketed suffix such as "(Live)" or
-/// "[remastered]" is left off, then the letters are lower case and spaces and punctuation are dropped.
-pub fn match_key(s: str) -> str {
+/// "[remastered]" is left off, then the letters are lower case, spaces and punctuation are dropped, and Traditional characters are Simplified ones.
+pub fn match_key(s: str) -> str { key_of(s, false) }
+
+/// The same with the bracketed suffix kept when `whole` is set.
+priv fn key_of(s: str, whole: bool) -> str {
     let cps: Vec<u32> = Vec.new()
     for c: u32 in s.chars() {
         cps.push(if c >= 0xFF01 && c <= 0xFF5E { c - 0xFEE0 } else if c == 0x3000 { 32 } else { c })
     }
-    let cut = bracket_suffix_at(cps)
+    let cut = if whole { 0 } else { bracket_suffix_at(cps) }
     let stop = if cut == 0 { cps.len() } else { cut }
     let out = ""
     for i in 0..stop {
-        if is_word(cps[i]) { out.push(std.text.from_scalar(cps[i])) }
+        if is_word(cps[i]) { out.push(simplified(std.text.from_scalar(cps[i]))) }
     }
     std.text.lower(out)
 }
@@ -53,42 +56,93 @@ priv fn is_word(c: u32) -> bool {
     !punct
 }
 
-/// Whether a hit is the song: the names are equal after match_key (and not empty), and the singers match, one containing the other.
-/// shortcut: a local song has no singer tag yet, so its singer is "" and then matches any singer, upgrade when the tags are read.
-/// shortcut: singers written in different scripts (Traditional or Simplified Chinese, or a romanised name) never match, so the song shows no lyric; upgrade when a script fold of the names is added.
+/// The singers who are known, one by one; a file may call its singer "unknown". The names are Lilt's.
+priv fn known_singers(singer: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for name in split_singers([singer.clone()]) {
+        match std.text.lower(name) {
+            "unknown" | "unknown artist" | "未知" | "未知歌手" | "未知艺术家" => {}
+            _ => out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// What a platform is searched for to find a song: its name and its first singer, as in Lilt.
+pub fn song_query(song: Track) -> str {
+    if known_singers(song.singer).get_cloned(0) is .Some(by) { "${song.name} $by" } else { song.name.clone() }
+}
+
+/// Whether a hit is the song: the names are equal after match_key (and not empty), and they have a singer in common, the one name containing the
+/// other. A singer who is not known may be any.
+/// shortcut: a singer written in two alphabets (Jay Chou, 周杰伦) never matches, so the song shows no lyric, upgrade when a table of such names is at hand.
 pub fn name_matches(name: str, singer: str, hit_name: str, hit_singer: str) -> bool {
     let key = match_key(name)
     if key.is_empty() || key != match_key(hit_name) { return false }
-    let artist = match_key(singer)
-    let hit_artist = match_key(hit_singer)
-    artist.contains(hit_artist) || hit_artist.contains(artist)
-}
-
-/// The index of the first hit that name_matches, or None when no hit does.
-pub fn first_match(name: str, singer: str, hits: [lxsdk.Song]) -> Option<u64> {
-    for i in 0..hits.len() {
-        if name_matches(name, singer, hits[i].name, hits[i].singer) { return .Some(i) }
+    let (here, there) = (known_singers(singer), known_singers(hit_singer))
+    for a in here {
+        for b in there {
+            let (a, b) = (match_key(a), match_key(b))
+            if a.contains(b) || b.contains(a) { return true }
+        }
     }
-    .None
+    here.is_empty() || there.is_empty()
 }
 
-/// The track at `path` in the queue, or None when it is not there.
-pub fn track_at(tracks: [Track], path: str) -> Option<Track> {
-    for i in 0..tracks.len() {
-        if tracks[i].path == path { return .Some(tracks[i].clone()) }
+/// Whether a name says that nobody sings on it: such a hit has no words.
+priv fn voiceless(name: str) -> bool { name.contains("伴奏") || name.contains("纯音乐") || std.text.lower(name).contains("instrumental") }
+
+/// The index of the hit that is the song, or None: of those that name_matches the first that is as long as the song, give or take 3 seconds, else
+/// the nearest. More than 12 seconds off it is another recording, as in Lilt: its words would come at the wrong times. Where no singer is known, only
+/// the length tells one song from another of its name: it has to be known, and right to 5 seconds. An accompaniment is the song only of its own kind.
+pub fn first_match(song: Track, hits: [lxsdk.Song]) -> Option<u64> {
+    let found: Option<u64> = .None
+    let least: u64 = if known_singers(song.singer).is_empty() { 5_001 } else { 12_001 }
+    for i in 0..hits.len() {
+        if !name_matches(song.name, song.singer, hits[i].name, hits[i].singer) || voiceless(hits[i].name) && !voiceless(song.name) { continue }
+        let (a, b) = (song.interval_ms, interval_ms_of(hits[i].interval))
+        let off = if a == 0 || b == 0 { 12_000 } else { std.num.max(if a > b { a - b } else { b - a }, 3_000) }
+        if off < least {
+            found = .Some(i)
+            least = off
+        }
+    }
+    found
+}
+
+/// The singers who are known, as match_key has them, in one order.
+pub fn singer_keys(singer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in known_singers(singer) { out.push(match_key(name)) }
+    out.sort()
+    out
+}
+
+/// The index of the first hit that is the same recording as the song, so that it can play in the song's place, or None. This is stricter than
+/// first_match, which looks for words: a bracketed suffix counts, since "(Live)" or "(DJ版)" is another recording, all singers have to be the same,
+/// and the lengths are within 5 seconds of each other when both are known.
+pub fn copy_of(song: Track, hits: [lxsdk.Song]) -> Option<u64> {
+    let (name, singers) = (key_of(song.name, true), singer_keys(song.singer))
+    if name.is_empty() || singers.is_empty() { return .None }
+    for i in 0..hits.len() {
+        let (a, b) = (song.interval_ms, interval_ms_of(hits[i].interval))
+        let off = if a == 0 || b == 0 { 0 } else if a > b { a - b } else { b - a }
+        if off <= 5_000 && key_of(hits[i].name, true) == name && singer_keys(hits[i].singer) == singers { return .Some(i) }
     }
     .None
 }
 
 /// An online lyric as lines: its text and its translation, each read by parse_lrc, the two merged in time order and paired by
-/// pair_translations. The text's own line comes first when both start together.
-pub fn online_lines(text: str, translated: str) -> Vec<LrcLine> {
+/// pair_translations. The text's own line comes first when both start together. `timed` is the text once more with the times of its words, or "".
+pub fn online_lines(text: str, translated: str, timed: str) -> Vec<LrcLine> {
     let orig = parse_lrc(text)
-    // A blank translation line carries no words, so it is no line of the lyric; the text's own blank line marks a gap and stays.
+    time_words(mut orig, parse_lrc(timed))
+    // A blank translation line carries no words, so it is no line of the lyric, nor does QQ's "//" for a line without one; the text's own blank
+    // line marks a gap and stays.
     let all = parse_lrc(translated)
     let tr: Vec<LrcLine> = Vec.new()
     for i in 0..all.len() {
-        if !all[i].text.is_empty() { tr.push(all[i].clone()) }
+        if !all[i].text.is_empty() && all[i].text != "//" { tr.push(all[i].clone()) }
     }
     let both: Vec<LrcLine> = Vec.new()
     let i: u64 = 0
@@ -103,4 +157,21 @@ pub fn online_lines(text: str, translated: str) -> Vec<LrcLine> {
         }
     }
     pair_translations(both)
+}
+
+/// Gives the lines of a lyric the times of their words from `timed`, the lines as the platform writes them with those times: each from the one that
+/// starts at the same moment and says the same. Of more than LRC_MAX_STAMPS that start together the first are looked at, so a hostile file is quick too.
+priv fn time_words(mut lines: Vec<LrcLine>, timed: [LrcLine]) {
+    let sung: Vec<(str, Vec<LrcWord>)> = []
+    for l in timed { sung.push(timed_words(l.text, l.start)) }
+    let first: u64 = 0
+    for i in 0..lines.len() {
+        while first < timed.len() && timed[first].start < lines[i].start { first += 1 }
+        for k in first..std.num.min(first + LRC_MAX_STAMPS, timed.len()) {
+            if timed[k].start != lines[i].start { break }
+            if sung[k].0 != lines[i].text { continue }
+            lines[i].words = sung[k].1.clone()
+            break
+        }
+    }
 }

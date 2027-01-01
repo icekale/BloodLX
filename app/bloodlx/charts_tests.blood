@@ -1,124 +1,89 @@
 namespace bloodlx
 
-@tag("sdk-engine")
-test "the board list is asked once: it loads from the SDK, and a visit with the list loaded asks nothing" {
-    provide { lxsdk.Native } {
-        provide { playback.Native } {
-            let s = State {}
-            assert begin_boards(mut s)
-            assert s.job == 12
-            assert !begin_boards(mut s)
-            let rounds: u64 = 0
-            while !poll_charts(mut s) && rounds < 6000 {
-                playback.sleep_ms(10)
-                rounds += 1
+/// The page of `n` charts, each with a picture of its own.
+priv fn charted(n: u64) -> State {
+    let list: Vec<lxsdk.Board> = []
+    for i in 0..n { list.push(lxsdk.Board { bangid: "b$i", name: "B$i", img: "p$i", update: "daily", play_count: "12", desc: "D" }) }
+    let s = State { page: .Charts, lang: .En }
+    s.net.boards.take(list, 1)
+    s
+}
+
+/// The card of a chart on its page `win_w` points wide.
+priv fn chart_id(i: u64, win_w: f32) -> ui.Id {
+    let page = Area.Page.id().child("list").child("body").child("charts")
+    let cols = card_columns(win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD, CHART_MIN)
+    let boards = board_columns(win_w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD)
+    if i < 4 { return page.child("boards").child("row").index(i / boards).child("cell").index(i).child("card") }
+    page.child("others").child("row").index((i - 4) / cols).child("cell").index(i - 4).child("card")
+}
+
+test "the page of the charts asks for the cover of each card that shows, wherever it is scrolled to" {
+    for (w, h) in [(WINDOW_W, WINDOW_H), (WIN_MIN_W, WIN_MIN_H)] {
+        for y in [0.0f32, 260.0, 900.0, 2000.0] {
+            let s = charted(60)
+            let scene: ui.Scene<Msg> = ui.Scene.new(w, h)
+            scene.prefer(ui.MotionPref.Instant)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut scene, mut sh, mut s)
+            s.panes[0].y = y
+            lay_out(mut scene, mut sh, s)
+            let wants = covers_shown(s, ui.Size { w, h })
+            let seen: u64 = 0
+            for i in 0u64..60 {
+                let .Some(at) = scene.rect_of(chart_id(i, w)) else { continue }
+                if at.y + at.h <= STRIP_H || at.y >= h - BAR_H { continue }
+                seen += 1
+                assert wants.contains(Wanted { img: "p$i", size: .Card })
             }
-            assert s.job == 0 && s.boards.len() > 0
-            assert s.boards[0].bangid == "4" && s.boards[0].name == "流行指数榜"
-            assert !begin_boards(mut s)
-            assert s.job == 0
+            assert seen >= 4 && wants.len() < 45
         }
     }
 }
 
-@tag("sdk-engine")
-test "a board's songs are asked by its row, and a row the list does not have asks nothing" {
-    provide { lxsdk.Native } {
-        provide { playback.Native } {
-            let s = State {}
-            s.boards.push(lxsdk.Board { bangid: "4", name: "流行指数榜" })
-            assert !begin_board(mut s, 1)
-            assert s.job == 0
-            assert begin_board(mut s, 0)
-            assert s.job == 13 && s.board_name == "流行指数榜"
-            let rounds: u64 = 0
-            while !poll_charts(mut s) && rounds < 6000 {
-                playback.sleep_ms(10)
-                rounds += 1
-            }
-            assert s.job == 0 && s.board_name == "流行指数榜"
-            assert s.board_note != "正在读取「流行指数榜」…"
+test "a chart opens from its card by the pointer and by the keyboard, and Back returns to the same place of the page" {
+    provide { playback.Native } {
+        let s = charted(60)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, chart_id(2, WINDOW_W))
+        assert s.page == .Shelf && s.shelf.head == Head { kind: .Board, id: "b2", name: "B2", pic: "p2", words: "D", plays: "12", date: "daily" }
+        update(mut s, .Back)
+        s.panes[0].y = 900.0
+        lay_out(mut w, mut sh, s)
+        let card = chart_id(17, WINDOW_W)
+        assert w.rect_of(card) is .Some(_)
+        click_id(mut w, mut s, card)
+        assert s.page == .Shelf && s.shelf.head.id == "b17"
+        update(mut s, .Back)
+        assert s.page == .Charts && s.panes[0].y == 900.0
+        lay_out(mut w, mut sh, s)
+        for _ in 0u64..80 {
+            if w.focused() == card { break }
+            send(mut w, mut s, .Key { key: .Tab, mods: ui.Mods {} })
+            settle_page(mut w, mut sh, mut s)
         }
+        send(mut w, mut s, .Key { key: .Enter, mods: ui.Mods {} })
+        assert s.page == .Shelf && s.shelf.head.id == "b17"
     }
 }
 
-@tag("sdk-engine")
-test "a visit while another request runs waits for it, and asks for the list then" {
-    provide { lxsdk.Native } {
-        provide { playback.Native } {
-            let s = State {}
-            s.job = 5
-            assert !begin_boards(mut s)
-            assert s.boards_wait && s.job == 5 && s.boards.is_empty()
-            assert s.board_note == "上一个请求还没有结束，榜单会在它结束后读取。"
-        }
+test "how often a chart is renewed is said in the language of the app, and what is not known stays" {
+    for (update, en) in [("每日更新", "Updated daily"), ("每周更新", "Updated weekly"), ("每10分钟更新", "每10分钟更新"), ("", "")] {
+        assert renewed(update, .Zh) == update && renewed(update, .En) == en
     }
 }
 
-@tag("sdk-engine")
-test "a second visit while the board list loads starts nothing and waits for nothing" {
-    provide { lxsdk.Native } {
-        let s = State {}
-        s.job = 12
-        assert !begin_boards(mut s)
-        assert !s.boards_wait && s.job == 12
+test "charts that did not come are asked for again by the page's one button" {
+    provide { playback.Native } {
+        let s = State { page: .Charts, lang: .En }
+        s.net.boards.load = .Failed("x")
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, Area.Page.id().child("list").child("body").child("alone").child("failed").child("again"))
+        need(mut s)
+        assert s.net.boards.load == .Coming && s.net.wants == [Want.Boards]
     }
-}
-
-@tag("sdk-engine")
-test "a play's line goes to the page it was started from" {
-    provide { lxsdk.Native } {
-        let song = lxsdk.Song { platform: "mg", songmid: "60054702", name: "慢性病", singer: "周深", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let s = State { hits: [song.clone()], board_songs: [song] }
-        s.page = Page.Charts
-        assert !begin_board_play(mut s, 0)
-        assert s.board_note == "没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。" && s.note.is_empty()
-        s.page = Page.Search
-        assert !begin_play(mut s, 0)
-        assert s.note == "没有启用的音源提供咪咕的所选音质，请先在设置 › 音源中导入或启用，或调整音质。"
-    }
-}
-
-@tag("sdk-engine")
-test "a song clicked while a leaderboard play runs waits for it, says so on the page it was clicked on, and keeps the running play's page" {
-    provide { lxsdk.Native } {
-        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let s = State { hits: [song.clone()], board_songs: [song.clone()] }
-        s.job = 9
-        s.play_page = Page.Charts
-        s.page = Page.Search
-        assert !begin_play(mut s, 0)
-        assert s.note == "上一个请求结束后就播这首…" && s.board_note.is_empty() && s.song_wait is .Some(w) && w.page == Page.Search
-        assert s.play_page == Page.Charts
-        s.note = ""
-        s.page = Page.Charts
-        assert !begin_board_play(mut s, 0)
-        assert s.board_note == "上一个请求结束后就播这首…" && s.note.is_empty() && s.song_wait is .Some(b) && b.page == Page.Charts
-        assert s.play_page == Page.Charts
-    }
-}
-
-@tag("sdk-engine")
-test "a leaderboard song clicked while a search play runs waits for it, and keeps the search play's page" {
-    provide { lxsdk.Native } {
-        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let s = State { board_songs: [song] }
-        s.job = 9
-        s.play_page = Page.Search
-        s.page = Page.Charts
-        assert !begin_board_play(mut s, 0)
-        assert s.board_note == "上一个请求结束后就播这首…" && s.note.is_empty() && s.song_wait is .Some(b) && b.page == Page.Charts
-        assert s.play_page == Page.Search
-    }
-}
-
-test "a running leaderboard play's download and end stay on the leaderboards page after a switch to search" {
-    let s = State {}
-    s.job = 9
-    s.play_page = Page.Charts
-    s.page = Page.Search
-    progress(mut s, "正在下载…")
-    assert s.board_note == "正在下载…" && s.note.is_empty()
-    play_done(mut s, "播放完成")
-    assert s.board_note == "播放完成" && s.note.is_empty() && s.job == 0
 }

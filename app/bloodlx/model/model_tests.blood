@@ -8,17 +8,36 @@ priv fn three() -> Queue {
     ] }
 }
 
-test "list loop wraps to the first song" {
+/// `n` songs named by their places, "0" and up.
+priv fn line_up(n: u64) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for i in 0..n { out.push(Track { id: "$i", name: "song $i" }) }
+    out
+}
+
+priv fn order_of(q: Queue) -> str {
+    let out: Vec<str> = Vec.new()
+    for i in 0..q.tracks.len() { out.push(q.tracks[i].id.clone()) }
+    std.text.join(out, "")
+}
+
+test "the songs play through once and stop, and next goes round" {
     let q = three()
+    assert q.next(false) == .Some(0) && q.next(true) == .Some(1) && q.next(true) == .Some(2)
+    assert q.next(true) is .None && q.at == .Some(2)
     assert q.next(false) == .Some(0)
-    assert q.next(false) == .Some(1)
-    assert q.next(true) == .Some(2)
+}
+
+test "with repeat for all the first song follows the last" {
+    let q = three()
+    q.repeat = .All
+    q.play_at(2)
     assert q.next(true) == .Some(0)
 }
 
-test "single loop repeats only when the song ended" {
+test "repeat for one plays the song again only when it ended" {
     let q = three()
-    q.mode = .SingleLoop
+    q.repeat = .One
     q.play_at(1)
     assert q.next(true) == .Some(1)
     assert q.next(false) == .Some(2)
@@ -31,29 +50,74 @@ test "prev wraps to the last song" {
     assert q.prev() == .Some(1)
 }
 
-test "random never repeats the current song" (seed: u64) {
-    let q = three()
-    q.mode = .Random
-    q.seed = seed + 1
-    q.play_at(0)
-    for _ in 0..50 {
-        let before = q.at ?? 99
-        let after = q.next(false) ?? 99
-        assert after < 3
-        assert after != before
-    }
+test "shuffle mixes the songs behind the one that plays, and off puts them back in order" (seed: u64) {
+    let q = Queue { tracks: line_up(6), at: .Some(3), seed: seed | 1 }
+    q.set_shuffle(true)
+    assert q.shuffle && q.at == .Some(0) && q.tracks[0].id == "3"
+    let mixed = order_of(q)
+    for i in 0u64..6 { assert mixed.contains("$i") }
+    // Next and previous go along the mixed order.
+    assert q.next(false) == .Some(1) && q.prev() == .Some(0) && q.next(true) == .Some(1)
+    let on = q.tracks[1].id.clone()
+    q.set_shuffle(true)
+    assert order_of(q) == mixed
+    q.set_shuffle(false)
+    assert !q.shuffle && order_of(q) == "012345" && q.tracks[q.at ?? 99].id == on
 }
 
-test "shuffle does not always start at the first song" {
-    let first: Vec<u64> = Vec.new()
+test "every song can come next in a mixed order, and first when none plays" {
+    let seconds: Vec<str> = []
+    let firsts: Vec<str> = []
     for seed in 1u64..200u64 {
-        let q = three()
-        q.mode = .Random
-        q.seed = seed
-        first.push(q.next(false) ?? 99)
+        let q = Queue { tracks: line_up(4), at: .Some(0), seed }
+        q.set_shuffle(true)
+        seconds.push(q.tracks[1].id.clone())
+        let r = Queue { tracks: line_up(4), seed }
+        r.set_shuffle(true)
+        assert r.at is .None && r.next(false) == .Some(0)
+        firsts.push(r.tracks[0].id.clone())
     }
-    for i in 0u64..3u64 { assert first.contains(i) }
-    assert !first.contains(99)
+    for id in ["1", "2", "3"] { assert seconds.contains(id) && firsts.contains(id) }
+    assert !seconds.contains("0") && firsts.contains("0")
+    let none = Queue {}
+    none.set_shuffle(true)
+    none.set_shuffle(false)
+    assert none.tracks.is_empty() && none.at is .None
+}
+
+test "songs given to a mixed queue start with the one asked for" {
+    let q = Queue { tracks: line_up(2), at: .Some(1), shuffle: true, home: [1, 0] }
+    q.start(line_up(5), 4)
+    assert q.at == .Some(0) && q.tracks[0].id == "4" && q.tracks.len() == 5
+    assert q.holds(line_up(5)) && q.given_at() == .Some(4)
+    q.set_shuffle(false)
+    assert order_of(q) == "01234" && q.at == .Some(4)
+    q.start(line_up(3), 1)
+    assert order_of(q) == "012" && q.at == .Some(1) && q.holds(line_up(3)) && !q.holds(line_up(2))
+}
+
+test "songs put into a mixed order come next, one after another, and are the last of the list; one taken out leaves the others as they were" {
+    let q = Queue { tracks: line_up(4), at: .Some(1) }
+    q.set_shuffle(true)
+    q.play_next([Track { id: "x", name: "X" }, Track { id: "y", name: "Y" }])
+    assert q.tracks[1].id == "x" && q.tracks[2].id == "y" && q.at == .Some(0)
+    for i in 0..q.tracks.len() { if q.tracks[i].id == "0" { q.remove(i); break } }
+    q.set_shuffle(false)
+    assert order_of(q) == "123xy" && q.at == .Some(0)
+}
+
+test "a saved mixed order is taken up again, and one that does not fit the songs is made anew" {
+    let q = Queue { tracks: line_up(4), at: .Some(2), shuffle: true }
+    q.resume([3, 1, 0, 2])
+    assert order_of(q) == "0123" && q.at == .Some(2)
+    q.set_shuffle(false)
+    assert order_of(q) == "2130" && q.at == .Some(0)
+    let homes: [Vec<u64>; 4] = [Vec.new(), [0, 1, 2], [0, 1, 2, 2], [0, 1, 2, 4]]
+    for home in homes {
+        let r = Queue { tracks: line_up(4), at: .Some(2), shuffle: true }
+        r.resume(home.clone())
+        assert r.at == .Some(0) && r.tracks[0].id == "2" && r.holds(line_up(4))
+    }
 }
 
 test "empty queue plays nothing" {
@@ -73,39 +137,37 @@ test "play_at ignores places past the end" {
 test "play next goes after the song playing, first with nothing playing, and last after the last song" {
     let q = three()
     q.play_at(0)
-    q.play_next(Track { id: "x", name: "X" })
+    q.play_next([Track { id: "x", name: "X" }])
     assert q.tracks.len() == 4u64
     assert q.tracks[1].id == "x"
     assert q.tracks[2].id == "b"
     assert q.current() == .Some(Track { id: "a", name: "A" })
     let r = three()
-    r.play_next(Track { id: "y", name: "Y" })
+    r.play_next([Track { id: "y", name: "Y" }])
     assert r.tracks[0].id == "y"
     assert r.at == .None
     let s = three()
     s.play_at(2)
-    s.play_next(Track { id: "z", name: "Z" })
+    s.play_next([Track { id: "z", name: "Z" }])
     assert s.tracks[3].id == "z"
     assert s.current() == .Some(Track { id: "c", name: "C" })
 }
 
-test "mode cycles through all four" {
-    let m: PlayMode = .ListLoop
-    assert m.next_mode() == .SingleLoop
-    assert m.next_mode().next_mode() == .Random
-    assert m.next_mode().next_mode().next_mode() == .Sequence
-    assert m.next_mode().next_mode().next_mode().next_mode() == .ListLoop
-}
-
-test "sequence plays on through the list and stops after the last song" {
+test "a song taken out leaves the one playing where it is, and when it is that one the next takes its place" {
     let q = three()
-    q.mode = .Sequence
-    q.at = .Some(0)
-    assert q.next(true) == .Some(1)
-    assert q.next(true) == .Some(2)
-    assert q.next(true) is .None
-    assert q.next(false) is .None
-    assert q.at == .Some(2)
+    q.play_at(1)
+    q.remove(2)
+    assert q.tracks.len() == 2 && q.at == .Some(1)
+    q.remove(0)
+    assert q.at == .Some(0) && q.tracks[0].id == "b"
+    q.remove(5)
+    assert q.tracks.len() == 1
+    // After the last one the first comes; without any there is none.
+    let end = Queue { tracks: [Track { id: "a", name: "a" }, Track { id: "b", name: "b" }], at: .Some(1) }
+    end.remove(1)
+    assert end.at == .Some(0) && end.tracks[0].id == "a"
+    end.remove(0)
+    assert end.at is .None && end.tracks.is_empty()
 }
 
 test "interval formats as m:ss" {
@@ -125,11 +187,19 @@ test "audio files by extension, any case" {
     assert !is_audio(".flac")
 }
 
-test "local track takes its name from the file" {
-    let t = local_track("/m/Artist - Song.flac", "Artist - Song.flac")
-    assert t.name == "Artist - Song"
-    assert t.id == "local:/m/Artist - Song.flac"
-    assert t.source == "local"
+test "a song on this computer takes its names from the file's, without the number of the track" {
+    for (stem, singer, name) in [
+        ("01. Artist - Title", "Artist", "Title"), ("01 - Artist - Title", "Artist", "Title"), ("12 甲；乙 — 歌 - Live", "甲、乙", "歌 - Live")
+        ("3、歌", "", "歌"), ("01. Just a Song", "", "Just a Song"), ("Plain Song", "", "Plain Song"), ("1999 - Party", "1999", "Party")
+        ("01.", "", "01."), ("7", "", "7"), ("- Title", "", "- Title"), ("Artist -  ", "", "Artist -"), ("24K Magic", "", "24K Magic")
+    ] {
+        let t = local_track("/m/$stem.flac", "$stem.flac")
+        assert "$stem: ${t.singer} | ${t.name}" == "$stem: $singer | $name"
+        assert t.id == "local:/m/$stem.flac" && t.source == "local"
+    }
+    // In the download folder a number belongs to the singer.
+    let t = saved_track("/d/50 Cent - 21 Questions.mp3", "50 Cent - 21 Questions.mp3")
+    assert t.singer == "50 Cent" && t.name == "21 Questions"
 }
 
 test "scan finds songs in folders, skips the rest, sorted by path" {
@@ -149,5 +219,26 @@ test "scan finds songs in folders, skips the rest, sorted by path" {
         assert got[0].name == "a"
         assert got[1].name == "b"
         assert got[2].path == std.path.join(m, "sub/c.wav")
+    }
+}
+
+test "a folder inside the music folder that may not be read keeps only its own songs away" {
+    // Rights are taken with chmod, which Windows does not have.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-scan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (shut, open) = (std.path.join(t.path(), "旧电脑"), std.path.join(t.path(), "歌"))
+        std.sys.Fs.make_dir_all(shut)?
+        std.sys.Fs.make_dir_all(open)?
+        std.sys.write_text(std.path.join(open, "a.mp3"), "")?
+        for rights in ["000", "755"] {
+            let cmd = std.sys.command("chmod")
+            std.sys.arg(mut cmd, rights)
+            std.sys.arg(mut cmd, shut)
+            let _ = std.sys.Process.run(cmd)?
+            assert scan(t.path())?.len() == 1
+        }
+        assert (try scan(std.path.join(t.path(), "no such folder"))).is_err()
     }
 }

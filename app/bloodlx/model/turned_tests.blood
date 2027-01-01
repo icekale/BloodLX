@@ -1,0 +1,58 @@
+namespace bloodlx
+
+/// A square cover `n` pixels across whose every pixel `ink` gives, by its column and its row.
+priv fn drawn_cover(n: u64, ink: |u64, u64| -> [u8; 3]) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(n * n * 4)
+    for y in 0..n {
+        for x in 0..n {
+            for part in ink(x, y) { pixels.push(part) }
+            pixels.push(255)
+        }
+    }
+    image.Image { w: n.to_u32(), h: n.to_u32(), pixels: pixels }
+}
+
+test "a cover's colour is its most vivid one, or its mean when it has none" {
+    // Black and white have no hue to vote for.
+    for grey in [0u8, 255] {
+        let tones = tones_of(drawn_cover(96, |_x, _y| [grey, grey, grey])) ?? return assert false
+        for part in tones.tint { assert std.f32.abs(part - grey.to_f32() / 255.0) < 0.01 }
+        assert tones.soft.len() == BLUR_PX * BLUR_PX
+    }
+    // A sixth of it is red, a third a dull blue, the rest grey: the red wins.
+    let tones = tones_of(drawn_cover(96, |x, _y| if x < 16 { [220, 30, 30] } else if x < 48 { [100, 110, 128] } else { [128, 128, 128] }))
+        ?? return assert false
+    assert tones.tint[0] > 0.8 && tones.tint[1] < 0.2 && tones.tint[2] < 0.2
+    let c = hue_of([0.2, 0.4, 0.3])
+    assert std.f32.abs(c[0] - 150.0) < 0.01 && std.f32.abs(c[1] - 0.5) < 0.01 && std.f32.abs(c[2] - 0.4) < 0.01
+}
+
+/// The place in a sheet's bytes of the point x, y from the middle of its pose `n`.
+priv fn pose_byte(p: Poses, n: u64, x: f32, y: f32) -> u64 {
+    let cell = (2.0 * p.cell).to_u64()
+    ((n * cell + (p.cell + 2.0 * y).to_u64()) * cell + (p.cell + 2.0 * x).to_u64()) * 4
+}
+
+test "a turned cover is one tall picture of its poses, each turned a little further" {
+    // The left half is red, the right half blue.
+    let cover = drawn_cover(400, |x, _y| if x < 200 { [200, 0, 0] } else { [0, 0, 200] })
+    for t in [Turn.Sleeve, .Behind, .Far, .Label, .Round] {
+        let p = poses_of(t)
+        let cell = (2.0 * p.cell).to_u64()
+        let sheet = turned_of(cover, t)
+        assert sheet.w.to_u64() == cell && sheet.h.to_u64() == cell * p.n && sheet.pixels.len() == cell * cell * p.n * 4
+        // No side of a window's picture may be longer.
+        assert sheet.h <= 16384
+        for n in [0u64, p.n - 1] {
+            let (sin, cos) = std.f32.sin_cos((p.from + p.step * n.to_f32()) * TAU / 360.0)
+            // A point left of the middle of the cover before it was turned, and one right of it.
+            for (x, red) in [(-0.3f32 * p.side, true), (0.3f32 * p.side, false)] {
+                let i = pose_byte(p, n, x * cos, x * sin)
+                assert sheet.pixels[i + 3] == 255
+                assert red == (sheet.pixels[i] > 150) && red == (sheet.pixels[i + 2] < 60)
+            }
+        }
+        // The corner of a pose is empty.
+        assert sheet.pixels[3] == 0
+    }
+}

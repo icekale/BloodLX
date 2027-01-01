@@ -1,0 +1,555 @@
+/// The search page: the field, the tabs, what was found, and before the first search the last searches and those made most. It looks and moves as Lilt's
+/// does (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_search.go and ui_search_workspace.go. What its messages do is in
+/// finder.blood, and the suggestions under the field are in find_tips.blood.
+/// Lilt searches QQ Music alone. Here the songs come from the platform picked, so its page has one more row of small choices where songs show.
+namespace bloodlx
+
+/// Whether it is as before the first search.
+pub fn nothing_searched(s: State) -> bool { s.page == .Search && s.net.find.words.is_empty() }
+
+pub fn search_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let bare = nothing_searched(s)
+    let k = v.spring("find-title", if bare { 1.0 } else { 0.0 }, over(0.2))
+    let above = find_head_h(s, k)
+    let view = v.vp().h - STRIP_H - BAR_H - above
+    find_head(s, mut v, c, k, above)
+    if bare { return past_page(s, mut v, c, view) }
+    v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        match s.find_tab {
+            .All => all_tab(s, mut v, c, view)
+            .Songs => track_page(
+                s, mut v, c, |mut v: ui.View<Msg>| -> () { platform_row(s, mut v, c) }, |mut v: ui.View<Msg>| -> () { hits_foot(s, mut v, c, view) }, above
+            )
+            .Mine => track_page(s, mut v, c, |mut v: ui.View<Msg>| -> () {}, |mut v: ui.View<Msg>| -> () {
+                v.spacer("foot", .Fill, .Fixed { pt: FOOT_H })
+                if s.finder.mine.is_empty() { nothing_found(s, mut v, c) }
+            }, above)
+            .Artists => heads_tab(s, mut v, c, s.net.find.artists, view)
+            .Albums => heads_tab(s, mut v, c, s.net.find.albums, view)
+            .Lists => heads_tab(s, mut v, c, s.net.find.lists, view)
+        }
+    }
+}
+
+/// The covers of the search page, for covers_shown.
+pub fn search_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
+    if s.net.find.words.is_empty() { return }
+    let p = s.panes[Area.Page.ix()]
+    let view = win.h - STRIP_H - BAR_H - find_head_h(s, 0.0)
+    match s.find_tab {
+        .All => all_wants(mut out, s, win.w, view)
+        .Songs | .Mine => want_page_rows(mut out, s, win)
+        .Artists => grid_wants(mut out, s.net.find.artists.list, found_grid(s.find_tab, win.w, s.net.find.artists.list.len()), p.y - PAGE_TOP, view)
+        .Albums => grid_wants(mut out, s.net.find.albums.list, found_grid(s.find_tab, win.w, s.net.find.albums.list.len()), p.y - PAGE_TOP, view)
+        .Lists => grid_wants(mut out, s.net.find.lists.list, found_grid(s.find_tab, win.w, s.net.find.lists.list.len()), p.y - PAGE_TOP, view)
+    }
+}
+
+priv fn nothing_found(s: State, mut v: ui.View<Msg>, c: Palette) { nothing_here(mut v, c, t(s.lang, "没有找到相关结果", "Nothing found")) }
+
+// ---- The header ----
+
+/// The title's room over the field while nothing is searched, and the field's height.
+priv const TITLE_H: f32 = 56.0
+priv const FIND_H: f32 = 40.0
+
+/// How high the header is, with the line at its foot: `k` is how much of the title shows. The button that ticks songs is higher than the tabs beside it.
+priv fn find_head_h(s: State, k: f32) -> f32 {
+    let tabs: f32 = if s.net.find.words.is_empty() { 0.0 } else if s.find_tab == .Songs || s.find_tab == .Mine { 64.0 } else { 61.0 }
+    PAGE_TOP + TITLE_H * k + FIND_H + tabs + 1.0
+}
+
+/// The field's place: how far its foot lies below the window's top, and how wide it is.
+pub fn find_foot(s: State) -> f32 { STRIP_H + PAGE_TOP + FIND_H + if s.net.find.words.is_empty() { TITLE_H } else { 0.0 } }
+pub fn find_w(win_w: f32) -> f32 { std.num.min(page_w(win_w), 540.0) }
+
+/// The search page's field, which Ctrl+F focuses.
+pub fn search_field_id() -> ui.Id {
+    ui.key("window").child("root").child("main").child("content").child("find-head").child("find-in").child("field").child("input-at").child("input")
+}
+
+/// What stays in its place over the results: the title, the field and the tabs. A line comes up at its foot once the results are scrolled.
+priv fn find_head(s: State, mut v: ui.View<Msg>, c: Palette, k: f32, h: f32) {
+    let bare = s.net.find.words.is_empty()
+    let under = v.spring("find-line-k", if !bare && s.panes[Area.Page.ix()].y > 0.5 { 1.0 } else { 0.0 }, over(0.18))
+    v.col("find-head", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        v.col("find-in", ui.Box { w: .Fill, h: .Fixed { pt: h - 1.0 }, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 0.0) }) { mut v =>
+            if k > 0.01 {
+                v.col("title-room", ui.Box { w: .Fill, h: .Fixed { pt: TITLE_H * k }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    words(mut v, "title", Page.Search.title(s.lang), 30.0, ui.FACE_BOLD, c.bg.mix_srgb(c.title, k))
+                }
+            }
+            search_field(s, mut v, c, find_w(v.vp().w))
+            if !bare {
+                v.spacer("tabs-gap", .Fill, .Fixed { pt: 16.0 })
+                find_tabs(s, mut v, c)
+            }
+        }
+        if under > 0.01 {
+            v.rect("find-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c.line), opacity: under, transition: .Snap }) })
+        }
+    }
+}
+
+/// The search field: a magnifying glass, the letters, and a cross that empties it. Its ground and its edge change under the pointer, and while the
+/// keyboard is in it, with a green glow round it then.
+/// shortcut: a right press has no menu here, and the letters selected have the window's own colour, upgrade when pkg/ui can give a field either.
+priv fn search_field(s: State, mut v: ui.View<Msg>, c: Palette, w: f32) {
+    let here = s.layers.focused == search_field_id()
+    let on = v.spring("field-on", if here { 1.0 } else { 0.0 }, over(0.14))
+    let hot = v.spring("field-hot", if v.hover_within(v.scope_id().child("field")) { 1.0 } else { 0.0 }, over(0.14))
+    // The fills at rest, under the pointer and while letters are typed, and the edges over them.
+    let (rest, lit, write) = if c.is_dark { (c.ink(c.bg, 0.055), c.ink(c.bg, 0.085), c.sage(2)) } else { (c.sage(3), c.sage(4), rgb(WHITE)) }
+    let (faint, clear) = if c.is_dark { (c.ink(rest, 0.085), c.ink(lit, 0.13)) } else { (c.ink(rest, 0.065), c.ink(lit, 0.11)) }
+    let edge = faint.mix_srgb(write.over_srgb(c.accent, 0.52), on).mix_srgb(clear, hot)
+    let ground = rest.mix_srgb(write, on).mix_srgb(lit, hot)
+    let look = v.style(ui.Style { bg: .Some(ground), border: .Some(edge), border_w: 1.0, radius: 20.0, transition: .Snap })
+    let bare = s.query.is_empty()
+    v.stack("field", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: FIND_H } }) { mut v =>
+        if on > 0.01 {
+            v.paint_rect(ui.PaintRect { at: ui.Rect.new(-2.0, -2.0, w + 4.0, FIND_H + 4.0), fill: c.bg.over_srgb(c.accent, 0.15 * on), radius: 22.0 })
+        }
+        v.rect("ground", ui.Box { w: .Fill, h: .Fill, style: look })
+        let ink = if here { c.title } else if bare { c.faint } else { c.muted }
+        part_at(mut v, "glass", 15.0, 12.0) { mut v => draw_icon(mut v, c, "icon", .Search, 16.0, ink) }
+        // Between the field's edges, as the input has a ground of its own.
+        part_at(mut v, "input-at", 40.0, 1.0) { mut v => search_input(s, mut v, c, w - 75.0, ground) }
+        if bare { return }
+        part_at(mut v, "wipe-at", w - 33.5, 5.5) { mut v =>
+            icon_button(s, mut v, c, "wipe", t(s.lang, "清除搜索", "Clear search"), .Close, 13.0, c.muted, .Find(.Wipe))
+        }
+    }
+}
+
+priv fn search_input(s: State, mut v: ui.View<Msg>, c: Palette, w: f32, ground: ui.Color) {
+    // An empty field draws its hint in its own ink.
+    let ink = if s.query.is_empty() { rgb(if c.is_dark { 0xa1a1aau32 } else { 0x71717au32 }) } else { c.title }
+    let look = v.style(ui.Style {
+        bg: .Some(ground), font: font(14.0, ui.FACE_REGULAR), color: .Some(ink), caret_ink: .Some(c.title), pad: sides(0.0, 9.0, 0.0, 9.0), transition: .Snap
+    })
+    let spec = ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: FIND_H - 2.0 }, style: look }
+    v.text_field("input", t(s.lang, "搜索", "Search"), find_field(s), spec, |move change: ui.FieldChange| -> Msg { .Find(.Type(Typed { change })) })
+    if !s.query.is_empty() { v.describe(0u8, s.query) }
+    v.on_key(.Down, ui.Mods {}, .Find(.By(true)))
+    v.on_key(.Up, ui.Mods {}, .Find(.By(false)))
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Find(.Enter))
+    v.on_key(.Escape, ui.Mods {}, if s.finder.open { .Find(.Shut) } else if s.marks.on { .Mark(.End) } else { .Find(.Leave) })
+}
+
+priv fn find_name(tab: FindTab, lang: Lang) -> str {
+    match tab {
+        .All => t(lang, "综合", "All")
+        .Songs => t(lang, "单曲", "Songs")
+        .Artists => t(lang, "歌手", "Artists")
+        .Albums => t(lang, "专辑", "Albums")
+        .Lists => t(lang, "歌单", "Playlists")
+        .Mine => t(lang, "我的歌单", "Mine")
+    }
+}
+
+priv fn find_tabs(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let songs = s.find_tab == .Songs || s.find_tab == .Mine
+    v.row("tabs", ui.Box { w: .Fill, h: .Fixed { pt: if songs { 36.0 } else { 33.0 } }, gap: 6.0, align: .Center }) { mut v =>
+        for i in 0..6 {
+            let tab = FIND_TABS[i]
+            if tab == .Mine {
+                v.row("split", ui.Box { w: .Fixed { pt: 13.0 }, h: .Hug, justify: .Center }) { mut v =>
+                    v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(c.line) }) })
+                }
+            }
+            chip(s, mut v, c, "tab-$i", find_name(tab, s.lang), .Find, tab == s.find_tab, .FindIn(tab))
+        }
+        if songs {
+            v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+            pill_of(s, mut v, c, "mark", .Some(.ListChecks), t(s.lang, "批量", "Select"), .Quiet, table_len(s) > 0, .Mark(.Begin))
+        }
+    }
+}
+
+// ---- The platforms ----
+
+/// The platforms songs are searched on, side by side; the one picked is lit. They are smaller where `room` is short.
+priv fn platform_chips(s: State, mut v: ui.View<Msg>, c: Palette, room: f32) {
+    let wide: f32 = 42.0
+    for i in 0..8 { wide += chip_w(mut v, c, chip_name(i, s.lang), .Sub, platform_id_at(i) == s.platform_id) }
+    let small = wide > room
+    v.row("platforms", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: if small { 2.0 } else { 6.0 } }) { mut v =>
+        for i in 0..8 {
+            let id = platform_id_at(i)
+            chip(s, mut v, c, "platform-$i", chip_name(i, s.lang), if small { .Slim } else { .Sub }, id == s.platform_id, .PlatformAt(i))
+        }
+    }
+}
+
+/// A platform's name in that row, where there is little room.
+priv fn chip_name(i: u64, lang: Lang) -> str {
+    let id = platform_id_at(i)
+    if lang is .En && id == "tx" { "QQ" } else if lang is .En && id == "qs" { "Soda" } else { platform_label(id, lang) }
+}
+
+/// They stand over the songs of the tab 单曲.
+priv fn platform_row(s: State, mut v: ui.View<Msg>, c: Palette) {
+    platform_chips(s, mut v, c, page_w(v.vp().w))
+    v.spacer("platforms-gap", .Fill, .Fixed { pt: 8.0 })
+}
+
+// ---- What was found, of one kind ----
+
+/// What follows the songs found: that more come or did not come, or grey rows in their place, or that there are none.
+priv fn hits_foot(s: State, mut v: ui.View<Msg>, c: Palette, view: f32) {
+    let f = s.net.find.songs
+    if f.load == .None || f.awaited() { return track_bones(s, mut v, c, view) }
+    foot_of(s, mut v, c, f.load, f.has_more(), search_failed(s, f.load))
+    if f.list.is_empty() && f.load == .Here { nothing_found(s, mut v, c) }
+}
+
+/// What a search that failed says: the SDK's own words are Chinese only. 28 is curl's number for a request that took too long.
+priv fn search_failed(s: State, load: Load) -> str {
+    if load is .Failed(why) && why.contains("curl exit 28") { return t(s.lang, "搜索超时，请检查网络后重试", "The search took too long. Check the network and try again") }
+    t(s.lang, "搜索失败，请稍后再试", "The search failed. Try again later")
+}
+
+/// The grid of a tab with `n` artists, albums or playlists.
+priv fn found_grid(tab: FindTab, win_w: f32, n: u64) -> Grid {
+    let w = page_w(win_w)
+    Grid { w, cols: card_columns(w, if tab == .Artists { ARTIST_MIN } else if tab == .Lists { LIST_MIN } else { ALBUM_MIN }), n }
+}
+
+/// How high the card `h` of a tab is.
+priv fn found_h(mut v: ui.View<Msg>, tab: FindTab, h: Head, side: f32) -> f32 {
+    match tab {
+        .Artists => artist_card_h(side)
+        .Albums => album_card_h(side)
+        _ => list_card_h(mut v, h, side)
+    }
+}
+
+/// The artists, albums or playlists found, which go on as long as there are more (need_more).
+priv fn heads_tab(s: State, mut v: ui.View<Msg>, c: Palette, found: Paged<Head>, view: f32) {
+    let g = found_grid(s.find_tab, v.vp().w, found.list.len())
+    let tab = s.find_tab
+    scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+        v.col("cards", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 32.0) }) { mut v =>
+            if g.n == 0 && (found.load == .None || found.load == .Coming) {
+                if tab == .Artists { return artists_bones(mut v, c, "bones", PAGE_X, g.w) }
+                let cols = card_columns(g.w, ALBUM_MIN)
+                return cards_bones(mut v, c, "bones", PAGE_X, Grid { w: g.w, cols, n: cols }, false)
+            }
+            let heads = found.list
+            card_grid(mut v, "grid", g, y - PAGE_TOP, view, |mut v, i, side| found_h(mut v, tab, heads[i], side)) { mut v, i, side =>
+                match tab {
+                    .Artists => artist_card(s, mut v, c, "card", heads[i], side)
+                    .Albums => album_card(s, mut v, c, "card", heads[i], side, true)
+                    _ => list_card(s, mut v, c, "card", heads[i], side, false)
+                }
+            }
+            foot_of(s, mut v, c, found.load, found.has_more(), search_failed(s, found.load))
+            if g.n == 0 && found.load == .Here { nothing_found(s, mut v, c) }
+        }
+    }
+}
+
+// ---- 综合 ----
+
+/// The foot of a list, and what says that nothing was found, are this high.
+priv const FOOT_H: f32 = 56.0
+priv const NOTHING_H: f32 = 97.0
+
+/// The parts of the tab 综合, from its top.
+@derive(Copy, Eq)
+pub enum Part { Strip, Songs, Foot, Nothing, Albums, Mine }
+
+/// How many of the songs found it shows, and how many songs of the user's own.
+pub fn songs_in_all(s: State) -> u64 { std.num.min(s.net.find.songs.list.len(), 5) }
+priv fn mine_in_all(s: State) -> u64 { std.num.min(s.finder.mine.len(), 3) }
+
+/// Its rows: the songs found, and then the user's own.
+pub fn all_songs(s: State) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for i in 0..songs_in_all(s) { out.push(s.net.find.songs.list[i].clone()) }
+    for i in 0..mine_in_all(s) { out.push(s.finder.mine[i].clone()) }
+    out
+}
+
+/// The artist whose name was searched for, or else the album, among the first ones found.
+pub fn found_entity(s: State) -> Option<Head> {
+    let words = lower_ascii(s.net.find.words)
+    if named(s.net.find.artists.list, words) is .Some(h) { .Some(h) } else { named(s.net.find.albums.list, words) }
+}
+priv fn named(list: [Head], words: str) -> Option<Head> {
+    for i in 0..std.num.min(list.len(), 20) { if lower_ascii(list[i].name) == words { return .Some(list[i].clone()) } }
+    .None
+}
+
+/// The parts it shows for the answers that are here, and how high each is in a window `win_w` wide. The songs are among them even while they come, or when
+/// a platform has none, as the platforms stand at their title: those of the platform before leave their room then, so that nothing below them moves.
+pub fn find_parts(s: State, win_w: f32) -> Vec<(Part, f32)> {
+    let out: Vec<(Part, f32)> = []
+    let f = s.net.find
+    let n = songs_in_all(s)
+    let left = f.stood.saturating_sub(n).to_f32() * TRACK_H
+    if found_entity(s) is .Some(_) { out.push((.Strip, 104.0)) }
+    out.push((.Songs, 50.0 + n.to_f32() * TRACK_H))
+    if f.songs.load != .Here { out.push((.Foot, std.num.max(FOOT_H, left))) } else if n == 0 { out.push((.Nothing, std.num.max(NOTHING_H, left))) }
+    let g = found_grid(.Albums, win_w, f.albums.list.len())
+    if g.n > 0 { out.push((.Albums, 50.0 + album_card_h(g.side()))) }
+    if mine_in_all(s) > 0 { out.push((.Mine, 50.0 + mine_in_all(s).to_f32() * TRACK_H)) }
+    out
+}
+
+/// Where row `i` lies down the tab, and which row lies at a place `y`.
+pub fn row_top(s: State, win_w: f32, i: u64) -> f32 {
+    let n = songs_in_all(s)
+    let top = PAGE_TOP
+    for (part, h) in find_parts(s, win_w) {
+        if part == .Songs && i < n { return top + 50.0 + i.to_f32() * TRACK_H }
+        if part == .Mine && i >= n { return top + 50.0 + (i - n).to_f32() * TRACK_H }
+        top += h
+    }
+    top
+}
+pub fn row_at_y(s: State, win_w: f32, y: f32) -> Option<u64> {
+    let top = PAGE_TOP
+    for (part, h) in find_parts(s, win_w) {
+        let below = y - top - 50.0
+        if (part == .Songs || part == .Mine) && below >= 0.0 && y < top + h {
+            return .Some((below / TRACK_H).to_u64() + if part == .Mine { songs_in_all(s) } else { 0u64 })
+        }
+        top += h
+    }
+    .None
+}
+
+/// Everything at once: the artist or the album of that name, the first songs, a row of albums, and the first songs of the user's own lists. Its rows work
+/// as those of a page of songs, but for the ticks.
+/// Lilt has no grey shapes here, only the words that the songs are on their way.
+priv fn all_tab(s: State, mut v: ui.View<Msg>, c: Palette, view: f32) {
+    let win_w = v.vp().w
+    let w = page_w(win_w)
+    let songs = all_songs(s)
+    let p = s.panes[Area.Page.ix()]
+    let live = match s.queue.current() {
+        .Some(tr) => tr.id
+        .None => ""
+    }
+    let f = s.net.find
+    scroll_area(s, mut v, c, .Page, view, |y| row_at_y(s, win_w, y), |i, x, y| Option<Msg>.Some(.RowMenu(.Page, i, x, y))) { mut v, _y =>
+        v.stack("rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(ROW_OUT, 0.0) }) { mut v =>
+            let lit = p.hot && p.row < songs.len() && songs[p.row].id != live
+            glide_pill(mut v, "hover-${p.leap}", lit, row_top(s, win_w, p.row), TRACK_H, 10.0, pill_ground(c), 0.06, 0.1656, p.hot)
+            v.col("list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("top", .Fill, .Fixed { pt: PAGE_TOP })
+                for (part, h) in find_parts(s, win_w) {
+                    match part {
+                        .Strip => if found_entity(s) is .Some(e) { entity_strip(s, mut v, c, "entity", e, w, false) }
+                        .Songs => {
+                            songs_title(s, mut v, c, w)
+                            let cols = columns(s, win_w)
+                            for i in 0..songs_in_all(s) { track_row(s, mut v, c, cols, songs[i], i, songs[i].id == live) }
+                        }
+                        .Foot => v.col("foot-room", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .Center }) { mut v =>
+                            foot_of(s, mut v, c, f.songs.load, true, search_failed(s, f.songs.load))
+                        }
+                        .Nothing => v.col("none-room", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .Center }) { mut v => nothing_found(s, mut v, c) }
+                        .Albums => {
+                            in_line(mut v, "albums-title", 50.0) { mut v =>
+                                result_title(s, mut v, c, "albums", find_name(.Albums, s.lang), .Some(.FindIn(.Albums)))
+                            }
+                            in_line(mut v, "albums-row", h - 50.0) { mut v => album_row(s, mut v, c, win_w) }
+                        }
+                        .Mine => {
+                            let more = if s.finder.mine.len() > 3 { Option<Msg>.Some(.FindIn(.Mine)) } else { Option<Msg>.None }
+                            in_line(mut v, "mine-title", 50.0) { mut v => result_title(s, mut v, c, "mine", t(s.lang, "我的歌单", "In your playlists"), more) }
+                            let cols = columns(s, win_w, true)
+                            for i in songs_in_all(s)..songs.len() { track_row(s, mut v, c, cols, songs[i], i, songs[i].id == live) }
+                        }
+                    }
+                }
+                v.spacer("end", .Fill, .Fixed { pt: 32.0 })
+            }
+        }
+    }
+}
+
+/// A part `h` points high in line with the page's words, among rows that reach out beside them.
+priv fn in_line(mut v: ui.View<Msg>, key: str, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, pad: ui.Insets.xy(ROW_IN, 0.0) }) { mut v => body(mut v) }
+}
+
+/// The title of the songs, with the platforms to its right. They leave room for the words at its end even while those are not there: they would change
+/// their size each time another platform's songs come.
+priv fn songs_title(s: State, mut v: ui.View<Msg>, c: Palette, w: f32) {
+    let f = s.net.find.songs
+    let title = find_name(.Songs, s.lang)
+    let more = f.list.len() > 5 || f.has_more() && !f.list.is_empty()
+    let from = std.f32.ceil(v.measure_text(title, font(18.0, ui.FACE_SEMIBOLD))) + 16.0
+    v.stack("songs-title", ui.Box { w: .Fill, h: .Fixed { pt: 50.0 }, pad: ui.Insets.xy(ROW_IN, 0.0) }) { mut v =>
+        result_title(s, mut v, c, "songs", title, if more { Option<Msg>.Some(.FindIn(.Songs)) } else { Option<Msg>.None })
+        part_at(mut v, "platforms-at", from, 15.0) { mut v => platform_chips(s, mut v, c, w - from - 78.0) }
+    }
+}
+
+/// The first albums found, in one row.
+priv fn album_row(s: State, mut v: ui.View<Msg>, c: Palette, win_w: f32) {
+    let g = found_grid(.Albums, win_w, s.net.find.albums.list.len())
+    v.row("albums-cards", ui.Box { w: .Fill, h: .Hug, gap: g.across }) { mut v =>
+        for i in 0..std.num.min(g.cols, g.n) { album_card(s, mut v, c, "album-$i", s.net.find.albums.list[i], g.side(), true) }
+    }
+}
+
+/// The covers of the tab 综合: of what stands in it, from its top to a little below the part in sight.
+priv fn all_wants(mut out: Vec<Wanted>, s: State, win_w: f32, view: f32) {
+    let foot = s.panes[Area.Page.ix()].y + view + 8.0 * TRACK_H
+    let top = PAGE_TOP
+    let songs = all_songs(s)
+    for (part, h) in find_parts(s, win_w) {
+        if top > foot { return }
+        match part {
+            .Strip => if found_entity(s) is .Some(e) { out.push(head_pic(e)) }
+            .Songs => for i in 0..songs_in_all(s) { out.push(Wanted { img: cover_of(songs[i]), size: .Row }) }
+            .Mine => for i in songs_in_all(s)..songs.len() { out.push(Wanted { img: cover_of(songs[i]), size: .Row }) }
+            .Albums => {
+                let g = found_grid(.Albums, win_w, s.net.find.albums.list.len())
+                for i in 0..std.num.min(g.cols, g.n) { out.push(Wanted { img: s.net.find.albums.list[i].pic.clone(), size: .Card }) }
+            }
+            .Foot | .Nothing => {}
+        }
+        top += h
+    }
+}
+
+// ---- Before a search ----
+
+/// The rows of the last and of the hot searches are this high.
+priv const PAST_H: f32 = 42.0
+
+/// From this width of the window on there is room for both lists.
+priv const PAST_BOTH: f32 = 952.0
+
+/// Whether the last searches show before the first search, and whether those made most do: side by side where there is room, or one of them under
+/// two tabs.
+pub fn past_shown(s: State, win_w: f32) -> (bool, bool) {
+    let (last, hot) = (!s.searches.is_empty(), !s.net.hot.list.is_empty())
+    if last && hot && win_w < PAST_BOTH { (!s.finder.hot_on, s.finder.hot_on) } else { (last, hot) }
+}
+
+/// The page before the first search.
+priv fn past_page(s: State, mut v: ui.View<Msg>, c: Palette, view: f32) {
+    let win_w = v.vp().w
+    let (last, hot) = past_shown(s, win_w)
+    if !last && !hot { return v.spacer("page", .Fill, .Fill) }
+    let wide = win_w >= PAST_BOTH
+    let one = !wide && !s.searches.is_empty() && !s.net.hot.list.is_empty()
+    let shown: Vec<bool> = []
+    if last { shown.push(false) }
+    if hot { shown.push(true) }
+    let room = win_w - SIDEBAR_W - 1.0 - 56.0
+    let w = if shown.len() == 2 { (room - 30.0) / 2.0 } else { room }
+    v.spacer("past-top", .Fill, .Fixed { pt: 28.0 })
+    v.row("past-titles", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 30.0, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+        for is_hot in shown {
+            let box = ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 6.0, align: .Center, pad: sides(12.0, 0.0, 18.0, 0.0) }
+            v.row(if is_hot { "hot-title" } else { "last-title" }, box) { mut v =>
+                if one {
+                    chip(s, mut v, c, "last-tab", past_name(false, s.lang), .Find, !is_hot, .Find(.Hot(false)))
+                    chip(s, mut v, c, "hot-tab", past_name(true, s.lang), .Find, is_hot, .Find(.Hot(true)))
+                    v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+                } else {
+                    words(mut v, "title", past_name(is_hot, s.lang), 18.0, ui.FACE_SEMIBOLD, c.title)
+                }
+                if !is_hot { forget_all(s, mut v, c) }
+            }
+        }
+    }
+    let high = view - 74.0
+    v.row("page", ui.Box { w: .Fill, h: .Fill, gap: 30.0, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+        for is_hot in shown {
+            // The last searches scroll as the page itself does, and the hot ones in an area of their own.
+            if is_hot {
+                v.col("hot", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v => past_list(s, mut v, c, true, w, high, wide && !last) }
+            } else {
+                past_list(s, mut v, c, false, w, high, false)
+            }
+        }
+    }
+}
+
+priv fn past_name(is_hot: bool, lang: Lang) -> str { if is_hot { t(lang, "热门搜索", "Popular searches") } else { t(lang, "最近搜索", "Recent searches") } }
+
+/// The word that forgets all the last searches. It does not ask first.
+priv fn forget_all(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let look = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let label = t(s.lang, "清空", "Clear")
+    let w = std.f32.ceil(v.measure_text(label, font(13.0, ui.FACE_REGULAR))) + 3.0
+    v.row("forget-all", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 29.0 }, align: .Center, justify: .Center }) { mut v =>
+        press(s, mut v, .ForgetSearches)
+        v.describe(0u8, t(s.lang, "清空搜索历史", "Clear the recent searches"))
+        v.text("label", label, look)
+    }
+}
+
+/// One of the two lists, `w` points wide and `view` high. The hot one is in two columns where it has a wide window for itself.
+priv fn past_list(s: State, mut v: ui.View<Msg>, c: Palette, is_hot: bool, w: f32, view: f32, two: bool) {
+    let a: Area = if is_hot { .Hot } else { .Page }
+    let p = s.panes[a.ix()]
+    let n = if is_hot { std.num.min(s.net.hot.list.len(), 20) } else { s.searches.len() }
+    let cols: u64 = if two { 2 } else { 1 }
+    let rows = (n + cols - 1) / cols
+    let pitch = if two { PAST_H + 2.0 } else { PAST_H }
+    let side = (w - 10.0 - 28.0 * (cols - 1).to_f32()) / cols.to_f32()
+    // The rows say themselves that the pointer has come and gone, as two of them may stand side by side.
+    scroll_area(s, mut v, c, a, view, |_y| if p.hot { .Some(p.row) } else { .None }, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+        v.stack("rows", ui.Box { w: .Fixed { pt: w - 10.0 }, h: .Fixed { pt: rows.to_f32() * pitch + 12.0 } }) { mut v =>
+            let (line, place) = ((p.row / cols).to_f32(), (p.row % cols).to_f32())
+            glide_pill(mut v, "hover-${p.leap}", p.hot, line * pitch, PAST_H, 10.0, pill_ground(c), 0.06, 0.1656, false, place * (side + 28.0), .Fixed { pt: side })
+            v.col("list", ui.Box { w: .Fill, h: .Hug, gap: pitch - PAST_H }) { mut v =>
+                let (first, end) = rows_shown(rows, pitch, y, view)
+                if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * pitch - (pitch - PAST_H) }) }
+                for r in first..end {
+                    v.row_at("line", r, ui.Box { w: .Fill, h: .Fixed { pt: PAST_H }, gap: 28.0 }) { mut v =>
+                        for k in 0..cols {
+                            let i = r * cols + k
+                            if i >= n { break }
+                            if is_hot { hot_row(s, mut v, c, i, side) } else { last_row(s, mut v, c, i, side) }
+                            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                                let on = p.hot && p.row == i
+                                match e.kind {
+                                    .Move => if on { .Pass } else { .Send(.Pane(a, .Over(i))) }
+                                    .Leave => if on { .Send(.Pane(a, .Out)) } else { .Pass }
+                                    .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+                                    _ => .Pass
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One of the last searches: a press searches for it again, the cross forgets it.
+priv fn last_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32) {
+    let asked = s.searches[i]
+    v.row("last", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        press(s, mut v, .SearchFor(asked.clone()))
+        v.describe(0u8, asked)
+        draw_icon(mut v, c, "icon", .Search, 14.0, c.muted)
+        words(mut v, "words", asked, 14.0, ui.FACE_REGULAR, c.title)
+        icon_button(s, mut v, c, "forget", t(s.lang, "删除最近搜索：$asked", "Remove the recent search $asked"), .Close, 13.0, c.muted, .ForgetSearch(i))
+    }
+}
+
+/// One of the hot searches, with its place; a press searches for it.
+priv fn hot_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, w: f32) {
+    let asked = s.net.hot.list[i]
+    v.row("hot-row-$i", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        press(s, mut v, .SearchFor(asked.clone()))
+        v.describe(0u8, asked)
+        v.row("place", ui.Box { w: .Fixed { pt: 20.0 }, h: .Hug, justify: .Center }) { mut v =>
+            let (face, ink) = if i < 3 { (ui.FACE_BOLD, c.accent) } else { (ui.FACE_MEDIUM, c.faint) }
+            v.text("digits", "${i + 1}", v.style(ui.Style { font: font(13.0, face), color: .Some(ink) }))
+        }
+        words(mut v, "words", asked, 14.0, ui.FACE_REGULAR, c.title)
+    }
+}

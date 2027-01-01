@@ -31,14 +31,18 @@ pub struct Song {
     pub lrc_url: str
     pub mrc_url: str
     pub trc_url: str
-    /// The album id, which Kugou's and Tencent's pictures need; "" on other platforms.
+    /// The album id, which Kugou's and Tencent's pictures need, and Tencent's is what begin_album takes; "" on other platforms.
     pub album_id: str = ""
+    /// The address of its picture, which QQ Music and Migu give with a song; "" when it has none, and on other platforms, where begin_picture asks for it.
+    pub img: str = ""
 }
 
 /// A song's lyric as LX gives it: the text with its time tags, and the translation when there is one.
 pub struct Lyric {
     pub text: str
     pub translated: str
+    /// The same lines with the time of each word before it, `<ms from the line's start,ms it takes>`; "" when the platform has no such times.
+    pub words: str
 }
 
 /// What a background request has come to: still running, the songs of a search, a lyric, or the reason it failed.
@@ -54,6 +58,13 @@ pub enum Reply {
 pub enum TextReply {
     Pending
     Text { text: str }
+    Failed { message: str }
+}
+
+/// What a background request for data has come to: still running, its value, or the reason it failed.
+pub enum Answer<T: Discard> {
+    Pending
+    Ready { value: T }
     Failed { message: str }
 }
 
@@ -116,27 +127,20 @@ priv fn host_start(request: str) -> bool needs { Native } {
     }
 }
 
-/// The value field of a successful answer, or the SDK's own error message as Error.
+/// The value field of a successful answer, or the SDK's own error message as Error. Only this field is made into a Value: an answer can hold
+/// thousands of songs, and each copy of them holds the window up.
 priv fn value_of(answer: str) -> std.json.Value fails { Error } {
-    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(answer), 64) {
+    let doc = match try std.json.Doc.parse_bytes_with(std.bytes.of_str(answer), std.json.ParseOptions { max_depth: 64 }) {
         .Ok(d) => d
         .Err(_) => fail Error.Failed { message: "the SDK's answer is not JSON" }
     }
-    let ok = match try doc.get("ok") {
-        .Ok(v) => match v.as_bool() { .Some(b) => b, .None => false }
-        .Err(_) => false
+    let top = doc.root()
+    if !(top.get("ok") is .Some(ok) && ok.as_bool() == .Some(true)) {
+        let .Some(said) = top.get("error") else { fail Error.Failed { message: "the SDK failed" } }
+        fail Error.Failed { message: said.as_str() ?? "the SDK failed" }
     }
-    if !ok {
-        let message = match try doc.get("error") {
-            .Ok(v) => match v.as_str() { .Some(s) => s, .None => "the SDK failed" }
-            .Err(_) => "the SDK failed"
-        }
-        fail Error.Failed { message }
-    }
-    match try doc.get("value") {
-        .Ok(v) => v
-        .Err(_) => fail Error.Failed { message: "the SDK's answer has no value" }
-    }
+    let .Some(value) = top.get("value") else { fail Error.Failed { message: "the SDK's answer has no value" } }
+    value.to_value()
 }
 
 /// The text of a field of an object: a string as it is, a number in decimal, anything else as "".
@@ -153,33 +157,76 @@ pub fn text_of(v: std.json.Value, key: str) -> str {
     }
 }
 
-/// The qualities of a song, from its types field, joined with spaces.
-priv fn tiers_of(v: std.json.Value) -> str {
-    let names: Vec<str> = Vec.new()
-    let types = match try v.get("types") {
-        .Ok(t) => t
-        .Err(_) => return ""
-    }
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try types.at(i) {
-            .Ok(t) => {
-                names.push(text_of(t, "type"))
-                i += 1
-            }
-            .Err(_) => more = false
+/// The field `key` of an object; null when it has none.
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+
+/// The entries of an array, each where it stands; none when `v` is not one.
+priv fn items(v: std.json.Value) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = Vec.new()
+    for i in 0..v.len() {
+        match v.at_view(i) {
+            .Some(item) => out.push(move item)
+            .None => {}
         }
-    }
-    let out = ""
-    for n in names {
-        out = if out.is_empty() { n.clone() } else { "${out} ${n}" }
     }
     out
 }
 
+/// The texts of an array; entries that are none are left out.
+priv fn strings_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in items(v) {
+        match item.as_str() {
+            .Some(s) => out.push(s)
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Whether an entry has a name and an id, which is its field `id`.
+priv fn named(item: std.json.Value, id: str) -> bool {
+    !text_of(item, id).is_empty() && !text_of(item, "name").is_empty()
+}
+
+/// The named entries of an answer's `list`, each read by `read`. An empty list is a page past the last one, or a search that found nothing;
+/// no list, or one without a usable entry, fails with `none`.
+priv fn list_in<T>(answer: str, id: str, none: str, read: std.json.Value -> T) -> Vec<T> fails { Error } {
+    let value = value_of(answer)?
+    let .Some(list) = value.get_view("list") else { fail Error.Failed { message: none.clone() } }
+    let out = [read(item) for item in items(list) if named(item, id)]
+    if !list.is_array() || (out.is_empty() && list.len() > 0) { fail Error.Failed { message: none.clone() } }
+    out
+}
+
+/// What an answer that was read, or could not be, has come to.
+priv fn answered<T>(move read: std.Result<T, Error>) -> Answer<T> {
+    match move read {
+        .Ok(value) => Answer.Ready { value }
+        .Err(err) => match err {
+            Error.Failed { message } => Answer.Failed { message }
+        }
+    }
+}
+
+/// What the background request has come to, its answer read by `read`.
+priv fn polled<T>(read: str -> Answer<T>) -> Answer<T> needs { Native } {
+    if Native.sdk_poll() != 1 {
+        return Answer.Pending
+    }
+    read(Native.sdk_take().to_str() ?? "")
+}
+
+/// The qualities of a song, from its types field, joined with spaces.
+priv fn tiers_of(v: std.json.Value) -> str {
+    std.text.join([text_of(t, "type") for t in items(field(v, "types"))], " ")
+}
+
 /// One song of a search answer, as the UI shows it.
 priv fn song_of(platform: str, v: std.json.Value) -> Song {
+    let img = text_of(v, "img")
+    // What LX makes of a QQ song without an album whose singer has no mid: an address without an id, which has no picture.
+    if img.ends_with("R500x500M000.jpg") { img = "" }
     Song {
         platform: platform.clone(),
         songmid: text_of(v, "songmid"),
@@ -195,40 +242,34 @@ priv fn song_of(platform: str, v: std.json.Value) -> Song {
         mrc_url: text_of(v, "mrcUrl"),
         trc_url: text_of(v, "trcUrl"),
         album_id: text_of(v, "albumId"),
+        img,
     }
 }
 
 /// The songs in the `list` of a search answer.
 priv fn songs_from(platform: str, list: std.json.Value) -> Vec<Song> {
-    let songs: Vec<Song> = Vec.new()
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try list.at(i) {
-            .Ok(item) => {
-                songs.push(song_of(platform, item))
-                i += 1
-            }
-            .Err(_) => more = false
-        }
-    }
-    songs
+    [song_of(platform, item) for item in items(list)]
 }
 
-/// The request for a platform's search.
-priv fn search_request(platform: str, keyword: str) -> str {
-    let module = json_string("${platform}.musicSearch")
-    let args = "[${json_string(keyword)},1,30]"
-    "{\"module\":${module},\"method\":\"search\",\"args\":${args}}"
+/// The request for a method of an SDK module; `args` are its arguments as JSON, with commas between them.
+priv fn request(module: str, method: str, args: str) -> str {
+    "{\"module\":${json_string(module)},\"method\":${json_string(method)},\"args\":[${args}]}"
+}
+
+/// The request for one page of a platform's search, 30 songs a page.
+priv fn search_request(platform: str, keyword: str, page: u64) -> str {
+    request("${platform}.musicSearch", "search", "${json_string(keyword)},$page,30")
 }
 
 /// A song as the SDK's lyric and picture methods take it: its ids, name, singer and album id. The songmid is the platform's song id
-/// from its search, as LX's own lookups pass it (Migu's song info is asked by it). Empty addresses are "" rather than null: LX tests
-/// null, and an empty mrc address then falls back to the lrc one.
+/// from its search, as LX's own lookups pass it (Migu's song info is asked by it). An empty address is "" rather than null: LX tests
+/// null, and an empty mrc address then falls back to the lrc one. With neither of the two, as in a saved song, mrc is null: LX's Migu
+/// then looks the addresses up by the song's id.
 priv fn info_json(song: Song) -> str {
     // LX leaves hash out for non-Kugou songs, and a source's `hash ?? songmid` takes "" as the song id: so null.
     let hash_json = if song.hash.is_empty() { "null" } else { json_string(song.hash.clone()) }
-    "{\"songmid\":${json_string(song.songmid)},\"songId\":${json_number(song.song_id)},\"copyrightId\":${json_string(song.copyright_id)},\"lrcUrl\":${json_string(song.lrc_url)},\"mrcUrl\":${json_string(song.mrc_url)},\"trcUrl\":${json_string(song.trc_url)},\"hash\":${hash_json},\"name\":${json_string(song.name)},\"singer\":${json_string(song.singer)},\"albumId\":${json_string(song.album_id)},\"interval\":${json_string(song.interval)}}"
+    let mrc = if song.mrc_url.is_empty() && song.lrc_url.is_empty() { "null" } else { json_string(song.mrc_url.clone()) }
+    "{\"songmid\":${json_string(song.songmid)},\"songId\":${json_number(song.song_id)},\"copyrightId\":${json_string(song.copyright_id)},\"lrcUrl\":${json_string(song.lrc_url)},\"mrcUrl\":$mrc,\"trcUrl\":${json_string(song.trc_url)},\"hash\":${hash_json},\"name\":${json_string(song.name)},\"singer\":${json_string(song.singer)},\"albumId\":${json_string(song.album_id)},\"interval\":${json_string(song.interval)}}"
 }
 
 /// The request for a song's lyric.
@@ -256,12 +297,13 @@ priv fn lyric_of(value: std.json.Value) -> Lyric {
     Lyric {
         text: text_of(value, "lyric"),
         translated: text_of(value, "tlyric"),
+        words: text_of(value, "lxlyric"),
     }
 }
 
 /// Searches a platform for `keyword`, and returns the songs it finds (up to what the platform gives on the first page).
 pub fn search(platform: str, keyword: str) -> Vec<Song> needs { Native } fails { Error } {
-    let value = value_of(host_call(search_request(platform, keyword))?)?
+    let value = value_of(host_call(search_request(platform, keyword, 1))?)?
     match try value.get("list") {
         .Ok(list) => songs_from(platform, list)
         .Err(_) => Vec.new()
@@ -276,7 +318,13 @@ pub fn lyric(song: Song) -> Lyric needs { Native } fails { Error } {
 
 /// Starts a search in the background. False when another request is still running, or the request cannot be made.
 pub fn begin_search(platform: str, keyword: str) -> bool needs { Native } {
-    host_start(search_request(platform, keyword))
+    begin_search_page(platform, keyword, 1)
+}
+
+/// Starts one page of a search, the first is 1; `poll` gives its songs, none after the last page. Kugou and Migu give more than the 30 songs
+/// asked for. False as with begin_search.
+pub fn begin_search_page(platform: str, keyword: str, page: u64) -> bool needs { Native } {
+    host_start(search_request(platform, keyword, page))
 }
 
 /// Starts a song's lyric in the background. False when another request is still running, or the song has no lyric.
@@ -349,9 +397,9 @@ pub fn poll(platform: str) -> Reply needs { Native } {
         return Reply.Pending
     }
     match try value_of(Native.sdk_take().to_str() ?? "") {
-        .Ok(value) => match try value.get("list") {
-            .Ok(list) => Reply.Songs { list: songs_from(platform, list) }
-            .Err(_) => Reply.Lyrics { lyric: lyric_of(value) }
+        .Ok(value) => match value.get_view("list") {
+            .Some(list) => Reply.Songs { list: songs_from(platform, list) }
+            .None => Reply.Lyrics { lyric: lyric_of(value) }
         }
         .Err(err) => match err {
             Error.Failed { message } => Reply.Failed { message }
@@ -359,10 +407,23 @@ pub fn poll(platform: str) -> Reply needs { Native } {
     }
 }
 
-/// One board of QQ Music's leaderboards: the id its songs are asked by, and its name.
+/// One of a chart's first songs, as its card shows it.
+pub struct BoardSong {
+    pub name: str
+    pub singer: str
+}
+
+/// One board of QQ Music's leaderboards: the id its songs are asked by and its name, and for its card the address of its picture, how often it
+/// is updated (每日更新) and was played, what it counts, and its first three songs. LX's own list, which stands in when QQ does not answer, has ids
+/// and names only.
 pub struct Board {
     pub bangid: str
     pub name: str
+    pub img: str = ""
+    pub update: str = ""
+    pub play_count: str = ""
+    pub desc: str = ""
+    pub songs: Vec<BoardSong> = Vec.new()
 }
 
 /// What the background request for the board list has come to: still running, the boards, or the reason it failed.
@@ -372,36 +433,23 @@ pub enum BoardsReply {
     Failed { message: str }
 }
 
-/// The request for QQ Music's board list, from the leaderboard module of its SDK.
-priv fn boards_request() -> str {
-    "{\"module\":\"tx.leaderboard\",\"method\":\"getBoards\",\"args\":[]}"
-}
-
-/// The request for the songs of one board, its first page.
-priv fn board_request(bangid: str) -> str {
-    let args = "[${json_string(bangid)},1]"
-    "{\"module\":\"tx.leaderboard\",\"method\":\"getList\",\"args\":${args}}"
-}
-
 /// Starts the board list in the background. False when another request is still running.
 pub fn begin_boards() -> bool needs { Native } {
-    host_start(boards_request())
+    host_start(request("tx.pages", "boards", ""))
 }
 
-/// Starts the songs of a board in the background, by its id. False when another request is still running.
+/// Starts the songs of a board in the background, its first page, by its id. False when another request is still running.
 pub fn begin_board(bangid: str) -> bool needs { Native } {
-    host_start(board_request(bangid))
+    host_start(request("tx.leaderboard", "getList", "${json_string(bangid)},1"))
 }
 
-/// The boards of a board list answer, or the reason it failed.
+/// The boards of a board list answer, or the reason it failed. Board 201 is left out: its entries are videos.
 pub fn boards_of(answer: str) -> BoardsReply {
-    match try value_of(answer) {
-        .Ok(value) => match try value.get("list") {
-            .Ok(list) => {
-                let boards = boards_from(list)
-                if boards.is_empty() { BoardsReply.Failed { message: "榜单没有列表。" } } else { BoardsReply.Boards { list: boards } }
-            }
-            .Err(_) => BoardsReply.Failed { message: "榜单没有列表。" }
+    let none = "榜单没有列表。"
+    match try list_in(answer, "bangid", none, read_board) {
+        .Ok(list) => {
+            list.retain(|b| b.bangid != "201")
+            if list.is_empty() { BoardsReply.Failed { message: none } } else { BoardsReply.Boards { list } }
         }
         .Err(err) => match err {
             Error.Failed { message } => BoardsReply.Failed { message }
@@ -417,33 +465,20 @@ pub fn poll_boards() -> BoardsReply needs { Native } {
     boards_of(Native.sdk_take().to_str() ?? "")
 }
 
-/// The boards in the `list` of a board list answer.
-priv fn boards_from(list: std.json.Value) -> Vec<Board> {
-    let boards: Vec<Board> = Vec.new()
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try list.at(i) {
-            .Ok(item) => {
-                let bangid = text_of(item.clone(), "bangid")
-                let name = text_of(item, "name")
-                if !bangid.is_empty() && !name.is_empty() { boards.push(Board { bangid: bangid, name: name }) }
-                i += 1
-            }
-            .Err(_) => more = false
-        }
+priv fn read_board(v: std.json.Value) -> Board {
+    let songs = [BoardSong { name: text_of(s, "name"), singer: text_of(s, "singer") } for s in items(field(v, "songs")) if !text_of(s, "name").is_empty()]
+    songs.truncate(3)
+    Board {
+        bangid: text_of(v, "bangid"), name: text_of(v, "name").replace("巅峰榜·", ""), img: text_of(v, "img"), update: text_of(v, "update"),
+        play_count: text_of(v, "play_count"), desc: text_of(v, "desc"), songs
     }
-    boards
 }
 
 /// The songs of a board's answer, or the reason it failed. Unlike `poll`, an answer without a `list` is a failure, not lyrics, and an
 /// item without a song id or name is left out.
 pub fn board_songs_of(answer: str) -> Reply {
-    match try value_of(answer) {
-        .Ok(value) => match try value.get("list") {
-            .Ok(list) => if list.is_array() { Reply.Songs { list: usable_songs(songs_from("tx", list)) } } else { Reply.Failed { message: "没有歌曲列表。" } }
-            .Err(_) => Reply.Failed { message: "没有歌曲列表。" }
-        }
+    match try detail_in(answer, read_list) {
+        .Ok(detail) => Reply.Songs { list: detail.songs }
         .Err(err) => match err {
             Error.Failed { message } => Reply.Failed { message }
         }
@@ -451,13 +486,9 @@ pub fn board_songs_of(answer: str) -> Reply {
 }
 
 /// The songs with a song id and a name.
-priv fn usable_songs(songs: Vec<Song>) -> Vec<Song> {
-    let kept: Vec<Song> = Vec.new()
-    for i in 0..songs.len() {
-        let song = songs[i].clone()
-        if !song.songmid.is_empty() && !song.name.is_empty() { kept.push(song) }
-    }
-    kept
+priv fn usable_songs(move songs: Vec<Song>) -> Vec<Song> {
+    songs.retain(|song| !song.songmid.is_empty() && !song.name.is_empty())
+    songs
 }
 
 /// What the background request for a board's songs, or a song list's, has come to.
@@ -468,48 +499,76 @@ pub fn poll_board_songs() -> Reply needs { Native } {
     board_songs_of(Native.sdk_take().to_str() ?? "")
 }
 
-/// One song list of QQ Music's recommended, hottest or newest lists: the id its songs are asked by, its name, its author, its play count and
-/// the address of its picture ("" when it has none).
+/// What the page of one thing shows: its info, and the songs on it.
+pub struct Detail<T> {
+    pub info: T
+    pub songs: Vec<Song>
+}
+
+/// The info of a detail answer, read by `read`, and its songs.
+priv fn detail_in<T>(answer: str, read: std.json.Value -> T) -> Detail<T> fails { Error } {
+    let value = value_of(answer)?
+    let .Some(list) = value.get_view("list") else { fail Error.Failed { message: "没有歌曲列表。" } }
+    if !list.is_array() { fail Error.Failed { message: "没有歌曲列表。" } }
+    Detail { info: read(field(value, "info")), songs: usable_songs(songs_from("tx", list)) }
+}
+
+/// One song list of QQ Music: the id its songs are asked by, its name, its author, its play count (158.8万), the address of its picture, how
+/// many songs it has and its description. What QQ does not say is "".
 pub struct SongList {
     pub id: str
     pub name: str
     pub author: str
     pub play_count: str
     pub img: str
+    pub song_count: str = ""
+    pub desc: str = ""
 }
+
 /// What the background request for song lists has come to: still running, the lists, or the reason it failed.
 pub enum ListsReply {
     Pending
     Lists { list: Vec<SongList> }
     Failed { message: str }
 }
-/// The request for the first page of a sort's song lists: sort is "-1" (recommended), "3" (hottest) or "2" (newest), as the SDK takes it.
-priv fn lists_request(sort: str) -> str {
-    let args = "[${sort},null,1]"
-    "{\"module\":\"tx.songList\",\"method\":\"getList\",\"args\":${args}}"
+
+/// The request for one page of song lists: the sort is a number as the SDK takes it, and a tag that is none is null.
+priv fn lists_request(sort: str, tag: str, page: u64) -> str {
+    request("tx.songList", "getList", "${sort},${json_number(tag)},$page")
 }
-/// The request for the songs of the song list `id`.
+
+/// The request for the songs of the song list `id`, which is a number: LX would open an address in its place.
 priv fn list_songs_request(id: str) -> str {
-    let args = "[${json_string(id)}]"
-    "{\"module\":\"tx.songList\",\"method\":\"getListDetail\",\"args\":${args}}"
+    request("tx.pages", "list", json_number(id))
 }
-pub fn begin_lists(sort: str) -> bool needs { Native } { host_start(lists_request(sort)) }
-pub fn begin_list_songs(id: str) -> bool needs { Native } { host_start(list_songs_request(id)) }
-/// The song lists of a song list answer, or the reason it failed.
+
+/// Starts one page of song lists in the background, the first is 1: those of a tag, by its id, or with the tag "" those of a sort. The sort "-1"
+/// is the recommended ones. LX has "3" for hottest and "2" for newest, but asks QQ for the tags of these numbers, English and Cantonese songs.
+/// False when another request is still running.
+pub fn begin_lists(sort: str, tag: str, page: u64) -> bool needs { Native } {
+    host_start(lists_request(sort, tag, page))
+}
+
+/// Starts one page of a search for song lists in the background, the first is 1; poll_lists gives them. False as with begin_lists.
+pub fn begin_list_search(keyword: str, page: u64) -> bool needs { Native } {
+    host_start(request("tx.songList", "search", "${json_string(keyword)},$page"))
+}
+
+/// Starts a song list's songs and info in the background: poll_list_detail gives both, poll_board_songs the songs. False as with begin_lists.
+pub fn begin_list_songs(id: str) -> bool needs { Native } {
+    host_start(list_songs_request(id))
+}
+
+/// The song lists of an answer, or the reason it failed. A page past the last one has none.
 pub fn lists_of(answer: str) -> ListsReply {
-    match try value_of(answer) {
-        .Ok(value) => match try value.get("list") {
-            .Ok(list) => {
-                let lists = lists_from(list)
-                if lists.is_empty() { ListsReply.Failed { message: "歌单没有列表。" } } else { ListsReply.Lists { list: lists } }
-            }
-            .Err(_) => ListsReply.Failed { message: "歌单没有列表。" }
-        }
+    match try list_in(answer, "id", "歌单没有列表。", read_list) {
+        .Ok(list) => ListsReply.Lists { list }
         .Err(err) => match err {
             Error.Failed { message } => ListsReply.Failed { message }
         }
     }
 }
+
 /// What the background request for song lists has come to.
 pub fn poll_lists() -> ListsReply needs { Native } {
     if Native.sdk_poll() != 1 {
@@ -517,25 +576,204 @@ pub fn poll_lists() -> ListsReply needs { Native } {
     }
     lists_of(Native.sdk_take().to_str() ?? "")
 }
-/// The song lists in the `list` of a song list answer; an item without an id or a name is left out.
-priv fn lists_from(list: std.json.Value) -> Vec<SongList> {
-    let lists: Vec<SongList> = Vec.new()
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try list.at(i) {
-            .Ok(item) => {
-                let id = text_of(item.clone(), "id")
-                let name = text_of(item.clone(), "name")
-                if !id.is_empty() && !name.is_empty() {
-                    lists.push(SongList { id: id, name: name, author: text_of(item.clone(), "author"), play_count: text_of(item.clone(), "play_count"), img: text_of(item, "img") })
-                }
-                i += 1
-            }
-            .Err(_) => more = false
-        }
-    }
-    lists
+
+/// The info and the songs of a song list's answer, or the reason it failed.
+pub fn list_detail_of(answer: str) -> Answer<Detail<SongList>> { answered(try detail_in(answer, read_list)) }
+
+/// What the background request for a song list has come to.
+pub fn poll_list_detail() -> Answer<Detail<SongList>> needs { Native } { polled(list_detail_of) }
+
+priv fn read_list(v: std.json.Value) -> SongList {
+    // QQ's search cuts a description in the middle of a character, whose bytes read as U+FFFD.
+    let desc = text_of(v, "desc").replace("\u{FFFD}", "")
+    SongList { id: text_of(v, "id"), name: text_of(v, "name"), author: text_of(v, "author"), play_count: text_of(v, "play_count"), img: text_of(v, "img"), song_count: count_of(v, "total"), desc }
+}
+
+/// A tag of song lists: the id begin_lists takes, and its name.
+pub struct Tag {
+    pub id: str
+    pub name: str
+}
+
+/// A group of tags, e.g. 语种.
+pub struct TagGroup {
+    pub name: str
+    pub tags: Vec<Tag>
+}
+
+/// The tags of QQ Music's song lists: the hot ones, none when QQ does not say, and all of them in their groups.
+pub struct ListTags {
+    pub hot: Vec<Tag>
+    pub groups: Vec<TagGroup>
+}
+
+/// Starts the tags of the song lists in the background. False when another request is still running.
+pub fn begin_list_tags() -> bool needs { Native } {
+    host_start(request("tx.pages", "tags", ""))
+}
+
+/// The tags of an answer, or the reason it failed.
+pub fn list_tags_of(answer: str) -> Answer<ListTags> { answered(try tags_in(answer)) }
+
+/// What the background request for the tags has come to.
+pub fn poll_list_tags() -> Answer<ListTags> needs { Native } { polled(list_tags_of) }
+
+priv fn tags_in(answer: str) -> ListTags fails { Error } {
+    let value = value_of(answer)?
+    let groups = [TagGroup { name: text_of(g, "name"), tags: tags_from(field(g, "list")) } for g in items(field(value, "groups"))]
+    if groups.is_empty() { fail Error.Failed { message: "没有歌单标签。" } }
+    ListTags { hot: tags_from(field(value, "hot")), groups }
+}
+
+priv fn tags_from(list: std.json.Value) -> Vec<Tag> {
+    [Tag { id: text_of(t, "id"), name: text_of(t, "name") } for t in items(list) if named(t, "id")]
+}
+
+/// Starts a platform's hot words in the background: kw, tx, kg, mg and wy have some. False when another request is still running.
+pub fn begin_hot_words(platform: str) -> bool needs { Native } {
+    host_start(request("search.words", "hot", json_string(platform)))
+}
+
+/// The hot words of an answer, or the reason it failed.
+pub fn hot_words_of(answer: str) -> Answer<Vec<str>> { answered(try hot_words_in(answer)) }
+
+/// What the background request for hot words has come to.
+pub fn poll_hot_words() -> Answer<Vec<str>> needs { Native } { polled(hot_words_of) }
+
+priv fn hot_words_in(answer: str) -> Vec<str> fails { Error } {
+    let words = strings_of(field(value_of(answer)?, "list"))
+    words.retain(|w| !w.is_empty())
+    if words.is_empty() { fail Error.Failed { message: "没有热搜词。" } }
+    words
+}
+
+/// What a suggestion names: a song, a singer, an album, or only words to search for.
+pub enum SuggestionKind {
+    Song
+    Singer
+    Album
+    Text
+}
+
+/// One suggestion for what is being typed: what it names, its name, and beside it the singers of a song or an album ("" for the others).
+/// On QQ Music `mid` is the id begin_artist and begin_album take; "" elsewhere.
+pub struct Suggestion {
+    pub kind: SuggestionKind
+    pub name: str
+    pub detail: str
+    pub mid: str
+}
+
+/// Starts a platform's suggestions for the text typed so far in the background: kw, tx, kg, mg and wy have some. False when another request
+/// is still running.
+pub fn begin_suggestions(platform: str, typed: str) -> bool needs { Native } {
+    host_start(request("search.words", "suggest", "${json_string(platform)},${json_string(typed)}"))
+}
+
+/// The suggestions of an answer, none when the platform knows none, or the reason it failed.
+pub fn suggestions_of(answer: str) -> Answer<Vec<Suggestion>> { answered(try list_in(answer, "kind", "没有搜索建议。", read_suggestion)) }
+
+/// What the background request for suggestions has come to.
+pub fn poll_suggestions() -> Answer<Vec<Suggestion>> needs { Native } { polled(suggestions_of) }
+
+priv fn read_suggestion(v: std.json.Value) -> Suggestion {
+    let named_kind = text_of(v, "kind")
+    let kind = if named_kind == "song" { SuggestionKind.Song } else if named_kind == "singer" { SuggestionKind.Singer } else if named_kind == "album" { SuggestionKind.Album } else { SuggestionKind.Text }
+    Suggestion { kind, name: text_of(v, "name"), detail: text_of(v, "detail"), mid: text_of(v, "mid") }
+}
+
+/// An artist of QQ Music: the mid its page is asked by, its name, the address of its picture, its description, and how many songs and albums
+/// it has. What QQ does not say is ""; a search never gives the description.
+pub struct Artist {
+    pub mid: str
+    pub name: str
+    pub img: str
+    pub desc: str
+    pub song_count: str
+    pub album_count: str
+}
+
+/// An album of QQ Music: the mid its page is asked by, its name, the address of its picture, its singers, the day it came out (2003-07-31),
+/// its record company, its description, and how many songs it has. What QQ does not say is ""; only the album's own page has the company and
+/// the description.
+pub struct Album {
+    pub mid: str
+    pub name: str
+    pub img: str
+    pub singer: str
+    pub date: str
+    pub company: str
+    pub desc: str
+    pub song_count: str
+}
+
+/// Starts one page of a search for artists in the background, 30 of them, the first page is 1. False when another request is still running.
+pub fn begin_artists(keyword: str, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "artists", "${json_string(keyword)},$page"))
+}
+
+/// Starts one page of a search for albums in the background, as begin_artists does; poll_albums gives them.
+pub fn begin_albums(keyword: str, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "albums", "${json_string(keyword)},$page"))
+}
+
+/// Starts an artist's info and one page of its songs in the background, 30 of them, the first page is 1: the latest first, or the hottest.
+/// Past the last page QQ gives neither songs nor info: the first page's info is the one to keep. False when another request is still running.
+pub fn begin_artist(mid: str, latest: bool, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "artist", "${json_string(mid)},$latest,$page"))
+}
+
+/// Starts one page of an artist's albums in the background, the latest first, 30 of them; poll_albums gives them. False as with begin_artist.
+pub fn begin_artist_albums(mid: str, page: u64) -> bool needs { Native } {
+    host_start(request("tx.pages", "artistAlbums", "${json_string(mid)},$page"))
+}
+
+/// Starts an album's info and songs in the background. False when another request is still running.
+pub fn begin_album(mid: str) -> bool needs { Native } {
+    host_start(request("tx.pages", "album", json_string(mid)))
+}
+
+/// The artists of a search's answer, none when it found none, or the reason it failed.
+pub fn artists_of(answer: str) -> Answer<Vec<Artist>> { answered(try list_in(answer, "mid", "没有歌手列表。", read_artist)) }
+
+/// The albums of a search's answer or an artist's, none when there are none, or the reason it failed.
+pub fn albums_of(answer: str) -> Answer<Vec<Album>> { answered(try list_in(answer, "mid", "没有专辑列表。", read_album)) }
+
+/// The info and the songs of an artist's answer, or the reason it failed.
+pub fn artist_of(answer: str) -> Answer<Detail<Artist>> { answered(try detail_in(answer, read_artist)) }
+
+/// The info and the songs of an album's answer, or the reason it failed.
+pub fn album_of(answer: str) -> Answer<Detail<Album>> { answered(try detail_in(answer, read_album)) }
+
+/// What the background request for artists has come to.
+pub fn poll_artists() -> Answer<Vec<Artist>> needs { Native } { polled(artists_of) }
+
+/// What the background request for albums, a search's or an artist's, has come to.
+pub fn poll_albums() -> Answer<Vec<Album>> needs { Native } { polled(albums_of) }
+
+/// What the background request for an artist has come to.
+pub fn poll_artist() -> Answer<Detail<Artist>> needs { Native } { polled(artist_of) }
+
+/// What the background request for an album has come to.
+pub fn poll_album() -> Answer<Detail<Album>> needs { Native } { polled(album_of) }
+
+priv fn read_artist(v: std.json.Value) -> Artist {
+    Artist { mid: text_of(v, "mid"), name: text_of(v, "name"), img: text_of(v, "img"), desc: text_of(v, "desc"), song_count: count_of(v, "song_count"), album_count: count_of(v, "album_count") }
+}
+
+priv fn read_album(v: std.json.Value) -> Album {
+    // QQ's words for a company it does not know, and its dates for a day it does not know: a space, 1970-01-01, or a year that begins with 0.
+    let company = text_of(v, "company")
+    if company == "未确定" || company == "未確定" { company = "" }
+    let date = text_of(v, "date").trim()
+    if date == "1970-01-01" || date.starts_with("0") { date = "" }
+    Album { mid: text_of(v, "mid"), name: text_of(v, "name"), img: text_of(v, "img"), singer: text_of(v, "singer"), date, company, desc: text_of(v, "desc"), song_count: count_of(v, "song_count") }
+}
+
+/// A count as text; "" for 0, which QQ also gives for a count it does not know.
+priv fn count_of(v: std.json.Value, key: str) -> str {
+    let count = text_of(v, key)
+    if count == "0" { "" } else { count }
 }
 
 /// Starts a job on the host's thread: 1 reads a source's handshake, 2 asks it for a song's link, 3 downloads a link. False when another
@@ -589,6 +827,10 @@ pub fn begin_fetch(url: str) -> bool needs { Native } {
     start_job(3, url, "")
 }
 
+/// How many bytes of the download running now have come, and how many it is in all; 0 for what is not known yet. The numbers stay when it ends,
+/// until the next request starts.
+pub fn fetched() -> (u64, u64) needs { Native } { (Native.fetched(0).to_u64(), Native.fetched(1).to_u64()) }
+
 /// Ends the background request running now, if any. Its answer is still polled for: it is Failed, and comes at once.
 pub fn stop() needs { Native } { Native.job_stop() }
 
@@ -615,26 +857,7 @@ priv fn platform_at(i: u64) -> str {
 
 /// The qualities of a platform's object in a handshake: its `qualitys` array, as text.
 pub fn qualitys_of(p: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    let q = match try p.get("qualitys") {
-        .Ok(v) => v
-        .Err(_) => return out
-    }
-    let more = true
-    let i: u64 = 0
-    while more {
-        match try q.at(i) {
-            .Ok(item) => {
-                match item.as_str() {
-                    .Some(s) => out.push(s)
-                    .None => {}
-                }
-                i += 1
-            }
-            .Err(_) => more = false
-        }
-    }
-    out
+    strings_of(field(p, "qualitys"))
 }
 
 /// What a source's handshake says, read from the envelope of its answer. A source is refused when it did not register its request handler,

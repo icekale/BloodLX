@@ -1,17 +1,17 @@
-/// The picture of the song that plays. It is the picture beside the song, in its folder: a file named cover, folder, front or
-/// album, as .jpg, .jpeg or .png, the best ranked first. The rule is mygo-music's sidecar rule (internal/local/scan.go,
-/// sidecarRank); see NOTICE. The bytes are decoded to RGBA8 and uploaded to the window once, when the song starts.
+/// The picture beside a song on this computer, for one that has none in its file (pics.blood): it has the song's name, or is in its folder and is named
+/// cover, folder, front or album, as .jpg, .jpeg, .png or .webp, the best ranked first. The rule is mygo-music's sidecar rule (internal/local/scan.go,
+/// sidecarRank) with Lilt's kinds of files (findSidecarCover); see NOTICE. And how the bytes of a picture come into the window.
 namespace bloodlx
 
-/// How a picture file's name ranks among the pictures beside a song: cover.jpg is 0, folder.jpeg 4, album.png 11. None when
+/// How a picture file's name ranks among the pictures beside a song: cover.jpg is 0, folder.jpeg 5, album.png 14. None when
 /// the name is none of those.
 pub fn cover_rank(name: str) -> Option<u64> {
     let lower = std.text.lower(name)
     let names = ["cover", "folder", "front", "album"]
-    let exts = [".jpg", ".jpeg", ".png"]
+    let exts = [".jpg", ".jpeg", ".png", ".webp"]
     for n in 0u64..4u64 {
-        for e in 0u64..3u64 {
-            if lower == "${names[n]}${exts[e]}" { return .Some(n * 3u64 + e) }
+        for e in 0u64..4u64 {
+            if lower == "${names[n]}${exts[e]}" { return .Some(n * 4u64 + e) }
         }
     }
     .None
@@ -26,13 +26,12 @@ priv fn folder_of(path: str) -> str {
     path[0..i].clone()
 }
 
-/// The path of the picture beside `song`: one with the song's own name (.jpg, .jpeg or .png, as a download saves it) first, else the
-/// best ranked in its folder; "" when there is none.
-/// shortcut: the picture inside the song's tags is not read, only one beside the song, where mygo-music shows the tags' picture first, upgrade when BloodLX reads tags.
+/// The path of the picture beside `song`: one with the song's own name, as a download saves it, else the best ranked in its folder; "" when there is
+/// none.
 pub fn cover_file(song: str) -> str needs { std.sys.Fs } {
     let lrc = lrc_path(song)
     let own = lrc[0..lrc.len() - 3].clone()
-    for ext in ["jpg", "jpeg", "png"] {
+    for ext in ["jpg", "jpeg", "png", "webp"] {
         let there: Option<bool> = try std.sys.Fs.exists("${own}${ext}")
         if there ?? false { return "${own}${ext}" }
     }
@@ -61,125 +60,11 @@ pub fn cover_file(song: str) -> str needs { std.sys.Fs } {
 /// shortcut: pictures over 32,000,000 pixels or 4096 chunks are refused and show the placeholder, upgrade when a larger cover must show.
 /// shortcut: a cover is uploaded at its full size, where mygo-music shrinks one over 1.5 times the size shown and caps concurrent decodes at 12M pixels; upgrade when a large cover is seen to cost too much memory.
 pub fn decode_cover(bytes: [u8]) -> Option<image.Image> {
-    match try image.decode(bytes, image.Caps.default()) {
-        .Ok(img) => .Some(img)
-        .Err(_) => .None
-    }
-}
-
-/// The picture beside `song`, decoded; None when there is none, or its file does not decode.
-pub fn read_cover(song: str) -> Option<image.Image> needs { std.sys.Fs } {
-    let file = cover_file(song)
-    if file.is_empty() { return .None }
-    match try std.sys.Fs.read(file) {
-        .Ok(bytes) => decode_cover(bytes)
-        .Err(_) => .None
-    }
-}
-
-/// The path of the song that plays; "" when none does.
-priv fn playing_path(s: State) -> str {
-    match s.queue.current() {
-        .Some(t) => t.path.clone()
-        .None => ""
-    }
-}
-
-/// Whether the window must load a picture: when the song that plays is not the one the picture it holds is for. This is the
-/// cache rule: a song's picture is loaded once, as the song starts, and not again while it plays.
-pub fn cover_due(s: State) -> bool { playing_path(s) != s.cover_path }
-
-/// Loads the picture of the song that plays when cover_due says so, and lets go of the one held before. Called after each message and
-/// before each shot, where the file system and the window are provided. `host` is the window's handle, 0 with none. A song with no
-/// picture of its own holds the one its online search found, once that has come (see online_cover).
-/// shortcut: only the picture of the song that plays is held, so a song played again is loaded again, upgrade when the window keeps a picture for each song within a size limit.
-/// shortcut: the picture is decoded on the window's callback, so a large cover can stall the window at the song's start, upgrade when decoding runs on a thread of its own.
-pub fn refresh_cover(mut s: State, host: u64) needs { std.sys.Fs, ui.WindowHost } {
-    if cover_due(s) {
-        match s.cover {
-            .Some(id) => release_picture(host, id)
-            .None => {}
-        }
-        let path = playing_path(s)
-        s.cover_path = path.clone()
-        let pic: Option<image.Image> = if path.is_empty() || host == 0 { .None } else { read_cover(path) }
-        s.cover = upload_picture(host, pic)
-        s.cover_tint = if s.cover.is_none() { .None } else { tint_of(pic) }
-    }
-    if s.cover.is_none() && host != 0 {
-        let bytes = online_cover(s)
-        if !bytes.is_empty() {
-            let pic = decode_cover(bytes)
-            s.cover = upload_picture(host, pic)
-            s.cover_tint = if s.cover.is_none() { .None } else { tint_of(pic) }
-            // A picture that does not decode, or that the window keeps none of, is kept as none, so it is not tried again.
-            if s.cover.is_none() {
-                let path = playing_path(s)
-                s.online_covers.insert(path, Vec.new())
-            }
-        }
-    }
-}
-
-/// The picture found online for the song that plays, or empty while there is none. Only the song that plays is looked up, so a
-/// picture that comes after the song has changed is kept for its own song and does not show on the new one.
-pub fn online_cover(s: State) -> Vec<u8> {
-    match s.online_covers.lookup(playing_path(s)) {
-        .Some(bytes) => bytes
-        .None => Vec.new()
-    }
-}
-
-/// The colour a picture is most made of, as 0xRRGGBB: the most common of its saturated pixels, each channel in one of 16 steps, or the
-/// average of all its pixels when none is saturated. Pixels are RGBA8; a picture over 65,536 pixels is sampled, not read whole.
-/// shortcut: the colour is the most common 16-step bin, where mygo-music reads a palette of its own, upgrade when a cover's colour must match it.
-pub fn picture_tint(pixels: Vec<u8>) -> u32 {
-    let total = pixels.len() / 4
-    let every = if total > 65536 { (total + 65535) / 65536 } else { 1 }
-    let counts: Vec<u64> = Vec.filled(4096, 0)
-    let n: u64 = 0
-    let sum_r: u64 = 0
-    let sum_g: u64 = 0
-    let sum_b: u64 = 0
-    let p: u64 = 0
-    while p < total {
-        let r = pixels[p * 4].to_u64()
-        let g = pixels[p * 4 + 1].to_u64()
-        let b = pixels[p * 4 + 2].to_u64()
-        let hi = if r > g { if r > b { r } else { b } } else { if g > b { g } else { b } }
-        let lo = if r < g { if r < b { r } else { b } } else { if g < b { g } else { b } }
-        if hi - lo >= 40 {
-            let bin = (r / 16) * 256 + (g / 16) * 16 + b / 16
-            counts[bin] += 1
-        }
-        n += 1
-        sum_r += r
-        sum_g += g
-        sum_b += b
-        p += every
-    }
-    let best: u64 = 0
-    let best_count: u64 = 0
-    for bin in 0..4096u64 {
-        if counts[bin] > best_count {
-            best = bin
-            best_count = counts[bin]
-        }
-    }
-    let average = if n == 0 { 0u64 } else { (sum_r / n) * 65536 + (sum_g / n) * 256 + sum_b / n }
-    let r = (best / 256) * 16 + 8
-    let g = ((best / 16) % 16) * 16 + 8
-    let b = (best % 16) * 16 + 8
-    let packed = if best_count == 0 { average } else { r * 65536 + g * 256 + b }
-    packed.to_u32()
-}
-
-/// The play page's wash colour for a decoded picture; None when there is no picture.
-priv fn tint_of(pic: Option<image.Image>) -> Option<ui.Color> {
-    match pic {
-        .Some(img) => .Some(ui.Color.from_rgb(picture_tint(img.pixels), 1.0))
-        .None => .None
-    }
+    if (try image.decode(bytes, image.Caps.default())) is .Ok(img) { return .Some(img) }
+    // A PNG with anything after its last chunk is refused, and some programs leave something there.
+    let end = std.bytes.find(bytes, 0, bytes.len(), b"IEND\xAE\x42\x60\x82") + 8
+    if end >= bytes.len() { return .None }
+    if (try image.decode(bytes[0..end], image.Caps.default())) is .Ok(img) { .Some(img) } else { .None }
 }
 
 /// Uploads a decoded picture to the window and returns its id; None when there is no picture, or the window keeps none.

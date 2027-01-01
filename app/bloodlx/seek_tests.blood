@@ -1,0 +1,107 @@
+namespace bloodlx
+
+test "the drop of glass stands over the head of the line, and out of its ends by half the box" {
+    // On the play page: 21 high and 1.55 times as wide.
+    let (x, wide, high) = drop_at(420.0, 16.0, 0.5, 6.0, 1.0, 0.0)
+    assert near(x + wide / 2.0, 210.0, 0.1) && near(wide, 32.55, 0.1) && near(high, 21.0, 0.1)
+    let (first, _, _) = drop_at(420.0, 16.0, 0.0, 6.0, 1.0, 0.0)
+    assert near(first, -8.0, 0.1)
+    let (last, long, _) = drop_at(420.0, 16.0, 1.0, 6.0, 1.0, 0.0)
+    assert near(last + long, 428.0, 0.1)
+    // A fast finger draws it out and leaves it behind a little.
+    let (late, longer, lower) = drop_at(420.0, 16.0, 0.5, 6.0, 1.0, 1.0)
+    assert longer > 37.0 && lower < 18.2 && near(late + longer / 2.0, 207.0, 0.1)
+    // That of the volume is smaller.
+    let (left, small, flat) = drop_at(180.0, 24.0, 0.0, 5.0, 1.0, 0.0, true)
+    assert near(left, -12.0, 0.1) && near(small, 25.58, 0.1) && near(flat, 16.5, 0.1)
+}
+
+test "the time before the bar is the pointer's while it is on the bar, and never in the song's last second" {
+    let s = State { length_ms: 100_000, position_ms: 20_000 }
+    assert bar_time(s) == (20_000u64, false)
+    s.now.peek = .Some(0.5)
+    assert bar_time(s) == (50_000u64, true)
+    s.now.peek = .Some(1.0)
+    assert bar_time(s) == (99_000u64, true)
+    s.scrub = .Some(30_000)
+    assert bar_time(s) == (30_000u64, true)
+    assert before_end(400, 400) == 0
+}
+
+test "once a key has moved the song, or a drag has ended beside the bar, the bar tells the song's time until the pointer moves there again" {
+    provide { playback.Native } {
+        let s = page_state(.Lyrics, 2)
+        s.queue.tracks[0].interval_ms = 200_000
+        s.position_ms = 0
+        let (w, sh) = fresh_page(mut s)
+        let bar = now_id().child("now-bar-at").child("now-bar").child("now-seek-track")
+        let .Some(at) = w.rect_of(bar) else { assert false; return }
+        let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+        send(mut w, mut s, ui.Input.Move { x, y })
+        assert bar_time(s) == (100_000u64, true)
+        update(mut s, .SeekBy(5000))
+        assert bar_time(s) == (5000u64, false)
+        send(mut w, mut s, ui.Input.Move { x, y: y + 1.0 })
+        assert bar_time(s) == (100_000u64, true)
+        tab_to(mut w, mut sh, mut s, bar)
+        live_key(mut w, mut sh, mut s, .Right)
+        assert bar_time(s) == (7000u64, false)
+        // A drag that ends on the bar leaves the pointer there.
+        send(mut w, mut s, ui.Input.Move { x, y })
+        send(mut w, mut s, ui.Input.Down { x, y })
+        send(mut w, mut s, ui.Input.Up { x, y })
+        assert s.position_ms == 100_000 && bar_time(s).1
+        send(mut w, mut s, ui.Input.Down { x, y })
+        send(mut w, mut s, ui.Input.Move { x: at.x, y: y + 90.0 })
+        send(mut w, mut s, ui.Input.Up { x: at.x, y: y + 90.0 })
+        assert bar_time(s) == (0u64, false)
+    }
+}
+
+/// Whether the last picture drew a stroke on the bar `at` that ends `x` points along it, and whether one left its middle, as those of a wave do. The
+/// shadow of the knob lies a point under it.
+priv fn strokes_on(sh: ui.Window, at: ui.Rect, x: f32) -> (bool, bool) {
+    let (ends, waves) = (false, false)
+    for st in sh.core.fb.strokes {
+        let e = std.simd.f32x4.to_array(st.end_w)
+        if e[0] < at.x || e[0] > at.x + at.w || e[1] < at.y || e[1] > at.y + at.h { continue }
+        if near(e[0], at.x + x, 0.3) { ends = true }
+        if !near(e[1], at.y + at.h / 2.0, 1.5) { waves = true }
+    }
+    (ends, waves)
+}
+
+test "the plain bar shows how much of its song is there while that still comes, and the wave lies flat while the song waits for more" {
+    let on_page = now_id().child("now-bar-at").child("now-bar").child("now-seek-track")
+    for (page, bar) in [(true, on_page), (false, bar_id().child("center").child("seek").child("progress-track"))] {
+        for (wave, came, starves) in [(false, 0.0f32, false), (false, 0.4, false), (false, 1.0, false), (true, 0.4, false), (true, 0.4, true)] {
+            let s = State { playing: true, wave, came, starves, position_ms: 30_000, ..page_state(.Lyrics, 2) }
+            s.now_open = page
+            s.queue.tracks[0].interval_ms = 100_000
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            for at in [0u64, 20, 500, 3000] { draw_at(mut w, mut sh, s, at) }
+            let .Some(at) = w.rect_of(bar) else { assert false; return }
+            assert strokes_on(sh, at, at.w * 0.4 - 2.0) == (!wave && came == 0.4, wave && !starves)
+        }
+    }
+}
+
+test "the wave lies on the line at the knob and swells over half a wave before it" {
+    // From half a wave before the knob it is whole, up to the start of the song. Each time the crest is moved to the place looked at.
+    for (x, y) in [(100.0f32, 0.0f32), (92.5, 1.5), (85.0, 3.0), (0.0, 3.0)] { assert near(wave_y(x, 100.0, 3.0, 7.5 - x), y, 0.01) }
+}
+
+test "a wash blended in linear light looks as its ink does blended in sRGB" {
+    let ground = rgb(0x478a6cu32)
+    for ink in [rgb(WHITE), rgb(BLACK), rgb(0xd64f4fu32), ground] {
+        for a in [0.05f32, 0.12, 0.5, 1.0] {
+            let (w, want) = (wash(ground, ink, a), ground.over_srgb(ink, a))
+            assert near(lerp(ground.r, w.r, w.a), want.r, 0.001)
+            assert near(lerp(ground.g, w.g, w.a), want.g, 0.001)
+            assert near(lerp(ground.b, w.b, w.a), want.b, 0.001)
+            assert w.r >= 0.0 && w.r <= 1.0 && w.b >= 0.0 && w.b <= 1.0
+        }
+    }
+    assert wash(ground, rgb(WHITE), 0.0).a == 0.0
+}

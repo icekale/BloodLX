@@ -112,7 +112,7 @@ pub fn toggle_quality(mut s: State, i: u64) {
     let q = quality_at(i)
     if has_quality(s.play_qualitys.clone(), q.clone()) {
         if s.play_qualitys.len() == 1 {
-            s.problem = t(s.lang, "至少要选一种音质。", "Choose at least one quality.")
+            say_failed(mut s, t(s.lang, "至少要选一种音质。", "Choose at least one quality."))
             return
         }
         let kept: Vec<str> = Vec.new()
@@ -123,7 +123,6 @@ pub fn toggle_quality(mut s: State, i: u64) {
     } else {
         s.play_qualitys.push(q.clone())
     }
-    if s.problem == t(s.lang, "至少要选一种音质。", "Choose at least one quality.") { s.problem = "" }
 }
 
 /// The quality asked of a source for a platform: "" when it does not offer that platform at a checked quality.
@@ -132,6 +131,22 @@ priv fn quality_on(offers: [lxsdk.Offer], platform: str, prefs: [str]) -> str {
         if offers[i].platform == platform { return quality_for(offers[i].qualitys, prefs) }
     }
     ""
+}
+
+/// The qualities a download that came with the choice `chosen` is asked for at: that one, then the lower ones; a play's for one without a choice.
+pub fn qualitys_from(s: State, chosen: str) -> Vec<str> {
+    if !is_quality(chosen) { return s.play_qualitys.clone() }
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..4 {
+        let q = quality_at(3 - i)
+        if q == chosen || !out.is_empty() { out.push(q) }
+    }
+    out
+}
+
+/// The qualities the request under way is for: those of the download on its way, else a play's.
+priv fn asked_qualitys(s: State) -> Vec<str> {
+    if s.saving && task_in(s, .Running) is .Some(i) { qualitys_from(s, s.downloads[i].quality) } else { s.play_qualitys.clone() }
 }
 
 /// True when a source is enabled and has no error: the sources the discover page counts as ready.
@@ -172,13 +187,11 @@ priv fn sources_file() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "sources.json")
 }
 
-/// The sources saved by the last run; none when there is no file yet.
-pub fn load_saved() -> Vec<Source> needs { std.sys.Fs, std.sys.Env } {
-    load_sources(sources_file())
-}
-
-/// Writes the sources to `path` as JSON, creating its folder. False when the file cannot be written.
-pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
+/// Writes the sources to `path` as JSON, creating its folder. False when the file cannot be written, or holds sources that could not be read
+/// (sources_off).
+pub fn save_sources(path: str, s: State) -> bool needs { std.sys.Fs } {
+    if s.sources_off { return false }
+    let sources = s.sources.clone()
     let items = ""
     for i in 0..sources.len() {
         let offers = ""
@@ -198,17 +211,20 @@ pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
     write_json(path, "[$items]")
 }
 
-/// The sources in `path`, as save_sources wrote them; none when the file is missing or is not a list of sources. A file that cannot be read
-/// is set aside.
-/// shortcut: nothing says that the list was damaged, upgrade when the settings page can.
-pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
-    let out: Vec<Source> = Vec.new()
-    if (try std.sys.Fs.exists(path)) == .Ok(false) { return out }
+/// Takes the sources in `path`, as save_sources wrote them; none when the file is missing or is not a list of sources. A file that cannot be read
+/// is set aside, and the settings and the player bar say so.
+pub fn load_sources(path: str, mut s: State) needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(path)) == .Ok(false) { return }
     let body: Option<str> = try std.sys.Fs.read_text(path)
     let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(body ?? ""), 64)
     let .Some(doc) = read else {
-        let _ = set_aside(path)
-        return out
+        let kept = set_aside(path)
+        s.sources_off = kept.is_empty()
+        let name = std.path.file_name(if s.sources_off { path } else { kept }) ?? ""
+        s.source_note = if s.sources_off { t(s.lang, "音源列表读不了，这次对音源的更改不会保存：$name", "$name cannot be read; changes to the sources are not saved this time.") }
+            else { t(s.lang, "音源列表损坏，请重新导入音源。原文件改名为 $name", "The list of sources was damaged; import them again. Old file: $name") }
+        if s.problem.is_empty() { s.problem = s.source_note.clone() }
+        return
     }
     let more = true
     let i: u64 = 0
@@ -216,7 +232,7 @@ pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
         match try doc.at(i) {
             .Ok(item) => {
                 match source_of(item) {
-                    .Some(src) => out.push(src)
+                    .Some(src) => s.sources.push(src)
                     .None => {}
                 }
                 i += 1
@@ -224,7 +240,6 @@ pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
             .Err(_) => more = false
         }
     }
-    out
 }
 
 /// One saved source; none when it has no path.
@@ -261,7 +276,7 @@ priv fn offers_json(v: std.json.Value) -> Vec<lxsdk.Offer> {
 
 /// Saves the sources, so the next start has them without importing again. A failure is said on the sources page.
 pub fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
-    let saved = save_sources(sources_file(), s.sources)
+    let saved = save_sources(sources_file(), s)
     if !saved { s.source_note = t(s.lang, "音源没有保存下来，下次启动要重新导入。", "The sources were not saved; they must be imported again at the next start.") }
 }
 
@@ -316,10 +331,6 @@ pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) {
 
 /// Installs the source waiting for confirmation: it joins the list and is saved. Nothing joins the list without this. True when it joined.
 pub fn install_import(mut s: State) -> bool {
-    if s.job != 0 {
-        s.source_note = t(s.lang, "上一个请求还没有结束，请稍后再安装。", "Another request is still running. Install again when it ends.")
-        return false
-    }
     match s.importing.take() {
         .Some(cand) => {
             if cand.source.offers.is_empty() {
@@ -348,9 +359,11 @@ pub fn cancel_import(mut s: State) {
 
 /// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy;
 /// an LX backup (.lxmc) adds its loved songs and playlists at once.
-/// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
+/// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why; while another
+/// request runs, it waits for that (begin_waiting).
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
-    if s.job != 0 {
+    s.import_waits = false
+    if s.job == 8 || s.job == 11 {
         s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
         return false
     }
@@ -360,12 +373,19 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     }
     s.import_step = 1
     let path = s.source_path.trim().clone()
+    // Windows' Explorer copies a path in quotes.
+    if path.len() > 1 && path.starts_with("\"") && path.ends_with("\"") { path = path[1..path.len() - 1].clone() }
     if path.is_empty() {
         s.source_note = t(s.lang, "先输入音源文件、LX 备份的路径或 http(s) 地址。", "Enter the path of a source file or LX backup, or an http(s) address.")
         return false
     }
     if path.ends_with(".lxmc") {
         return import_backup(mut s, path)
+    }
+    if s.job != 0 {
+        s.import_waits = true
+        s.source_note = t(s.lang, "等上一个请求结束后导入…", "The import waits for the request before it…")
+        return false
     }
     // shortcut: the same URL downloads a new copy and imports twice (only paths are compared, and each copy has a new path); upgrade when sources keep their URL.
     if path.starts_with("http://") || path.starts_with("https://") {
@@ -381,13 +401,13 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     start_import(mut s, move path)
 }
 
-/// Adds the loved songs of an LX backup to the loved shelf, and its playlists to the user's lists, at once, skipping songs and same-name lists
-/// already there. False when the file is not a backup.
+/// Adds the loved songs of an LX backup to the loved shelf, and its playlists to the user's lists, at once, skipping the songs already there, and a
+/// list when one of its name has the same songs. False when the file is not a backup.
 /// shortcut: each song checks the whole loved list, so a backup of thousands of songs stalls the window; upgrade with an id set when that happens.
 priv fn import_backup(mut s: State, path: str) -> bool needs { std.sys.Fs } {
     s.import_step = 6
     let loved = lxmc_loved(path.clone())
-    let lists = lxmc_lists(path)
+    let lists = lxmc_lists(path, s.lang)
     if loved.is_none() && lists.is_none() {
         s.source_note = t(s.lang, "这不是 LX 备份，或里面没有可用的「我的喜欢」列表。", "This is not an LX backup, or it has no usable “My Favorites” list.")
         return false
@@ -409,8 +429,8 @@ priv fn import_backup(mut s: State, path: str) -> bool needs { std.sys.Fs } {
         .Some(all) => {
             for l in all {
                 let taken = false
-                for m in s.mine.clone() {
-                    if m.name == l.name { taken = true }
+                for i in 0..s.mine.len() {
+                    if s.mine[i].name == l.name && [t.id.clone() for t in s.mine[i].tracks] == [t.id.clone() for t in l.tracks] { taken = true }
                 }
                 if !taken {
                     s.mine.push(l.clone())
@@ -468,21 +488,30 @@ priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native,
     true
 }
 
+/// Starts the import or the self-test that waited for another request, once none runs. True when a request started.
+pub fn begin_waiting(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    if s.job != 0 { return false }
+    if s.import_waits { return begin_import(mut s) }
+    let path = s.check_waits.clone()
+    s.check_waits = ""
+    for i in 0..s.sources.len() { if s.sources[i].path == path { return begin_check(mut s, i) } }
+    false
+}
+
 /// Starts the self-test of the source at `i`, just installed: its link for a fixed song on Kuwo is downloaded, and the file must decode.
-/// False when nothing started, and the note says why; a failure is kept as the source's last error.
+/// False when nothing started: it waits for another request to end (begin_waiting), or the note says why there is no test; a failure is kept as the source's last error.
 pub fn begin_check(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    let path = s.sources[i].path.clone()
     if s.job != 0 {
-        s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
+        s.check_waits = path
         return false
     }
-    let path = s.sources[i].path.clone()
     // shortcut: only Kuwo has a fixed song here, so a source without Kuwo is not self-tested; upgrade with a fixed song per platform.
     let quality = quality_on(s.sources[i].offers.clone(), "kw", s.play_qualitys.clone())
     if quality.is_empty() {
-        s.play_from = path
-        s.checking = true
-        let why = if offers_platform(s.sources[i].offers.clone(), "kw") { t(s.lang, "这个音源的酷我没有所选音质，没有固定歌曲可测。", "This source's Kuwo has none of the chosen qualities, so there is no fixed song to test.") } else { t(s.lang, "这个音源没有酷我平台，没有固定歌曲可测。", "This source has no Kuwo platform, so there is no fixed song to test.") }
-        let _ = failed_at(mut s, t(s.lang, "取固定歌曲", "Fetch fixed song"), why)
+        // Nothing is wrong with the source, so it keeps no error, which would count it as not ready.
+        s.import_step = 6
+        s.source_note = if offers_platform(s.sources[i].offers.clone(), "kw") { t(s.lang, "已安装，没有自检：这个音源的酷我没有所选音质。", "Installed without a self-test: this source's Kuwo has none of the chosen qualities.") } else { t(s.lang, "已安装，没有自检：这个音源没有酷我平台。", "Installed without a self-test: this source has no Kuwo platform.") }
         return false
     }
     if !lxsdk.begin_resolve(path.clone(), check_song(), quality) {
@@ -521,46 +550,46 @@ priv fn check_decoded(mut s: State, path: str) -> bool needs { playback.Native }
     }
 }
 
-/// Starts the link of the search hit at `i`, from the first enabled source that offers its platform. poll_sources then downloads the
-/// link and plays it. False when nothing started, and the note says why.
-pub fn begin_play(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
-    if i >= s.hits.len() { return false }
-    let song = s.hits[i].clone()
-    play_song(mut s, song, s.page)
+/// Starts the link of `song` (begin_link), or where its platform gives none, the search for the same song on another one (find_copy). poll_sources
+/// then downloads the link, and plays or saves the file. False when nothing started, and set_note said why.
+pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    if s.job != 0 { return false }
+    if song.platform == "webdav" { return begin_webdav_song(mut s, song) }
+    if begin_link(mut s, song) { return true }
+    let why = if s.saving { s.download_note.clone() } else { s.problem.clone() }
+    s.play_hit = .Some(song.clone())
+    if find_copy(mut s, why) { return true }
+    s.play_hit = .None
+    s.play_for = .None
+    s.copy_next = 0
+    false
 }
 
-/// Starts the link of `song` (a search hit, a leaderboard song or a list's song), as begin_play does. `shown` is the page it was clicked on, whose
-/// line shows its steps. False when nothing started: while another request runs the song waits (begin_replay), in place of any song chosen before.
-pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lxsdk.Native } {
-    if s.job != 0 {
-        // The song on its way goes on when it is clicked again.
-        if coming(s) == .Some("${song.platform}:${song.songmid}") { return false }
-        leave_play(mut s)
-        s.replay_wait = .None
-        s.problem = ""
-        s.song_wait = .Some(Download { song: song.clone(), page: shown })
-        write_note(mut s, shown, t(s.lang, "上一个请求结束后就播这首…", "Plays once the request before it ends…"))
-        return false
-    }
-    s.play_page = shown
-    if song.platform == "webdav" { return begin_webdav_song(mut s, song) }
-    let k = match source_offering(s.sources, song.platform.clone(), s.play_qualitys.clone()) {
-        .Some(k) => k
-        .None => {
-            // With no source for Kuwo, 5sing, Soda, NetEase, Kugou or QQ Music, its own link (ported from go-music-dl) is asked. JOOX's link needs a login BloodLX does not have.
-            if song.platform == "wy" || song.platform == "kg" || song.platform == "tx" { return begin_builtin(mut s, song) }
-            if song.platform == "kw" { return begin_kuwo(mut s, song) }
-            if song.platform == "fs" { return begin_fivesing(mut s, song) }
-            if song.platform == "qs" { return begin_soda(mut s, song) }
-            if song.platform == "jx" {
-                set_note(mut s, t(s.lang, "JOOX 的播放地址需要它的账号登录，BloodLX 暂不取，可以搜索和查看。", "JOOX's play address needs its login, which BloodLX does not have. You can search and view JOOX songs."))
-                return false
-            }
+/// Asks the platform of `song` itself for its link, by what is ported from go-music-dl. False when it has none here, and set_note said why: Migu's
+/// comes from a source only, and JOOX's needs a login BloodLX does not have.
+priv fn begin_own(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    match song.platform {
+        "wy" | "kg" | "tx" => begin_builtin(mut s, song)
+        "kw" => begin_kuwo(mut s, song)
+        "fs" => begin_fivesing(mut s, song)
+        "qs" => begin_soda(mut s, song)
+        "jx" => {
+            set_note(mut s, t(s.lang, "JOOX 的播放地址需要它的账号登录，BloodLX 暂不取，可以搜索和查看。", "JOOX's play address needs its login, which BloodLX does not have. You can search and view JOOX songs."))
+            false
+        }
+        _ => {
             set_note(mut s, t(s.lang, "没有启用的音源提供${platform_label(song.platform.clone(), s.lang)}的所选音质，请先在设置 › 音源中导入或启用，或调整音质。", "No enabled source offers the chosen qualities for ${platform_label(song.platform.clone(), s.lang)}. Import or enable one in Settings › Sources, or change the quality."))
-            return false
+            false
         }
     }
-    let quality = quality_on(s.sources[k].offers, song.platform.clone(), s.play_qualitys.clone())
+}
+
+/// Asks for the link of `song`: the first enabled source that offers its platform, else the platform itself. False when neither can be asked, and
+/// set_note said why.
+priv fn begin_link(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
+    let asked = asked_qualitys(s)
+    let .Some(k) = source_offering(s.sources, song.platform.clone(), asked) else { return begin_own(mut s, song) }
+    let quality = quality_on(s.sources[k].offers, song.platform.clone(), asked)
     if !lxsdk.begin_resolve(s.sources[k].path.clone(), song.clone(), quality) {
         set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
         return false
@@ -574,8 +603,10 @@ pub fn play_song(mut s: State, song: lxsdk.Song, shown: Page) -> bool needs { lx
     true
 }
 
-/// The reply to the background request of an import (job 8), or of a play (jobs 9, 10 and 18). True when there is nothing left to wait for.
+/// The reply to the background request of an import (job 8), or of a play (jobs 9, 10 and 18), whose download can play before it is whole
+/// (poll_stream). True when there is nothing left to wait for.
 pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    if s.job == 10 && !s.streams && s.stream is .Some(_) { return poll_stream(mut s) }
     if play_left(s) { return drop_answer(mut s, lxsdk.poll_text()) }
     if s.job == 8 { return poll_import(mut s) }
     if s.job == 11 { return poll_download(mut s) }
@@ -585,6 +616,7 @@ pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native,
     if s.job == 23 { return poll_soda_link(mut s) }
     if s.job >= 24 && s.job <= 26 { return poll_extras(mut s) }
     if s.job == 27 { return poll_builtin(mut s) }
+    if s.job == 28 { return poll_copy(mut s) }
     poll_play(mut s)
 }
 
@@ -596,7 +628,8 @@ priv fn poll_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, st
         .Failed { message } => {
             s.job = 0
             s.import_step = 6
-            s.source_note = t(s.lang, "下载失败：${message}", "Download failed: ${message}")
+            let why = net_words(message, s.lang)
+            s.source_note = t(s.lang, "下载失败：$why", "Download failed: $why")
         }
         .Text { text } => {
             s.job = 0
@@ -673,67 +706,101 @@ priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
     }
 }
 
-/// Downloads the link of the song to play. False while the download is on its way.
+/// Downloads the link of the song to play, or to save. False while the download is on its way as a request.
 priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
     if !valid_link(url.clone()) { return attempt_failed(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "没有返回可用的播放地址。", "No usable play address was returned.")) }
-    if !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
-    s.job = 10
     progress(mut s, t(s.lang, "正在下载…", "Downloading…"))
+    if begin_file(mut s, url) { return true }
+    if !begin_stream(mut s, url) && !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
+    s.job = 10
     false
 }
 
 /// The track of a song from a source: what its link needs is kept, so a saved copy can ask the link again. Its path is set once downloaded.
 pub fn track_of_song(song: lxsdk.Song) -> Track {
-    Track { id: "${song.platform}:${song.songmid}", name: song.name.clone(), singer: song.singer.clone(), album: song.album.clone(), source: song.platform.clone(), interval_ms: interval_ms_of(song.interval.clone()), path: "", tiers: song.tiers.clone(), hash: song.hash.clone(), song_id: song.song_id.clone(), copyright_id: song.copyright_id.clone() }
+    Track { id: "${song.platform}:${song.songmid}", name: song.name.clone(), singer: song.singer.clone(), album: song.album.clone(), source: song.platform.clone(), interval_ms: interval_ms_of(song.interval.clone()), path: "", tiers: song.tiers.clone(), hash: song.hash.clone(), song_id: song.song_id.clone(), copyright_id: song.copyright_id.clone(), album_id: song.album_id.clone(), img: song.img.clone() }
 }
 
-/// A song's length from its "m:ss" text, in ms; 0 when the text has no colon.
+/// A song's length from its "m:ss" text, in ms; 0 when the text has no colon, or when it says more than a day.
 /// shortcut: only "m:ss" is read, the form the platforms send; another form counts as 0 until a platform sends one.
 pub fn interval_ms_of(text: str) -> u64 {
     let colon = match try text.find(":") {
         .Ok(at) => at
         .Err(_) => { return 0u64 }
     }
-    let m: Option<u64> = try std.num.parse_u64(text[0..colon].trim())
-    let sec: Option<u64> = try std.num.parse_u64(text[colon + 1..text.len()].trim())
-    ((m ?? 0u64) * 60u64 + (sec ?? 0u64)) * 1000u64
+    let m: u64 = std.num.parse_u64(text[0..colon].trim()) ?? 0
+    let sec: u64 = std.num.parse_u64(text[colon + 1..text.len()].trim()) ?? 0
+    // The text comes from the net, and a number too large would end the program here.
+    if m > 1_440 || sec > 86_400 { 0 } else { (m * 60 + sec) * 1_000 }
 }
 
-/// The song a saved platform track came from, rebuilt from the ids it kept, so its link can be asked again.
+/// The song a saved platform track came from, rebuilt from the ids it kept, so its link, its words and its cover can be asked again.
 pub fn song_of_track(track: Track) -> lxsdk.Song {
     let songmid = match try track.id.find(":") {
         .Ok(at) => track.id[at + 1..track.id.len()].clone()
         .Err(_) => ""
     }
-    lxsdk.Song { platform: track.source.clone(), songmid: songmid, name: track.name.clone(), singer: track.singer.clone(), album: track.album.clone(), interval: "", tiers: track.tiers.clone(), hash: track.hash.clone(), song_id: track.song_id.clone(), copyright_id: track.copyright_id.clone(), lrc_url: "", mrc_url: "", trc_url: "" }
+    lxsdk.Song { platform: track.source.clone(), songmid: songmid, name: track.name.clone(), singer: track.singer.clone(), album: track.album.clone(), interval: if track.interval_ms == 0 { "" } else { format_interval(track.interval_ms) }, tiers: track.tiers.clone(), hash: track.hash.clone(), song_id: track.song_id.clone(), copyright_id: track.copyright_id.clone(), lrc_url: "", mrc_url: "", trc_url: "", album_id: track.album_id.clone(), img: track.img.clone() }
 }
 
-/// Starts the song that waits, once no request runs: the one clicked on a page (song_wait), else the saved online song at the queue's place
-/// (start_track set replay_wait), whose file is kept on its track (add_and_play). A play the user has left is stopped, so the wait is short.
-/// False when nothing started; the player bar says why.
-/// shortcut: a search, a lyric or cover look-up and a song being saved are not stopped, so the play waits for them; upgrade when one takes long.
+/// Starts the online song that waits at the queue's place (start_track set replay_wait), once no request runs; its file is kept on its track
+/// (add_and_play). A play the user has left and whatever else runs are stopped, so the wait is short. False when nothing started; the player bar
+/// says why.
 pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
     if s.job != 0 {
-        if play_left(s) { lxsdk.stop() }
+        if play_left(s) { lxsdk.stop() } else if s.replay_wait is .Some(_) && !play_runs(s) { make_way(mut s) }
         return false
     }
-    if s.song_wait.take() is .Some(w) && play_song(mut s, w.song, w.page) { return true }
     while s.replay_wait.take() is .Some(at) {
         let .Some(track) = s.queue.tracks.get_cloned(at) else { return false }
         if !needs_link(track) {
             start_or_skip(mut s)
-        } else if play_song(mut s, song_of_track(track), s.page) {
+        } else if play_song(mut s, song_of_track(track)) {
             s.replay = .Some(at)
             return true
         } else {
-            replay_failed(mut s, note_of(s, s.page))
+            let why = s.problem.clone()
+            replay_failed(mut s, why)
         }
     }
     false
 }
 
-/// A saved online song could not be fetched: the player bar says why, since the page's line may not be drawn, and the song after it waits for
-/// begin_replay when the user set the move on.
+/// Stops the request on its way, for a song to play. What it was for is asked again after that: a question of a page (poll_want), the words and the
+/// cover by themselves, as nothing of them is kept (drop_stopped), a download by its place in the line, an import and a self-test by begin_waiting.
+/// shortcut: the words and the cover of a song that was downloaded would be lost, so the play waits for them; upgrade when one takes long.
+priv fn make_way(mut s: State) needs { lxsdk.Native } {
+    if s.saving {
+        if !leave_download(mut s) { return }
+        if task_in(s, .Running) is .Some(i) { s.downloads[i].state = .Waiting }
+    } else if s.checking {
+        // Its answer is dropped as that of a play the user has left.
+        s.check_waits = s.play_from.clone()
+        s.checking = false
+    } else {
+        s.net.halted = true
+        if s.job == 8 || s.job == 11 {
+            s.importing = .None
+            s.import_waits = true
+        }
+    }
+    lxsdk.stop()
+}
+
+/// Drops the answer to a request that made way for a song to play, unless it is a page's question. False while it is on its way.
+pub fn drop_stopped(mut s: State) -> bool needs { lxsdk.Native } {
+    match lxsdk.poll_text() {
+        .Pending => return false
+        // It came just before the stop.
+        .Text { text } => if s.job == 11 { let _ = lxsdk.delete_file(text) }
+        .Failed { message } => {}
+    }
+    s.job = 0
+    s.net.halted = false
+    true
+}
+
+/// An online song could not be fetched: the player bar says why, and the song after it waits for begin_replay when the user set the move on.
 priv fn replay_failed(mut s: State, why: str) {
     s.problem = why.clone()
     if skip_failed(mut s) { s.replay_wait = s.queue.at }
@@ -744,15 +811,15 @@ priv fn replay_failed(mut s: State, why: str) {
 pub fn keep_replay(mut s: State, at: u64, song: lxsdk.Song, path: str) needs { playback.Native, lxsdk.Native } {
     if at >= s.queue.tracks.len() || s.queue.tracks[at].id != "${song.platform}:${song.songmid}" {
         // shortcut: a file of a song that left the queue during its download is deleted without a note; upgrade when the note can say it.
-        let _ = lxsdk.delete_file(path.clone())
+        if !path.ends_with(".song") { let _ = lxsdk.delete_file(path.clone()) }
         return
     }
     s.queue.tracks[at].path = path.clone()
     if s.queue.at == .Some(at) { start_or_skip(mut s) }
 }
 
-/// Adds the downloaded file to the queue as the song's track, and plays it. A saved song asked again for its link keeps the file on its track.
-/// A download from the song menu is saved into the download folder instead (save_download).
+/// Keeps the downloaded file on the song in the queue that waits for it, and plays it. A download is saved into the download folder instead
+/// (save_download).
 priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, lxsdk.Native, std.sys.Fs, std.sys.Env } {
     if s.checking {
         let ok = check_decoded(mut s, path)
@@ -765,22 +832,20 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
     match try playback.file_info(path.clone()) {
         .Ok(_) => {}
         .Err(_) => {
-            let _ = lxsdk.delete_file(path)
+            remove_song(path)
             return attempt_failed(mut s, t(s.lang, "解码", "Decode"), t(s.lang, "下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。", "The downloaded file did not decode (HE-AAC, Ogg and some other formats are not supported)."))
         }
     }
-    s.fetched.push(path.clone())
-    match s.play_hit.take() {
+    if !path.ends_with(".song") { hold_file(mut s, path) }
+    let song = asked_song(s)
+    // It is no longer on its way: the same song further down the queue is asked for anew when this one does not play.
+    s.play_hit = .None
+    match song {
         .Some(song) => {
             match s.replay.take() {
                 .Some(at) => keep_replay(mut s, at, song, path.clone())
-                .None => {
-                    let track = track_of_song(song)
-                    track.path = path.clone()
-                    s.queue.tracks.push(track)
-                    s.queue.at = .Some(s.queue.tracks.len() - 1)
-                    start_current(mut s)
-                }
+                // The song left the queue: nothing plays the file.
+                .None => if !path.ends_with(".song") { let _ = lxsdk.delete_file(path.clone()) }
             }
         }
         .None => {}
@@ -791,9 +856,20 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
 
 /// Deletes the online songs fetched in this run, once the window has closed: a later run asks for its own again (tracks_json keeps no path).
 /// The song playing is closed first, since Windows does not delete an open file, and a download still running is stopped.
-/// shortcut: a crash or a shutdown of the computer leaves the files in the temporary folder, upgrade to a folder of our own that each start empties.
-pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native } {
+/// shortcut: a crash or a shutdown of the computer leaves the files in the temporary folder, upgrade when they come into the folder of songs too, which
+/// each start rids of such files.
+pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs } {
+    if s.playing && s.fades {
+        toggle_playing(mut s)
+        playback.sleep_ms(FADE_OUT_MS.to_u64())
+    }
     unload(mut s)
+    if s.stream.clone() is .Some(st) {
+        if s.job == 10 { s.job = 0 }
+        if st.get.state() is .Whole { let _ = finish_stream(mut s, st) } else { drop_stream(mut s) }
+    }
+    if s.fetch.take() is .Some(f) { f.get.end() }
+    for _ in 0..100 { if lxsdk.songs_run() { playback.sleep_ms(10) } }
     if s.job != 0 {
         lxsdk.stop()
         for _ in 0..100 {
@@ -808,89 +884,84 @@ pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native } {
             }
         }
     }
-    for path in s.fetched { let _ = lxsdk.delete_file(path) }
+    for path in s.fetched { remove_song(path) }
 }
 
-/// Writes the line of the play now under way: the line of the page it was started from.
+/// Deletes the file of a song, in the temporary folder or in the folder of songs, which lxsdk does not find when its path is not plain ASCII.
+priv fn remove_song(path: str) needs { lxsdk.Native, std.sys.Fs } {
+    if !lxsdk.delete_file(path) { let _ = try std.sys.Fs.remove(path) }
+}
+
+/// Says a step of what is under way: a download's on its own line, a play's in the player bar.
 priv fn set_note(mut s: State, text: str) {
-    let p = s.play_page
-    write_note(mut s, p, text)
-    // The other pages draw no line, so a download started there says its steps in the player bar.
-    if s.download_tried > 0 && !(p is .Charts || p is .Discover || p is .Remote || p is .Search) { s.problem = text.clone() }
+    if s.saving { s.download_note = text.clone() } else { s.problem = text.clone() }
 }
 
-/// Writes `text` on the line of page `p`: the leaderboards', the recommended lists', else the search line.
-priv fn write_note(mut s: State, p: Page, text: str) {
-    match p {
-        .Charts => { s.board_note = text.clone() }
-        .Discover => { s.list_note = text.clone() }
-        .Remote => { s.remote_note = text.clone() }
-        _ => { s.note = text.clone() }
-    }
-}
-
-/// The line of page `p`, where write_note writes.
-priv fn note_of(s: State, p: Page) -> str {
-    match p {
-        .Charts => s.board_note.clone()
-        .Discover => s.list_note.clone()
-        .Remote => s.remote_note.clone()
-        _ => s.note.clone()
-    }
-}
-
-/// Shows a step of a play or a self-test on its page: the sources page for a self-test, else the page the play started on.
+/// Shows a step of a play, a download or a self-test: the sources' line for a self-test, else set_note's.
 priv fn progress(mut s: State, note: str) {
     if s.checking { s.source_note = note.clone() } else { set_note(mut s, note.clone()) }
 }
 
-/// Ends a play or a self-test, leaving `note` on the page it was started from: the sources page for a self-test, else the page the play started on.
+/// Ends a play, a download or a self-test. `note` says why it failed, "" when it went well.
 priv fn play_done(mut s: State, note: str) -> bool {
     // A finished replay took s.replay, so one that is still there with a note has failed.
     if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { replay_failed(mut s, note) }
+    if s.checking {
+        s.source_note = note.clone()
+        s.import_step = 6
+    } else if s.saving {
+        if note.is_empty() { task_done(mut s, t(s.lang, "下载完成", "Downloaded")) } else { task_failed(mut s, note) }
+    }
     s.job = 0
     s.play_hit = .None
+    s.play_for = .None
+    s.play_why = ""
+    s.copy_next = 0
     s.play_from = ""
     s.saving = false
+    s.checking = false
     s.replay = .None
     s.play_tries = Vec.new()
     s.play_fails = Vec.new()
-    if s.checking { s.source_note = note.clone(); s.import_step = 6 } else { set_note(mut s, note.clone()) }
-    s.checking = false
     true
 }
 
 /// Ends a play or a self-test that failed at `step`, saying the step and why; the note is kept as the source's last error.
 priv fn failed_at(mut s: State, step: str, why: str) -> bool {
+    let why = net_words(why, s.lang)
     let kind = if s.checking { t(s.lang, "自检", "Self-test") } else if s.saving { t(s.lang, "下载", "Download") } else { t(s.lang, "播放", "Play") }
     let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
     set_source_error(mut s, note.clone())
     play_done(mut s, note)
 }
 
-/// A step of a play that asked a source failed. The source keeps why as its own last error, and the next enabled source that offers the
-/// platform is asked (ask_next); the play fails only when none is left, and then says why each source failed. A self-test never asks another source.
+/// A step of a play failed. The source that was asked keeps why as its own last error, and the next enabled source that offers the platform is
+/// asked (ask_next), then the platform itself (begin_own), then the other platforms (give_up); the play fails only when none is left, and then says
+/// why each one of the song's own platform failed. A self-test never asks another one.
 priv fn attempt_failed(mut s: State, step: str, why: str) -> bool needs { lxsdk.Native } {
-    if s.checking || s.play_from.is_empty() { return failed_at(mut s, step, why) }
+    let why = net_words(why, s.lang)
+    if s.checking { return failed_at(mut s, step, why) }
     let kind = if s.saving { t(s.lang, "下载", "Download") } else { t(s.lang, "播放", "Play") }
-    let name = source_name(s.sources.clone(), s.play_from.clone())
+    let .Some(song) = s.play_hit.clone() else { return failed_at(mut s, step, why) }
+    let own = s.play_from.is_empty()
+    let name = if own { t(s.lang, "内置${platform_label(song.platform, s.lang)}", "Built-in ${platform_label(song.platform, s.lang)}") } else { source_name(s.sources.clone(), s.play_from.clone()) }
     let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
     set_source_error(mut s, note.clone())
     s.play_fails.push(t(s.lang, "${name}（${step}：${why}）", "${name} (${step}: ${why})"))
-    if ask_next(mut s) { return false }
+    if !own && (ask_next(mut s) || begin_own(mut s, song)) { return false }
     let text = if s.play_fails.len() > 1 { t(s.lang, "${kind}失败：${std.text.join(s.play_fails.clone(), "；")}", "${kind} failed: ${std.text.join(s.play_fails.clone(), "; ")}") } else { note }
-    play_done(mut s, text)
+    give_up(mut s, text)
 }
 
 /// Whether the request running now is for a song to play, not for a self-test or a download to the folder.
 priv fn play_runs(s: State) -> bool {
-    !s.checking && !s.saving && (s.job == 9 || s.job == 10 || s.job == 18 || s.job == 20 || s.job == 22 || s.job == 23 || s.job == 27)
+    !s.checking && !s.saving && (s.job == 9 || s.job == 10 || s.job == 18 || s.job == 20 || s.job == 22 || s.job == 23 || s.job == 27 || s.job == 28)
 }
 
 /// The id of the song on its way to play, if any.
 pub fn coming(s: State) -> Option<str> {
-    if !play_runs(s) { return .None }
-    let .Some(song) = s.play_hit else { return .None }
+    if !play_runs(s) || s.play_hit is .None { return .None }
+    let .Some(song) = asked_song(s) else { return .None }
     .Some("${song.platform}:${song.songmid}")
 }
 
@@ -906,8 +977,8 @@ priv fn play_left(s: State) -> bool { play_runs(s) && s.play_hit.is_none() }
 priv fn drop_answer(mut s: State, reply: lxsdk.TextReply) -> bool needs { lxsdk.Native } {
     match reply {
         .Pending => return false
-        // The answer to job 9 is a link from a source script, not a file of ours.
-        .Text { text } => if s.job != 9 { let _ = lxsdk.delete_file(text) }
+        // The answer to job 9 is a link from a source script, not a file of ours, and the one to job 28 is a list of songs.
+        .Text { text } => if s.job != 9 && s.job != 28 { let _ = lxsdk.delete_file(text) }
         .Failed { message } => {}
     }
     play_done(mut s, "")
@@ -920,12 +991,13 @@ priv fn ask_next(mut s: State) -> bool needs { lxsdk.Native } {
         .Some(x) => x
         .None => return false
     }
-    let k = match source_offering_after(s.sources.clone(), song.platform.clone(), s.play_qualitys.clone(), s.play_tries.clone()) {
+    let asked = asked_qualitys(s)
+    let k = match source_offering_after(s.sources.clone(), song.platform.clone(), asked, s.play_tries.clone()) {
         .Some(k) => k
         .None => return false
     }
     let path = s.sources[k].path.clone()
-    let quality = quality_on(s.sources[k].offers.clone(), song.platform.clone(), s.play_qualitys.clone())
+    let quality = quality_on(s.sources[k].offers.clone(), song.platform.clone(), asked)
     if !lxsdk.begin_resolve(path.clone(), song, quality) { return false }
     s.play_tries.push(path.clone())
     s.play_from = path
@@ -960,119 +1032,4 @@ priv fn platforms_text(offers: [lxsdk.Offer], lang: Lang) -> str {
         out = if out.is_empty() { name } else { "$out · $name" }
     }
     out
-}
-
-/// The sources, in the settings' Sources group: the path field and the import button, the note, the import's steps and card, the default platform, then each
-/// source with its switch and its place in the order.
-pub fn sources_page(s: State, mut v: ui.View<Msg>, c: Palette) {
-    let label = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let on_label = v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
-    let note = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let chip = v.style(ui.Style { bg: .Some(c.fill), hover_bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let chip_on = v.style(ui.Style { bg: .Some(c.selected), radius: 999.0, pad: ui.Insets.xy(12.0, 6.0) })
-    let name_st = v.style(ui.Style { font: font(14.0, ui.FACE_MEDIUM), color: .Some(c.text) })
-    let dim = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(c.muted) })
-    let danger = v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.danger) })
-    let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(c.hover), pad: ui.Insets.xy(12.0, 9.0) })
-    v.row("source-bar", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
-        v.field("source-path", "", s.source_path.clone(), ui.FieldSpec {}, |move p: str| -> Msg { .SourcePath(p) })
-        keep_arrows(mut v)
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Import)
-        v.row("source-import", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: chip_on }) { mut v =>
-            v.on_click(.Import)
-            v.text("source-import-text", t(s.lang, "导入", "Import"), on_label)
-        }
-    }
-    v.spacer("gap-source-bar", .Fill, .Fixed { pt: 12.0 })
-    v.text("source-note", s.source_note.clone(), note)
-    v.spacer("gap-source-note", .Fill, .Fixed { pt: 10.0 })
-    if s.import_step > 0 {
-        let step = s.import_step
-        let names = [t(s.lang, "选择", "Choose"), t(s.lang, "读取", "Read"), t(s.lang, "确认", "Confirm"), t(s.lang, "安装", "Install"), t(s.lang, "自检", "Self-test"), t(s.lang, "结果", "Result")]
-        v.row("import-steps", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
-            for k in 0..6 {
-                let now = k + 1 == step
-                v.row("import-step-$k", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if now { chip_on } else { chip } }) { mut v =>
-                    v.text("import-step-text-$k", names[k], if now { on_label } else { label })
-                }
-            }
-        }
-        v.spacer("gap-import-steps", .Fill, .Fixed { pt: 10.0 })
-    }
-    if s.importing is .Some(cand) {
-        if s.job != 8 {
-            let card_st = v.style(ui.Style { bg: .Some(c.fill), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
-            v.col("import-card", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
-                v.text("import-name", cand.source.name.clone(), name_st)
-                v.text("import-info", t(s.lang, "作者 ${cand.author} · 版本 ${cand.version}", "By ${cand.author} · version ${cand.version}"), dim)
-                if !cand.homepage.is_empty() {
-                    v.text("import-home", t(s.lang, "主页 ${cand.homepage}", "Home ${cand.homepage}"), dim)
-                }
-                v.text("import-offers", t(s.lang, "平台：${platforms_text(cand.source.offers.clone(), s.lang)} · ${cand.source.path}", "Platforms: ${platforms_text(cand.source.offers.clone(), s.lang)} · ${cand.source.path}"), dim)
-                v.row("import-buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.row("import-install", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip_on }) { mut v =>
-                        v.on_click(.InstallImport)
-                        v.text("import-install-text", t(s.lang, "安装", "Install"), on_label)
-                    }
-                    v.row("import-cancel", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
-                        v.on_click(.CancelImport)
-                        v.text("import-cancel-text", t(s.lang, "取消", "Cancel"), label)
-                    }
-                }
-            }
-            v.spacer("gap-import-card", .Fill, .Fixed { pt: 10.0 })
-        }
-    }
-    v.text("sources-platform-label", t(s.lang, "默认搜索平台，搜索页也用这个", "Default search platform, also used on the Search page"), note)
-    v.spacer("gap-platform", .Fill, .Fixed { pt: 6.0 })
-    platform_chips(s.platform_id.clone(), s.lang, mut v, c)
-    v.spacer("gap-platform-chips", .Fill, .Fixed { pt: 12.0 })
-    v.text("sources-rule", t(s.lang, "播放时按列表顺序取第一个启用、且有所选音质的音源。", "A play asks the first enabled source in list order that has a chosen quality."), note)
-    v.spacer("gap-sources-rule", .Fill, .Fixed { pt: 10.0 })
-    v.col("sources", ui.Box { w: .Fill }) { mut v =>
-        for i in 0..s.sources.len() {
-            let src = s.sources[i].clone()
-            let ok = src.enabled && src.last_error.is_empty()
-            v.row("source-$i", ui.Box { h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
-                v.col("source-text-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                    v.text("source-name-$i", src.name.clone(), name_st)
-                    v.text("source-meta-$i", if src.version.is_empty() { "${platforms_text(src.offers.clone(), s.lang)} · ${src.path}" } else { t(s.lang, "版本 ${src.version} · ${platforms_text(src.offers.clone(), s.lang)} · ${src.path}", "Version ${src.version} · ${platforms_text(src.offers.clone(), s.lang)} · ${src.path}") }, dim)
-                    if !src.last_error.is_empty() {
-                        v.text("source-error-$i", t(s.lang, "上次失败：${src.last_error}", "Last failure: ${src.last_error}"), dim)
-                        v.text("source-error-hint-$i", t(s.lang, "脚本的单次请求 20 秒没有返回就算失败。", "A script request that has not returned in 20 seconds fails."), dim)
-                    }
-                }
-                v.row("source-status-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: if ok { chip_on } else { chip } }) { mut v =>
-                    v.text("source-status-text-$i", if !src.enabled { t(s.lang, "已停用", "Disabled") } else if ok { t(s.lang, "可用", "Ready") } else { t(s.lang, "出错", "Error") }, if ok { on_label } else { label })
-                }
-                v.row("source-toggle-$i", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                    v.on_click(.ToggleSource(i))
-                    v.describe(if src.enabled { ui.CHECKED } else { 0u8 }, t(s.lang, "启用 ${src.name}", "Enable ${src.name}"))
-                    switch_control(mut v, c, "source-switch-$i", src.enabled)
-                }
-                v.row("source-up-slot-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
-                    if i > 0 {
-                        v.row("source-up-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
-                            v.on_click(.SourceUp(i))
-                            v.describe(0u8, t(s.lang, "上移 ${src.name}", "Move ${src.name} up"))
-                            draw_icon(mut v, "source-up-icon-$i", .Up, 12.0, c.text)
-                        }
-                    }
-                }
-                v.row("source-down-slot-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
-                    if i + 1 < s.sources.len() {
-                        v.row("source-down-$i", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
-                            v.on_click(.SourceDown(i))
-                            v.describe(0u8, t(s.lang, "下移 ${src.name}", "Move ${src.name} down"))
-                            draw_icon(mut v, "source-down-icon-$i", .Down, 12.0, c.text)
-                        }
-                    }
-                }
-                v.row("source-delete-$i", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: chip }) { mut v =>
-                    v.on_click(.DeleteSource(i))
-                    v.text("source-delete-text-$i", t(s.lang, "删除", "Delete"), danger)
-                }
-            }
-        }
-    }
 }

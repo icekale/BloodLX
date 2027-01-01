@@ -1,0 +1,298 @@
+/// The downloads under way: their line, what a user does with it, and the rows of 下载中 on the page 本地与下载. They look and work as Lilt's do
+/// (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_local.go and downloads.go. musicdl.blood fetches the songs.
+namespace bloodlx
+
+@derive(Copy, Eq)
+pub enum TaskState {
+    Waiting
+    Running
+    Paused
+    Failed
+}
+
+/// A song that is to be downloaded. It keeps its place in the line until it is saved or given up.
+pub struct Task {
+    pub track: Track
+    /// The quality chosen for downloads (State.download_quality) when it was put in line.
+    pub quality: str = ""
+    pub state: TaskState = .Waiting
+    /// Why it failed.
+    pub why: str = ""
+}
+
+/// How many wait or are on their way, are paused, and have failed.
+pub fn task_counts(s: State) -> (u64, u64, u64) {
+    let (active, paused, failed) = (0u64, 0u64, 0u64)
+    for k in s.downloads {
+        match k.state {
+            .Waiting | .Running => active += 1
+            .Paused => paused += 1
+            .Failed => failed += 1
+        }
+    }
+    (active, paused, failed)
+}
+
+/// The first download in this state.
+pub fn task_in(s: State, state: TaskState) -> Option<u64> {
+    for i in 0..s.downloads.len() { if s.downloads[i].state == state { return .Some(i) } }
+    .None
+}
+
+/// The download of the song `id`.
+pub fn task_of(s: State, id: str) -> Option<u64> {
+    for i in 0..s.downloads.len() { if s.downloads[i].track.id == id { return .Some(i) } }
+    .None
+}
+
+/// The song on its way is in the download folder: its row goes. The page may be left by now, so a toast tells of it (`words`).
+pub fn task_done(mut s: State, words: str) {
+    s.saving = false
+    s.local.stale = true
+    if task_in(s, .Running) is .Some(i) { let _ = s.downloads.try_remove(i) }
+    say(mut s, words)
+    tasks_left(mut s)
+}
+
+/// The song on its way could not be had: its row stays, says why, and can be tried again.
+pub fn task_failed(mut s: State, why: str) {
+    s.saving = false
+    if task_in(s, .Running) is .Some(i) {
+        s.downloads[i].state = .Failed
+        s.downloads[i].why = why.clone()
+    }
+    say_failed(mut s, why)
+}
+
+/// Reads how much of the song on its way has come: of its file, which comes beside the other requests, or as job 10 without the folder of songs. The
+/// other jobs ask for its link, its words or its cover.
+pub fn look_task(mut s: State) needs { lxsdk.Native, playback.Native } {
+    let (got, whole) = if s.fetch is .Some(f) { (playback.file_len(f.path), f.get.whole()) } else if s.saving && s.job == 10 { lxsdk.fetched() } else { (0u64, 0u64) }
+    s.local.got = got
+    s.local.whole = whole
+}
+
+/// Whether the song on its way is saved, and only its words and its cover still come.
+priv fn is_saved(s: State) -> bool { s.saving && s.job >= 24 && s.job <= 26 }
+
+/// How far the song on its way is: in words, and as a part of its bar. No number stands there that is not known.
+priv fn way_of(s: State) -> (str, f32) {
+    let (got, whole) = (s.local.got, s.local.whole)
+    if got == 0 || is_saved(s) {
+        let step = if s.download_note.is_empty() { t(s.lang, "正在下载…", "Downloading…") } else { s.download_note.clone() }
+        return (step, if is_saved(s) { 1.0 } else { 0.0 })
+    }
+    if whole == 0 { return (size_text(got), 0.0) }
+    let part = std.num.min(got.to_f32() / whole.to_f32(), 1.0)
+    ("${(part * 100.0 + 0.5).to_u64()}% · ${size_text(got)} / ${size_text(whole)}", part)
+}
+
+/// Lets go of the song on its way: its request is stopped and what it brings is dropped, as with a play that was left (begin_replay), and so is its
+/// file (end_file). False once the song is saved, while its words and its cover still come.
+priv fn leave_download(mut s: State) -> bool {
+    if is_saved(s) { return false }
+    // While its file comes, the request on its way is another one's.
+    if s.saving {
+        s.saving = false
+        s.play_hit = .None
+    }
+    true
+}
+
+/// Holds a download back. One that was on its way starts anew when it goes on, as in Lilt.
+priv fn pause_task(mut s: State, i: u64) {
+    if s.downloads[i].state is .Waiting || s.downloads[i].state is .Running && leave_download(mut s) { s.downloads[i].state = .Paused }
+}
+
+/// Puts a download that was held back, or that failed, in line again at its place.
+priv fn resume_task(mut s: State, i: u64) {
+    if s.downloads[i].state is .Paused | .Failed { s.downloads[i] = Task { track: s.downloads[i].track.clone(), quality: s.downloads[i].quality.clone() } }
+}
+
+/// With the last download gone, the page that shows them goes back to the songs downloaded.
+priv fn tasks_left(mut s: State) { if s.downloads.is_empty() && s.local.tab is .Tasks { show_tab(mut s, .Saved) } }
+
+/// What the buttons of 下载中 do.
+pub fn take_task(mut s: State, msg: TaskMsg) {
+    match msg {
+        .Pause(id) => if task_of(s, id) is .Some(i) { pause_task(mut s, i) }
+        .Resume(id) => if task_of(s, id) is .Some(i) { resume_task(mut s, i) }
+        .Cancel(id) => if task_of(s, id) is .Some(i) {
+            if s.downloads[i].state is .Running { let _ = leave_download(mut s) }
+            let _ = s.downloads.try_remove(i)
+            // The keyboard goes on with the row that comes to this place, or with the last one.
+            let n = s.downloads.len()
+            if n > 0 && !s.ring.is_none() { s.layers.errands.push(.Focus(task_way(s.downloads[std.num.min(i, n - 1)].track.id, "cancel"))) }
+        }
+        .PauseAll => for i in 0..s.downloads.len() { pause_task(mut s, i) }
+        .ResumeAll => for i in 0..s.downloads.len() { resume_task(mut s, i) }
+        .RetryFailed => for i in 0..s.downloads.len() { if s.downloads[i].state is .Failed { resume_task(mut s, i) } }
+        .CancelAll => {
+            if task_in(s, .Running) is .Some(_) { let _ = leave_download(mut s) }
+            s.downloads = Vec.new()
+        }
+    }
+    tasks_left(mut s)
+}
+
+@derive(Eq)
+pub enum TaskMsg {
+    /// One download, by its song's id.
+    Pause(str)
+    Resume(str)
+    Cancel(str)
+    PauseAll
+    ResumeAll
+    RetryFailed
+    CancelAll
+}
+
+// ---- The page ----
+
+/// A row is 66 points high, and 4 are between two.
+priv const TASK_H: f32 = 66.0
+priv const TASK_PITCH: f32 = 70.0
+
+/// How many downloads there are in each state, for the line under the title.
+pub fn tasks_line(s: State) -> str {
+    let l = s.lang
+    let (active, paused, failed) = task_counts(s)
+    let parts: Vec<str> = Vec.new()
+    if active > 0 { parts.push(t(l, "进行中 $active", "$active in progress")) }
+    if paused > 0 { parts.push(t(l, "已暂停 $paused", "$paused paused")) }
+    if failed > 0 { parts.push(t(l, "失败 $failed", "$failed failed")) }
+    std.text.join(parts, " · ")
+}
+
+pub fn task_pills(s: State) -> Vec<Pill> {
+    let l = s.lang
+    let (active, paused, failed) = task_counts(s)
+    let out: Vec<Pill> = [
+        Pill { key: "pause-all", icon: .Pause, label: t(l, "全部暂停", "Pause all"), on: active > 0, msg: .Local(.Task(.PauseAll)) },
+        Pill { key: "resume-all", icon: .Play, label: t(l, "全部继续", "Resume all"), tone: .Main, on: paused + failed > 0, msg: .Local(.Task(.ResumeAll)) },
+    ]
+    if failed > 0 { out.push(Pill { key: "retry", icon: .Reload, label: t(l, "重试失败", "Retry failed"), msg: .Local(.Task(.RetryFailed)) }) }
+    out.push(Pill { key: "cancel-all", icon: .Close, label: t(l, "取消全部", "Cancel all"), msg: .Local(.Task(.CancelAll)) })
+    out
+}
+
+/// The download at a place `y` down the page.
+pub fn task_under(p: Pane, n: u64, y: f32) -> Option<u64> {
+    if p.head < 0.0 || y < p.head { return .None }
+    let i = ((y - p.head) / TASK_PITCH).to_u64()
+    if i < n && y - p.head - i.to_f32() * TASK_PITCH < TASK_H { .Some(i) } else { .None }
+}
+
+/// The rows of the downloads that show between `y` and `y + view`.
+pub fn task_rows(s: State, mut v: ui.View<Msg>, c: Palette, y: f32, view: f32) {
+    let n = s.downloads.len()
+    let (first, end) = rows_shown(n, TASK_PITCH, y, view)
+    v.col("tasks", ui.Box { w: .Fill, h: .Fixed { pt: n.to_f32() * TASK_PITCH }, pad: ui.Insets.xy(ROW_OUT, 0.0) }) { mut v =>
+        if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * TASK_PITCH }) }
+        for i in first..end {
+            task_row(s, mut v, c, s.downloads[i], i)
+            v.spacer("gap-$i", .Fill, .Fixed { pt: TASK_PITCH - TASK_H })
+        }
+    }
+}
+
+/// The covers of the rows in sight.
+pub fn task_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
+    let p = s.panes[Area.Page.ix()]
+    let (first, end) = rows_shown(s.downloads.len(), TASK_PITCH, p.y - std.num.max(p.head, 0.0), win.h - STRIP_H - BAR_H)
+    for i in first..end { out.push(Wanted { img: cover_of(s.downloads[i].track), size: .Row }) }
+}
+
+/// The quality a source is asked for the song at, as the row's label says it; "" without a source for its platform, whose own link tells none.
+priv fn asked_quality(s: State, k: Task) -> str {
+    let (of, asked) = (k.track.source.clone(), qualitys_from(s, k.quality))
+    let .Some(i) = source_offering(s.sources, of, asked) else { return "" }
+    let q = quality_on(s.sources[i].offers, of, asked)
+    let l = s.lang
+    if q == "128k" { t(l, "标准", "Standard") } else if q == "320k" { t(l, "极高", "High") } else if q == "flac" { t(l, "无损", "Lossless") } else { "Hi-Res" }
+}
+
+/// One line of words, `w` points wide at most, with "…" where it is too long. Gives its width.
+priv fn line_of(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color, w: f32) -> f32 {
+    let wide = std.num.min(std.f32.ceil(v.measure_text(text, font(size, face))) + 1.0, std.num.max(w, 0.0))
+    v.text_box(key, text, .Fixed { pt: wide }, .Fixed { pt: size * 1.33 }, v.style(ui.Style { font: font(size, face), color: .Some(ink) }))
+    wide
+}
+
+/// A button in the row of the song `id`. A row goes by its song, not by its place: the rows above it can leave while the button is held down, or has
+/// the keyboard, which would then be about another song.
+priv fn task_way(id: str, key: str) -> ui.Id {
+    Area.Page.id().child("list").child("body").child("tasks").child("task-$id").child("ways").child(key)
+}
+
+priv fn task_row(s: State, mut v: ui.View<Msg>, c: Palette, k: Task, i: u64) {
+    let l = s.lang
+    let id = k.track.id.clone()
+    let (again, icon, ink, msg): (str, Icon, ui.Color, TaskMsg) = match k.state {
+        .Waiting | .Running => (t(l, "暂停", "Pause"), .Pause, c.text, .Pause(id.clone()))
+        .Paused => (t(l, "继续", "Resume"), .Play, c.accent, .Resume(id.clone()))
+        .Failed => (t(l, "重试", "Retry"), .Reload, c.accent, .Resume(id.clone()))
+    }
+    let cancel = t(l, "取消", "Cancel")
+    let face = font(12.0, ui.FACE_SEMIBOLD)
+    let ways = std.f32.ceil(v.measure_text(again, face)) + std.f32.ceil(v.measure_text(cancel, face)) + 2.0 * 37.0 + 6.0
+    let (way, part) = if k.state is .Running { way_of(s) } else { ("", 0.0f32) }
+    let room = v.vp().w - SIDEBAR_W - 1.0 - 2.0 * (ROW_OUT + ROW_IN) - 42.0 - 2.0 * 14.0 - ways
+    let p = s.panes[Area.Page.ix()]
+    let ground = if p.hot && p.row == i { c.hover } else { c.bg }
+    let look = v.style(ui.Style { bg: .Some(ground), radius: 10.0 })
+    v.row("task-$id", ui.Box { w: .Fill, h: .Fixed { pt: TASK_H }, gap: 14.0, align: .Center, pad: ui.Insets.xy(ROW_IN, 0.0), style: look }) { mut v =>
+        let pic = picture_of(s.pics, cover_of(k.track), .Row)
+        art(mut v, c, "cover", if pic.is_none() { .None } else { .Some(pic) }, 42.0, 6.0)
+        v.col("words", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 5.0 }) { mut v =>
+            v.row("first", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let quality = asked_quality(s, k)
+                let small = font(10.0, ui.FACE_SEMIBOLD)
+                let chip = if quality.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(quality, small)) + 10.0 }
+                let _ = line_of(mut v, "name", k.track.name, 14.0, ui.FACE_MEDIUM, c.text, room - 8.0 - chip)
+                if chip > 0.0 {
+                    let box = v.style(ui.Style { bg: .Some(ground.over_srgb(c.accent, 0.1)), radius: 4.0 })
+                    v.row("quality", ui.Box { w: .Fixed { pt: chip }, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 1.0), style: box }) { mut v =>
+                        v.text("word", quality, v.style(ui.Style { font: small, color: .Some(c.accent) }))
+                    }
+                }
+            }
+            v.row("second", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let how = match k.state {
+                    .Waiting => t(l, "等待中", "Waiting")
+                    .Running => way.clone()
+                    .Paused => t(l, "已暂停", "Paused")
+                    .Failed => if k.why.is_empty() { t(l, "下载失败", "Download failed") } else { k.why.clone() }
+                }
+                // The singer is cut before the state is. Why it failed can be long: then the singer leaves it most of the line.
+                let said = std.f32.ceil(v.measure_text(how, font(11.5, ui.FACE_REGULAR))) + 11.0
+                let by = line_of(mut v, "singer", singers_line(k.track, l), 12.0, ui.FACE_REGULAR, c.muted, std.num.max(room - said, room * 0.4))
+                let _ = line_of(mut v, "state", how, 11.5, ui.FACE_REGULAR, if k.state is .Failed { c.red(10) } else { c.faint }, room - by - 10.0)
+                // The whole of it, where the line is too short.
+                if said > room - by { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, how) }) }
+            }
+            let bar = v.style(ui.Style { bg: .Some(if k.state is .Failed { c.red(9) } else { c.hover }), radius: 999.0 })
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: bar }) { mut v =>
+                let done = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0 })
+                if part > 0.0 { v.rect("done", ui.Box { w: .Fixed { pt: part * room }, h: .Fill, style: done }) }
+            }
+        }
+        v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+            task_button(s, mut v, c, "again", again, k.track.name, icon, ink, !(k.state is .Running && is_saved(s)), .Local(.Task(move msg)))
+            task_button(s, mut v, c, "cancel", cancel, k.track.name, .Close, c.muted, true, .Local(.Task(.Cancel(id))))
+        }
+    }
+}
+
+/// A button of a row, which cannot be pressed now while it is not `on`. Its name says which song it is about, as every row has the same ones.
+priv fn task_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, of: str, icon: Icon, ink: ui.Color, on: bool, move msg: Msg) {
+    let bg = if on { c.hover } else { c.hover.mix_srgb(c.bg, 0.5) }
+    let ink = ink.mix_srgb(bg, if on { 0.0 } else { 0.5 })
+    let look = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { c.press } else { bg }), radius: 999.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
+        if on { press(s, mut v, move msg) }
+        v.describe(if on { 0u8 } else { ui.DISABLED }, "$label $of")
+        draw_icon(mut v, c, "icon", icon, 13.0, ink)
+        v.text("label", label, v.style(ui.Style { font: font(12.0, ui.FACE_SEMIBOLD), color: .Some(ink) }))
+    }
+}

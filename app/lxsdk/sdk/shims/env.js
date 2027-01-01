@@ -7,13 +7,15 @@
     return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (whole, name) => {
       if (name[0] === '#') {
         const code = name[1] === 'x' || name[1] === 'X' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : whole;
+        // One name with a number past the last character must not lose the whole answer.
+        return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
       }
       return Object.prototype.hasOwnProperty.call(NAMED, name) ? NAMED[name] : whole;
     });
   }
+  // As in a browser, a tag has a letter, a slash or a mark after its <: the <300,-300> before a word of Kuwo's lyric is text.
   function textOf(html) {
-    return decode(String(html).replace(/<[^>]*>/g, ''));
+    return decode(String(html).replace(/<[a-z/!?][^>]*>/gi, ''));
   }
   // Legacy RegExp.$1..$9 and RegExp.lastMatch, which the SDK's lyric parser reads after exec/test. QuickJS has none.
   // shortcut: set on each exec, so it follows the last match made through exec (test and match go through it too).

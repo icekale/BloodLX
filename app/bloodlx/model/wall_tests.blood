@@ -1,66 +1,64 @@
 namespace bloodlx
 
-test "a cover is WALL_TILE points square with WALL_GAP between covers, so WALL_PITCH from one to the next" {
-    assert WALL_TILE == 112.0
-    assert WALL_GAP == 14.0
-    assert WALL_PITCH == WALL_TILE + WALL_GAP
+test "a long queue makes a wall wider than the window, a short one lies in its middle" {
+    // The songs, the pane, the columns and rows, and the places it goes from and to: Lilt's layWall gives the same.
+    for (n, w, h, cols, rows, from, to) in [
+        (10u64, 1174.0f32, 531.8f32, 8u64, 2u64, (90.0f32, 72.0f32), (90.0f32, 72.0f32))
+        (10, 960.0, 393.6, 6, 2, (109.0, 43.6), (109.0, 72.0))
+        (40, 960.0, 393.6, 10, 4, (-334.0, -208.4), (48.0, 72.0))
+        (40, 1174.0, 531.8, 10, 4, (-120.0, -70.2), (48.0, 72.0))
+        (40, 1920.0, 744.0, 14, 3, (85.0, 72.0), (85.0, 72.0))
+        (100, 1920.0, 744.0, 16, 7, (-130.0, -236.0), (48.0, 72.0))
+        (1, 1174.0, 531.8, 1, 1, (531.0, 72.0), (531.0, 72.0))
+    ] {
+        let p = wall_plan(n, w, h)
+        assert p.cols == cols && p.rows == rows
+        assert near(p.low.x, from.0, 0.1) && near(p.low.y, from.1, 0.1) && near(p.high.x, to.0, 0.1) && near(p.high.y, to.1, 0.1)
+    }
+    // Nothing breaks without songs or without room.
+    assert wall_plan(0, 0.0, 0.0).pick(WallAt { x: 0.0, y: 72.0 }, WallAt { x: 5.0, y: 80.0 }, 0, 0.0) == .None
 }
 
-test "the wall has as many columns as fit its width, no more than its songs, and at least one" {
-    assert wall_cols(5, WALL_W) == 4
-    assert wall_cols(2, WALL_W) == 2
-    assert wall_cols(9, WALL_W) == 4
-    assert wall_cols(5, 1180.0) == 5
-    assert wall_cols(5, 100.0) == 1
-    assert wall_cols(0, WALL_W) == 1
-    // Four covers take 4 x 126 - 14 = 490 points, and the pane is 520 wide; five would take 616.
-    assert wall_span(4) == 490.0
-    assert wall_span(4) <= WALL_W
-    assert wall_span(5) > WALL_W
+test "a cover comes to the middle of the wall's pane as near as the wall goes, and shows when all of it is clear of the frost, the controls and the sides" {
+    let p = wall_plan(100, 1174.0, 531.8)
+    // Song 40 is the ninth of the third row.
+    assert p.centre(40) == WallAt { x: 531.0 - 8.0 * 126.0, y: (72.0 + 531.8 - 224.0) / 2.0 - 252.0 }
+    assert p.centre(0) == p.high
+    assert p.centre(99) == WallAt { x: 48.0, y: p.low.y }
+    assert p.shows(0, p.high) && p.shows(8, p.high) && !p.shows(9, p.high)
+    assert !p.shows(0, WallAt { x: -1.0, y: 72.0 }) && !p.shows(0, WallAt { x: 48.0, y: 71.0 })
+    assert p.shows(16, p.high) && !p.shows(48, p.high)
 }
 
-test "the songs run along each row from the top left, and the last row is partly filled" {
-    assert wall_rows(5, 4) == 2
-    assert wall_rows(4, 4) == 1
-    assert wall_rows(0, 4) == 0
-    assert wall_at(0, 0, 4) == 0
-    assert wall_at(0, 3, 4) == 3
-    assert wall_at(1, 0, 4) == 4
-    assert wall_at(1, 2, 4) == 6
+test "the wall draws the rows and columns in sight, with those that only sway into it" {
+    let p = wall_plan(100, 1174.0, 531.8)
+    assert p.sight(p.high) == (0u64, 4u64, 0u64, 10u64)
+    assert p.sight(WallAt { x: -500.0, y: -200.0 }) == (1u64, 6u64, 3u64, 14u64)
+    let few = wall_plan(10, 1174.0, 531.8)
+    assert few.sight(few.high) == (0u64, 2u64, 0u64, 8u64)
 }
 
-test "the song playing is the marked one, and no song is marked with none playing" {
-    assert wall_marked(1, .Some(1))
-    assert !wall_marked(0, .Some(1))
-    assert !wall_marked(0, .None)
+test "the pointer takes the cover under it, but none in a gap, deep in the frost, under the controls or past the last song" {
+    let p = wall_plan(10, 1174.0, 531.8)
+    for (x, y, i) in [
+        (91.0f32, 73.0f32, Option.Some(0u64)), (201.0, 183.0, .Some(0)), (203.0, 73.0, .None), (91.0, 185.0, .None), (217.0, 73.0, .Some(1))
+        (91.0, 199.0, .Some(8)), (343.0, 199.0, .None), (89.0, 73.0, .None), (1090.0, 73.0, .None)
+    ] { assert p.pick(p.high, WallAt { x, y }, 0, 0.0) == i }
+    // The wall pulled up by two rows' heights, its covers go under the frost.
+    let long = wall_plan(100, 1174.0, 531.8)
+    assert long.pick(WallAt { x: 48.0, y: -54.0 }, WallAt { x: 50.0, y: 36.0 }, 0, 0.0) == .None
+    assert long.pick(WallAt { x: 48.0, y: -54.0 }, WallAt { x: 50.0, y: 37.0 }, 0, 0.0) == .Some(0)
+    assert long.pick(WallAt { x: 48.0, y: 72.0 }, WallAt { x: 50.0, y: 419.0 }, 0, 0.0) == .Some(32)
+    assert long.pick(WallAt { x: 48.0, y: 72.0 }, WallAt { x: 50.0, y: 420.0 }, 0, 0.0) == .None
 }
 
-test "the wall shows at most WALL_MAX songs, and only on its own tab of an open play page" {
-    assert wall_count(3) == 3
-    assert wall_count(250) == WALL_MAX
-    assert WALL_MAX == 200
-    assert wall_open(State { now_open: true, now_tab: WALL_TAB })
-    assert !wall_open(State { now_open: true, now_tab: 2 })
-    assert !wall_open(State { now_open: false, now_tab: WALL_TAB })
-}
-
-/// Three songs on the wall, the first playing, and no pictures held yet.
-priv fn wall_state() -> State {
-    State { queue: Queue { tracks: [Track { id: "a", name: "a", path: "music/a.flac" }, Track { id: "b", name: "b", path: "music/b.flac" }, Track { id: "c", name: "c", path: "music/c.flac" }], at: .Some(0) }, now_open: true, now_tab: WALL_TAB }
-}
-
-test "a picture held for a song draws on its tile, and a song with none draws the placeholder" {
-    let s = wall_state()
-    assert drawn_images(s) == 0
-    s.wall_pics.insert("music/b.flac", ui.ImageId { raw: 1u32 })
-    assert drawn_images(s) == 1
-    s.wall_pics.insert("music/c.flac", ui.ImageId { raw: 2u32 })
-    assert drawn_images(s) == 2
-}
-
-test "a picture is held only on the wall's own tab of an open play page" {
-    let s = wall_state()
-    s.wall_pics.insert("music/b.flac", ui.ImageId { raw: 1u32 })
-    s.now_tab = 2
-    assert drawn_images(s) == 0
+test "the rows sway from side to side against each other, and the pointer takes the cover where that is" {
+    assert wall_sway(0, 0) == -36.0 && wall_sway(1, 0) == 36.0
+    assert near(wall_sway(0, 3_500_000_000), 0.0, 0.01)
+    // It turns without a jump.
+    for r in 0u64..2 { assert near(wall_sway(r, 6_999_000_000), wall_sway(r, 7_001_000_000), 0.01) }
+    assert wall_sway(0, 7_000_000_000) == 36.0
+    let p = wall_plan(10, 1174.0, 531.8)
+    assert p.pick(p.high, WallAt { x: 60.0, y: 80.0 }, 0, 1.0) == .Some(0) && p.pick(p.high, WallAt { x: 60.0, y: 80.0 }, 0, 0.0) == .None
+    assert p.pick(p.high, WallAt { x: 100.0, y: 210.0 }, 0, 1.0) == .None && p.pick(p.high, WallAt { x: 130.0, y: 210.0 }, 0, 1.0) == .Some(8)
 }

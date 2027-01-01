@@ -8,6 +8,8 @@ BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.2
 - `native/playback.c`：把 miniaudio 包成 `bl_pb_*` 函数，句柄是 u64，失败时返回 miniaudio 的结果码。
 - `native.blood`：这些 C 函数在 Blood 里的声明（`extern service Native`）。
 - `playback.blood`：Blood 的接口，`Engine`、`Sound`、`Decoder`，位置和时长都用毫秒。
+  `Sound.open_growing` 播放还在下载的文件：播到文件末尾就静音等待，数据到了接着放，逐样本一致；拖到还没下载的位置也会等。
+  AAC 的文件要整个读进来，不能这样播。没有 Xing 头的 MP3 边下边播时按码率估算时长。
 - `bench.blood`：基准和真实输出测试，见下。
 - `testdata/`：1 秒的 WAV、FLAC、MP3，供测试使用。
 
@@ -15,8 +17,8 @@ BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.2
 
     blood test app/playback
 
-10 个测试，用的是真实的 miniaudio 和 `testdata/` 里的文件：播放、暂停、渲染到结束、跳转、音量为零时静音、
-FLAC 和 MP3 的解码、不存在的文件返回错误；另外三个专门防止这次发现的问题回归：
+用的是真实的 miniaudio 和 `testdata/` 里的文件：播放、暂停、淡出淡入、渲染到结束、跳转、音量为零时静音、
+各种格式的解码、不存在的文件返回错误；另外三个专门防止出现过的问题回归：
 48 kHz 下的歌长度正确、重采样后没有断音、同采样率时逐样本等于文件。
 
 ## 基准
@@ -34,7 +36,7 @@ FLAC 和 MP3 的解码、不存在的文件返回错误；另外三个专门防�
 | FLAC | 3000 倍实时 | 2903 倍实时 |
 | MP3（192 kbps） | 1956 倍实时 | 1978 倍实时 |
 
-上表是 44.1 kHz 直通（不重采样）。48 kHz 重采样后，3 分钟的 MP3 渲染约 134 倍实时，约占一个核心的 0.75%。
+上表是 44.1 kHz 直通（不重采样）。48 kHz 重采样后，138 秒的 MP3 在 WSL 上渲染 0.60 秒，在 Windows 上 0.64 秒，约占一个核心的 0.5%。
 
 真实输出（PulseAudio，WSLg）播放 3 秒：播放位置与墙钟同步（2990 ms），进程 CPU 约 13 ms，约 0.4% 的一个核心。
 
@@ -78,6 +80,12 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 
 以上是在 Linux 上测的。macOS 上的音质和听感还需要有人听过确认。
 
+## 淡出和淡入
+
+`Sound.pause(ms)` 和 `Sound.play(ms)` 让歌用 `ms` 毫秒变到无声或回到原来的音量，0 是立刻。音量按半个余弦变化，和 Lilt 相同；
+半路反过来时从当时的音量开始，用剩下的那部分时间。每个样本的音量在 `bl_pb_src_read`（读歌的地方）里算，不用 miniaudio
+自带的直线淡变。到了无声就不再往下读，歌停在那里；全音量时样本原样通过，所以独占输出仍然逐位等于文件。
+
 ## 输出模式（独占和共享）
 
 `Engine.open(exclusive, rate, format)` 打开声音输出。
@@ -101,11 +109,9 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 
 - Windows（WASAPI）的真实出声还没有验证；CI 只证明它能编译、链接和通过测试。
 - macOS 上重采样后的听感还没有确认。
-- ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。AAC-LC（M4A 或 ADTS）由 `aac` 包整首解成内存中的
-  16 位 WAV，再交给 miniaudio 播放（`Sound.open`、`file_info`）。4 分钟的歌在 release 构建下打开约 0.5 秒（实测），
-  解成的 WAV 约 42 MB，开歌时 C 侧还会复制一份；HE-AAC 会报错。
-- 标签、封面、EQ 还没有接到 Blood 里。
-- `pause`、`seek_ms`、`set_volume` 还没有被界面调用，lint 会提示 `unwired_export`，接入界面后消失。
+- ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。AAC-LC（M4A 或 ADTS）由 `aac` 包解成内存中的
+  16 位 WAV，再交给 miniaudio 播放。`Sound.open` 只解开头约 3 秒，其余由 `Sound.decode_on` 边播边解，窗口每转一圈调一次；
+  播到或拖到还没解的地方会静音等待。4 分钟的歌解成的 WAV 约 42 MB；HE-AAC 会报错。
 - 只测了 1 秒和 10 秒的素材，长歌的跳转精度和首尾边界没有专门测。
 
 ## 复现质量对照

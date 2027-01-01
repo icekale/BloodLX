@@ -52,6 +52,11 @@ for name, data in samples.items():
             rc, out = run("zlib", z)
             check(f"zlib {name} level={level}", rc == 0 and out == data)
 
+# The output grows no more once it has room for 64 MB, so 60 MB are read and 130 MB never.
+for mb, ok in ((60, True), (130, False)):
+    rc, out = run("zlib", zlib.compress(bytes(mb << 20), 9))
+    check(f"zeros {mb} MB", (rc == 0 and len(out) == mb << 20) if ok else rc != 0)
+
 # Corrupt zlib streams must be refused: the Adler-32 or the code itself catches the change.
 blob = zlib.compress(samples["text 200k"], 6)
 for _ in range(40):

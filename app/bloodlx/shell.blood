@@ -1,0 +1,597 @@
+/// The window around the pages: the sidebar, the strip above the page with the way back, the player bar, and the two popovers over the bar.
+/// They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_main.go,
+/// ui_sidebar_select.go, ui_account.go, ui_player.go and ui_queue.go.
+namespace bloodlx
+
+/// What is open over the player bar, or over the playlist square.
+@derive(Copy, Eq)
+pub enum Pop { None, Volume, Queue, Tags }
+
+/// The box of an open popover in the window.
+pub fn Pop.id(p: Pop) -> ui.Id {
+    let name = match p { .None => "no", .Volume => "volume", .Queue => "queue", .Tags => "tags" }
+    ui.key("window").child("$name-pop").child("$name-place").child("$name-box")
+}
+
+/// The button a popover opens from: a press on it closes the popover again, and the keyboard goes back to it.
+pub fn Pop.button(p: Pop) -> ui.Id {
+    let extra = ui.key("window").child("root").child("main").child("bar").child("bar-row").child("extra")
+    match p {
+        .None => ui.Id.none()
+        .Volume => extra.child("volume")
+        .Queue => extra.child("queue-btn")
+        .Tags => Area.Page.id().child("list").child("body").child("head").child("tabs-row").child("all-tags")
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    if !s.now_open { shortcuts(mut v, s) }
+    let c = Palette { hair: hair(s, 1.0), ..palette(s.is_dark) }
+    // How far the play page is up, 0 to 1. Asked on every draw, so it is not forgotten while the page is shut.
+    let up = v.spring("now-up", if s.now_open { 1.0 } else { 0.0 }, COVER_MORPH)
+    let pull = if s.now_open || up > 0.001 { now_pull(s, mut v) } else { 0.0 }
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // The play page hides all of it, unless it is on its way or pulled aside.
+        if !s.now_open || up < 0.999 || pull != 0.0 {
+            // How far the page shows through the strip over it, and through the player bar.
+            let (goes_up, goes_down) = page_goes_on(s)
+            let above = v.spring("above-k", if goes_up { 1.0 } else { 0.0 }, over(0.18))
+            let below = v.spring("below-k", if goes_down { 1.0 } else { 0.0 }, over(0.18))
+            v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                sidebar(s, mut v, c)
+                v.rect("side-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(c.ink(c.bg, if see_through(s) { 0.07 } else { 0.08 })) }) })
+                // The settings lie on the sidebar's ground, on which their cards stand out.
+                let m = if s.page == .Settings { Palette { bg: c.side, ..c } } else { c }
+                v.col("main", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(m.bg) }) }) { mut v =>
+                    strip(s, mut v, m, above)
+                    v.col("content", ui.Box { w: .Fill, h: .Fill }) { mut v => page(s, mut v, m) }
+                    player_bar(s, mut v, m, up > 0.001, below)
+                }
+            }
+            edge_lines(s, mut v, above, below)
+            batch_bars(s, mut v, c)
+            tips_layer(s, mut v, c)
+        }
+        if s.now_open || up > 0.001 { now_layer(s, mut v, up, pull) }
+        reading_panel(s, mut v, c)
+        match s.pop {
+            .Volume => volume_pop(s, mut v, c)
+            .Queue => queue_pop(s, mut v, c)
+            .Tags => tags_pop(s, mut v, c)
+            .None => {}
+        }
+        dialog_layer(s, mut v, c)
+        ring_box(s, mut v, c)
+        select_list(s, mut v, c)
+        // An open menu covers the ring of the button it opened at.
+        menu_layer(s, mut v, c)
+        toast_layer(s, mut v, c)
+        hint_box(s, mut v, c)
+    }
+}
+
+/// A press on the node just closed moves the window, and a double click makes it fill the screen (tray.drag): the window has no title bar.
+pub fn grab_window(mut v: ui.View<Msg>) {
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Down { button, .. } if button is .Left => .Send(.MoveWindow)
+            _ => past(e)
+        }
+    })
+}
+
+// ---- The sidebar ----
+
+/// The sidebar's entries, from the top. Under them come the playlists, the liked songs first, and at the foot the settings.
+priv const SIDE_PAGES: [Page; 6] = [Page.Home, Page.Search, Page.Charts, Page.Recent, Page.Local, Page.Remote]
+pub const SIDE_N: u64 = 6
+
+/// Rows are 34 points high and 4 apart; the playlists' title takes 54 between the entries and the playlists.
+priv const LISTS_H: f32 = 54.0
+
+/// How far row `i` lies down the sidebar's scrolling part.
+pub fn side_top(i: u64) -> f32 {
+    i.to_f32() * (NAV_H + NAV_GAP) + if i < SIDE_N { 0.0 } else { LISTS_H }
+}
+
+/// How many rows that part has: the entries, and while they are unfolded the liked songs and the user's lists.
+pub fn side_rows(s: State) -> u64 { SIDE_N + if s.lists_shut { 0u64 } else { s.mine.len() + 1 } }
+
+/// The row at `y` down that part; none between two rows and on the playlists' title.
+pub fn side_row_at(s: State, y: f32) -> Option<u64> {
+    let i = (std.num.max(if y < side_top(SIDE_N) { y } else { y - LISTS_H }, 0.0) / (NAV_H + NAV_GAP)).to_u64()
+    if i < side_rows(s) && y >= side_top(i) && y < side_top(i) + NAV_H { .Some(i) } else { .None }
+}
+
+/// The row that the control `at` is; none for those of the playlists' title and for what stands elsewhere.
+pub fn side_row_in(s: State, scene: ui.Scene<Msg>, at: ui.Id) -> Option<u64> {
+    let list = Area.Side.id().child("list").child("body")
+    let (Option.Some(r), Option.Some(body)) = (scene.rect_of(at), scene.rect_of(list)) else { return .None }
+    if stands_in(scene, at, list) { side_row_at(s, r.y + r.h / 2.0 - body.y) } else { .None }
+}
+
+/// Whether a control of the window's frame shows by its own look that the keyboard is on it, and not by the window's ring: a row of the sidebar, the
+/// settings' entry, what plays, the song's bar with its knob or a ring of its own, and the slider of the volume.
+pub fn own_look(s: State, scene: ui.Scene<Msg>, at: ui.Id) -> bool {
+    let window = ui.key("window")
+    let root = window.child("root")
+    let bar = root.child("main").child("bar").child("bar-row")
+    at == root.child("sidebar").child("settings").child("nav-设置")
+        || at == bar.child("now").child("now-open")
+        || at == bar.child("center").child("seek").child("progress-track")
+        || at == Pop.Volume.id().child("panel").child("volume-slider")
+        || side_row_in(s, scene, at) is .Some(_)
+}
+
+/// The row that belongs to what the window shows, or to the page that was opened from. None for the settings, whose entry stands apart.
+pub fn side_row_of(s: State) -> Option<u64> {
+    let (page, mine) = root_page(s)
+    let at: Option<u64> = match page {
+        .Love => .Some(SIDE_N)
+        .Mine => .Some(SIDE_N + 1 + mine)
+        _ => {
+            for i in 0..SIDE_N {
+                if SIDE_PAGES[i] == page { return .Some(i) }
+            }
+            .None
+        }
+    }
+    if at is .Some(i) && i < side_rows(s) { at } else { .None }
+}
+
+/// Whether the system's material shows through the sidebar. Under the play page of a light app it would show black, as that page turns the window dark.
+pub fn see_through(s: State) -> bool { s.glass && !s.solid && (s.is_dark || !s.now.dark) }
+
+/// What the sidebar stands on where that does not show.
+pub fn side_ground(s: State, c: Palette) -> ui.Color { if s.solid { c.gray(3) } else { c.side } }
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
+    // Without a ground of its own the window's material shows, which takes on the colours of the desktop.
+    let ground: Option<ui.Color> = if see_through(s) { .None } else { .Some(side_ground(s, c)) }
+    let look = v.style(ui.Style { bg: ground, pad: ui.Insets { left: 8.0, top: 14.0 + title_bar_inset(), right: 8.0, bottom: 14.0, specified: true } })
+    let view = v.height() - 28.0 - title_bar_inset() - NAV_H - NAV_GAP
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: NAV_GAP, style: look }) { mut v =>
+        scroll_area(s, mut v, c, .Side, view, |y| side_row_at(s, y), |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+            side_rows_view(s, mut v, c, y, view)
+        }
+        let on = root_page(s).0 == .Settings
+        let entry = v.scope_id().child("settings").child("nav-设置")
+        let hot = v.hover_within(entry) || s.ring == entry
+        v.stack("settings", ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            glide_pill(mut v, "settings-hover", hot && !on, 0.0, NAV_H, 8.0, side_fill(s, c, false), 0.08, 0.2)
+            glide_pill(mut v, "settings-lit", on, 0.0, NAV_H, 8.0, side_fill(s, c, true), 0.15, 0.2)
+            nav(s, mut v, c, .Settings, on, hot)
+        }
+    }
+    grab_window(mut v)
+}
+
+/// What lies under a row of the sidebar while the pointer is on it, or while it is lit. Over the window's material it lets that through, as the
+/// system lays it on in sRGB and not in linear light.
+priv fn side_fill(s: State, c: Palette, lit: bool) -> ui.Color {
+    let k: f32 = if lit { if c.is_dark { 0.115 } else { 0.095 } } else { if c.is_dark { 0.065 } else { 0.05 } }
+    if see_through(s) { c.ink(c.side, 1.0).with_alpha(k + 0.005) } else { c.ink(side_ground(s, c), k) }
+}
+
+/// The rows, `view` points of them from `y` on. Only the playlists in sight are drawn, as there may be thousands.
+priv fn side_rows_view(s: State, mut v: ui.View<Msg>, c: Palette, y: f32, view: f32) {
+    let p = s.panes[Area.Side.ix()]
+    let lit = side_row_of(s)
+    // The lit row's pill fades out where it stood when another part of the window takes the light.
+    let lit_at = match lit {
+        .Some(i) => i
+        .None => s.side_row
+    }
+    v.stack("side-rows", ui.Box { w: .Fill, h: .Fixed { pt: side_top(side_rows(s)) - NAV_GAP }, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        glide_pill(mut v, "side-lit", lit is .Some(_), side_top(lit_at), NAV_H, 8.0, side_fill(s, c, true), 0.15, 0.208)
+        glide_pill(mut v, "side-hover-${p.leap}", p.hot && lit != .Some(p.row), side_top(p.row), NAV_H, 8.0, side_fill(s, c, false), 0.08, 0.208, p.hot)
+        v.col("side-list", ui.Box { w: .Fill, h: .Hug, gap: NAV_GAP }) { mut v =>
+            for i in 0..SIDE_N { nav(s, mut v, c, SIDE_PAGES[i], lit == .Some(i), p.hot && p.row == i) }
+            lists_title(s, mut v, c)
+            let (first, end) = rows_shown(side_rows(s) - SIDE_N, NAV_H + NAV_GAP, y - side_top(SIDE_N), view)
+            if first > 0 { v.spacer("lists-above", .Fill, .Fixed { pt: first.to_f32() * (NAV_H + NAV_GAP) - NAV_GAP }) }
+            for i in first..end { list_nav(s, mut v, c, i, lit == .Some(SIDE_N + i), p.hot && p.row == SIDE_N + i) }
+        }
+    }
+}
+
+/// The words of a row that is lit or under the pointer stand out from the others'.
+priv fn nav_ink(mut v: ui.View<Msg>, c: Palette, key: str, awake: bool) -> ui.Color {
+    c.muted.mix_srgb(c.text, 0.22).mix_srgb(c.text, v.spring("${key}-ink", if awake { 1.0 } else { 0.0 }, over(0.12)))
+}
+
+priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page, lit: bool, hot: bool) {
+    let key = p.title(.Zh)
+    let ink = nav_ink(mut v, c, key, lit || hot || s.ring == v.scope_id().child("nav-$key"))
+    v.row("nav-$key", ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        press(s, mut v, if p is .Local { .Local(.Open) } else { .Go(p) })
+        let n = if p is .Local { s.downloads.len() } else { 0 }
+        let name = p.title(s.lang)
+        if n > 0 { v.describe(0u8, t(s.lang, "$name，$n 个下载", "$name, downloads: $n")) }
+        draw_icon(mut v, c, "nav-icon-$key", p.icon(lit), 18.0, if lit { c.accent } else { ink })
+        words(mut v, "nav-label-$key", name, 13.5, ui.FACE_MEDIUM, ink)
+        if n > 0 {
+            let ground = if lit || hot { side_fill(s, c, lit) } else { side_ground(s, c) }
+            nav_badge(mut v, c, "$n", if see_through(s) { c.accent.with_alpha(0.14) } else { ground.over_srgb(c.accent, 0.14) })
+        }
+    }
+}
+
+/// How many downloads there are, at the end of their page's entry.
+priv fn nav_badge(mut v: ui.View<Msg>, c: Palette, n: str, bg: ui.Color) {
+    let face = font(10.5, ui.FACE_BOLD)
+    let w = std.num.max(std.f32.ceil(v.measure_text(n, face)) + 10.0, 18.0)
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 9.0 })
+    v.row("nav-badge", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+        v.text("nav-count", n, v.style(ui.Style { font: face, color: .Some(c.accent) }))
+    }
+}
+
+/// The title over the playlists: a click folds them away and back, and the plus makes a new one.
+priv fn lists_title(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let shut = s.lists_shut
+    v.row("lists-title", ui.Box { w: .Fill, h: .Fixed { pt: LISTS_H - NAV_GAP }, align: .Center, pad: ui.Insets { left: 6.0, top: 18.0, right: 4.0, bottom: 6.0, specified: true } }) { mut v =>
+        let ink = c.faint.mix_srgb(c.text, warmth(mut v, "lists-fold", s.ring == v.scope_id().child("lists-fold"), over(0.12)))
+        v.row("lists-fold", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { radius: 6.0 }) }) { mut v =>
+            press(s, mut v, .FoldLists)
+            v.describe(0u8, if shut { t(s.lang, "展开歌单", "Show playlists") } else { t(s.lang, "收起歌单", "Hide playlists") })
+            words(mut v, "lists-word", t(s.lang, "我的歌单", "My playlists"), 11.5, ui.FACE_SEMIBOLD, ink)
+            draw_icon(mut v, c, "lists-arrow", if shut { .Forward } else { .Down }, 12.0, ink)
+        }
+        let ground = c.sage(3).with_alpha(warmth(mut v, "mine-new", false, SNAPPY))
+        let look = v.style(ui.Style { bg: .Some(ground), radius: 6.0, scale: squeeze(s, mut v, "mine-new", 0.88, SNAPPY), transition: .Snap })
+        v.row("mine-new", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+            press(s, mut v, .Layer(.Ask(.NewList)))
+            v.describe(0u8, t(s.lang, "新建歌单", "New playlist"))
+            draw_icon(mut v, c, "mine-new-plus", .Plus, 13.0, c.faint)
+        }
+    }
+}
+
+/// A playlist in the sidebar: the liked songs at place 0, then the user's lists.
+priv fn list_nav(s: State, mut v: ui.View<Msg>, c: Palette, k: u64, lit: bool, hot: bool) {
+    let key = if k == 0 { "nav-我喜欢" } else { "mine-nav-${k - 1}" }
+    let ink = nav_ink(mut v, c, "mine-$k", lit || hot || s.ring == v.scope_id().child(key))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        press(s, mut v, if k == 0 { .Go(.Love) } else { .OpenList(k - 1) })
+        if k == 0 {
+            love_art(mut v, c, "love-cover", 22.0, 5.0)
+        } else {
+            let pic = picture_of(s.pics, list_cover(s.mine[k - 1]), .Row)
+            art(mut v, c, "mine-nav-cover", if pic.is_none() { .None } else { .Some(pic) }, 22.0, 5.0)
+        }
+        words(mut v, "mine-nav-label", if k == 0 { t(s.lang, "我喜欢", "Liked songs") } else { s.mine[k - 1].name.clone() }, 13.0, ui.FACE_MEDIUM, ink)
+    }
+    if k > 0 { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { row_reply(.Side, k - 1, e) }) }
+}
+
+// ---- The strip above the page ----
+
+/// `under`: how far the page shows through it.
+priv fn strip(s: State, mut v: ui.View<Msg>, c: Palette, under: f32) {
+    v.stack("strip", ui.Box { w: .Fill, h: .Fixed { pt: STRIP_H } }) { mut v =>
+        frosted(s, mut v, false, under)
+        v.rect("strip-grab", ui.Box { w: .Fill, h: .Fill })
+        grab_window(mut v)
+        if can_go_back(s) {
+            v.row("strip-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+                icon_button(s, mut v, c, "back", t(s.lang, "返回", "Back"), .Back, 18.0, c.muted, .Back)
+            }
+        }
+    }
+}
+
+// ---- The player bar ----
+
+/// How wide the bar's three parts are in a window `w` points wide, as in Lilt: what plays has at least 150 points and the two buttons their 68, the
+/// middle one takes what is left, and it stands in the bar's centre as long as there is room for that.
+pub fn bar_parts(w: f32) -> (f32, f32, f32) {
+    let room = w - SIDEBAR_W - 1.0 - 80.0
+    let mid = std.num.clamp(room - 150.0 - 68.0, 300.0, 440.0)
+    let side = std.num.max((room - mid) / 2.0, 150.0)
+    (side, mid, room - side - mid)
+}
+
+/// `flying`: the cover is on the play page, or on its way there or back, so this one is hidden. `under`: how far the page shows through the bar.
+priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, under: f32) {
+    let (side, mid, rest) = bar_parts(v.width())
+    let quiet = c.bg.over_srgb(c.text, 0.75)
+    v.stack("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR_H } }) { mut v =>
+        frosted(s, mut v, true, under)
+        v.row("bar-row", ui.Box { w: .Fill, h: .Fill, gap: 20.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            v.row("now", ui.Box { w: .Fixed { pt: side }, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                bar_song(s, mut v, c, side, flying)
+            }
+            v.col("center", ui.Box { w: .Fixed { pt: mid }, h: .Hug, align: .Center }) { mut v =>
+                // The bar lies 4 points into the buttons' foot.
+                v.row("controls-at", ui.Box { w: .Hug, h: .Fixed { pt: 34.5 }, align: .Start }) { mut v => transport(s, mut v, c) }
+                v.row("seek", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, gap: 10.0, align: .Center }) { mut v =>
+                    let small = font(10.5, ui.FACE_REGULAR)
+                    let (at, looked) = bar_time(s)
+                    v.row("time-at", ui.Box { w: .Fixed { pt: 34.0 }, justify: .End }) { mut v =>
+                        v.text("time", if s.queue.at is .Some(_) { clock(at) } else { "0:00" }, v.style(ui.Style { font: small, color: .Some(if looked { quiet } else { c.faint }) }))
+                    }
+                    seek_bar(s, mut v, c, "progress", mid - 88.0, 14.0, quiet, c.press, wash(c.press, c.text, 0.26))
+                    v.row("length-at", ui.Box { w: .Fixed { pt: 34.0 } }) { mut v =>
+                        v.text("length", if s.queue.at is .Some(_) { length_text(song_length(s)) } else { "0:00" }, v.style(ui.Style { font: small, color: .Some(c.faint) }))
+                    }
+                }
+            }
+            v.row("extra", ui.Box { w: .Fixed { pt: rest }, h: .Fill, gap: 4.0, align: .Center, justify: .End }) { mut v =>
+                let open = s.pop is .Queue
+                // The song playing is at the top of the list as it opens.
+                let then: Msg = if open { .Pop(.None) } else { .ShowQueue((s.queue.at ?? 0).to_f32() * QUEUE_PITCH, queue_span(s, v.vp().h).1) }
+                let (sign, ink) = if open { (Icon.QueueOn, c.accent) } else { (Icon.Queue, c.muted) }
+                bar_button(s, mut v, c, "queue-btn", t(s.lang, "播放列表", "Queue"), sign, 18.0, 32.0, ink, s.queue.tracks.is_empty(), then)
+                let label = t(s.lang, "音量", "Volume")
+                let icon = if s.volume <= 0.0 { Icon.Mute } else if s.volume < 0.4 { Icon.VolumeLow } else { Icon.Volume }
+                round_button(s, mut v, c, "volume", label, 32.0, .Pop(if s.pop is .Volume { .None } else { .Volume })) { mut v, k =>
+                    draw_icon(mut v, c, "icon", icon, 18.0, quiet.mix_srgb(c.text, k))
+                }
+                v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                    match e.kind {
+                        .Wheel { dx: _, dy, precise } => .Send(volume_turn(dy, precise))
+                        _ => hint_reply(s, e, label)
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// What plays: its cover, name and singers, which open the play page, and its heart.
+priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: bool) {
+    let (title, small) = (font(13.5, ui.FACE_SEMIBOLD), font(12.0, ui.FACE_REGULAR))
+    let .Some(tr) = s.queue.current() else {
+        // Or why there is nothing: no song was picked, or the settings could not be read, and the queue with them.
+        let say = if s.problem.is_empty() { t(s.lang, "未在播放", "Not playing") } else { s.problem.clone() }
+        v.row("now-none", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            v.row("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(c.hover), radius: BAR_COVER_R }) }) { mut v =>
+                draw_icon(mut v, c, "now-cover-icon", .Note, 18.0, c.faint)
+            }
+            v.col("now-text", ui.Box { w: .Fixed { pt: side - 60.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                for line in lines(mut v, say, font(13.0, ui.FACE_REGULAR), side - 60.0, 2) { words(mut v, line, line.clone(), 13.0, ui.FACE_REGULAR, if s.problem.is_empty() { c.muted } else { c.accent }) }
+            }
+        }
+        // The whole of it, where two lines are too short.
+        if !s.problem.is_empty() { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, say) }) }
+        return
+    }
+    // What is said in place of the singers: that the song is on its way, or what went wrong with it.
+    let waits = buffers(s)
+    let say = if waits { t(s.lang, "正在缓冲…", "Buffering…") } else { trouble(s) }
+    let under = if say.is_empty() { by_width(s, mut v, tr, 12.0) } else { v.measure_text(say, small) }
+    // The words take what they need, up to what the cover and the heart leave them.
+    let w = std.num.min(std.f32.ceil(std.num.max(v.measure_text(tr.name, title), under)), side - 60.0 - 36.0)
+    let k = warmth(mut v, "now-open", s.ring == v.scope_id().child("now-open"), over(0.16))
+    v.row("now-open", ui.Box { w: .Hug, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
+        press(s, mut v, .ToggleNow)
+        v.describe(0u8, t(s.lang, "打开正在播放", "Open now playing"))
+        v.col("now-cover-at", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: 0.0, top: 1.0 - k, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            let look = v.style(ui.Style { bg: .Some(c.hover), radius: BAR_COVER_R, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: black(if c.is_dark { 0.5 } else { 0.15 }).a, opacity: if flying { 0.0 } else { 1.0 }, transition: .Snap })
+            v.stack("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, style: look }) { mut v =>
+                art(mut v, c, "now-art", song_pic(s, tr, true), 48.0, BAR_COVER_R)
+                if k > 0.01 && !flying {
+                    let veil = v.style(ui.Style { bg: .Some(black(0.3)), radius: BAR_COVER_R, opacity: k, transition: .Snap })
+                    v.col("now-veil", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 15.0 + 3.0 * (1.0 - k), right: 0.0, bottom: 0.0, specified: true }, style: veil }) { mut v =>
+                        draw_icon(mut v, c, "now-up", .Up, 18.0, ui.Color.srgb(255u8, 255u8, 255u8, k))
+                    }
+                }
+            }
+        }
+        v.col("now-text", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 3.0 }) { mut v =>
+            words(mut v, "now-name", tr.name.clone(), 13.5, ui.FACE_SEMIBOLD, c.text)
+            if say.is_empty() { return singer_links(mut v, tr, 12.0, w, c.muted, c.text, s.lang) }
+            words(mut v, "now-say", say, 12.0, ui.FACE_REGULAR, if waits { c.muted } else { c.accent })
+        }
+    }
+    // The whole of what went wrong, where the line is too short for it.
+    if !say.is_empty() && under > w { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, say) }) }
+    let .Some(i) = s.queue.at else { return }
+    let loved = s.loves(tr)
+    let label = if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
+    round_button(s, mut v, c, "now-heart", label, 32.0, .Love(i)) { mut v, _k =>
+        sparks(s, mut v, 16.0, over(0.14), c.red(9))
+        draw_icon(mut v, c, "icon", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.red(9) } else { c.muted })
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
+}
+
+/// The five buttons in the bar's middle: shuffle, the song before, play, the song after, repeat.
+priv fn transport(s: State, mut v: ui.View<Msg>, c: Palette) {
+    v.row("controls", ui.Box { w: .Hug, h: .Fixed { pt: 38.5 }, gap: 9.0, align: .Center, justify: .Center }) { mut v =>
+        let mixed = s.queue.shuffle
+        bar_button(s, mut v, c, "shuffle", t(s.lang, "随机播放", "Shuffle"), .BarShuffle, 11.0, 32.0, if mixed { c.accent } else { c.muted }, false, .SetShuffle(!mixed))
+        bar_button(s, mut v, c, "prev", t(s.lang, "上一首", "Previous"), .Prev, 15.3, 32.0, c.text, false, .Prev)
+        play_button(s, mut v, c)
+        bar_button(s, mut v, c, "next", t(s.lang, "下一首", "Next"), .Next, 15.3, 32.0, c.text, false, .Next)
+        let (icon, on, then, label) = repeat_look(s)
+        bar_button(s, mut v, c, "repeat", label, icon, 11.0, 32.0, if on { c.accent } else { c.muted }, false, .SetRepeat(then))
+    }
+}
+
+/// What the repeat button shows and does: its icon, whether it is on, what a press sets, and its name.
+pub fn repeat_look(s: State) -> (Icon, bool, Repeat, str) {
+    match s.queue.repeat {
+        .Off => (Icon.BarRepeat, false, Repeat.All, t(s.lang, "循环", "Repeat"))
+        .All => (Icon.BarRepeat, true, Repeat.One, t(s.lang, "列表循环", "Repeat all"))
+        .One => (Icon.BarRepeatOne, true, Repeat.Off, t(s.lang, "单曲循环", "Repeat one"))
+    }
+}
+
+/// What the play button does.
+pub fn play_label(s: State) -> str { if sounds(s) { t(s.lang, "暂停", "Pause") } else { t(s.lang, "播放", "Play") } }
+
+/// Play turns into pause and back: one grows out of the middle as the other shrinks into it. `size` is that of the icon.
+pub fn play_icons(s: State, mut v: ui.View<Msg>, c: Palette, size: f32) {
+    let spring = motion.Spring { duration: 0.34, bounce: 0.3 }
+    let k = v.spring("toggle-k", if sounds(s) { 1.0 } else { 0.0 }, motion.Token { enter: spring, exit: spring })
+    v.stack("toggle-icons", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        for i in 0u64..2u64 {
+            let near = clamp01(if i == 0 { 1.0 - k } else { k })
+            if near <= 0.01 { continue }
+            v.row_at("toggle-icon", i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, c, "icon", if i == 0 { .Play } else { .Pause }, size * (0.4 + 0.6 * near), c.text.with_alpha(near))
+            }
+        }
+    }
+}
+
+priv fn play_button(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let label = play_label(s)
+    round_button(s, mut v, c, "toggle", label, 38.5, .Toggle) { mut v, _k => play_icons(s, mut v, c, 22.5) }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
+}
+
+// ---- What opens over the bar ----
+
+/// The volume: a slider that stands on the speaker's button.
+priv fn volume_pop(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let percent = (s.volume * 100.0 + 0.5).to_u64()
+    pop_layer(mut v, "volume-pop") { mut v =>
+        let over_it = v.style(ui.Style { overlay: true, blocks_input: false })
+        // The button's top lies 58 above the window's foot, and the popover's 10 above that; its middle is 36 from the right.
+        v.col("volume-place", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: over_it, pad: sides(0.0, 0.0, 10.0, 61.0) }) { mut v =>
+            pop_box(mut v, c, "volume-box", 12.0, ui.Box { w: .Fixed { pt: 52.0 }, h: .Hug, align: .Center, gap: 8.0, pad: sides(0.0, 11.0, 0.0, 12.0) }) { mut v =>
+                v.text("volume-text", "$percent%", v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM), color: .Some(c.muted) }))
+                v.col("volume-slider", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 124.0 } }) { mut v =>
+                    v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                        match e.kind {
+                            .Start | .Move => .Some(.SetVolume(volume_at(e.y - e.rect.y)))
+                            _ => .None
+                        }
+                    })
+                    slides(mut v, t(s.lang, "音量", "Volume"), s.volume, true, |r| .SetVolume(r))
+                    let held = s.pressed == v.scope_id()
+                    v.canvas("volume-line", ui.Size { w: 28.0, h: 124.0 }) { mut cx, _t =>
+                        let (top, long) = (10.0f32, 104.0f32)
+                        let y = top + long * (1.0 - s.volume)
+                        for (from, ink) in [(top, c.press), (y, c.accent)] {
+                            cx.line(ui.canvas.Pt.new(14.0, from), ui.canvas.Pt.new(14.0, top + long), ui.canvas.StrokeStyle { width: 4.0, ink, caps: ui.CAP_ROUND })
+                        }
+                        knob(mut cx, 14.0, y, 20.0, held)
+                    }
+                }
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Wheel { dx: _, dy, precise } => .Send(volume_turn(dy, precise))
+                    _ => past(e)
+                }
+            })
+            // The arrow that points at the speaker, over the box's edge and edged as that is.
+            v.canvas("volume-arrow", ui.Size { w: 52.0, h: 7.0 }) { mut cx, _t =>
+                cx.tri_solid(ui.canvas.Pt.new(18.0, -0.75), ui.canvas.Pt.new(34.0, -0.75), ui.canvas.Pt.new(26.0, 6.6), c.card, 0u32)
+                let (left, right, edge) = (ui.canvas.Pt.new(24.8, 5.8), ui.canvas.Pt.new(27.2, 5.8), ui.canvas.StrokeStyle { width: 0.5, ink: c.line })
+                cx.line(ui.canvas.Pt.new(18.0, 0.0), left, edge)
+                cx.quad_bezier(left, ui.canvas.Pt.new(26.0, 7.0), right, edge)
+                cx.line(right, ui.canvas.Pt.new(34.0, 0.0), edge)
+            }
+        }
+    }
+}
+
+priv fn dot(mut cx: ui.canvas.Ctx, x: f32, y: f32, wide: f32, ink: ui.Color) {
+    cx.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.01, y), ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND })
+}
+
+/// The knob of a slider: a white dot on its own soft shadow, a little darker while it is held.
+priv fn knob(mut cx: ui.canvas.Ctx, x: f32, y: f32, wide: f32, held: bool) {
+    dot(mut cx, x, y + 1.0, wide + 2.0, black(0.1))
+    dot(mut cx, x, y + 0.5, wide + 0.8, black(0.14))
+    dot(mut cx, x, y, wide, rgb(if held { 0xf0f0f0u32 } else { 0xffffffu32 }))
+}
+
+/// What the wheel does to the volume: a notch is five hundredths, and a touchpad's whole way 400 points.
+priv fn volume_turn(dy: f32, precise: bool) -> Msg {
+    .VolumeBy(if precise { 0.0 - dy / 400.0 } else if dy > 0.0 { -0.05 } else { 0.05 })
+}
+
+/// The volume at `y` down the slider: its track starts 10 points down and is 104 long.
+pub fn volume_at(y: f32) -> f32 { clamp01(1.0 - (y - 10.0) / 104.0) }
+
+/// A row of the queue is 58 points high, with 2 to the next.
+pub const QUEUE_PITCH: f32 = 60.0
+
+/// The height of the queue's list in a window `h` points high, and how far it scrolls. The popover is 68 higher than its rows, 460 at most, and
+/// stays under the strip; its title takes 40 and its edges 8 each.
+pub fn queue_span(s: State, h: f32) -> (f32, f32) {
+    let rows = s.queue.tracks.len().to_f32() * QUEUE_PITCH
+    let box = std.num.max(std.num.min(rows + 68.0, std.num.min(460.0, h - STRIP_H - BAR_H - 24.0)), 68.0)
+    let view = box - 56.0
+    (view, std.num.max(rows + 10.0 - view, 0.0))
+}
+
+/// The row under `y`, in the list's own points: the rows start 4 down, and the 2 points between two rows belong to none.
+pub fn queue_row_at(n: u64, y: f32) -> Option<u64> {
+    let i = (std.num.max(y - 4.0, 0.0) / QUEUE_PITCH).to_u64()
+    if y >= 4.0 && i < n && y - 4.0 - i.to_f32() * QUEUE_PITCH < QUEUE_PITCH - 2.0 { .Some(i) } else { .None }
+}
+
+/// The songs to play, over their button: a click plays one, and on the one playing it pauses.
+priv fn queue_pop(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let n = s.queue.tracks.len()
+    let (view, _most) = queue_span(s, v.vp().h)
+    let w = std.num.min(320.0, v.vp().w - 32.0)
+    pop_layer(mut v, "queue-pop") { mut v =>
+        let over_it = v.style(ui.Style { overlay: true, blocks_input: false })
+        v.col("queue-place", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: over_it, pad: sides(0.0, 0.0, 56.0, BAR_H + 8.0) }) { mut v =>
+            pop_box(mut v, c, "queue-box", 14.0, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: view + 56.0 }, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                v.row("queue-head", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(26.0, 0.0) }) { mut v =>
+                    v.text("queue-title", t(s.lang, "播放列表", "Queue"), v.style(ui.Style { font: font(15.0, ui.FACE_BOLD), color: .Some(c.text) }))
+                    v.text("queue-count", "$n", v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) }))
+                }
+                scroll_area(s, mut v, c, .Queue, view, |y| queue_row_at(n, y), |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+                    queue_rows(s, mut v, c, y - 4.0, view, w)
+                }
+            }
+        }
+    }
+}
+
+/// The rows in sight of a popover `w` points wide.
+priv fn queue_rows(s: State, mut v: ui.View<Msg>, c: Palette, y: f32, view: f32, w: f32) {
+    let n = s.queue.tracks.len()
+    let p = s.panes[Area.Queue.ix()]
+    let (first, end) = rows_shown(n, QUEUE_PITCH, y, view)
+    v.stack("queue-rows", ui.Box { w: .Fill, h: .Fixed { pt: n.to_f32() * QUEUE_PITCH + 10.0 }, pad: sides(16.0, 4.0, 16.0, 8.0) }) { mut v =>
+        let (top, fill) = (p.row.to_f32() * QUEUE_PITCH, c.card.mix_srgb(c.hover, 0.52))
+        glide_pill(mut v, "queue-hover-${p.leap}", p.hot && s.queue.at != .Some(p.row), top, QUEUE_PITCH - 2.0, 12.0, fill, 0.06, 0.1656, p.hot)
+        v.col("queue-list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            if first > 0 { v.spacer("queue-above", .Fill, .Fixed { pt: first.to_f32() * QUEUE_PITCH - 2.0 }) }
+            for i in first..end { queue_row(s, mut v, c, i, w - 52.0) }
+        }
+    }
+}
+
+/// A song of the queue, with `room` points between its edges. The keyboard on it shows as a press does.
+priv fn queue_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, room: f32) {
+    let .Some(tr) = s.queue.tracks.get_cloned(i) else { return }
+    let (p, me, on, plays) = (s.panes[Area.Queue.ix()], v.id_at("queue-row", i), s.queue.at == .Some(i), can_play(s, tr))
+    let (hot, ring) = (p.hot && p.row == i, s.ring == me)
+    let deep = ring || s.pressed == me
+    let bg: Option<ui.Color> = if on { .Some(c.green(if deep { 5 } else if hot { 4 } else { 3 })) } else if deep { .Some(c.hover) } else { .None }
+    let look = v.style(ui.Style { bg, radius: 12.0, opacity: if plays { 1.0 } else { 0.4 }, transition: .Snap })
+    v.row_at("queue-row", i, ui.Box { w: .Fill, h: .Fixed { pt: QUEUE_PITCH - 2.0 }, gap: 14.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
+        if plays { press(s, mut v, if on { .Toggle } else { .PlayAt(i) }) }
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "${tr.name} ${tr.singer}")
+        // What a click does shows on the cover once the pointer rests on the row.
+        let k = v.spring("sign", if plays && (hot && p.rested || ring) { 1.0 } else { 0.0 }, over(0.12))
+        v.stack("cover", ui.Box { w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 42.0 } }) { mut v =>
+            art(mut v, c, "art", song_pic(s, tr, on), 42.0, 7.0)
+            if k > 0.01 {
+                v.row("veil", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(black(0.3)), radius: 7.0, opacity: k, transition: .Snap }) }) { mut v =>
+                    draw_icon(mut v, c, "icon", if on && sounds(s) { .Pause } else { .Play }, 14.0, ui.Color.srgb(255u8, 255u8, 255u8, k))
+                }
+            }
+        }
+        let (time, small) = (if tr.interval_ms > 0 { clock(tr.interval_ms) } else { "" }, font(12.0, ui.FACE_REGULAR))
+        let left = room - 56.0 - if time.is_empty() { 0.0 } else { 14.0 + std.f32.ceil(v.measure_text(time, small)) }
+        v.col("text", ui.Box { w: .Fixed { pt: left }, h: .Hug, gap: 3.0 }) { mut v =>
+            words(mut v, "name", tr.name.clone(), 14.0, ui.FACE_SEMIBOLD, if on { c.green(11) } else { c.text })
+            singer_links(mut v, tr, 12.5, left, c.muted, c.text, s.lang)
+        }
+        if !time.is_empty() { v.text("length", time, v.style(ui.Style { font: small, color: .Some(c.faint) })) }
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { row_reply(.Queue, i, e) })
+}

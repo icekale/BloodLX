@@ -1,197 +1,14 @@
-/// The player bar's controls: the heart, the previous, play, next and play-mode buttons, the progress line and the volume.
-/// The play page has only the heart and the progress line with its times; the buttons are in the bar alone. Each builder
-/// sends the bar's messages (Love, Prev, Toggle, Next, Mode, Scrub, SeekTo, SetVolume) and takes its sizes.
-/// The play page's layout follows mygo-music (AGPL-3.0), internal/app/ui_nowplaying.go nowPlayingBody; see NOTICE.
+/// Where the cover flies from as the play page opens, and the time at the end of a progress bar.
 namespace bloodlx
 
-/// The heart of the song at queue place `i`: filled and in the accent when it is loved. A click sends Love(i).
-pub fn like_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, size: f32, i: u64) {
-    let loved = match s.queue.tracks.get_view(i) {
-        .Some(t) => s.loves(t)
-        .None => false
-    }
-    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
-        v.on_click(.Love(i))
-        v.describe(0u8, if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") })
-        draw_icon(mut v, "${key}-icon", if loved { .HeartFilled } else { .Heart }, size, if loved { c.accent } else { c.muted })
-    }
-}
-
-/// The previous or the next button: a `size` square, its arrow `icon` points tall. Forward sends Next, otherwise Prev. `label` is its screen-reader name.
-/// shortcut: the buttons stay still when pressed and the play button swaps its icon with no morph, where mygo-music scales them to 0.88 while pressed (ui_kit.go) and morphs play into pause; upgrade when the icons are nodes with a live pose.
-pub fn skip_button(mut v: ui.View<Msg>, c: Palette, key: str, size: f32, icon: f32, forward: bool, label: str) {
-    let ghost = v.style(ui.Style { radius: 999.0, hover_bg: .Some(c.hover) })
-    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: ghost }) { mut v =>
-        v.on_click(if forward { .Next } else { .Prev })
-        v.describe(0u8, label)
-        draw_icon(mut v, "${key}-icon", if forward { .Next } else { .Prev }, icon, c.muted)
-    }
-}
-
-/// The play button: an accent circle `size` points across, its icon `icon` points tall. It pauses or plays the loaded song.
-pub fn toggle_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, size: f32, icon: f32) {
-    let main_btn = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent.with_alpha(0.88)), radius: 999.0 })
-    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: main_btn }) { mut v =>
-        v.on_click(.Toggle)
-        v.describe(0u8, if s.playing { t(s.lang, "暂停", "Pause") } else { t(s.lang, "播放", "Play") })
-        draw_icon(mut v, "${key}-icon", if s.playing { .Pause } else { .Play }, icon, c.on_accent)
-    }
-}
-
-/// The cover's flight: a spring of 340 ms with no bounce. mygo-music's npSpring sets only the duration (internal/app/ui_nowplaying.go:21).
+/// How the play page opens and closes: a spring of 340 ms with no bounce.
 pub const COVER_SPRING: motion.Spring = motion.Spring { duration: 0.34, bounce: 0.0 }
 pub const COVER_MORPH: motion.Token = motion.Token { enter: COVER_SPRING, exit: COVER_SPRING }
-/// The spring value at which the flight hands over to the layout's cover.
-// shortcut: the hand-over is at 0.999, so the picture is under a point short of its place, upgrade when the spring can settle exactly at 1 before the layout takes over.
-pub const COVER_LANDED: f32 = 0.999
-/// The corner radii of the cover in the bar (48 pt) and on the play page (300 pt).
-pub const BAR_COVER_R: f32 = 6.0
-pub const PAGE_COVER_R: f32 = 12.0
+/// The corner radius of the cover in the bar.
+pub const BAR_COVER_R: f32 = 8.0
 
-/// Whether the cover is still on its way from the bar, given the cover's spring `morph`, 0 to 1 as the play page opens.
-pub fn cover_flying(morph: f32) -> bool { morph < COVER_LANDED }
-
-/// The bar's cover in a window `vp_h` points tall: 16 pt in, and centred in the bar, which is BAR_H tall at the foot (player_bar).
-/// mygo-music's npFromRect (internal/app/ui_nowplaying.go:291) puts the same centring; its x is past the sidebar, where this bar spans the window.
-/// shortcut: the bar's cover place is worked out from the bar's constants, where mygo-music measures its mini cover's layout box, upgrade when ui can report a node's rect to draw.
-pub fn bar_cover_rect(vp_h: f32) -> ui.Rect { ui.Rect { x: 16.0, y: vp_h - (BAR_H + 48.0) / 2.0, w: 48.0, h: 48.0 } }
-
-/// The play page's cover at rest, in a window `vp_w` by `vp_h` points with the pane `pane_w` wide, as now_page lays it out: in the column left
-/// of the pane, centred across it, and centred down the body over the controls, which are NOW_CONTROLS_H tall.
-pub fn page_cover_rect(vp_w: f32, vp_h: f32, pane_w: f32) -> ui.Rect {
-    let side = now_cover_side(vp_w, vp_h, pane_w)
-    let col_w = page_room(vp_w) - pane_w
-    let body_top = PAGE_TOP + title_bar_inset() + NOW_BACK_H + NOW_BACK_GAP
-    let body_h = vp_h - (BAR_H + 1.0) - body_top
-    ui.Rect { x: SIDEBAR_W + 1.0 + PAGE_PAD + (col_w - side) / 2.0, y: body_top + (body_h - side - NOW_COVER_GAP - NOW_CONTROLS_H) / 2.0, w: side, h: side }
-}
-
-/// The cover on its way from `from` (at `t` = 0) to `to` (at 1): each side moves and grows in step, as mygo-music's npMorph scales the cover
-/// from the bar's place to its own (internal/app/ui_nowplaying.go:301).
-pub fn morph_rect(from: ui.Rect, to: ui.Rect, t: f32) -> ui.Rect {
-    ui.Rect { x: lerp(from.x, to.x, t), y: lerp(from.y, to.y, t), w: lerp(from.w, to.w, t), h: lerp(from.h, to.h, t) }
-}
-
-/// The cover's corner radius on the way, from the bar's to the page's, lerped as mygo-music's npRadius lerps it (internal/app/ui_nowplaying.go:332).
-pub fn morph_radius(t: f32) -> f32 { lerp(BAR_COVER_R, PAGE_COVER_R, t) }
-
-/// The song's picture, `size` points square, when the window holds one; otherwise the placeholder note, `icon_pt` points tall, under `icon_key`.
-/// shortcut: the picture is stretched to the square, where mygo-music crops it to fill, upgrade when ui.View.image takes a fit.
-pub fn cover_picture(s: State, mut v: ui.View<Msg>, c: Palette, size: f32, icon_key: str, icon_pt: f32) {
-    match s.cover {
-        .Some(id) => v.image("cover-picture", ui.Size { w: size, h: size }, id)
-        .None => draw_icon(mut v, icon_key, .Note, icon_pt, c.faint)
-    }
-}
-
-/// The cover as it flies: a box as large and as far along as morph_rect puts it, rounded by morph_radius and drawn over the window. It holds the
-/// picture, clipped to the box's corners and stretched as cover_picture stretches it, or else the placeholder, whose note grows from the bar's
-/// 20 pt to the page's 64 pt with the spring. `morph` is the spring, 0 at the bar and 1 at the page.
-/// shortcut: the note grows linearly from 20 to 64 pt, where mygo-music's note is 0.3 of the cover's size (internal/app/ui_cover.go:413), upgrade when the note is sized from the cover's own size.
-priv fn cover_flight(s: State, mut v: ui.View<Msg>, c: Palette, morph: f32) {
-    let vp = v.vp()
-    let at = morph_rect(bar_cover_rect(vp.h), page_cover_rect(vp.w, vp.h, pane_width(s, vp.w)), morph)
-    let has_cover = s.cover is .Some(_)
-    let bg: Option<ui.Color> = if has_cover { .None } else { .Some(c.fill) }
-    let st = v.style(ui.Style { bg: bg, radius: morph_radius(morph), clip_children: has_cover })
-    v.col("cover-flight", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        v.col("cover-flight-box", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, align: .Center, justify: .Center, style: st }) { mut v =>
-            match s.cover {
-                .Some(id) => v.image("cover-flight-picture", ui.Size { w: at.w, h: at.h }, id)
-                .None => draw_icon(mut v, "cover-flight-icon", .Note, lerp(20.0, 64.0, morph), c.faint)
-            }
-        }
-    }
-}
-
-/// The play-mode button, a `size` square with its icon `icon` points tall: the icon shows the mode, and a click changes it.
-pub fn mode_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, size: f32, icon: f32) {
-    let ghost = v.style(ui.Style { radius: 999.0, hover_bg: .Some(c.hover) })
-    let mode_icon = match s.queue.mode {
-        .ListLoop => Icon.LoopAll
-        .SingleLoop => Icon.LoopOne
-        .Random => Icon.Shuffle
-        .Sequence => Icon.List
-    }
-    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: ghost }) { mut v =>
-        v.on_click(.Mode)
-        v.describe(0u8, t(s.lang, "切换播放模式", "Change play mode"))
-        draw_icon(mut v, "${key}-icon", mode_icon, icon, c.muted)
-    }
-}
-
-/// The play page's progress line: the bar on a row of its own, `track_w` points wide and `hit_h` tall to press on, and the
-/// time it is at and the length, or with `remaining` the time still to go, at its two ends in a 16 pt row under it, as
-/// mygo-music's scrubber and times row do.
-/// shortcut: the bar is 3 points thick and does not thicken, show a knob under the pointer, or draw the smoke and glow trail mygo-music's scrubber has (off by default there, settings.go Smoke); upgrade when the player bar gets hover states.
-priv fn progress_line(s: State, mut v: ui.View<Msg>, c: Palette, key: str, track_w: f32, hit_h: f32, remaining: bool) {
-    let time = v.style(ui.Style { font: font(11.0, ui.FACE_REGULAR), color: .Some(c.faint) })
-    let time_r = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(c.faint) })
-    let pos = shown_ms(s)
-    let end = progress_end(pos, s.length_ms, remaining)
-    // shortcut: no quality badge between the times, which mygo shows for lossless music only; upgrade when BloodLX reads the stream's format.
-    v.col(key, ui.Box { w: .Fixed { pt: track_w } }) { mut v =>
-        progress_track(s, mut v, c, key, track_w, hit_h, .Center)
-        v.row("${key}-times", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: 16.0 }, align: .Center }) { mut v =>
-            v.text_box("${key}-pos", clock(pos), .Fill, .Hug, time)
-            v.text_box("${key}-dur", end, .Fill, .Hug, time_r)
-        }
-    }
-}
-
-/// The bar itself: a 3 point track that fills to where the song is, or where a drag points, in a `hit_h` tall row to press on,
-/// placed across that row by `align`. It fills as the song plays; a drag points at a place and letting go seeks there.
-/// Its name is spoken as its value (see `ratio_slider`).
-priv fn progress_track(s: State, mut v: ui.View<Msg>, c: Palette, key: str, track_w: f32, hit_h: f32, align: ui.Align) {
-    let fill = v.style(ui.Style { bg: .Some(c.accent), radius: 999.0 })
-    let track = v.style(ui.Style { bg: .Some(c.track), radius: 999.0 })
-    let filled = progress_fill(shown_ms(s), s.length_ms, track_w)
-    v.row("${key}-track", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: hit_h }, align: align }) { mut v =>
-        v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
-            match e.kind {
-                .Start => .Some(.Scrub(drag_ratio(e)))
-                .Move => .Some(.Scrub(drag_ratio(e)))
-                .End => .Some(.SeekTo(drag_ratio(e)))
-                .Cancel => .Some(.ScrubCancel)
-            }
-        })
-        v.describe(0u8, t(s.lang, "播放进度", "Playback position"))
-        v.rect("${key}-fill", ui.Box { w: .Fixed { pt: filled }, h: .Fixed { pt: 3.0 }, style: fill })
-        v.rect("${key}-rest", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track })
-    }
-}
-
-/// The volume: its icon, then a slider `w` points wide. A press or a drag sets the volume; the slider shows it as a fill to a knob.
-/// shortcut: the icon does not mute on click and sits 14 points from the slider over an 18-point icon, where mygo-music's 16-point mute button is 4 points from its slider; upgrade when the player gains a mute message and the icon sizes match.
-/// shortcut: the track is 3 points thick with a 12-point knob, where mygo-music's slider is 4 points (5 under the pointer) with no knob; upgrade when the slider takes hover and drops the knob.
-pub fn volume_control(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32) {
-    v.row(key, ui.Box { w: .Hug, gap: 14.0, align: .Center }) { mut v =>
-        draw_icon(mut v, "${key}-icon", .Volume, 18.0, c.muted)
-        ratio_slider(mut v, c, key, w, s.volume, t(s.lang, "音量", "Volume"), |r: f32| -> Msg { .SetVolume(r) })
-    }
-}
-
-/// A slider `w` points wide, `key`-track, that shows `r` (0 to 1) as a fill to a knob. A press or a drag sends `send` with the share of
-/// the width it is at. `name` is what a screen reader says for the slider.
-/// shortcut: pkg/ui reads no click label on a draggable row, so `name` is spoken as the row's value, after its role; upgrade when pkg/ui reads the click label.
-pub fn ratio_slider(mut v: ui.View<Msg>, c: Palette, key: str, w: f32, r: f32, name: str, send: |f32| -> Msg) {
-    // The fill is the muted ink, not the accent: the accent marks what plays.
-    let fill = v.style(ui.Style { bg: .Some(c.muted), radius: 999.0 })
-    let track = v.style(ui.Style { bg: .Some(c.track), radius: 999.0 })
-    let knob = v.style(ui.Style { bg: .Some(c.text), radius: 999.0 })
-    v.row("${key}-track", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 14.0 }, align: .Center }) { mut v =>
-        v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
-            match e.kind {
-                .Cancel => .None
-                _ => .Some(send(drag_ratio(e)))
-            }
-        })
-        v.describe(0u8, name)
-        v.row("${key}-fill", ui.Box { w: .Fixed { pt: volume_fill(r, w) }, h: .Fixed { pt: 3.0 }, style: fill }) { mut _v => }
-        v.rect("${key}-knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob })
-        v.row("${key}-rest", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track }) { mut _v => }
-    }
-}
+/// The bar's cover in a window `vp_h` points tall: 20 pt into the bar, which starts beside the sidebar and is BAR_H tall at the foot (player_bar).
+pub fn bar_cover_rect(vp_h: f32) -> ui.Rect { ui.Rect { x: SIDEBAR_W + 1.0 + 20.0, y: vp_h - (BAR_H + 48.0) / 2.0, w: 48.0, h: 48.0 } }
 
 /// Lets the text field just declared keep ↑ and ↓, which it claims by itself on macOS only, so they never move the volume while it has focus.
 pub fn keep_arrows(mut v: ui.View<Msg>) {
@@ -200,22 +17,10 @@ pub fn keep_arrows(mut v: ui.View<Msg>) {
     v.on_key(.Down, ui.Mods {}, .Stay)
 }
 
-/// How many points of a progress bar `track_w` wide are filled at `pos` of a song `len` long: none while the length is not known.
-pub fn progress_fill(pos: u64, len: u64, track_w: f32) -> f32 {
-    if len == 0 { return 0.0 }
-    let r = pos.to_f32() / len.to_f32()
-    track_w * (if r > 1.0 { 1.0 } else { r })
-}
-
 /// The time at the end of the progress line: the length, or with `remaining` and a length known, the time still to go as "-m:ss". No length known is "--:--".
 pub fn progress_end(pos: u64, len: u64, remaining: bool) -> str {
     if len == 0 { return "--:--" }
     if !remaining { return clock(len) }
     let rest = if pos < len { len - pos } else { 0 }
     "-${clock(rest)}"
-}
-
-/// The points of a volume slider `w` wide that are filled at `volume`: up to the knob's centre, which sits at the volume's share.
-pub fn volume_fill(volume: f32, w: f32) -> f32 {
-    fmax(0.0, w * volume - 6.0)
 }

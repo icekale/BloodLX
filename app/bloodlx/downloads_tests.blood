@@ -1,0 +1,265 @@
+namespace bloodlx
+
+/// A line of downloads on its page: a song on its way, one that waits, one held back and one that failed (tx:0 to tx:3).
+priv fn four_tasks() -> State {
+    let s = State { lang: .En, page: .Local, saving: true, job: 10, play_hit: .Some(song_of_track(net_song(0))) }
+    s.local.tab = .Tasks
+    for (i, state) in [(0u64, TaskState.Running), (1, .Waiting), (2, .Paused), (3, .Failed)] {
+        s.downloads.push(Task { track: net_song(i), state, why: if state is .Failed { "No link" } else { "" } })
+    }
+    s
+}
+
+/// The state of each download, by the first letter of its name: "RWPF".
+priv fn task_states(s: State) -> str {
+    let out: Vec<str> = Vec.new()
+    for k in s.downloads {
+        out.push(match k.state {
+            .Waiting => "W"
+            .Running => "R"
+            .Paused => "P"
+            .Failed => "F"
+        })
+    }
+    std.text.join(out, "")
+}
+
+test "a download is held back, goes on and is tried again at its place, and the one on its way lets go of its request" {
+    let s = four_tasks()
+    take_task(mut s, .Pause("tx:0"))
+    take_task(mut s, .Pause("tx:1"))
+    assert task_states(s) == "PPPF" && !s.saving && s.play_hit is .None
+    // What it still brings is thrown away (drop_answer), as the job is not over yet.
+    assert s.job == 10
+    for i in 0..4 { take_task(mut s, .Resume("tx:$i")) }
+    assert task_states(s) == "WWWW" && s.downloads[3].why.is_empty()
+    // One that is gone by the time the press comes changes nothing.
+    take_task(mut s, .Pause("tx:9"))
+    assert task_states(s) == "WWWW"
+}
+
+test "all are held back, go on, or are given up at once, and those that failed are tried again" {
+    let s = four_tasks()
+    assert tasks_line(s) == "2 in progress · 1 paused · 1 failed"
+    take_task(mut s, .RetryFailed)
+    assert task_states(s) == "RWPW"
+    take_task(mut s, .PauseAll)
+    assert task_states(s) == "PPPP" && !s.saving && tasks_line(s) == "4 paused"
+    take_task(mut s, .ResumeAll)
+    assert task_states(s) == "WWWW" && tasks_line(s) == "4 in progress"
+    // Without one that failed there is nothing to try again, and nothing to go on with when all are on their way.
+    let line: Vec<str> = Vec.new()
+    for p in task_pills(s) { line.push(if p.on { p.key.clone() } else { "(${p.key})" }) }
+    assert std.text.join(line, " ") == "pause-all (resume-all) cancel-all" && task_pills(four_tasks()).len() == 4
+    s = four_tasks()
+    take_task(mut s, .CancelAll)
+    assert s.downloads.is_empty() && !s.saving && s.play_hit is .None && s.local.tab is .Saved
+}
+
+test "a download that is given up leaves the line, and with the last one the page goes back to the songs downloaded" {
+    let s = four_tasks()
+    take_task(mut s, .Cancel("tx:1"))
+    assert task_states(s) == "RPF" && s.saving
+    take_task(mut s, .Cancel("tx:0"))
+    assert task_states(s) == "PF" && !s.saving && s.play_hit is .None
+    take_task(mut s, .Cancel("tx:2"))
+    assert s.local.tab is .Tasks
+    take_task(mut s, .Cancel("tx:3"))
+    assert s.downloads.is_empty() && s.local.tab is .Saved
+}
+
+test "once the song is saved, holding it back does nothing, and giving it up takes only its row while its cover still comes" {
+    let s = four_tasks()
+    s.job = 25
+    take_task(mut s, .Pause("tx:0"))
+    assert task_states(s) == "RWPF" && s.saving && s.play_hit is .Some(_)
+    take_task(mut s, .Cancel("tx:0"))
+    assert task_states(s) == "WPF" && s.saving && s.play_hit is .Some(_)
+}
+
+test "a song that is saved leaves the line, one that fails stays in it with the reason, and downloading it again tries it at its place" {
+    let s = four_tasks()
+    task_failed(mut s, "Refused")
+    assert task_states(s) == "FWPF" && s.downloads[0].why == "Refused" && !s.saving && toasts_said(s) == "Refused"
+    download_songs(mut s, [net_song(0)])
+    assert task_states(s) == "WWPF" && s.downloads[0].why.is_empty()
+    download_songs(mut s, [net_song(2), net_song(3), net_song(4)])
+    assert task_states(s) == "WWWWW" && toasts_said(s) == "Refused | Download resumed | Downloading 1 song, 2 resumed"
+    s.downloads[0].state = .Running
+    task_done(mut s, "Downloaded")
+    assert task_states(s) == "WWWW" && s.downloads[0].track.id == "tx:1" && s.local.stale
+}
+
+test "a download is asked for at the quality chosen for downloads, then at the lower ones, and one in line keeps its own" {
+    let offers: Vec<lxsdk.Offer> = [lxsdk.Offer { platform: "tx", qualitys: ["128k", "320k", "flac"] }]
+    let s = State { play_qualitys: ["320k", "flac"], sources: [Source { path: "a", name: "A", offers }] }
+    assert queue_download(mut s, net_song(0))
+    s.download_quality = "flac24bit"
+    assert queue_download(mut s, net_song(1))
+    // Without a choice it is asked for as a play is. The row says what the source will give.
+    for (i, asked, says) in [(0u64, "320k flac", "极高"), (1, "flac24bit flac 320k 128k", "无损")] {
+        assert asked_quality(s, s.downloads[i]) == says
+        s.saving = true
+        s.downloads[i].state = .Running
+        assert std.text.join(asked_qualitys(s), " ") == asked
+        take_task(mut s, .Pause("tx:$i"))
+        assert std.text.join(asked_qualitys(s), " ") == "320k flac"
+    }
+    // It goes on as it was put in line; downloading the song again takes the choice of now.
+    s.download_quality = "320k"
+    take_task(mut s, .Resume("tx:1"))
+    assert s.downloads[1].quality == "flac24bit"
+    take_task(mut s, .Pause("tx:1"))
+    assert queue_download(mut s, net_song(1)) && s.downloads[1].quality == "320k"
+}
+
+test "the song on its way says how far it is, with the numbers that are known only" {
+    let s = four_tasks()
+    assert way_of(s) == ("Downloading…", 0.0f32)
+    s.download_note = "Asking for the link…"
+    assert way_of(s) == ("Asking for the link…", 0.0f32)
+    s.local.got = 3_145_728
+    assert way_of(s) == ("3.0 MB", 0.0f32)
+    s.local.whole = 12_582_912
+    assert way_of(s) == ("25% · 3.0 MB / 12.0 MB", 0.25f32)
+    // Its words come once the file is there, and the numbers of the file say nothing about them.
+    s.job = 24
+    assert way_of(s) == ("Asking for the link…", 1.0f32)
+    // The next song of the line begins with its link.
+    s.job = 9
+    provide { lxsdk.Native, playback.Native } { look_task(mut s) }
+    assert way_of(s) == ("Asking for the link…", 0.0f32)
+}
+
+test "a row's buttons answer the pointer and the keyboard, and say which song they are about" {
+    provide { playback.Native } {
+        let s = four_tasks()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        for (i, said) in [(0u64, "Pause N0"), (1, "Pause N1"), (2, "Resume N2"), (3, "Retry N3")] {
+            assert w.a11y.speak(task_way("tx:$i", "again")).contains(said) && w.a11y.speak(task_way("tx:$i", "cancel")).contains("Cancel N$i")
+        }
+        tab_to(mut w, mut sh, mut s, task_way("tx:1", "again"))
+        live_key(mut w, mut sh, mut s, .Space)
+        assert task_states(s) == "RPPF"
+        live_key(mut w, mut sh, mut s, .Tab)
+        assert s.ring == task_way("tx:1", "cancel")
+        live_key(mut w, mut sh, mut s, .Enter)
+        assert task_states(s) == "RPF"
+        click_id(mut w, mut s, task_way("tx:3", "again"))
+        assert task_states(s) == "RPW"
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, task_way("tx:0", "cancel"))
+        assert task_states(s) == "PW"
+        lay_out(mut w, mut sh, s)
+        click_id(mut w, mut s, head_pill(0, "cancel-all"))
+        assert s.downloads.is_empty() && s.local.tab is .Saved
+    }
+}
+
+test "a button is about its own song while the rows move up, and the keyboard goes on with the next one after a song is given up" {
+    provide { playback.Native } {
+        let s = four_tasks()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        // The song on its way is saved while the button of the next one is held down.
+        let (x, y) = middle(w, task_way("tx:1", "cancel"))
+        live(mut w, mut sh, mut s, .Move { x, y })
+        live(mut w, mut sh, mut s, .Down { x, y })
+        task_done(mut s, "Downloaded")
+        lay_out(mut w, mut sh, s)
+        live(mut w, mut sh, mut s, .Up { x, y })
+        assert task_states(s) == "WPF"
+        tab_to(mut w, mut sh, mut s, task_way("tx:2", "cancel"))
+        let _ = s.downloads.try_remove(0)
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == task_way("tx:2", "cancel")
+        live_key(mut w, mut sh, mut s, .Enter)
+        settle_page(mut w, mut sh, mut s)
+        assert task_states(s) == "F" && s.ring == task_way("tx:3", "cancel")
+        // With the last row the one before it has the keyboard.
+        s.downloads = [Task { track: net_song(4) }, Task { track: net_song(3) }]
+        settle_page(mut w, mut sh, mut s)
+        live_key(mut w, mut sh, mut s, .Enter)
+        settle_page(mut w, mut sh, mut s)
+        assert task_states(s) == "W" && s.ring == task_way("tx:4", "cancel")
+    }
+}
+
+test "a download's row is lit wherever the pointer is on it, and not from the gap under it" {
+    provide { playback.Native } {
+        let s = four_tasks()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        let (x, y) = middle(w, task_way("tx:1", "cancel"))
+        let lit: Vec<str> = Vec.new()
+        // On a button of the second row, on its words, in the gap, on the next row, and under the last one.
+        for (dx, dy) in [(0.0f32, 0.0f32), (-400.0, 0.0), (-400.0, 35.0), (-400.0, 70.0), (-400.0, 210.0)] {
+            live(mut w, mut sh, mut s, .Move { x: x + dx, y: y + dy })
+            let p = s.panes[Area.Page.ix()]
+            lit.push(if p.hot { "${p.row}" } else { "-" })
+        }
+        assert std.text.join(lit, " ") == "1 1 - 2 -"
+    }
+}
+
+test "a song that is saved cannot be held back while its words come: Tab goes past that button" {
+    provide { playback.Native } {
+        for (job, next) in [(10u64, "again"), (24, "cancel")] {
+            let s = four_tasks()
+            s.job = job
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Light)
+            settle_page(mut w, mut sh, mut s)
+            tab_to(mut w, mut sh, mut s, head_pill(0, "cancel-all"))
+            live_key(mut w, mut sh, mut s, .Tab)
+            assert s.ring == task_way("tx:0", next)
+        }
+    }
+}
+
+test "of many downloads only the rows in sight are built, and their covers asked for" {
+    provide { playback.Native } {
+        let s = State { page: .Local }
+        s.local.tab = .Tasks
+        for tr in pictured(0, 200) { s.downloads.push(Task { track: tr.clone() }) }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        let p = s.panes[Area.Page.ix()]
+        assert p.most == p.head + 200.0 * TASK_PITCH + 32.0 - p.view
+        s.panes[Area.Page.ix()].y = p.head + 50.0 * TASK_PITCH
+        // A new visit jumps there at once.
+        s.panes[Area.Page.ix()].visit += 1
+        settle_page(mut w, mut sh, mut s)
+        assert w.rect_of(task_way("s40", "again")) is .None && w.rect_of(task_way("s50", "again")) is .Some(_) && w.rect_of(task_way("s80", "again")) is .None
+        let out: Vec<Wanted> = Vec.new()
+        task_wants(mut out, s, ui.Size { w: WINDOW_W, h: WINDOW_H })
+        assert out.len() < 14
+        let has = false
+        for want in out { if want.img == "p50" { has = true } }
+        assert has
+    }
+}
+
+test "why a download failed can be read whole under the pointer where its row is too short" {
+    provide { playback.Native } {
+        for (why, cut) in [("No link", false), ("${std.text.join(Vec.filled(20, "No link came. "), "")}", true)] {
+            let s = four_tasks()
+            s.downloads[3].why = why.clone()
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            let line = Area.Page.id().child("list").child("body").child("tasks").child("task-${s.downloads[3].track.id}").child("words").child("second")
+            let .Some(r) = w.rect_of(line) else { assert false; return }
+            live(mut w, mut sh, mut s, .Move { x: r.x + 200.0, y: r.y + r.h / 2.0 })
+            assert (s.hint.words == why) == cut
+            // The row is lit all the same.
+            let p = s.panes[Area.Page.ix()]
+            assert p.hot && p.row == 3
+        }
+    }
+}

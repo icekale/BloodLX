@@ -1,0 +1,729 @@
+/// The parts the pages are made of: what scrolls and its bar, the pill that glides under the pointer, round buttons and their hints, popovers,
+/// and covers. They look and move as Lilt's do (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_kit.go,
+/// ui_quiet_hover.go and ui_player.go, with its toolkit's scrollbar and tooltip.
+namespace bloodlx
+
+/// How long a change of colour, a glide or a fade takes. None of them swings past its end.
+priv fn over(seconds: f32) -> motion.Token {
+    let spring = motion.Spring { duration: seconds, bounce: 0.0 }
+    motion.Token { enter: spring, exit: spring }
+}
+
+// ---- What scrolls ----
+
+/// A part of the window that scrolls by itself: the page, the sidebar's lists, the queue over the player bar, the queue on the play page, the panel
+/// with the words of a page's head in full, all tags of the playlist square, and the hot searches beside the last ones.
+@derive(Copy, Eq)
+pub enum Area { Page, Side, Queue, Now, Read, Tags, Hot }
+
+pub const AREAS: [Area; 7] = [Area.Page, Area.Side, Area.Queue, Area.Now, Area.Read, Area.Tags, Area.Hot]
+
+pub fn Area.ix(a: Area) -> u64 {
+    match a {
+        .Page => 0
+        .Side => 1
+        .Queue => 2
+        .Now => 3
+        .Read => 4
+        .Tags => 5
+        .Hot => 6
+    }
+}
+
+/// The part's node in the window: what is seen of it. Its content lies in "list" and "body" below.
+pub fn Area.id(a: Area) -> ui.Id {
+    let window = ui.key("window")
+    match a {
+        .Page => window.child("root").child("main").child("content").child("page").child("area")
+        .Side => window.child("root").child("sidebar").child("area")
+        .Queue => Pop.Queue.id().child("panel").child("area")
+        .Now => now_id().child("now-pane-at").child("now-pane").child("songs").child("area")
+        .Read => reading_id().child("area")
+        .Tags => Pop.Tags.id().child("panel").child("area")
+        .Hot => window.child("root").child("main").child("content").child("page").child("hot").child("area")
+    }
+}
+
+/// Where a scrolling part stands, and what the pointer does to it.
+@derive(Copy, Eq)
+pub struct Pane {
+    /// How far it is scrolled, in points.
+    pub y: f32 = 0.0
+    /// How far it goes. Below 0 until it has been drawn once (learn).
+    pub most: f32 = -1.0
+    /// How high the part is that shows, and how far down its content the rows begin: below 0 until it has been drawn once (learn).
+    pub view: f32 = 0.0
+    pub head: f32 = -1.0
+    /// The place on the scrollbar's thumb the pointer holds it at.
+    pub grip: Option<f32> = Option.None
+    /// The row the pointer is on, or was on last, whether it is on it now, and whether it has rested there: then the row shows what it can do.
+    pub row: u64 = 0
+    pub hot: bool = false
+    pub rested: bool = false
+    /// Whether the wheel turned a moment ago: what that brings under a resting pointer does not light up until it has rested there, or the pointer
+    /// moves.
+    pub turned: bool = false
+    /// Counts the rows the pointer came to and the turns of the wheel, so an old wait does not count for a new one.
+    pub run: u64 = 0
+    /// Counts the times the pointer came to a row far from the last one: the pill does not glide there.
+    pub leap: u64 = 0
+    /// Whether it is on its way to a place asked for (Glide), and not following the wheel.
+    pub slow: bool = false
+    /// Counts the pages shown here and the jumps, so a new page starts at its place and does not glide there from the old one's.
+    pub visit: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum PaneMsg {
+    /// The wheel turned.
+    By(f32)
+    To(f32)
+    /// Goes to a place that may be far off, slowly enough to follow.
+    Glide(f32)
+    Fits(f32)
+    Grip(Option<f32>)
+    Over(u64)
+    /// The pointer has rested since it came to a row, or since the wheel turned, the time that has this number.
+    Rest(u64)
+    Out
+}
+
+pub fn Pane.take(mut p: Pane, msg: PaneMsg) {
+    match msg {
+        .By(dy) => {
+            p.y = std.num.clamp(p.y + dy, 0.0, std.num.max(p.most, 0.0))
+            p.slow = false
+            // The row under the pointer is another one now: its pill comes back when the pointer moves.
+            p.hot = false
+            p.turned = true
+            p.run += 1
+        }
+        .To(y) => {
+            p.y = std.num.clamp(y, 0.0, std.num.max(p.most, 0.0))
+            p.slow = false
+        }
+        .Glide(y) => {
+            p.y = std.num.clamp(y, 0.0, std.num.max(p.most, 0.0))
+            p.slow = true
+        }
+        .Fits(most) => {
+            p.most = most
+            p.y = std.num.min(p.y, most)
+        }
+        .Grip(at) => p.grip = at
+        .Over(row) => {
+            if std.num.max(row, p.row) - std.num.min(row, p.row) > 7 { p.leap += 1 }
+            p.row = row
+            p.hot = true
+            p.rested = false
+            p.turned = false
+            p.run += 1
+        }
+        .Rest(run) => if run == p.run {
+            p.rested = true
+            p.turned = false
+        }
+        .Out => {
+            p.hot = false
+            p.turned = false
+        }
+    }
+}
+
+/// A notch of the wheel moves 99 points, as in Lilt, where pkg/ui counts 100 on Windows. A touchpad's own distance stays as it is.
+priv const NOTCH: f32 = 0.99
+
+/// How the wheel turns a part.
+priv fn turned_by(dy: f32, precise: bool) -> PaneMsg { .By(if precise { dy } else { dy * NOTCH }) }
+
+/// What the wheel over a part sends. It stops at the innermost control with an `on_input`, so a row that has one answers it with this too.
+pub fn wheel(a: Area, dy: f32, precise: bool) -> Msg { .Pane(a, turned_by(dy, precise)) }
+
+/// What row `i` of a part answers when it has a menu.
+pub fn row_reply(a: Area, i: u64, e: ui.InputEvent) -> ui.Reply<Msg> { menu_reply(a, e, |x, y| .RowMenu(a, i, x, y)) }
+
+/// What a control in a part answers when it has a menu: a right press and the M key send `open` for a place in the window, and the wheel turns the part.
+/// The system sends a letter as text, and as a key only together with Ctrl or Alt.
+pub fn menu_reply(a: Area, e: ui.InputEvent, open: |f32, f32| -> Msg) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } if button is .Right => .Send(open(e.rect.x + e.x, e.rect.y + e.y))
+        .Text { text } if std.text.eq_ignore_ascii_case(text, "m") && e.mods == ui.Mods {} => .Send(open(e.rect.x + 24.0, e.rect.y + e.rect.h))
+        .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+        _ => .Pass
+    }
+}
+
+/// The offset to draw at: it glides to where the wheel sent it, and follows a held thumb at once.
+priv fn pane_y(s: State, mut v: ui.View<Msg>, a: Area, view: f32) -> f32 {
+    let p = s.panes[a.ix()]
+    if p.grip is .Some(_) { return p.y }
+    let y = v.spring("y-${p.visit}", p.y, over(if p.slow { 0.5 } else { 0.15 }))
+    if p.slow { return y }
+    // Not all of a long way is flown through: at most a screen and a half.
+    // shortcut: of the notches that come between two frames, those past that way are lost, upgrade when pkg/ui finds a node again whose rows have changed.
+    std.num.clamp(y, p.y - 1.5 * view, p.y + 1.5 * view)
+}
+
+/// Whether a part shows its content's end.
+pub fn pane_ends(p: Pane) -> bool { p.y > p.most - 0.5 }
+
+/// The rows of a long list that are drawn, the first and the one after the last, of `n` rows `pitch` points apart: those a view shows, and those that
+/// lie behind the frosted edges over and under it. `y` is how far the view's top lies below the first row's.
+pub fn rows_shown(n: u64, pitch: f32, y: f32, view: f32) -> (u64, u64) {
+    let first = std.num.min((std.num.max(y - STRIP_H, 0.0) / pitch).to_u64(), n)
+    let end = std.num.min((std.num.max(y + view + BAR_H, 0.0) / pitch).to_u64() + 1, n)
+    (first, std.num.max(first, end))
+}
+
+/// A part that scrolls, `view` points high: `body` draws its content in a column as high as it likes, and is told how far it is scrolled as it is
+/// drawn. `row_at` says which row lies at a place down the content, for the pill, and `menu` answers a right press on a row, at a place in the
+/// window. In the sidebar a press beside the rows moves the window.
+/// Tab finds what is drawn, and `learn` scrolls it into view.
+pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32, row_at: |f32| -> Option<u64>, menu: |u64, f32, f32| -> Option<Msg>, body: |mut ui.View<Msg>, f32| -> ()) {
+    let p = s.panes[a.ix()]
+    v.stack("area", ui.Box { w: .Fill, h: .Fixed { pt: view } }) { mut v =>
+        let here = v.hover_within(v.scope_id())
+        let y = pane_y(s, mut v, a, view)
+        v.list("list", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - y, sticky: Option<ui.Sticky>.None, count: 1 }) { mut v =>
+            v.col("body", ui.Box { w: .Fill, h: .Hug, min_h: view }) { mut v => body(mut v, y) }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                // An empty place of the play page's queue pulls the page down.
+                let pulls = a is .Now && (s.now.held is .Some(_) || row_at(e.y) is .None && !(e.kind is .Wheel { .. } | .Move | .Leave))
+                if pulls { return holds(s, e, .Page, view + NOW_BODY) }
+                match e.kind {
+                    .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+                    .Move => match row_at(e.y) {
+                        .Some(i) => if p.hot && p.row == i { .Pass } else { .Send(.Pane(a, .Over(i))) }
+                        .None => if p.hot || p.turned { .Send(.Pane(a, .Out)) } else { .Pass }
+                    }
+                    .Leave => if p.hot { .Send(.Pane(a, .Out)) } else { .Pass }
+                    .Down { button, .. } if button is .Right => {
+                        let .Some(i) = row_at(e.y) else { return .Pass }
+                        match menu(i, e.rect.x + e.x, e.rect.y + e.y) {
+                            .Some(msg) => .Send(move msg)
+                            .None => .Pass
+                        }
+                    }
+                    .Down { button, .. } if button is .Left && a is .Side => .Send(.MoveWindow)
+                    _ => past(e)
+                }
+            })
+        }
+        scrollbar(s, mut v, c, .Some(a), p, view, y, here, |msg: PaneMsg| -> Msg { .Pane(a, msg) })
+    }
+}
+
+/// The scrollbar at the right edge of a part, or of a select's list, which is no area. It is there as long as the pointer is over the part and there is
+/// more than fits. The thumb is dragged; a press above or below it goes on by most of a screen. Tab goes past it, as the window's keys scroll too.
+priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Option<Area>, p: Pane, view: f32, y: f32, here: bool, send: |PaneMsg| -> Msg) {
+    let held = p.grip is .Some(_)
+    if p.most <= 0.5 || !here && !held { return }
+    let (track, thumb, least) = if a is .Some(.Now) || a is .Some(.Page) && !nothing_searched(s) { (12.0f32, 5.0f32, 32.0f32) } else { (10.0f32, 4.0f32, 24.0f32) }
+    let (top, foot) = match a {
+        .Some(.Queue) => (6.0f32, 10.0f32)
+        // Lilt cuts the thumb off along the panel's round corners. Nothing here cuts round, so it ends before them.
+        .Some(.Tags) => (5.0f32, 5.0f32)
+        _ => (2.0f32, 2.0f32)
+    }
+    let run = std.num.max(view - top - foot, least + 1.0)
+    let long = std.num.max(run * view / (view + p.most), least)
+    let at = (run - long) * clamp01(y / p.most)
+    let hot = v.hover_within(v.scope_id().child("bar").child("bar-track"))
+    let fill = if a is .Some(.Now) { pale(c, if held { 0.54 } else if hot { 0.38 } else { 0.2 }) } else {
+        let ground = match a {
+            .Some(.Side) => side_ground(s, c)
+            .Some(.Queue) | .Some(.Read) | .Some(.Tags) => c.card
+            .Some(_) => c.bg
+            .None => raised(c)
+        }
+        let (ink, deep): (ui.Color, f32) = if held { (c.text, if c.is_dark { 0.58 } else { 0.6 }) }
+            else { (c.sage(11), if !hot { 0.24 } else if c.is_dark { 0.44 } else { 0.46 }) }
+        wash(ground, ink, deep)
+    }
+    // A held thumb is two points wider, towards the content.
+    let more: f32 = if held { 2.0 } else { 0.0 }
+    let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, transition: .Snap })
+    v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: sides(0.0, top, 0.0, foot) }) { mut v =>
+        v.col("bar-track", ui.Box { w: .Fixed { pt: track }, h: .Fill, align: .Center, pad: sides(0.0, 0.0, more, 0.0) }) { mut v =>
+            v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                let up = e.y - e.rect.y
+                match e.kind {
+                    .Start => .Some(send(if up >= at && up <= at + long { .Grip(.Some(up - at)) }
+                        else { .To(p.y + if up < at { 0.0 - 0.9 * view } else { 0.9 * view }) }))
+                    .Move => match p.grip {
+                        .Some(g) => .Some(send(.To((up - g) / (run - long) * p.most)))
+                        .None => .None
+                    }
+                    _ => .Some(send(.Grip(.None)))
+                }
+            })
+            v.describe(0u8, t(s.lang, "滚动条", "Scroll bar"))
+            v.spacer("bar-gap", .Fill, .Fixed { pt: at })
+            v.rect("bar-thumb", ui.Box { w: .Fixed { pt: thumb + more }, h: .Fixed { pt: long }, style: look })
+        }
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+            match e.kind {
+                .Wheel { dx: _, dy, precise } => .Send(send(turned_by(dy, precise)))
+                _ => past(e)
+            }
+        })
+    }
+}
+
+/// The pill behind the rows of a list. It comes up under the row at `top`, and when that changes it glides there in `glide` seconds. Draw it
+/// before the rows, in one stack with them. A row with a ground of its own hides it, but while it `stays` there the next row's comes out from it.
+/// In a list of several columns `left` is where the row begins, and `w` how wide it is.
+pub fn glide_pill(
+    mut v: ui.View<Msg>, name: str, shown: bool, top: f32, h: f32, r: f32, fill: ui.Color, fade: f32, glide: f32,
+    stays: bool = false, left: f32 = 0.0, w: ui.Sizing = .Fill
+) {
+    let k = v.spring("${name}-k", if shown { 1.0 } else { 0.0 }, over(fade))
+    // Once it is gone its place is forgotten, so the next time it comes up where it is wanted.
+    if k <= 0.01 && !stays { return }
+    let (x, y) = (v.spring("${name}-x", left, over(glide)), v.spring("${name}-y", top, over(glide)))
+    if k <= 0.01 { return }
+    let look = v.style(ui.Style { bg: .Some(fill), radius: r, opacity: k, transition: .Snap })
+    v.col("${name}-at", ui.Box { w: .Fill, h: .Hug, pad: sides(x, y, 0.0, 0.0) }) { mut v =>
+        v.rect(name, ui.Box { w, h: .Fixed { pt: h }, style: look })
+    }
+}
+
+// ---- Words ----
+
+/// One line of words that ends in "…" where it is too long for its place. It is as high as Segoe UI makes it, the font of Windows.
+pub fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
+    v.text_box(key, text, .Fill, .Fixed { pt: size * 1.33 }, v.style(ui.Style { font: font(size, face), color: .Some(ink) }))
+}
+
+/// What a link shows under the pointer, as Lilt's do: a line `w` points long under its words, which are `size` large and stand in the middle of the
+/// open control, and a hand for a pointer (`pointer_on`).
+pub fn underline(mut v: ui.View<Msg>, size: f32, w: f32, ink: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.5 * size + 0.5, w, 1.0), fill: ink, pin_y: .Center })
+    hand(mut v)
+}
+
+/// The pointer is a hand while it is on the open control. This comes after what the control says and answers, as it is one of its parts.
+pub fn hand(mut v: ui.View<Msg>) { v.spacer("hand", .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }) }
+
+/// Black as strong as Lilt shows it at `alpha`, over any ground. The window blends in linear light, Lilt in sRGB, where (1 - alpha) of the
+/// ground's number stays; `srgb(g).r` is the share of its light that is.
+pub fn black(alpha: f32) -> ui.Color {
+    let g = (255.0 * (1.0 - alpha) + 0.5).to_u8()
+    ui.Color.srgb(0u8, 0u8, 0u8, 1.0 - ui.Color.srgb(g, g, g, 1.0).r)
+}
+
+/// What Lilt lays over the page's ground at `alpha`: black in the light look, white in the dark one. What lies on that ground shows through.
+pub fn film(c: Palette, alpha: f32) -> ui.Color { if c.is_dark { wash(c.bg, rgb(0xffffffu32), alpha) } else { black(alpha) } }
+
+/// Words broken into lines `width` points wide, at most `most` of them; the last one holds what is left. A line breaks after a space and between
+/// two Chinese characters, but not before a mark that closes or after one that opens. A word that is longer than a line breaks anywhere.
+pub fn lines(mut v: ui.View<Msg>, text: str, face: ui.Font, width: f32, most: u64) -> Vec<str> {
+    if most < 2 || v.measure_text(text, face) <= width { return [text.clone()] }
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    // The line's start, the last place it may break at, the character before this one, and this one.
+    let (from, stop, last, at) = (0u64, 0u64, 0u64, 0u64)
+    // How wide the line is up to `at`, and up to `stop`.
+    let (wide, kept) = (0.0f32, 0.0f32)
+    while at < text.len && out.len() + 1 < most {
+        let end = ui.next_utf8_cluster(bytes, at, text.len)
+        let one = text[at..end]
+        let chinese = bytes[last] >= 0xE3u8 || bytes[at] >= 0xE3u8
+        if at > from && (text[last..at] == " " || chinese && !OPENING.contains(text[last..at]) && !CLOSING.contains(one)) {
+            stop = at
+            kept = wide
+        }
+        let more = v.measure_text(one, face)
+        // A space may hang over the end.
+        if wide + more > width && one != " " && at > from {
+            if stop == from {
+                stop = at
+                kept = wide
+            }
+            out.push(text[from..stop].trim().clone())
+            from = stop
+            wide -= kept
+            continue
+        }
+        wide += more
+        last = at
+        at = end
+    }
+    if from < text.len { out.push(text[from..text.len].trim().clone()) }
+    out
+}
+
+/// The marks no line ends with, and those none begins with.
+priv const OPENING: str = "“‘（《「『【〈([{"
+priv const CLOSING: str = "”’）》」』】〉。，、；：？！…—·～)]},.;:?!%"
+
+/// A shadow as CSS writes it, `0 dy blur -inset`, behind what follows it in the same stack: a box without a fill, `r` its corners. Where the shadow is
+/// more than twice as soft as they are round it has square ones, as a rounded box's own shows a seam where the corners begin.
+pub fn cast(mut v: ui.View<Msg>, key: str, dy: f32, blur: f32, inset: f32, r: f32, alpha: f32) {
+    let round = std.num.max(r - inset, 0.0)
+    let radius = if blur > 2.0 * round { 0.0 } else { round }
+    let look = v.style(ui.Style { radius, shadow_blur: blur, shadow_dy: dy, shadow_alpha: black(alpha).a, transition: .Snap })
+    v.col("${key}-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(inset) }) { mut v => v.rect(key, ui.Box { style: look, w: .Fill, h: .Fill }) }
+}
+
+// ---- Buttons ----
+
+/// Presses the open control: a click sends `msg`, and so do Space and Enter once Tab has come to it. Where only a click left the focus, Space
+/// stays the music's.
+pub fn press(s: State, mut v: ui.View<Msg>, move msg: Msg) {
+    if s.ring == v.scope_id() {
+        v.on_key(.Space, ui.Mods {}, msg.clone())
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, msg.clone())
+    }
+    v.on_click(move msg)
+}
+
+/// The last answer of a surface that takes the wheel or a press but is no control: pkg/ui makes it a stop of Tab, which goes on past it
+/// (`learn_focus`).
+pub fn past(e: ui.InputEvent) -> ui.Reply<Msg> { if e.kind is .Focus { .Send(.Layer(.Past(e.mods.shift))) } else { .Pass } }
+
+/// How round the corners of the ring round a control are: as its own, with 3 points more. A card has none itself, but its cover does.
+pub fn ring_round(scene: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    let (Option.Some(i), Option.Some(at)) = (scene.slab.v.decl.find(id), scene.rect_of(id)) else { return 3.0 }
+    let own = scene.slab.v.decl.style_of(i.to_u64()).radius
+    3.0 + if own > 0.0 { std.num.min(own, at.h / 2.0) } else if at.h > 44.0 { 10.0 } else { 0.0 }
+}
+
+/// The ring round the control Tab has come to. A song row shows it by its own ground, and the controls of fields.blood in their own ways. What scrolls
+/// goes on under the edges of its part, but its ring ends there.
+pub fn ring_box(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let .Some(at) = s.ring_at else { return }
+    let (y, h) = (at.y - 3.0, at.h + 6.0)
+    let (top, foot) = match s.ring_in {
+        .Some(r) => (std.num.max(y, r.y), std.num.min(y + h, r.y + r.h))
+        .None => (y, y + h)
+    }
+    if foot <= top { return }
+    // It is see-through in Lilt: on the play page its backdrop shows, but not round the buttons of a question over it.
+    let win = v.vp()
+    let ground = if s.now_open && !s.layers.dialog.open { s.now.flow.at((at.x + at.w / 2.0) / win.w, (at.y + at.h / 2.0) / win.h) } else { c.bg }
+    let flat = v.style(ui.Style { overlay: true, blocks_input: false })
+    let cut = v.style(ui.Style { clip_children: true, overlay: true, blocks_input: false })
+    let look = v.style(ui.Style {
+        border: .Some(if c.is_dark { ground.over_srgb(rgb(0x60a5fau32), 0.6) } else { ground.over_srgb(rgb(0x2563ebu32), 0.55) })
+        border_w: 2.0
+        radius: s.ring_round
+        overlay: true
+        blocks_input: false
+        transition: .Snap
+    })
+    v.col("ring-at", ui.Box { w: .Fill, h: .Fill, pad: sides(at.x - 3.0, top, 0.0, 0.0), style: flat }) { mut v =>
+        v.col("ring-in", ui.Box { w: .Fixed { pt: at.w + 6.0 }, h: .Fixed { pt: foot - top }, justify: if top > y { .End } else { .Start }, style: cut }) { mut v =>
+            v.rect("ring", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: look })
+        }
+    }
+}
+
+/// Whether the pointer is on the control `key` of this part, as a number that runs between 0 and 1. An `awake` one looks as if it were.
+priv fn warmth(mut v: ui.View<Msg>, key: str, awake: bool = false, how: motion.Token = WARM) -> f32 {
+    let hot = awake || v.hover_within(v.scope_id().child(key))
+    clamp01(v.spring("${key}-hot", if hot { 1.0 } else { 0.0 }, how))
+}
+
+priv const WARM: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.14, bounce: 0.0 }
+    exit: motion.Spring { duration: 0.14, bounce: 0.0 }
+}
+
+/// Lilt's own spring, for what answers a press.
+priv const SNAPPY: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.5, bounce: 0.15 }
+    exit: motion.Spring { duration: 0.5, bounce: 0.15 }
+}
+
+/// How far the control `key` of this part is held down, 0 to 1.
+priv fn held_down(s: State, mut v: ui.View<Msg>, key: str, how: motion.Token) -> f32 {
+    v.spring("${key}-held", if s.pressed == v.scope_id().child(key) { 1.0 } else { 0.0 }, how)
+}
+
+/// The size of the control `key` of this part, as a share of its own: `to` while it is held down. A heart swells once it is let go.
+priv fn squeeze(s: State, mut v: ui.View<Msg>, key: str, to: f32, how: motion.Token) -> f32 {
+    let size = 1.0 - (1.0 - to) * held_down(s, mut v, key, how)
+    if s.popped.at > 1 && s.popped.of == v.scope_id().child(key) { size * heart_size(s.popped.age(v.now_ns), s.popped.loved, heart_lag(how)) } else { size }
+}
+
+/// A round button of the player bar, `side` points wide. The keyboard gives it the look it has under the pointer. `label` is its name for a screen
+/// reader. `icon` draws what is on it, and is told how far the button has that look, 0 to 1.
+pub fn round_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, side: f32, move msg: Msg, icon: |mut ui.View<Msg>, f32| -> ()) {
+    let k = warmth(mut v, key, s.ring == v.scope_id().child(key))
+    let (hover, pushed) = if c.is_dark { (0.1f32, 0.15f32) } else { (0.07f32, 0.11f32) }
+    let fill = film(c, hover * k + (pushed - hover) * held_down(s, mut v, key, over(0.14)))
+    let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, scale: squeeze(s, mut v, key, 0.97, over(0.14)), transition: .Snap })
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: look }) { mut v =>
+        press(s, mut v, move msg)
+        v.describe(0u8, label)
+        icon(mut v, k)
+    }
+}
+
+/// A round button with one icon, `size` points wide, and a hint. A quiet icon wakes under the pointer; a coloured one keeps its colour. One that is
+/// `off` cannot be pressed now; its hint still says what it is.
+pub fn bar_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, size: f32, side: f32, ink: ui.Color, off: bool, move msg: Msg) {
+    if off {
+        v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+            v.row("off", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.describe(ui.DISABLED, label)
+                draw_icon(mut v, c, "icon", icon, size, ink.with_alpha(0.5))
+            }
+        }
+    } else {
+        round_button(s, mut v, c, key, label, side, move msg) { mut v, k =>
+            draw_icon(mut v, c, "icon", icon, size, if ink == c.muted { ink.mix_srgb(c.text, k) } else { ink })
+        }
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { if off && e.kind is .Focus { past(e) } else { hint_reply(s, e, label) } })
+}
+
+/// What a pill's button does: the main thing, what stands beside it, or a deletion.
+@derive(Copy, Eq)
+pub enum Tone { Main, Quiet, Danger }
+
+/// The main action's button, and with `quiet` the one beside it: an icon and a word on a pill 36 points high.
+pub fn pill(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option<Icon>, label: str, quiet: bool, move msg: Msg) {
+    pill_of(s, mut v, c, key, icon, label, if quiet { .Quiet } else { .Main }, true, move msg)
+}
+
+/// A pill that also deletes, or that cannot be pressed now (`on` false).
+pub fn pill_of(s: State, mut v: ui.View<Msg>, c: Palette, key: str, icon: Option<Icon>, label: str, tone: Tone, on: bool, move msg: Msg) {
+    let (rest, hover) = match tone {
+        .Main => (c.accent, c.green(10))
+        .Quiet => (c.hover, c.hover.mix_srgb(c.sage(5), 0.2))
+        .Danger => (c.red(9), if c.is_dark { rgb(0xc04347u32) } else { rgb(0xe4676au32) })
+    }
+    let warm = warmth(mut v, key, false, SNAPPY)
+    // Half of it is the page's own ground while it is off.
+    let bg = if on { rest.mix_srgb(hover, warm) } else { rest.mix_srgb(c.bg, 0.5) }
+    let ink = (if tone == .Quiet { c.text } else { c.on_accent }).mix_srgb(bg, if on { 0.0 } else { 0.5 })
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.96, SNAPPY), transition: .Snap })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: look }) { mut v =>
+        if on { press(s, mut v, move msg) }
+        v.describe(if on { 0u8 } else { ui.DISABLED }, label)
+        if icon is .Some(i) { draw_icon(mut v, c, "icon", i, 14.0, ink) }
+        v.text("label", label, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(ink) }))
+    }
+}
+
+/// An icon alone that answers a press: on a circle 16 points wider than itself, which shows under the pointer.
+pub fn icon_button(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, icon: Icon, size: f32, ink: ui.Color, move msg: Msg) {
+    let bg = c.sage(3).with_alpha(warmth(mut v, key, false, SNAPPY))
+    let look = v.style(ui.Style { bg: .Some(bg), radius: 999.0, scale: squeeze(s, mut v, key, 0.88, SNAPPY), transition: .Snap })
+    v.row(key, ui.Box { w: .Fixed { pt: size + 16.0 }, h: .Fixed { pt: size + 16.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+        press(s, mut v, move msg)
+        v.describe(0u8, label)
+        sparks(s, mut v, size, SNAPPY, c.red(9))
+        draw_icon(mut v, c, "icon", icon, size, ink)
+    }
+}
+
+// ---- Hearts ----
+
+/// The heart that was pressed last: which control, since when by the window's clock, and whether the song is liked now. The time is 1 until that clock has
+/// told it, and 0 once the heart is at rest.
+@derive(Copy)
+pub struct Popped {
+    pub of: ui.Id = ui.Id.none()
+    pub at: u64 = 0
+    pub loved: bool = false
+}
+
+pub fn Popped.tick(mut p: Popped, now: u64) { if p.at == 1 { p.at = now } else if now > p.at + 1_050_000_000 { p.at = 0 } }
+
+/// How many seconds ago it was pressed.
+pub fn Popped.age(p: Popped, now: u64) -> f32 { (now - std.num.min(p.at, now)).to_f32() / 1000000000.0 }
+
+/// Likes a song, or not any more, by the heart that is held down or that the keyboard is on.
+pub fn press_heart(mut s: State, t: Track) {
+    toggle_loved(mut s, t.clone())
+    s.popped = Popped { of: if s.pressed.is_none() { s.ring } else { s.pressed }, at: 1, loved: s.loves(t) }
+}
+
+/// The size of a heart `t` seconds after its press, as a share of its own. It drops, to a fifth or when it is not liked any more to four fifths, and comes
+/// back past its size with a swing (a spring of 550 ms, bounce .55). A button follows that `lag` seconds behind, which takes the edge off.
+pub fn heart_size(t: f32, loved: bool, lag: f32) -> f32 {
+    if t <= 0.0 { return 1.0 }
+    let by = if loved { -0.8f32 } else { -0.2f32 }
+    let (u, w) = (1.0 - 5.141 * lag, 10.202 * lag)
+    let (a, b) = ((u - 0.5039 * w) / (u * u + w * w), (w + 0.5039 * u) / (u * u + w * w))
+    let turn = 10.202 * t
+    1.0 + by * (std.f32.exp(-5.141 * t) * (a * std.f32.cos(turn) + b * std.f32.sin(turn)) - a * std.f32.exp(0.0 - t / lag))
+}
+
+/// How far a button that moves by `how` is behind.
+priv fn heart_lag(how: motion.Token) -> f32 { if how.enter.duration > 0.3 { 0.1 } else { 0.044 } }
+
+/// What flies out of a heart as a song is liked, if that is the open control: a ring in `ink` and two rounds of seven dots, for 750 ms. They do not swell
+/// with the button, which moves by `how`. `size` is that of the icon.
+pub fn sparks(s: State, mut v: ui.View<Msg>, size: f32, how: motion.Token, ink: ui.Color) {
+    if s.popped.at <= 1 || !s.popped.loved || s.popped.of != v.scope_id() { return }
+    let age = s.popped.age(v.now_ns)
+    let t = age / 0.75
+    if t >= 1.0 { return }
+    let unit = size / heart_size(age, true, heart_lag(how))
+    if t < 0.5 {
+        let left = 1.0 - 2.0 * t
+        let (r, wide) = (unit * (0.35 + 0.65 * ease_out_cubic(2.0 * t)), unit * 0.22 * left)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0 * r + wide, 2.0 * r + wide), fill: ink.with_alpha(0.0), radius: r + wide / 2.0, pin_x: .Center, pin_y: .Center, border_w: wide, border_color: ink.with_alpha(0.9 * left) })
+    }
+    let inks: [u32; 6] = [0xe5484d, 0xf76b15, 0xffc53d, 0x8e4ec6, 0x00a2c7, 0xd6409f]
+    for j in 0u64..2 {
+        let f = j.to_f32()
+        let q = (t - 0.12 - 0.08 * f) / (0.88 - 0.08 * f)
+        if q <= 0.0 { continue }
+        let (far, dot, left) = (unit * (0.55 + (1.15 - 0.25 * f) * ease_out_cubic(q)), unit * (0.32 - 0.08 * f) * (1.0 - q * q), 1.0 - q * q)
+        for i in 0u64..7 {
+            let turn = TAU * (i.to_f32() / 7.0 + f / 14.0 - 0.25)
+            let at = ui.Rect.new(far * std.f32.cos(turn), far * std.f32.sin(turn), dot, dot)
+            let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(inks[(i + 3 * j) % 6]).with_alpha(left), radius: dot / 2.0, pin_x: .Center, pin_y: .Center })
+        }
+    }
+}
+
+/// The heart of a song, red once it is liked, else in `rest`.
+pub fn heart(s: State, mut v: ui.View<Msg>, c: Palette, key: str, size: f32, loved: bool, rest: ui.Color, move msg: Msg) {
+    let label = if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
+    icon_button(s, mut v, c, key, label, if loved { .HeartFilled } else { .Heart }, size, if loved { c.red(9) } else { rest }, move msg)
+}
+
+// ---- Hints ----
+
+/// The hint of a button: its words come up beside it once the pointer has rested on it for a while, and at once when Tab comes to it (learn).
+pub struct Hint {
+    pub words: str = ""
+    /// The button's place in the window.
+    pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Whether the keyboard has come to the button, and not the pointer.
+    pub keyed: bool = false
+    pub shown: bool = false
+    /// Whether one was shown a moment ago: the next one does not wait.
+    pub warm: bool = false
+    /// Counts the buttons the pointer came to, so an old wait does not show a new hint.
+    pub run: u64 = 0
+}
+
+/// What a button with the hint `label` answers as the pointer and the keyboard come and go.
+pub fn hint_reply(s: State, e: ui.InputEvent, label: str) -> ui.Reply<Msg> {
+    let r = e.rect
+    match e.kind {
+        // After a press it stays away until the pointer has left, even where the button says something else then.
+        .Move | .Focus if s.hint.at == r && !s.hint.keyed && (s.hint.words == label || !s.hint.shown) => .Pass
+        .Move | .Focus => .Send(.Hint(label.clone(), r.x, r.y, r.w, r.h, e.kind is .Focus))
+        .Leave if !s.hint.keyed => .Send(.HintOff)
+        .Blur if s.hint.keyed => .Send(.HintOff)
+        _ => .Pass
+    }
+}
+
+/// The hint, drawn last of all: over the button, centred, 6 points off, and 4 from the window's edges.
+pub fn hint_box(s: State, mut v: ui.View<Msg>, c: Palette) {
+    if !s.hint.shown { return }
+    let face = ui.Font { line_height: 18.0, trim_line_height: false, ..font(13.0, ui.FACE_REGULAR) }
+    let (at, vp, long) = (s.hint.at, v.vp(), std.f32.ceil(v.measure_text(s.hint.words, face)))
+    // Words longer than this break into lines.
+    let w = std.num.min(long + 16.0, 320.0)
+    let x = std.num.clamp(at.x + (at.w - w) / 2.0, 4.0, std.num.max(vp.w - w - 4.0, 4.0))
+    let above = at.y - 10.0 >= 8.0 + 18.0 * std.f32.ceil(long / 304.0)
+    let room = ui.Insets { left: x, top: if above { 0.0 } else { at.y + at.h + 6.0 }, right: 0.0, bottom: if above { vp.h - at.y + 6.0 } else { 0.0 }, specified: true }
+    let look = v.style(ui.Style { bg: .Some(c.title), radius: 5.0, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: black(0.2).a, overlay: true, blocks_input: false })
+    let ink = v.style(ui.Style { font: face, color: .Some(if c.is_dark { rgb(0x18181bu32) } else { rgb(0xffffffu32) }), overlay: true, blocks_input: false })
+    v.col("hint-at", ui.Box { w: .Fill, h: .Fill, justify: if above { .End } else { .Start }, pad: room, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("hint", ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v =>
+            v.text_box("hint-words", s.hint.words, .Fill, .Hug, ink)
+        }
+    }
+}
+
+// ---- Popovers ----
+
+/// The layer of the open popover, which Escape closes. What lies under it goes on working, and a press there closes the popover too (`route`). `body`
+/// draws the popover, in a stack as big as the window.
+pub fn pop_layer(mut v: ui.View<Msg>, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(name, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Pop(.None))
+        body(mut v)
+    }
+}
+
+/// The box of the open popover (Pop.id), with corners of `r` points and a soft shadow; `body` draws what is in it. A press on it goes no further.
+pub fn pop_box(mut v: ui.View<Msg>, c: Palette, name: str, r: f32, box: ui.Box, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(name, ui.Box { w: box.w, h: box.h, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        cast(mut v, "shade", 8.0, 24.0, 4.0, r, 0.2)
+        let look = v.style(ui.Style { bg: .Some(c.card), border: .Some(c.line), border_w: 0.5, radius: r, transition: .Snap })
+        v.col("panel", ui.Box { style: look, ..box }) { mut v => body(mut v) }
+    }
+}
+
+// ---- Covers ----
+
+/// A cover `side` points wide: the picture, or a quiet ground until it is there, with a `note` on it. The picture fades in, and the ground out,
+/// which would flicker at the edges of a cover that moves. Its corners are cut by the box round it, as pkg/ui draws every picture square; a round
+/// picture comes cut (Turn.Round).
+pub fn art(mut v: ui.View<Msg>, c: Palette, key: str, pic: Option<ui.ImageId>, side: f32, r: f32, note: bool = true) {
+    let k = v.spring("${key}-in", if pic is .Some(_) { 1.0 } else { 0.0 }, over(0.32))
+    let look = v.style(ui.Style { bg: .Some(c.hover.with_alpha(1.0 - k)), radius: r, clip_children: r < side / 2.0 })
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: look }) { mut v =>
+        if note && k < 0.99 {
+            v.row("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, c, "note", .Note, side * 0.3, c.faint)
+            }
+        }
+        if pic is .Some(id) {
+            v.image_styled("picture", ui.Size { w: side, h: side }, id, v.style(ui.Style { opacity: k, transition: .Snap }))
+        }
+    }
+}
+
+/// How thick a straight line of about `pt` points is drawn: a whole number of the screen's pixels, at least one. The library fills the pixels whose
+/// middles a box covers, so that a point at 125 % is one pixel here and two there.
+pub fn hair(s: State, pt: f32) -> f32 {
+    let scale = if s.pics.grain_px == 0 { 2.0 } else { s.pics.grain_px.to_f32() / GRAIN_SIDE }
+    std.num.max((pt * scale).floor(), 1.0) / scale
+}
+
+/// How far below its place a line lies that would else have an edge on the middles of pixels, where chance decides.
+pub const HAIR_OFF: f32 = 0.03
+
+/// The fine grain Lilt lays over its wide coloured grounds, `w` by `h` points of it. Its tiles are not stretched, as one of its pixels is one of the
+/// screen's; what stands out over the ground is cut off by the box it lies in.
+pub fn grain(s: State, mut v: ui.View<Msg>, w: f32, h: f32, k: f32) {
+    let .Some(id) = s.pics.grain else { return }
+    v.col("grain", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: GRAIN_INK * k, transition: .Snap }) }) { mut v =>
+        for y in 0u64..(h / GRAIN_SIDE).ceil().to_u64() {
+            v.row_at("line", y, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                for x in 0u64..(w / GRAIN_SIDE).ceil().to_u64() { v.image("tile-$x", ui.Size { w: GRAIN_SIDE, h: GRAIN_SIDE }, id) }
+            }
+        }
+    }
+}
+
+/// The picture of the liked songs: a white heart on pink, in light and in dark.
+pub fn love_art(mut v: ui.View<Msg>, c: Palette, key: str, side: f32, r: f32) {
+    let look = v.style(ui.Style { bg: .Some(rgb(0xff9d9cu32)), radius: r })
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: look }) { mut v =>
+        draw_icon(mut v, c, "heart", .HeartFilled, side * 0.91, rgb(0xffffffu32))
+    }
+}
+
+/// Four bars that dance on what plays, `w` by `h` points, and lie down when it stops.
+/// shortcut: they move by the clock and not by the sound, where Lilt's follow its bands, upgrade when `playback` gives the levels of what it plays.
+pub fn playing_bars(s: State, mut v: ui.View<Msg>, w: f32, h: f32, ink: ui.Color) {
+    let k = v.spring("bars-k", if heard(s) { 1.0 } else { 0.0 }, over(0.25))
+    let gap = 0.38 * w / 4.0
+    let wide = (w - 3.0 * gap) / 4.0
+    let now = (v.now_ns % 60000000000u64).to_f32() / 1000000000.0
+    v.canvas("bars", ui.Size { w, h }) { mut cx, _t =>
+        for i in 0u64..4u64 {
+            let f = i.to_f32()
+            // Two swings that do not meet, so a bar does not repeat itself soon.
+            let dance = 0.55 + 0.27 * std.f32.sin(now * (5.1 + 1.3 * f) + 1.7 * f) + 0.18 * std.f32.sin(now * (8.3 - 0.9 * f) + 2.9 * f)
+            let high = 2.5 + (std.num.min(dance, 1.0) * h - 2.5) * k
+            let x = f * (wide + gap) + wide / 2.0
+            let half = std.num.max((high - wide) / 2.0, 0.01)
+            cx.line(ui.canvas.Pt.new(x, h / 2.0 - half), ui.canvas.Pt.new(x, h / 2.0 + half), ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND })
+        }
+    }
+}

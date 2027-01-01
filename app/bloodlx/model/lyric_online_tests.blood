@@ -1,7 +1,7 @@
 namespace bloodlx
 
-priv fn hit(name: str, singer: str) -> lxsdk.Song {
-    lxsdk.Song { platform: "kw", songmid: "1", name: name.clone(), singer: singer.clone(), album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+priv fn hit(name: str, singer: str, interval: str) -> lxsdk.Song {
+    lxsdk.Song { platform: "kw", songmid: "1", name: name.clone(), singer: singer.clone(), album: "", interval: interval.clone(), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
 }
 
 test "a name is compared without case, spaces, full-width punctuation or a bracketed suffix" {
@@ -17,25 +17,60 @@ test "a name is compared without case, spaces, full-width punctuation or a brack
     assert match_key("Song (Live") == "songlive"
 }
 
-test "a hit is the song when its name is equal after normalising and its singer matches, one containing the other" {
+test "a song is searched for by its name and its first singer who is known" {
+    for (singer, want) in [("周杰伦、费玉清", "千里之外 周杰伦"), ("", "千里之外"), ("Unknown Artist", "千里之外"), ("未知歌手、费玉清", "千里之外 费玉清")] {
+        assert song_query(Track { id: "1", name: "千里之外", singer: singer.clone() }) == want
+    }
+}
+
+test "a hit is the song when its name is equal after normalising and they have a singer in common, one name containing the other" {
     assert name_matches("Song (Live)", "Jay", "song", "Jay Chou")
     assert name_matches("晴天", "周杰伦", "晴天", "周杰伦")
     assert name_matches("Night Ferry", "", "night ferry", "Mira Vale")
     assert !name_matches("晴天", "周杰伦", "雨天", "周杰伦")
     assert !name_matches("晴天", "周杰伦", "晴天", "林俊杰")
+    assert name_matches("千里之外", "费玉清、周杰伦", "千里之外", "周杰伦 / 费玉清")
+    assert name_matches("晴天", "未知歌手", "晴天", "周杰伦")
+    assert name_matches("晴天", "周杰伦", "晴天", "")
     assert !name_matches("!!!", "", "...", "")
+    // A file may have them in Traditional characters.
+    assert name_matches("倒帶", "張國榮", "倒带", "张国荣") && name_matches("为你写诗", "罗大佑", "為妳寫詩", "羅大佑") && !name_matches("風", "", "雨", "")
 }
 
-test "the first hit that matches is taken, and none is .None" {
-    let hits = [hit("Song (Live)", "Other"), hit("Song", "Jay Chou"), hit("Song", "Jay Chou")]
-    assert first_match("Song", "Jay", hits) == .Some(1)
-    assert first_match("Song", "", hits) == .Some(0)
-    assert first_match("Song", "Nobody", hits) == .None
-    assert first_match("Song", "Jay", []) == .None
+test "the first hit that matches is taken, one as long as the song before the others, and none that is far longer or shorter, with no singer even less" {
+    let hits = [hit("Song (Live)", "Other", "5:00"), hit("Song", "Jay Chou", "4:10"), hit("Song", "Jay Chou", "4:02"), hit("Song", "Jay Chou", "4:00")]
+    let cases: Vec<(str, u64, Option<u64>)> = [
+        ("Jay", 0, .Some(1)), ("", 0, .None), ("Nobody", 0, .None), ("Jay", 240_400, .Some(2)), ("Jay", 262_000, .Some(1)), ("Jay", 262_001, .None)
+        ("Jay", 228_000, .Some(3)), ("Jay", 227_999, .None), ("", 305_000, .Some(0)), ("未知", 305_001, .None)
+    ]
+    for (singer, ms, want) in cases {
+        assert first_match(Track { id: "1", name: "Song", singer: singer.clone(), interval_ms: ms }, hits) == want
+    }
+    assert first_match(Track { id: "1", name: "Song", singer: "A", interval_ms: 60_000 }, [hit("Song", "A", "")]) == .Some(0)
+    assert first_match(Track { id: "1", name: "Song" }, []) == .None
+    // An accompaniment has no words, however well its length fits.
+    let mixed = [hit("Song (伴奏)", "A", "4:00"), hit("Song (Instrumental)", "A", "4:00"), hit("Song", "A", "4:04")]
+    for (name, want) in [("Song", Option<u64>.Some(2)), ("Song (伴奏)", .Some(0))] {
+        assert first_match(Track { id: "1", name: name.clone(), singer: "A", interval_ms: 240_000 }, mixed) == want
+    }
+}
+
+test "only the same recording may play in a song's place: the same name with its brackets, the same singers in any order, and a length within 5 seconds" {
+    let song = Track { id: "1", name: "千里之外", singer: "周杰伦、费玉清", interval_ms: 255_000 }
+    let cases: Vec<(str, str, str, bool)> = [
+        ("千里之外", "费玉清 / 周杰伦", "4:20", true), ("千里之外", "周杰伦、费玉清", "", true), ("千里之外", "周杰伦、费玉清", "4:21", false)
+        ("千里之外 (Live)", "周杰伦、费玉清", "4:15", false), ("千里之外", "费玉清", "4:15", false), ("千里之外", "", "4:15", false), ("雨天", "周杰伦、费玉清", "4:15", false)
+    ]
+    for (name, singer, interval, want) in cases {
+        assert copy_of(song, [hit("别的", "别人", "4:15"), hit(name, singer, interval)]) == (if want { .Some(1) } else { .None })
+    }
+    // Without a singer a name alone is no proof.
+    assert copy_of(Track { id: "1", name: "千里之外", singer: "未知歌手" }, [hit("千里之外", "未知歌手", "")]) is .None
+    assert copy_of(Track { id: "1", name: "Song (Live)", singer: "A" }, [hit("Song", "A", ""), hit("song （LIVE）", "a", "")]) == .Some(1)
 }
 
 test "an online lyric's translation joins the line it starts with, and the text's own line comes first" {
-    let lines = online_lines("[00:01.00]Hello\n[00:03.00]World", "[00:03.00]世界\n[00:01.00]你好")
+    let lines = online_lines("[00:01.00]Hello\n[00:03.00]World", "[00:03.00]世界\n[00:01.00]你好", "")
     assert lines.len() == 2
     assert lines[0].start == 1000
     assert lines[0].text == "Hello"
@@ -44,8 +79,13 @@ test "an online lyric's translation joins the line it starts with, and the text'
     assert lines[1].translation == "世界"
 }
 
+test "a line that QQ marks as not translated has no translation" {
+    let v = online_lines("[00:01.00]作词：某人\n[00:02.00]Hello", "[00:01.00]//\n[00:02.00]你好", "")
+    assert v.len() == 2 && v[0].translation == "" && v[1].translation == "你好"
+}
+
 test "a blank line in the translation is no line of the lyric, and the text's own blank line stays" {
-    let lines = online_lines("[00:01.00]Hello\n[00:02.00]\n[00:03.00]Bye", "[00:01.00]\n[00:01.00]你好\n[00:02.00]\n[00:03.00]\n")
+    let lines = online_lines("[00:01.00]Hello\n[00:02.00]\n[00:03.00]Bye", "[00:01.00]\n[00:01.00]你好\n[00:02.00]\n[00:03.00]\n", "")
     assert lines.len() == 3
     assert lines[0].translation == "你好"
     assert lines[1].text.is_empty()
@@ -53,9 +93,27 @@ test "a blank line in the translation is no line of the lyric, and the text's ow
 }
 
 test "an online lyric with no translation has no translation on its lines" {
-    let lines = online_lines("[00:01.00]Hello\n[00:02.00]\n", "")
+    let lines = online_lines("[00:01.00]Hello\n[00:02.00]\n", "", "")
     assert lines.len() == 2
     assert lines[0].translation.is_empty()
     assert lines[1].text.is_empty()
-    assert online_lines("", "").is_empty()
+    assert online_lines("", "", "").is_empty()
+}
+
+test "a line of an online lyric has the times of its words where the text with them says the same at the same time" {
+    let timed = "[00:01.00]<0,300>Stay <300,200>with <500,900>me\n[00:05.00]<0,300>Other words\n[00:09.00]<0,300>One\n[00:09.00]<0,200>Two"
+    let lines = online_lines("[00:01.00]Stay with me\n[00:05.00]Good night\n[00:09.00]Two\n[00:12.00]No times", "[00:01.00]留下来", timed)
+    assert lines.len() == 4
+    assert lines[0].translation == "留下来" && lines[0].words.len() == 3 && lines[0].words[1].start == 1300
+    assert lines[1].words.is_empty() && lines[2].words.len() == 1 && lines[2].words[0].end == 9200 && lines[3].words.is_empty()
+}
+
+@timeout(ms: 20000)
+test "thousands of lines that start together do not keep the window waiting" {
+    let (text, timed) = ("", "")
+    for i in 0u64..20000 {
+        text.push("[00:01.00]a$i\n")
+        timed.push("[00:01.00]<0,100>b$i\n")
+    }
+    assert online_lines(text, "", timed).len() == 1
 }

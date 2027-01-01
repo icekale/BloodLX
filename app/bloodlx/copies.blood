@@ -1,0 +1,59 @@
+/// The same song on another platform: when nothing gives a song on its own platform, the other ones are searched for it one after the other, and
+/// the first copy that downloads plays in its place, or is saved. Which platforms and in which order, and what makes two songs the same recording
+/// (copy_of), follow lx-music-am (src/lib/aggregate.ts, Apache-2.0, see NOTICE).
+/// shortcut: one platform is asked at a time and always in this order, since lxsdk runs one request at a time, so on a net that swallows requests
+/// each takes up to its 45 seconds; upgrade when lxsdk runs several, or when the platforms that worked last are kept and go first.
+namespace bloodlx
+
+/// The platforms searched for a copy, in this order. The SDK searches these five; 5sing, JOOX and Soda have few songs that are also elsewhere.
+priv const COPY_PLATFORMS: [str; 5] = ["kw", "wy", "kg", "mg", "tx"]
+
+/// The song the play or the download on its way is for: play_hit, or the one that play_hit is a copy of.
+pub fn asked_song(s: State) -> Option<lxsdk.Song> {
+    if s.play_for is .Some(song) { .Some(song.clone()) } else { s.play_hit.clone() }
+}
+
+/// Searches the next platform for a copy of the song on its way (job 28, poll_copy). `why` is the reason its own platform gave nothing, kept the
+/// first time for the message at the end. False when no platform is left. A song without a known singer has no copy, since its name alone is no
+/// proof, and the name of a file on the user's own server is sent nowhere.
+pub fn find_copy(mut s: State, why: str) -> bool needs { lxsdk.Native } {
+    if s.play_for is .None {
+        s.play_for = s.play_hit.clone()
+        s.play_why = why.clone()
+    }
+    let .Some(song) = s.play_for.clone() else { return false }
+    let track = track_of_song(song)
+    if !is_platform(song.platform) || singer_keys(song.singer).is_empty() { return false }
+    while s.copy_next < COPY_PLATFORMS.len() {
+        let platform = COPY_PLATFORMS[s.copy_next]
+        s.copy_next += 1
+        // Migu has no link of its own here, so without a source a copy there would not play either.
+        if platform == song.platform || (platform == "mg" && source_offering(s.sources, platform, asked_qualitys(s)) is .None) { continue }
+        if !lxsdk.begin_search(platform, song_query(track)) { return false }
+        s.job = 28
+        set_note(mut s, t(s.lang, "正在${platform_label(platform, s.lang)}找这首歌…", "Looking for this song on ${platform_label(platform, s.lang)}…"))
+        return true
+    }
+    false
+}
+
+/// The songs a platform found (job 28): the copy among them is asked for as any song is, and without one the next platform is searched.
+priv fn poll_copy(mut s: State) -> bool needs { lxsdk.Native } {
+    copies_came(mut s, lxsdk.poll(COPY_PLATFORMS[s.copy_next - 1]))
+}
+
+priv fn copies_came(mut s: State, reply: lxsdk.Reply) -> bool needs { lxsdk.Native } {
+    if reply is .Pending { return false }
+    if reply is .Songs { list } && s.play_for is .Some(song) && copy_of(track_of_song(song), list) is .Some(i) {
+        s.play_fails = Vec.new()
+        if begin_link(mut s, list[i]) { return false }
+    }
+    give_up(mut s, "")
+}
+
+/// Ends a play or a download that failed, once no other platform has the song either. `why` is the reason, for the one on the song's own platform.
+pub fn give_up(mut s: State, why: str) -> bool needs { lxsdk.Native } {
+    if find_copy(mut s, why) { return false }
+    let first = s.play_why.clone()
+    play_done(mut s, if s.copy_next == 0 { first } else { t(s.lang, "$first（其他平台也取不到）", "$first (nor could other platforms)") })
+}

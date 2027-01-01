@@ -12,7 +12,7 @@ test "a wav knows its length, plays and pauses" {
         assert !s.playing()
         s.play()?
         assert s.playing()
-        s.pause()?
+        s.pause()
         assert !s.playing()
         s.close()
         e.close()
@@ -70,6 +70,90 @@ test "volume zero makes the engine silent" {
     }
 }
 
+/// The left side of the next `blocks` blocks of 512 frames.
+priv fn heard(e: Engine, blocks: u64) -> Vec<f32> needs { playback.Native } fails { playback.Error } {
+    let buf: Vec<f32> = Vec.filled(blocks * 1024, 0.0)
+    assert e.read(mut buf)? == blocks * 512
+    let left: Vec<f32> = Vec.with_capacity(blocks * 512)
+    for i in 0..blocks * 512 { left.push(buf[i * 2]) }
+    left
+}
+
+/// Whether `have` is the song `plain` from frame `at` on, each frame at the level `level` gives it.
+priv fn follows(have: Vec<f32>, plain: Vec<f32>, at: u64, level: |u64| -> f64) -> bool {
+    for i in 0..have.len() {
+        let off = have[i].to_f64() - plain[at + i].to_f64() * level(i)
+        if off > 0.0001 || off < -0.0001 { return false }
+    }
+    true
+}
+
+/// The half of a cosine that leads from 0 to 1 over `frames`, at its frame `i` (from 0).
+priv fn rise(i: u64, frames: u64) -> f64 {
+    if i + 1 >= frames { return 1.0 }
+    0.5 - 0.5 * (3.141592653589793 * (i + 1).to_f64() / frames.to_f64()).cos()
+}
+
+test "a pause can fade out, and the song waits where it has become silent; playing on can fade in" {
+    provide { playback.Native } {
+        let whole = Engine.offline(44100)?
+        let all = Sound.open(whole, fixture("tone.wav"))?
+        all.play()?
+        let plain = heard(whole, 86)?
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.play()?
+        assert follows(heard(e, 10)?, plain, 0, |_i| 1.0)
+        // 100 ms are 4410 frames, which end in the ninth block.
+        s.pause(100)
+        assert !s.playing()
+        assert follows(heard(e, 9)?, plain, 10 * 512, |i| 1.0 - rise(i, 4410))
+        let at = s.position_ms()
+        assert at == 19 * 512 * 1000 / 44100
+        for x in heard(e, 4)? { assert x == 0.0 }
+        assert s.position_ms() == at && !s.at_end()
+        s.play(50)?
+        assert s.playing()
+        assert follows(heard(e, 6)?, plain, 19 * 512, |i| rise(i, 2205))
+        // Overtaken on its way down, it goes up again from where it was, in the part of the time that is left.
+        s.pause(100)
+        assert follows(heard(e, 4)?, plain, 25 * 512, |i| 1.0 - rise(i, 4410))
+        let low = 1.0 - rise(4 * 512 - 1, 4410)
+        s.play(100)?
+        let span = ((1.0 - low) * 4410.0).to_u64()
+        assert span > 1500 && span < 2500
+        assert follows(heard(e, 8)?, plain, 29 * 512, |i| low + (1.0 - low) * rise(i, span))
+        // Without a time both are at once.
+        s.pause()
+        for x in heard(e, 2)? { assert x == 0.0 }
+        s.play()?
+        assert follows(heard(e, 2)?, plain, 37 * 512, |_i| 1.0)
+        s.close()
+        e.close()
+        all.close()
+        whole.close()
+    }
+}
+
+test "a song that ends while a pause fades it out has not ended for the app until it plays on" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.seek_ms(900)?
+        s.play()?
+        let _ = heard(e, 2)?
+        s.pause(750)
+        let _ = heard(e, 40)?
+        assert !s.at_end() && !s.playing()
+        s.play(500)?
+        let buf: Vec<f32> = Vec.filled(2048, 0.0)
+        let _ = e.read(mut buf)?
+        assert s.at_end()
+        s.close()
+        e.close()
+    }
+}
+
 test "flac decodes to the same length as the wav" {
     provide { playback.Native } {
         let d = Decoder.open(fixture("tone.flac"))?
@@ -109,6 +193,22 @@ test "a missing file is an error, not a crash" {
     provide { playback.Native } {
         let r = try Decoder.open("app/playback/testdata/no-such-file.wav")
         assert r.is_err()
+    }
+}
+
+test "a file that says it plays at 0 Hz is an error, not a crash" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (path, song) = (std.path.join(t.path(), "a.flac"), std.sys.Fs.read(fixture("tone.flac"))?)
+        // The 20 bits of the rate, in the first block of a FLAC file.
+        song[18] = 0
+        song[19] = 0
+        song[20] &= 15
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(44100)?
+        assert (try Sound.open(e, path)).is_err() && (try Sound.open_growing(e, path, song.len())).is_err()
+        e.close()
     }
 }
 
@@ -176,6 +276,153 @@ test "a song at its own rate is the file, sample for sample" {
     }
 }
 
+/// Six seconds of the tone as one WAV file.
+priv fn six_seconds() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let one = std.sys.Fs.read(fixture("tone.wav"))?
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(one[0..44])
+    for _ in 0..6 { out.push_bytes(one[44..one.len()]) }
+    for i in 0u64..4 {
+        out[4 + i] = ((out.len() - 8) >> (i * 8) & 255).to_u8()
+        out[40 + i] = ((out.len() - 44) >> (i * 8) & 255).to_u8()
+    }
+    out
+}
+
+/// Puts `bytes` at the end of the file, as a download does; Fs.write would put a new file in its place.
+priv fn come(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+// Windows opens a file that is being written to only for a program that allows the writing.
+test "a file that is still being written to can be measured and read, and plays" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (path, song) = (std.path.join(t.path(), "a.part"), six_seconds()?)
+        std.sys.Fs.write(path, song[0..300_000].to_vec())?
+        let curl = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move curl)
+        assert file_len(path) == 300_000 && file_info(path)?.rate == 44100 && lossless_bits(path) == 16
+        let e = Engine.offline(44100)?
+        let s = Sound.open_growing(e, path, song.len())?
+        s.close()
+        e.close()
+        assert (try file_info(t.path())).is_err() && file_len(std.path.join(t.path(), "none")) == 0
+    }
+}
+
+test "a song plays while its file still comes, waits where the file ends, and goes on sample for sample once more has come" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (path, song) = (std.path.join(t.path(), "a.part"), six_seconds()?)
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(44100)?
+        let whole = Sound.open(e, path)?
+        whole.play()?
+        let plain = heard(e, 516)?
+        whole.close()
+
+        std.sys.Fs.write(path, song[0..300_000].to_vec())?
+        let s = Sound.open_growing(e, path, song.len())?
+        assert s.length_ms() == 6000
+        s.play()?
+        assert follows(heard(e, 50)?, plain, 0, |_| 1.0) && !s.waiting()
+        let _ = heard(e, 100)?
+        assert s.waiting() && s.playing() && !s.at_end()
+        let at = s.position_ms()
+        assert at > 500 && at < 1700
+        for x in heard(e, 10)? { assert x == 0.0 }
+        assert s.position_ms() == at
+
+        // The download ends and its file gets its name while the song is open.
+        come(path, song[300_000..song.len()])?
+        std.sys.Fs.rename(path, std.path.join(t.path(), "a"))?
+        let rest = heard(e, 100)?
+        assert !s.waiting()
+        let first = at * 441 / 10
+        let found = false
+        for f in first..first + 46 { if follows(rest, plain, f, |_| 1.0) { found = true } }
+        assert found
+        s.close()
+        e.close()
+    }
+}
+
+test "a place the file has not come to yet is waited for, and a file with too little in it does not open" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (path, song) = (std.path.join(t.path(), "a.part"), six_seconds()?)
+        let e = Engine.offline(44100)?
+        std.sys.Fs.write(path, song)?
+        let whole = Sound.open(e, path)?
+        whole.play()?
+        let plain = heard(e, 400)?
+        whole.close()
+
+        std.sys.Fs.write(path, song[0..20].to_vec())?
+        assert file_len(path) == 20 && file_len("$path.none") == 0
+        assert (try Sound.open_growing(e, path, song.len())).is_err()
+        assert (try Sound.open_growing(e, "app/aac/testdata/sine441.m4a", 100_000)).is_err()
+        std.sys.Fs.write(path, song[0..300_000].to_vec())?
+        let s = Sound.open_growing(e, path, song.len())?
+        s.seek_ms(4000)?
+        s.play()?
+        for x in heard(e, 10)? { assert x == 0.0 }
+        assert s.waiting() && s.position_ms() == 4000
+        s.pause()
+        assert !s.waiting()
+        s.play()?
+        come(path, song[300_000..song.len()])?
+        assert follows(heard(e, 50)?, plain, 176_400, |_| 1.0)
+        s.close()
+        e.close()
+    }
+}
+
+test "an AAC song plays from its start at once, waits where it is not decoded yet, and goes on sample for sample as more of it is" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (path, one) = (std.path.join(t.path(), "a.aac"), std.sys.Fs.read("app/aac/testdata/enc48.adts")?)
+        let song: Vec<u8> = Vec.new()
+        for _ in 0..10 { song.push_bytes(one) }
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(48000)?
+        let whole = Sound.open(e, path)?
+        while whole.rest is .Some(_) { whole.decode_on(20) }
+        whole.play()?
+        let plain = heard(e, 601)?
+        assert whole.at_end()
+        whole.close()
+
+        let s = Sound.open(e, path)?
+        assert s.rest is .Some(_) && s.length_ms() == 6400
+        s.play()?
+        assert follows(heard(e, 100)?, plain, 0, |_| 1.0) && !s.waiting()
+        let _ = heard(e, 200)?
+        let at = s.position_ms()
+        assert s.waiting() && s.playing() && !s.at_end() && at > 1500 && at < 3000
+        for x in heard(e, 10)? { assert x == 0.0 }
+        assert s.position_ms() == at
+        // A place further on than that is waited for too.
+        s.seek_ms(5000)?
+        for x in heard(e, 10)? { assert x == 0.0 }
+        assert s.waiting() && s.position_ms() == 5000
+        while s.rest is .Some(_) { s.decode_on(1) }
+        assert follows(heard(e, 100)?, plain, 240_000, |_| 1.0) && !s.waiting()
+        s.seek_ms(at)?
+        assert follows(heard(e, 100)?, plain, at * 48, |_| 1.0)
+        s.close()
+        e.close()
+    }
+}
+
 test "file_info reads the rate and the format of a file" {
     provide { playback.Native } {
         let w = file_info(fixture("tone.wav"))?
@@ -184,6 +431,39 @@ test "file_info reads the rate and the format of a file" {
         let f = file_info(fixture("tone.flac"))?
         assert f.rate == 44100
     }
+}
+
+test "a file without loss is known by its first bytes, whatever its name, with the bits of its samples" {
+    provide { playback.Native } {
+        assert lossless_bits(fixture("tone.flac")) == 16 && lossless_bits(fixture("tone.wav")) == 16
+        assert lossless_bits(fixture("tone.mp3")) == 0 && lossless_bits(fixture("missing.flac")) == 0 && lossless_bits("") == 0
+    }
+    // The start of a FLAC file of 24 bits at 96 kHz: the block that describes the song starts at byte 8, the rate at byte 18.
+    let flac = starting("fLaC")
+    flac[18] = 23
+    flac[19] = 112
+    flac[20] = 3
+    flac[21] = 112
+    assert kept_bits(flac) == 24
+    // A WAV file of 24 bits, an ADPCM one, which has lost sound, and an AIFF file of 24 bits.
+    let wav = starting("RIFF....WAVEfmt ")
+    wav[34] = 24
+    assert kept_bits(wav) == 24
+    wav[34] = 4
+    assert kept_bits(wav) == 0
+    let aiff = starting("FORM....AIFFCOMM")
+    aiff[27] = 24
+    assert kept_bits(aiff) == 24
+    // A WAV file whose first chunk is another one says nothing about its bits here: 16 are the least it has.
+    assert kept_bits(starting("RIFF....WAVEJUNK")) == 16
+    assert kept_bits(flac[0..12]) == 0 && kept_bits(flac[0..0]) == 0
+}
+
+/// 36 bytes, the first of them those of `words`.
+priv fn starting(words: str) -> Vec<u8> {
+    let bytes: Vec<u8> = std.bytes.of_str(words)
+    while bytes.len() < 36 { bytes.push(0) }
+    bytes
 }
 
 test "an offline engine keeps its engine for a song, and is never exclusive" {
@@ -250,6 +530,33 @@ test "a band at or above half the engine rate is left out, so a low-rate song st
             rounds += 1
         }
         s.close()
+        e.close()
+    }
+}
+
+test "a file whose samples are no number, or far too large, does not silence the songs after it while the equalizer is on" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // The tone with its samples said to be floats of 32 bits: no number, without end, and 1e38, in turn.
+        let (path, song) = (std.path.join(t.path(), "a.wav"), std.sys.Fs.read(fixture("tone.wav"))?)
+        for (i, b) in [(20u64, 3u8), (28, 0x20), (29, 0x62), (30, 5), (32, 8), (34, 32)] { song[i] = b }
+        let bad: Vec<u8> = [0, 0, 0xC0, 0x7F, 0, 0, 0x80, 0x7F, 0x99, 0x76, 0x96, 0x7E]
+        for i in 44..song.len() { song[i] = bad[(i - 44) % 12] }
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(44100)?
+        for band in 0u64..10 { e.set_eq(band, 12.0)? }
+        for file in [path.clone(), fixture("sine62.wav")] {
+            let s = Sound.open(e, file)?
+            s.play()?
+            let most: f32 = 0.0
+            for x in heard(e, 20)? {
+                assert x > -1000.0 && x < 1000.0
+                if x > most { most = x }
+            }
+            assert (most > 0.1) == (file != path)
+            s.close()
+        }
         e.close()
     }
 }

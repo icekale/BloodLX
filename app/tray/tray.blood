@@ -1,5 +1,5 @@
-/// The tray icon: a click shows the window, its menu plays, pauses and skips, and closing the window hides it to the tray. It also takes the
-/// files dropped on the window, and keeps the app to one copy.
+/// The tray icon: a click shows the window, its menu plays, pauses and skips, and closing the window hides it to the tray, unless told not to. It also moves the
+/// window, which has no title bar of its own, takes the files dropped on it, and keeps the app to one copy.
 namespace tray
 
 /// Called at start, before anything is read or opened. When another copy is open here, its window is shown, it gets `paths`, and the answer
@@ -16,14 +16,74 @@ pub fn add(english: bool) -> bool needs { Native } {
     Native.add(if english { 1u32 } else { 0u32 }) == 1u32
 }
 
+/// The left button went down where the app draws nothing to press: the window moves with the pointer until it goes up. The second press of a
+/// double click makes the window fill the screen, or go back to its size.
+/// shortcut: Windows moves it in a loop of its own, so until the button goes up the app draws nothing and starts no next song, upgrade when
+/// pkg/ui takes a place of the page for the title bar.
+pub fn drag() needs { Native } {
+    Native.drag()
+}
+
+/// Whether nobody sees the window, as it is hidden to the tray or minimized.
+/// shortcut: never on macOS, where the app goes on drawing for a window in the Dock, upgrade when that is felt on a battery.
+pub fn away() -> bool needs { Native } {
+    Native.away() == 1u32
+}
+
+/// Whether the system lays a material behind the window that shows where the app draws nothing: Mica, which Windows has from version 11 22H2 on.
+pub fn glass() -> bool needs { Native } {
+    Native.glass() == 1u32
+}
+
+/// Lays acrylic behind the window in place of Mica, or Mica again. Called after `add`, on a system with `glass`; elsewhere it does nothing.
+pub fn set_acrylic(on: bool) needs { Native } {
+    Native.set_acrylic(if on { 1u32 } else { 0u32 })
+}
+
 /// Takes the icon off the notification area.
 pub fn remove() needs { Native } {
     Native.remove()
 }
 
-/// The menu follows the interface language.
+/// Where the window stands while it is neither maximized nor minimized, in pixels of the screen, and whether it is maximized.
+@derive(Copy, Eq)
+@repr(C)
+pub struct Place {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub zoomed: bool = false
+}
+
+/// The window's place, also while it is hidden or minimized.
+/// shortcut: None on macOS, where the app opens its window in the middle each time, upgrade when somebody can try it there.
+pub fn place() -> Option<Place> needs { Native } {
+    let at = Place {}
+    if Native.place(mut at) == 1u32 { .Some(at) } else { .None }
+}
+
+/// Puts the window where an earlier run left it. When no screen shows that place any more, or hardly, the window comes to the middle of one,
+/// and it is never larger than that. Called after `add`, before the window shows its first picture.
+pub fn set_place(at: Place) needs { Native } {
+    Native.set_place(at)
+}
+
+/// The three buttons under the picture of the window that the taskbar shows: the song before, play or pause, the next one. They press the media
+/// keys; without `songs` to play they are off. Called at every turn of the loop, it does something only when one of the two has changed.
+/// shortcut: only Windows has them, upgrade when somebody can try the menu of the Dock on macOS.
+pub fn set_buttons(songs: bool, sounds: bool) needs { Native } {
+    Native.set_buttons(if songs { 1u32 } else { 0u32 }, if sounds { 1u32 } else { 0u32 })
+}
+
+/// The menu and the buttons follow the interface language.
 pub fn set_english(english: bool) needs { Native } {
     Native.set_english(if english { 1u32 } else { 0u32 })
+}
+
+/// Whether closing the window hides it while the icon is shown, as it does from the start, or ends the app.
+pub fn set_hides(on: bool) needs { Native } {
+    Native.set_hides(if on { 1u32 } else { 0u32 })
 }
 
 /// The files and folders dropped on the window, or sent by a second start, since the last call. A posted hotkey, id 4, says when there are some.
@@ -32,9 +92,33 @@ pub fn take_paths() -> Vec<str> needs { Native } {
     if n == 0 { return [] }
     let buf: Vec<u8> = Vec.filled(n, 0u8)
     Native.paths_take(mut buf)
+    split(buf)
+}
+
+/// The texts in `bytes`, each with a 0 byte after it.
+priv fn split(bytes: [u8]) -> Vec<str> {
     let out: Vec<str> = []
-    for p in std.text.split(std.text.from_utf8_lossy(buf), "\0") {
+    for p in std.text.split(std.text.from_utf8_lossy(bytes), "\0") {
         if !p.is_empty() { out.push(p.clone()) }
     }
     out
+}
+
+/// The names of the fonts this system has, each once and in order, as `ui.Window.font` takes them. Empty where there is no list here.
+pub fn fonts() -> Vec<str> needs { Native } {
+    let buf: Vec<u8> = Vec.filled(1 << 18, 0u8)
+    let n = Native.fonts(mut buf)
+    let all = split(buf[..n])
+    all.sort_by_key(|name| std.text.lower(name))
+    let out: Vec<str> = []
+    for name in all { if out.is_empty() || std.text.lower(out[out.len() - 1]) != std.text.lower(name) { out.push(name.clone()) } }
+    out
+}
+
+/// `bytes` read as GB 18030, which holds all of GBK: what the tags and texts of old Chinese files are in. `None` when they are not.
+pub fn from_gbk(bytes: [u8]) -> Option<str> needs { Native } {
+    if bytes.is_empty() || bytes.len() > 1 << 24 { return .None }
+    let out: Vec<u8> = Vec.filled(bytes.len() * 2, 0u8)
+    let n = Native.from_gbk(bytes, mut out)
+    if n == 0 || n > out.len() { .None } else { try std.text.from_utf8_slice(out[..n]) }
 }

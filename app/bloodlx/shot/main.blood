@@ -9,9 +9,9 @@ pub const SHOT_SPARK_POS_MS: u64 = 22700
 /// The track that plays in the shots: the second line of queue.tsv, whose lyric is song.lrc.
 pub const SHOT_AT: u64 = 1
 /// The track with no .lrc beside it whose online lyric is shot: the third line of queue.tsv, and the position in its lyric, in ms,
-/// at the line "The last ferry leaves on the tide" (12.50 s), sung.
+/// at the line "The last ferry leaves on the tide" (12.50 s), half sung: in the middle of "leaves".
 pub const SHOT_ONLINE_AT: u64 = 2
-pub const SHOT_ONLINE_MS: u64 = 12600
+pub const SHOT_ONLINE_MS: u64 = 14200
 /// The track whose picture is shot: the fourth line of queue.tsv, Paper Kites, with fixtures/kites/cover.jpg beside it. No other shot
 /// plays it, so their pictures keep the placeholder.
 pub const SHOT_COVER_AT: u64 = 3
@@ -21,7 +21,7 @@ pub const SHOT_NONE_AT: u64 = 4
 /// `bloodlx_shot OUT_DIR FIXTURE_DIR`: writes library, play-lyric, play-stage, play-stage-steps, play-stage-tilt, play-up-next, play-cover and the lyric glide .bgra into OUT_DIR.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        provide { ui.WindowHost } {
+        provide { ui.WindowHost, playback.Native, tray.Native } {
             let out = (std.sys.Env.arg(0)) ?? ""
             let fixtures = (std.sys.Env.arg(1)) ?? ""
             if out.is_empty() || fixtures.is_empty() {
@@ -33,16 +33,20 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("bloodlx_shot: no tracks in ${fixtures}/queue.tsv")
                 return 2u8
             }
-            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, false, 0), out, "library") { return 1u8 }
-            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 0), out, "play-lyric") { return 1u8 }
-            let large = shot_state(tracks.clone(), bloodlx.Page.Local, true, 0)
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, false, .Lyrics), out, "library") { return 1u8 }
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, .Lyrics), out, "play-lyric") { return 1u8 }
+            let large = shot_state(tracks.clone(), bloodlx.Page.Local, true, .Lyrics)
             large.lyric_size = 38
             large.show_translation = false
+            // The header shows while its popover is open.
+            large.now.pop = true
             if !render(mut large, out, "play-lyric-large") { return 1u8 }
-            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), out, "play-stage") { return 1u8 }
-            if !render(mut in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), bloodlx.STYLE_STEPS, SHOT_POS_MS), out, "play-stage-steps") { return 1u8 }
-            if !render(mut in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), bloodlx.STYLE_TILT, SHOT_SPARK_POS_MS), out, "play-stage-tilt") { return 1u8 }
-            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 2), out, "play-up-next") { return 1u8 }
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, .Stage), out, "play-stage") { return 1u8 }
+            let steps = in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, .Stage), bloodlx.STYLE_STEPS, SHOT_POS_MS)
+            steps.now.pop = true
+            if !render(mut steps, out, "play-stage-steps") { return 1u8 }
+            if !render(mut in_style(shot_state(tracks.clone(), bloodlx.Page.Local, true, .Stage), bloodlx.STYLE_TILT, SHOT_SPARK_POS_MS), out, "play-stage-tilt") { return 1u8 }
+            if !render(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, .Queue), out, "play-up-next") { return 1u8 }
             if !render(mut cover_shot_state(tracks.clone()), out, "play-cover") { return 1u8 }
             let online = fixture_online(fixtures)
             if !render(mut lyric_shot_state(tracks.clone(), SHOT_ONLINE_AT, SHOT_ONLINE_MS, bloodlx.OnlineLyric { lines: online, note: "" }), out, "play-lyric-online") { return 1u8 }
@@ -58,75 +62,111 @@ pub fn main() -> u8 {
             if !render(mut charts_shot_state(), out, "charts") { return 1u8 }
             if !render(mut lists_shot_state(), out, "lists") { return 1u8 }
             if !render(mut lists_open_shot_state(), out, "lists-open") { return 1u8 }
-            if !render(mut settings_shot_state(0), out, "settings") { return 1u8 }
-            // The number is the group's tab place in settings_group_label: 0 General, 1 Sources, 2 Playback, 3 Lyrics, 4 Remote, 5 Shortcuts, 6 Equalizer.
-            if !render(mut settings_shot_state(2), out, "settings-playback") { return 1u8 }
-            if !render(mut settings_shot_state(3), out, "settings-lyric") { return 1u8 }
-            if !render(mut settings_shot_state(4), out, "settings-remote") { return 1u8 }
-            if !render(mut settings_shot_state(5), out, "settings-keys") { return 1u8 }
-            if !render(mut settings_shot_state(6), out, "settings-eq") { return 1u8 }
-            if !render(mut sources_shot_state(false, 0), out, "sources") { return 1u8 }
-            if !render(mut sources_shot_state(true, 3), out, "sources-import") { return 1u8 }
-            if !render(mut sources_shot_state(false, 6), out, "sources-result") { return 1u8 }
+            if !render(mut settings_shot_state(), out, "settings") { return 1u8 }
+            if !render(mut at_group(settings_shot_state(), "eq"), out, "settings-eq") { return 1u8 }
+            if !render(mut at_group(settings_shot_state(), "webdav"), out, "settings-remote") { return 1u8 }
+            if !render(mut at_group(settings_shot_state(), "keys"), out, "settings-keys") { return 1u8 }
+            if !render(mut at_group(sources_shot_state(false, 0), "sources"), out, "sources") { return 1u8 }
+            if !render(mut at_group(sources_shot_state(true, 3), "sources"), out, "sources-import") { return 1u8 }
+            if !render(mut at_group(sources_shot_state(false, 6), "sources"), out, "sources-result") { return 1u8 }
             // The same pages in English: the language is the one setting that changes them.
-            if !render(mut english(shot_state(tracks.clone(), bloodlx.Page.Local, false, 0)), out, "library-en") { return 1u8 }
-            if !render(mut english(shot_state(tracks.clone(), bloodlx.Page.Local, true, 0)), out, "play-lyric-en") { return 1u8 }
+            if !render(mut english(shot_state(tracks.clone(), bloodlx.Page.Local, false, .Lyrics)), out, "library-en") { return 1u8 }
+            if !render(mut english(shot_state(tracks.clone(), bloodlx.Page.Local, true, .Lyrics)), out, "play-lyric-en") { return 1u8 }
             let charts_en = english(charts_shot_state())
-            charts_en.board_note = "流行指数榜 has 3 songs."
             if !render(mut charts_en, out, "charts-en") { return 1u8 }
             if !render(mut english(lists_shot_state()), out, "lists-en") { return 1u8 }
-            if !render(mut english(settings_shot_state(0)), out, "settings-en") { return 1u8 }
-            if !render(mut english(sources_shot_state(true, 3)), out, "sources-import-en") { return 1u8 }
-            // The Love table, seven columns, at the start size beside the panel. Then the minimum window, 900 x 560, where the panel is a drawer
-            // over the page while it is open: the drawer's own picture, and the pages with the panel shut.
+            if !render(mut english(settings_shot_state()), out, "settings-en") { return 1u8 }
+            if !render(mut english(at_group(sources_shot_state(true, 3), "sources")), out, "sources-import-en") { return 1u8 }
+            // The Love table, seven columns, at the start size. Then the pages in the minimum window, 880 x 580.
             if !render(mut love_shot_state(tracks.clone()), out, "love") { return 1u8 }
             if !render(mut search_shot_state(tracks.clone()), out, "search") { return 1u8 }
             if !render(mut search_loading_shot_state(tracks.clone()), out, "search-loading") { return 1u8 }
-            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, false, 0), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-library") { return 1u8 }
-            if !render_at(mut panel_shut(shot_state(tracks.clone(), bloodlx.Page.Local, false, 0)), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-library-shut") { return 1u8 }
-            if !render_at(mut panel_shut(love_shot_state(tracks.clone())), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-love") { return 1u8 }
-            if !render_at(mut panel_shut(lists_shot_state()), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-lists") { return 1u8 }
-            if !render_at(mut panel_shut(charts_shot_state()), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-charts") { return 1u8 }
-            if !render_at(mut panel_shut(settings_shot_state(0)), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-settings") { return 1u8 }
-            if !render_at(mut panel_shut(english(settings_shot_state(0))), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-settings-en") { return 1u8 }
-            if !render_at(mut panel_shut(settings_shot_state(5)), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-settings-keys") { return 1u8 }
-            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 0), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-lyric") { return 1u8 }
-            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 1), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-stage") { return 1u8 }
-            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, 2), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-up-next") { return 1u8 }
-            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, bloodlx.WALL_TAB), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-wall") { return 1u8 }
+            if !render(mut search_start_shot_state(tracks.clone()), out, "search-start") { return 1u8 }
+            if !render(mut square_shot_state(), out, "square") { return 1u8 }
+            for what in OVER_SHOTS {
+                if !render(mut over_shot_state(tracks.clone(), what), out, what) { return 1u8 }
+                if !render_at(mut over_shot_state(tracks.clone(), what), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-$what") { return 1u8 }
+            }
+            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, false, .Lyrics), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-library") { return 1u8 }
+            if !render_at(mut love_shot_state(tracks.clone()), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-love") { return 1u8 }
+            if !render_at(mut lists_shot_state(), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-lists") { return 1u8 }
+            if !render_at(mut charts_shot_state(), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-charts") { return 1u8 }
+            if !render_at(mut settings_shot_state(), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-settings") { return 1u8 }
+            if !render_at(mut english(settings_shot_state()), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-settings-en") { return 1u8 }
+            if !render_at(mut at_group(settings_shot_state(), "keys"), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-settings-keys") { return 1u8 }
+            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, .Lyrics), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-lyric") { return 1u8 }
+            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, .Stage), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-stage") { return 1u8 }
+            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, .Queue), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-up-next") { return 1u8 }
+            if !render_at(mut shot_state(tracks.clone(), bloodlx.Page.Local, true, .Wall), bloodlx.WIN_MIN_W, bloodlx.WIN_MIN_H, out, "narrow-play-wall") { return 1u8 }
             0u8
         }
     }
 }
 
-/// The recommended page: the sort tabs, and five song lists as covers (fixed, as QQ Music gives them; the last two are examples to fill the row).
+/// The home page: five playlists (fixed, as QQ Music gives them; the last two are examples to fill the rows).
 priv fn lists_shot_state() -> bloodlx.State {
-    let s = bloodlx.State { page: bloodlx.Page.Discover }
-    s.lists.push(lxsdk.SongList { id: "9402769600", name: "包好听的呀！你想听的热歌我都有", author: "柳京熙", play_count: "358万", img: "" })
-    s.lists.push(lxsdk.SongList { id: "8427764649", name: "海外爆火神曲·Internet Hits", author: "欧美报刊亭", play_count: "1.3亿", img: "" })
-    s.lists.push(lxsdk.SongList { id: "889313269", name: "小众特供：藏在港乐里的前卫迷幻风", author: "曦雨儿", play_count: "56.6万", img: "" })
-    s.lists.push(lxsdk.SongList { id: "1", name: "示例歌单四", author: "示例", play_count: "1万", img: "" })
-    s.lists.push(lxsdk.SongList { id: "2", name: "示例歌单五：一个比较长的名字用来看换行的效果", author: "示例", play_count: "2万", img: "" })
+    let s = bloodlx.State { page: bloodlx.Page.Home }
+    s.net.picks.take(shot_lists(), 1)
     s
 }
 
-/// The recommended page with one list open: its songs, and the chip that saves them as a playlist (fixed songs, as QQ Music gives them).
+priv fn shot_lists() -> Vec<bloodlx.Head> {
+    [
+        shot_list("9402769600", "包好听的呀！你想听的热歌我都有", "柳京熙", "358万")
+        shot_list("8427764649", "海外爆火神曲·Internet Hits", "欧美报刊亭", "1.3亿")
+        shot_list("889313269", "小众特供：藏在港乐里的前卫迷幻风", "曦雨儿", "56.6万")
+        shot_list("1", "示例歌单四", "示例", "1万")
+        shot_list("2", "示例歌单五：一个比较长的名字用来看换行的效果", "示例", "2万")
+    ]
+}
+
+/// The playlist square with the same five playlists and a few of its tags.
+priv fn square_shot_state() -> bloodlx.State {
+    let s = bloodlx.State { page: bloodlx.Page.Square }
+    for name in ["国语", "英语", "粤语", "流行", "轻音乐", "民谣"] { s.net.hot_tags.push(lxsdk.Tag { id: name.clone(), name: name.clone() }) }
+    s.net.tags.take([lxsdk.TagGroup { name: "语种", tags: s.net.hot_tags.clone() }], 1)
+    s.net.square.take(shot_lists(), 1)
+    s
+}
+
+priv fn shot_list(id: str, name: str, by: str, plays: str) -> bloodlx.Head {
+    bloodlx.Head { kind: bloodlx.Kind.List, id: id.clone(), name: name.clone(), by: by.clone(), plays: plays.clone() }
+}
+
+/// A playlist's page: the head with its buttons, and its songs.
 priv fn lists_open_shot_state() -> bloodlx.State {
-    let s = bloodlx.State { page: bloodlx.Page.Discover, list_open: true, list_name: "包好听的呀！你想听的热歌我都有" }
-    s.list_songs.push(lxsdk.Song { platform: "tx", songmid: "1", name: "白日梦醒", singer: "陈小春", album: "白日梦醒", interval: "03:13", tiers: "128k 320k flac", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
-    s.list_songs.push(lxsdk.Song { platform: "tx", songmid: "2", name: "心动一半", singer: "Gareth.T", album: "心动一半", interval: "03:53", tiers: "128k 320k flac", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
-    s.list_songs.push(lxsdk.Song { platform: "tx", songmid: "3", name: "好想好想", singer: "古巨基", album: "新白娘子传奇", interval: "03:35", tiers: "128k 320k flac", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+    let s = bloodlx.State { page: bloodlx.Page.Shelf, shelf: bloodlx.Shelf { head: shot_list("9402769600", "包好听的呀！你想听的热歌我都有", "柳京熙", "358万") } }
+    s.shelf.songs.take(shot_songs(), 1)
     s
 }
 
-/// The settings page of a group, with a WebDAV server filled in: an example address and a made-up login, not the user's.
-priv fn settings_shot_state(group: u64) -> bloodlx.State {
-    bloodlx.State { page: bloodlx.Page.Settings, settings_group: group, eq: [4.0, 3.0, 1.5, 0.0, -1.0, -1.5, 0.0, 2.0, 3.0, 4.0], webdav: bloodlx.Webdav { url: "https://dav.example.com/music/", user: "demo", password: "demo-pass" } }
+/// Three songs, as QQ Music gives them.
+priv fn shot_songs() -> Vec<bloodlx.Track> {
+    [
+        shot_song("1", "白日梦醒", "陈小春", "白日梦醒", 193000)
+        shot_song("2", "心动一半", "Gareth.T", "心动一半", 233000)
+        shot_song("3", "好想好想", "古巨基", "新白娘子传奇", 215000)
+    ]
 }
 
-/// The sources page with three example sources (made-up names, not real ones), and with `importing` a candidate waiting for install, so its step shows.
+priv fn shot_song(id: str, name: str, singer: str, album: str, ms: u64) -> bloodlx.Track {
+    bloodlx.Track { id: "tx:$id", name: name.clone(), singer: singer.clone(), album: album.clone(), source: "tx", interval_ms: ms, path: "", tiers: "128k 320k flac" }
+}
+
+/// The settings page, with a WebDAV server filled in: an example address and a made-up login, not the user's.
+priv fn settings_shot_state() -> bloodlx.State {
+    bloodlx.State { page: bloodlx.Page.Settings, eq: [4.0, 3.0, 1.5, 0.0, -1.0, -1.5, 0.0, 2.0, 3.0, 4.0], webdav: bloodlx.Webdav { url: "https://dav.example.com/music/", user: "demo", password: "demo-pass" } }
+}
+
+/// The settings of `s`, scrolled to the group `key`.
+priv fn at_group(move s: bloodlx.State, key: str) -> bloodlx.State {
+    s.prefs.to_group = key.clone()
+    s
+}
+
+/// The sources in the settings, three examples (made-up names, not real ones), and with `importing` a candidate waiting for install, so its step shows.
 priv fn sources_shot_state(importing: bool, step: u64) -> bloodlx.State {
-    let s = bloodlx.State { page: bloodlx.Page.Settings, settings_group: 1, platform_id: "kw" }
+    let s = bloodlx.State { page: bloodlx.Page.Settings, platform_id: "kw" }
     s.sources.push(bloodlx.Source { path: "sources/example-a.js", name: "示例音源 A", version: "1.2", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k", "flac"] }, lxsdk.Offer { platform: "tx", qualitys: ["128k", "320k"] }] })
     s.sources.push(bloodlx.Source { path: "sources/example-b.js", name: "示例音源 B", version: "0.9", enabled: false, offers: [lxsdk.Offer { platform: "wy", qualitys: ["320k"] }] })
     s.sources.push(bloodlx.Source { path: "sources/example-c.js", name: "示例音源 C", version: "2.0", offers: [lxsdk.Offer { platform: "tx", qualitys: ["128k"] }], last_error: "取地址：启动超时" })
@@ -137,15 +177,17 @@ priv fn sources_shot_state(importing: bool, step: u64) -> bloodlx.State {
     s
 }
 
-/// The leaderboards page: the board list, and the songs of the board picked (fixed songs, as QQ Music gives them).
+/// The charts: the first four, one with its first songs, and five that stand under 「全部榜单」. None has a picture, so its name stands for it.
 priv fn charts_shot_state() -> bloodlx.State {
-    let s = bloodlx.State { page: bloodlx.Page.Discover, board_name: "流行指数榜", board_note: "「流行指数榜」共 3 首。" }
-    s.boards.push(lxsdk.Board { bangid: "4", name: "流行指数榜" })
-    s.boards.push(lxsdk.Board { bangid: "26", name: "热歌榜" })
-    s.boards.push(lxsdk.Board { bangid: "27", name: "新歌榜" })
-    s.board_songs.push(lxsdk.Song { platform: "tx", songmid: "1", name: "白日梦醒", singer: "陈小春", album: "白日梦醒", interval: "03:13", tiers: "128k 320k flac", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
-    s.board_songs.push(lxsdk.Song { platform: "tx", songmid: "2", name: "心动一半", singer: "Gareth.T", album: "心动一半", interval: "03:53", tiers: "128k 320k flac", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
-    s.board_songs.push(lxsdk.Song { platform: "tx", songmid: "3", name: "好想好想", singer: "古巨基", album: "新白娘子传奇", interval: "03:35", tiers: "128k 320k flac", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+    let s = bloodlx.State { page: bloodlx.Page.Charts }
+    let first: Vec<lxsdk.BoardSong> = [lxsdk.BoardSong { name: "白日梦醒", singer: "陈小春" }, lxsdk.BoardSong { name: "心动一半", singer: "Gareth.T" }, lxsdk.BoardSong { name: "好想好想", singer: "古巨基" }]
+    s.net.boards.take([lxsdk.Board { bangid: "4", name: "流行指数榜", songs: first }, lxsdk.Board { bangid: "26", name: "热歌榜" }, lxsdk.Board { bangid: "27", name: "新歌榜" }], 1)
+    for name in ["网络歌曲榜", "内地榜", "欧美榜", "影视金曲榜", "国风热歌榜", "动漫音乐榜"] {
+        let b = s.net.boards.list[1].clone()
+        b.bangid = name.clone()
+        b.name = name.clone()
+        s.net.boards.list.push(b)
+    }
     s
 }
 
@@ -173,61 +215,53 @@ priv fn fixture_tracks(dir: str) -> Vec<bloodlx.Track> needs { std.sys.Fs } {
 
 /// The app state a shot shows: the queue with the fixture track playing at SHOT_POS_MS, its lyric read the way the app reads it,
 /// the page under the play page, and the play page's state.
-priv fn shot_state(tracks: Vec<bloodlx.Track>, page: bloodlx.Page, now_open: bool, tab: u64) -> bloodlx.State needs { std.sys.Fs } {
-    let s = bloodlx.State { page: page, library: tracks.clone(), queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_AT) }, position_ms: SHOT_POS_MS, now_open: now_open, now_tab: tab }
+priv fn shot_state(tracks: Vec<bloodlx.Track>, page: bloodlx.Page, now_open: bool, pane: bloodlx.NowPane) -> bloodlx.State needs { std.sys.Fs, std.sys.Env, tray.Native } {
+    let s = bloodlx.State { page: page, library: tracks.clone(), queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_AT) }, position_ms: SHOT_POS_MS, now_open: now_open, now: bloodlx.Now { pane } }
     bloodlx.refresh_lyric(mut s)
     s
 }
 
 /// The play page on the track whose picture is beside it, with the songs to play next shown: the picture is drawn on the page and in the bar.
-priv fn cover_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs } {
-    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_COVER_AT) }, position_ms: SHOT_POS_MS, now_open: true, now_tab: 2 }
+priv fn cover_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs, std.sys.Env, tray.Native } {
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_COVER_AT) }, position_ms: SHOT_POS_MS, now_open: true, now: bloodlx.Now { pane: .Queue } }
     bloodlx.refresh_lyric(mut s)
     s
 }
 
-/// The online lyric of the fixture song in fixtures/online: its text and its translation, read the way the app reads a platform's answer.
+/// The online lyric of the fixture song in fixtures/online: its text, its translation and its text with the times of the words, read the way the app
+/// reads a platform's answer.
 priv fn fixture_online(dir: str) -> Vec<bloodlx.LrcLine> needs { std.sys.Fs } {
     let text: Option<str> = try std.sys.Fs.read_text("${dir}/online/lyric.lrc")
     let tr: Option<str> = try std.sys.Fs.read_text("${dir}/online/tlyric.lrc")
-    bloodlx.online_lines(text ?? "", tr ?? "")
+    let timed: Option<str> = try std.sys.Fs.read_text("${dir}/online/lxlyric.lrc")
+    bloodlx.online_lines(text ?? "", tr ?? "", timed ?? "")
 }
 
 /// The lyric tab of the song at place `at` in the queue, at song position `ms`, once `o` has come for it: the app reads the song, finds no
 /// .lrc beside it, and then shows the online lyric as show_online_lyric does.
-priv fn lyric_shot_state(tracks: Vec<bloodlx.Track>, at: u64, ms: u64, move o: bloodlx.OnlineLyric) -> bloodlx.State needs { std.sys.Fs } {
-    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(at) }, position_ms: ms, now_open: true, now_tab: 0 }
+priv fn lyric_shot_state(tracks: Vec<bloodlx.Track>, at: u64, ms: u64, move o: bloodlx.OnlineLyric) -> bloodlx.State needs { std.sys.Fs, std.sys.Env, tray.Native } {
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(at) }, position_ms: ms, now_open: true }
     bloodlx.refresh_lyric(mut s)
-    let path = s.lrc_path.clone()
+    let path = s.lrc_key.clone()
     bloodlx.show_online_lyric(mut s, path, move o)
     s
 }
 
-/// The play page on the song at place `at`, which has no picture of its own, with the picture fixtures/online/cover.jpg held for the song
-/// at place `held_for`: the search found it, and it is kept for that song. Equal places give the picture on its own song; another place
-/// gives the placeholder, as a picture that arrives after the song changed does.
-priv fn online_cover_shot_state(tracks: Vec<bloodlx.Track>, fixtures: str, at: u64, held_for: u64) -> bloodlx.State needs { std.sys.Fs } {
-    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(at) }, position_ms: SHOT_POS_MS, now_open: true, now_tab: 2 }
-    let bytes: Vec<u8> = match try std.sys.Fs.read("${fixtures}/online/cover.jpg") {
-        .Ok(b) => b
-        .Err(_) => Vec.new()
-    }
-    s.online_covers.insert(tracks[held_for].path.clone(), bytes)
+/// The play page on the song at place `at`, which has no picture of its own, after the search has found fixtures/online/cover.jpg for the song
+/// at place `held_for`. Equal places give the picture on its own song; another place gives the placeholder, as a picture that arrives after the
+/// song changed does.
+priv fn online_cover_shot_state(tracks: Vec<bloodlx.Track>, fixtures: str, at: u64, held_for: u64) -> bloodlx.State needs { std.sys.Fs, std.sys.Env, tray.Native } {
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(at) }, position_ms: SHOT_POS_MS, now_open: true, now: bloodlx.Now { pane: .Queue } }
+    s.queue.tracks[held_for].img = "${fixtures}/online/cover.jpg"
     bloodlx.refresh_lyric(mut s)
     s
 }
 
 /// The play page on the wall tab, with the song at SHOT_AT playing and marked. Its covers are those beside the songs (kites has one); with
-/// `online`, the song at SHOT_ONLINE_AT has the picture fixtures/online/cover.jpg held for it, as the online search would hold it.
-priv fn wall_shot_state(tracks: Vec<bloodlx.Track>, fixtures: str, online: bool) -> bloodlx.State needs { std.sys.Fs } {
-    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_AT) }, position_ms: SHOT_POS_MS, now_open: true, now_tab: bloodlx.WALL_TAB }
-    if online {
-        let bytes: Vec<u8> = match try std.sys.Fs.read("${fixtures}/online/cover.jpg") {
-            .Ok(b) => b
-            .Err(_) => Vec.new()
-        }
-        s.online_covers.insert(tracks[SHOT_ONLINE_AT].path.clone(), bytes)
-    }
+/// `online`, the search has found fixtures/online/cover.jpg for the song at SHOT_ONLINE_AT.
+priv fn wall_shot_state(tracks: Vec<bloodlx.Track>, fixtures: str, online: bool) -> bloodlx.State needs { std.sys.Fs, std.sys.Env, tray.Native } {
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_AT) }, position_ms: SHOT_POS_MS, now_open: true, now: bloodlx.Now { pane: .Wall } }
+    if online { s.queue.tracks[SHOT_ONLINE_AT].img = "${fixtures}/online/cover.jpg" }
     bloodlx.refresh_lyric(mut s)
     s
 }
@@ -240,35 +274,71 @@ priv fn english(move s: bloodlx.State) -> bloodlx.State {
 }
 
 /// The Love page with the fixture songs loved, so its table shows them, the song at SHOT_AT playing.
-priv fn love_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs } {
-    let s = shot_state(tracks.clone(), bloodlx.Page.Love, false, 0)
+priv fn love_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs, tray.Native, std.sys.Env } {
+    let s = shot_state(tracks.clone(), bloodlx.Page.Love, false, .Lyrics)
     s.loved = tracks.clone()
     s
 }
 
-/// The search page: five example hits from Kuwo as the song table, the note that counts them, and the panel open.
-priv fn search_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs } {
-    let s = shot_state(tracks, bloodlx.Page.Search, false, 0)
+/// The search page on its first tab: an artist of the name searched for, five example songs from Kuwo, and two albums.
+priv fn search_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs, tray.Native, std.sys.Env } {
+    let s = shot_state(tracks, bloodlx.Page.Search, false, .Lyrics)
+    let found: Vec<bloodlx.Track> = Vec.new()
     for i in 0u64..5u64 {
-        s.hits.push(lxsdk.Song { platform: "kw", songmid: "${i}", name: "示例歌曲${i + 1}", singer: "示例歌手", album: "示例专辑", interval: "03:41", tiers: "128k 320k flac", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+        found.push(bloodlx.Track { id: "kw:$i", name: "示例歌曲${i + 1}", singer: "示例歌手", album: "示例专辑", source: "kw", interval_ms: 221_000, path: "", tiers: "128k 320k flac" })
     }
-    s.note = "找到 5 首。"
+    s.query = "示例"
+    s.net.find.words = "示例"
+    s.net.find.songs.take(found, 1)
+    s.net.find.artists.take([bloodlx.Head { kind: bloodlx.Kind.Artist, id: "1", name: "示例" }], 1)
+    s.net.find.albums.take([shot_album("1", "示例专辑", "2023-05-12"), shot_album("2", "第二张示例专辑", "2021-11-02")], 1)
     s
 }
 
-/// The search page while its request runs: the note says so, and the table's titles and placeholder rows wait for the hits.
-priv fn search_loading_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs } {
-    let s = shot_state(tracks, bloodlx.Page.Search, false, 0)
-    s.job = 1
-    s.note = "正在搜索…"
+priv fn shot_album(id: str, name: str, date: str) -> bloodlx.Head {
+    bloodlx.Head { kind: bloodlx.Kind.Album, id: id.clone(), name: name.clone(), by: "示例歌手", date: date.clone() }
+}
+
+/// The search page before a search: the last searches beside the hot ones.
+priv fn search_start_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs, tray.Native, std.sys.Env } {
+    let s = shot_state(tracks, bloodlx.Page.Search, false, .Lyrics)
+    s.searches = ["示例", "Paper Kites", "一次比较长的示例搜索"]
+    s.net.hot.take(["热门示例一", "热门示例二", "热门示例三", "热门示例四", "热门示例五"], 1)
     s
 }
 
-/// The same state with the play panel shut, so a narrow window shows the page with no drawer over it.
-priv fn panel_shut(move s: bloodlx.State) -> bloodlx.State {
-    let out = s
-    out.panel_open = false
-    out
+/// The tab 单曲 while its question is on its way: grey rows wait for the songs.
+priv fn search_loading_shot_state(tracks: Vec<bloodlx.Track>) -> bloodlx.State needs { std.sys.Fs, tray.Native, std.sys.Env } {
+    let s = shot_state(tracks, bloodlx.Page.Search, false, .Lyrics)
+    s.query = "示例"
+    s.net.find.words = "示例"
+    s.find_tab = .Songs
+    s.net.find.songs.load = .Coming
+    s
+}
+
+/// What lies over the page, each at both sizes: a song's menu with the playlists it can go to, the question for a new playlist's name, the bars
+/// of batch selection, and the short messages.
+pub const OVER_SHOTS: [str; 4] = ["song-menu", "new-playlist", "batch", "toasts"]
+
+/// The tab 单曲 of the search page with one of OVER_SHOTS over it, opened by the messages the keys and clicks of the app send.
+priv fn over_shot_state(tracks: Vec<bloodlx.Track>, what: str) -> bloodlx.State needs { std.sys.Fs, playback.Native, tray.Native, std.sys.Env } {
+    let s = search_shot_state(tracks)
+    s.find_tab = .Songs
+    s.mine.push(bloodlx.UserList { name: "示例歌单" })
+    match what {
+        "song-menu" => {
+            bloodlx.update(mut s, .RowMenu(.Page, 1, 660.0, 300.0))
+            for key in [bloodlx.MenuKey.End, bloodlx.MenuKey.Right] { bloodlx.update(mut s, .Layer(.Menu(.Key(key, 580.0)))) }
+        }
+        "new-playlist" => bloodlx.update(mut s, .Layer(.Ask(.NewList)))
+        "batch" => for i in [0u64, 2, 3] { bloodlx.update(mut s, .Mark(.Row(i))) }
+        _ => {
+            bloodlx.say(mut s, "已添加 3 首到下一首播放")
+            bloodlx.say(mut s, "下载完成")
+        }
+    }
+    s
 }
 
 /// The same state with the stage in style `style`, at song position `ms`, as the stage tab shows it when the style is chosen.
@@ -276,31 +346,52 @@ priv fn in_style(move s: bloodlx.State, style: u64, ms: u64) -> bloodlx.State {
     let out = s
     out.stage_style = style
     out.position_ms = ms
+    out.now.sparks = ms == SHOT_SPARK_POS_MS
     out
 }
 
-/// Draws one frame of `s` at the start size, 1180 x 760, and writes it to `out`/`name`.bgra. `render_at` draws another size.
-priv fn render(mut s: bloodlx.State, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+/// Draws one frame of `s` at the start size, 1180 x 780, and writes it to `out`/`name`.bgra. `render_at` draws another size.
+priv fn render(mut s: bloodlx.State, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, tray.Native } {
     render_at(mut s, bloodlx.WINDOW_W, bloodlx.WINDOW_H, out, name)
 }
 
 /// Draws one frame of `s` in a window `w` x `h` points, at 1x, so its size in pixels is the window's size in points, and writes it to `out`/`name`.bgra.
 /// The window loads the picture of the song first, as the app does. Returns false, with the reason on stderr, when the host cannot draw.
-priv fn render_at(mut s: bloodlx.State, w: f32, h: f32, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+priv fn render_at(mut s: bloodlx.State, w: f32, h: f32, out: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, tray.Native } {
     let sh = ui.Window.open(w, h, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so ${name} is not drawn; see tools/bloodlx-shot/README.md")
         return false
     }
     defer sh.close()
-    bloodlx.refresh_cover(mut s, sh.host_handle())
-    bloodlx.load_wall(mut s, sh.host_handle())
+    settle(mut s, sh.host_handle(), ui.Size { w, h })
     let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(w, h)
     // shortcut: transitions snap, so a shot is the page at rest and never a frame in the middle of a move; upgrade when a shot must show a transition.
     scene.prefer(ui.MotionPref.Instant)
     let kind = scene.step_host_with(s, mut sh, bloodlx.draw)
+    // What the app learns from a frame before it draws the next: how far a page scrolls, and where the group of the settings lies.
+    if bloodlx.learn(mut s, scene) {
+        scene.invalidate()
+        kind = scene.step_host_with(s, mut sh, bloodlx.draw)
+    }
+    if bloodlx.frost_step(mut s, scene, sh.host_handle()) {
+        scene.invalidate()
+        kind = scene.step_host_with(s, mut sh, bloodlx.draw)
+    }
     let _ = sh.present_offscreen(mut scene, kind, true)
     write_frame(mut sh, out, name)
+}
+
+/// What the window does for the play page in its loop: it loads the covers and makes the backdrop of the playing song's. The song is new only once.
+/// A cover's address is a file's path here.
+priv fn settle(mut s: bloodlx.State, host: u64, win: ui.Size = ui.Size { w: bloodlx.WINDOW_W, h: bloodlx.WINDOW_H }) needs { std.sys.Fs, ui.WindowHost, tray.Native } {
+    for want in bloodlx.covers_shown(s, win) {
+        bloodlx.pics_load(mut s.pics, want.img, want.size, host)
+    }
+    let _ = bloodlx.keep_grain(mut s.pics, host, 1.0)
+    bloodlx.now_tick(mut s, host, 1000000000)
+    let _ = bloodlx.now_shown(mut s, win)
+    while bloodlx.wall_step(mut s, host, win) {}
 }
 
 /// The position the lyric glide starts from: the line Every is sung from 26.8 s, so the window moves on from Gulls.
@@ -308,7 +399,7 @@ pub const GLIDE_POS_MS: u64 = 27000
 
 /// The lyric window moving on, from Gulls to Every: drawn at the change, 100 ms later and 250 ms later, on the app's motion clock.
 /// shortcut: the clock is set by hand at each picture, so the pictures are the window at those three moments, not a run of the app; upgrade when a shot can step the app's own clock.
-priv fn render_glide(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+priv fn render_glide(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, tray.Native, std.sys.Env } {
     let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so the lyric glide is not drawn; see tools/bloodlx-shot/README.md")
@@ -316,10 +407,11 @@ priv fn render_glide(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.s
     }
     defer sh.close()
     let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
-    let before = shot_state(tracks.clone(), bloodlx.Page.Local, true, 0)
-    let after = shot_state(tracks, bloodlx.Page.Local, true, 0)
+    let before = shot_state(tracks.clone(), bloodlx.Page.Local, true, .Lyrics)
+    let after = shot_state(tracks, bloodlx.Page.Local, true, .Lyrics)
     after.position_ms = GLIDE_POS_MS
-    bloodlx.refresh_cover(mut after, sh.host_handle())
+    settle(mut before, sh.host_handle())
+    settle(mut after, sh.host_handle())
     glide_step(mut scene, mut sh, mut before, 1000000000)
     glide_step(mut scene, mut sh, mut after, 1000000000)
     if !write_frame(mut sh, out, "play-lyric-glide-0") { return false }
@@ -329,14 +421,13 @@ priv fn render_glide(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.s
     write_frame(mut sh, out, "play-lyric-glide-250")
 }
 
-/// The middle of the cover's flight, 91 ms after the play page opens: the spring (COVER_SPRING, 340 ms, critically damped) is half way there.
+/// The middle of the way up, 91 ms after the play page opens: the spring (COVER_SPRING, 340 ms, critically damped) is half way there.
 pub const FLY_MID_NS: u64 = 91000000
 
-/// The play page opening on the lyric tab with the cover flying from the bar: drawn as it opens, at the middle of the flight, and at rest, 3 s on, once
-/// the page's own slide has settled.
+/// The play page opening on the lyric tab, out of the cover in the bar: drawn as it opens, half way up, and at rest, 3 s on.
 /// The rest is the play-lyric shot, pixel for pixel.
-/// shortcut: the clock is set by hand at each picture, as the lyric glide's is, so the pictures are the flight at those moments and not a run of the app, upgrade when a shot can step the app's own clock.
-priv fn render_fly(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+/// shortcut: the clock is set by hand at each picture, as the lyric glide's is, so the pictures are the way up at those moments and not a run of the app, upgrade when a shot can step the app's own clock.
+priv fn render_fly(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, tray.Native, std.sys.Env } {
     let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so the cover flight is not drawn; see tools/bloodlx-shot/README.md")
@@ -344,8 +435,9 @@ priv fn render_fly(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys
     }
     defer sh.close()
     let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
-    let shut = shot_state(tracks.clone(), bloodlx.Page.Local, false, 0)
-    let opened = shot_state(tracks, bloodlx.Page.Local, true, 0)
+    let shut = shot_state(tracks.clone(), bloodlx.Page.Local, false, .Lyrics)
+    let opened = shot_state(tracks, bloodlx.Page.Local, true, .Lyrics)
+    settle(mut opened, sh.host_handle())
     glide_step(mut scene, mut sh, mut shut, 1000000000)
     glide_step(mut scene, mut sh, mut opened, 1000000000)
     if !write_frame(mut sh, out, "play-lyric-fly-0") { return false }
@@ -355,18 +447,18 @@ priv fn render_fly(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys
     write_frame(mut sh, out, "play-lyric-fly-rest")
 }
 
-/// The play page on the lyric tab of the song with a picture, Paper Kites, open or shut: the picture is beside the song, and the page's lyric
-/// is the song's own, which has none, so the pane shows its reason.
-priv fn cover_lyric_state(tracks: Vec<bloodlx.Track>, open: bool) -> bloodlx.State needs { std.sys.Fs } {
-    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_COVER_AT) }, position_ms: SHOT_POS_MS, now_open: open, now_tab: 0 }
+/// The play page on the lyric tab of the song with a picture, Paper Kites, open or shut: the picture is beside the song. It has no lyric of its own,
+/// so the pane shows the bars that wait for one from online.
+priv fn cover_lyric_state(tracks: Vec<bloodlx.Track>, open: bool) -> bloodlx.State needs { std.sys.Fs, std.sys.Env, tray.Native } {
+    let s = bloodlx.State { queue: bloodlx.Queue { tracks: tracks.clone(), at: .Some(SHOT_COVER_AT) }, position_ms: SHOT_POS_MS, now_open: open }
     bloodlx.refresh_lyric(mut s)
     s
 }
 
-/// The cover of the song with a picture flying from the bar as its play page opens: drawn at the middle of the flight, and at rest, 3 s on.
+/// The same for the song with a picture: drawn half way up, and at rest, 3 s on.
 /// The rest is the play-cover-lyric shot, pixel for pixel.
-/// shortcut: the clock is set by hand at each picture, as the placeholder's flight is, so the pictures are the flight at those moments and not a run of the app, upgrade when a shot can step the app's own clock.
-priv fn render_fly_cover(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+/// shortcut: the clock is set by hand at each picture, as above, upgrade when a shot can step the app's own clock.
+priv fn render_fly_cover(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, tray.Native, std.sys.Env } {
     let sh = ui.Window.open(bloodlx.WINDOW_W, bloodlx.WINDOW_H, bloodlx.app_name(), ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("bloodlx_shot: the window host could not open an offscreen surface, so the picture's flight is not drawn; see tools/bloodlx-shot/README.md")
@@ -376,8 +468,8 @@ priv fn render_fly_cover(tracks: Vec<bloodlx.Track>, out: str) -> bool needs { s
     let scene: ui.Scene<bloodlx.Msg> = ui.Scene.new(bloodlx.WINDOW_W, bloodlx.WINDOW_H)
     let shut = cover_lyric_state(tracks.clone(), false)
     let opened = cover_lyric_state(tracks, true)
-    bloodlx.refresh_cover(mut shut, sh.host_handle())
-    bloodlx.refresh_cover(mut opened, sh.host_handle())
+    settle(mut shut, sh.host_handle())
+    settle(mut opened, sh.host_handle())
     glide_step(mut scene, mut sh, mut shut, 1000000000)
     glide_step(mut scene, mut sh, mut opened, 1000000000)
     glide_step(mut scene, mut sh, mut opened, 1000000000 + FLY_MID_NS)

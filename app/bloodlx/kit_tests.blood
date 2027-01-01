@@ -1,0 +1,115 @@
+namespace bloodlx
+
+test "a part scrolls between its first line and its last, and gives way when its content gets shorter" {
+    let p = Pane {}
+    // Until it has been drawn nobody knows how long it is, so it stays at its start.
+    p.take(.By(500.0))
+    assert p.y == 0.0
+    p.take(.Fits(1000.0))
+    p.take(.By(99.0))
+    p.take(.By(99.0))
+    assert p.y == 198.0 && !pane_ends(p)
+    p.take(.By(-500.0))
+    assert p.y == 0.0
+    p.take(.To(5000.0))
+    assert p.y == 1000.0 && pane_ends(p)
+    p.take(.Fits(300.0))
+    assert p.y == 300.0
+}
+
+test "the thumb of a scrollbar is let go with the button, also when its page was covered meanwhile" {
+    provide { playback.Native, ui.WindowHost } {
+        let s = State { page: .Local, library: many_songs(200) }
+        let (w, sh): (ui.Scene<Msg>, ui.Window) = (ui.Scene.new(WINDOW_W, WINDOW_H), ui.Window.headless(ui.tokens.Theme.Dark))
+        settle_page(mut w, mut sh, mut s)
+        live(mut w, mut sh, mut s, ui.Input.Move { x: 600.0, y: 400.0 })
+        let (x, y) = middle(w, Area.Page.id().child("bar").child("bar-track").child("bar-thumb"))
+        for (kind, by) in [(ui.engine.EV_MOVE, 0.0f32), (ui.engine.EV_DOWN, 0.0), (ui.engine.EV_MOVE, 40.0)] {
+            point_with(mut w, mut sh, mut s, kind, x, y + by, 0, ui.Mods {})
+            lay_out(mut w, mut sh, s)
+        }
+        assert s.panes[Area.Page.ix()].y > 100.0 && s.panes[Area.Page.ix()].grip is .Some(_)
+        // The play page covers it, by a key.
+        s.now_open = true
+        for now in [20u64, 2000, 2020] { draw_at(mut w, mut sh, s, now) }
+        assert w.rect_of(Area.Page.id()) is .None
+        point_with(mut w, mut sh, mut s, ui.engine.EV_UP, x, y + 40.0, 0, ui.Mods {})
+        s.now_open = false
+        lay_out(mut w, mut sh, s)
+        let _ = learn(mut s, w)
+        assert s.panes[Area.Page.ix()].grip is .None
+    }
+}
+
+test "the pill leaves a row when the wheel moves the rows under the pointer" {
+    let p = Pane { most: 1000.0 }
+    p.take(.Over(3))
+    assert p.hot && p.row == 3
+    p.take(.By(99.0))
+    assert !p.hot && p.row == 3
+    p.take(.Over(5))
+    p.take(.Out)
+    assert !p.hot && p.row == 5
+}
+
+test "what the wheel brings under a resting pointer does not light up until it has rested, or the pointer moves" {
+    let p = Pane { most: 1000.0 }
+    p.take(.By(99.0))
+    let first = p.run
+    p.take(.By(99.0))
+    p.take(.Rest(first))
+    assert p.turned
+    p.take(.Rest(p.run))
+    assert !p.turned
+    for moved in [PaneMsg.Over(2), .Out] {
+        p.take(.By(99.0))
+        assert p.turned
+        p.take(moved)
+        assert !p.turned
+    }
+}
+
+test "a heart drops and swings back past its size as Lilt's do, more softly in a row and hardly when it is taken back" {
+    // When it is smallest and largest, in ms, and how large Lilt's is then.
+    for (loved, lag, low_at, low, high_at, high) in [
+        (true, 0.044f32, 79.0f32, 0.46f32, 359.0f32, 1.14f32)
+        (true, 0.1, 109.0, 0.61, 419.0, 1.09)
+        (false, 0.044, 79.0, 0.86, 359.0, 1.035)
+    ] {
+        assert heart_size(0.0, loved, lag) == 1.0
+        assert std.f32.abs(heart_size(low_at / 1000.0, loved, lag) - low) < 0.03
+        assert std.f32.abs(heart_size(high_at / 1000.0, loved, lag) - high) < 0.01
+        assert std.f32.abs(heart_size(1.05, loved, lag) - 1.0) < 0.005
+    }
+}
+
+test "only the heart that was pressed swells, for a second, and a song liked by a key makes none swell" {
+    provide { playback.Native } {
+        let s = State { queue: Queue { tracks: many_songs(2), at: .Some(0) } }
+        let heart = ui.key("a heart")
+        s.pressed = heart
+        update(mut s, .Love(1))
+        s.pressed = ui.Id.none()
+        assert s.popped.of == heart && s.popped.loved && s.popped.at == 1
+        s.popped.tick(5_000_000_000)
+        assert s.popped.at == 5_000_000_000 && s.popped.age(5_500_000_000) == 0.5
+        s.popped.tick(6_100_000_000)
+        assert s.popped.at == 0
+        s.ring = heart
+        update(mut s, .Love(1))
+        assert s.popped.of == heart && !s.popped.loved
+        s.popped = Popped {}
+        update(mut s, .Layer(.LoveNow))
+        assert s.popped.at == 0 && s.loved.len() == 1
+    }
+}
+
+test "of a long list only the rows in view are drawn, and those behind the strip and the player bar" {
+    assert rows_shown(100, 54.0, 0.0, 400.0) == (0u64, 9u64)
+    assert rows_shown(100, 54.0, 540.0, 400.0) == (9u64, 19u64)
+    // The last rows, a list shorter than the view, one that has not come into view yet, and an empty one.
+    assert rows_shown(100, 54.0, 5000.0, 400.0) == (91u64, 100u64)
+    assert rows_shown(3, 54.0, 0.0, 400.0) == (0u64, 3u64)
+    assert rows_shown(100, 54.0, -300.0, 400.0) == (0u64, 4u64)
+    assert rows_shown(0, 54.0, 0.0, 400.0) == (0u64, 0u64)
+}

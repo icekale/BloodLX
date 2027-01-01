@@ -1,0 +1,119 @@
+namespace bloodlx
+
+/// The window after `s` was drawn, and what its page drew behind the edges.
+priv fn behind_edges(mut w: ui.Scene<Msg>, mut s: State) -> Vec<Behind> {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    settle_page(mut w, mut sh, mut s)
+    lay_out(mut w, mut sh, s.clone())
+    seen_behind(w.slab.v.decl, w.slab.shown, beside_side(w.vp()), palette(s.is_dark).bg)
+}
+
+/// The liked songs, whose rows have covers in one colour each; the window holds that of song n as picture 100 + n.
+priv fn liked_covers(n: u64) -> State {
+    let s = State { page: .Love, loved: pictured(0, n) }
+    let wants: Vec<Wanted> = []
+    for tr in s.loved { wants.push(Wanted { img: tr.img.clone(), size: .Row }) }
+    let _ = pics_want(mut s.pics, wants, 0)
+    for i in 0..n {
+        hold(mut s.pics, Wanted { img: "p$i", size: .Row }, (100 + i).to_u32(), 1)
+        let _ = s.pics.few.insert((100 + i).to_u32(), image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] })
+    }
+    s
+}
+
+test "the glass is as bright over an empty page as Lilt's, and lets a little more than a sixth of a cover through" {
+    // Lilt's own pictures have the first of these colours.
+    for (dark, empty, over_black, over_white) in [(false, [255u8, 255, 255, 255], [212u8, 212, 212, 255], [255u8, 255, 255, 255]), (true, [24u8, 26, 25, 255], [21u8, 22, 22, 255], [64u8, 66, 65, 255])] {
+        let bg = palette(dark).bg
+        assert glass_over([numbers_of(bg)], bg) == empty
+        assert glass_over([[0.0, 0.0, 0.0]], bg) == over_black
+        assert glass_over([[1.0, 1.0, 1.0]], bg) == over_white
+    }
+}
+
+test "the covers behind the strip and the bar are laid on the map where the page drew them" {
+    let s = liked_covers(100)
+    s.panes[0].y = 1000.0
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let seen = behind_edges(mut w, mut s)
+    let main = beside_side(w.vp())
+    let map = map_of(seen, s.pics, main, 160)
+    let (strip, bar) = (0u64, 0u64)
+    for i in 0u64..100 {
+        let .Some(row) = w.rect_of(row_id(i)) else { continue }
+        let mid = row.y + row.h / 2.0
+        // Its cover is 40 points wide, and stands in the row's middle.
+        let place: Option<ui.Rect> = .None
+        for what in seen { if what is .Cover { all, pic, .. } && pic == (100 + i).to_u32() { place = .Some(all) } }
+        if mid > 86.0 && mid < WINDOW_H - 128.0 { assert place is .None; continue }
+        if mid < 0.0 || mid > WINDOW_H { continue }
+        assert place is .Some(at) && std.f32.abs(at.y + at.h / 2.0 - mid) < 0.01 && at.x > row.x && at.h == at.w
+        let .Some(at) = place else { continue }
+        let line = if mid < 60.0 { strip += 1; mid / CELL } else if mid > main.h - 102.0 { bar += 1; STRIP_CELLS.to_f32() + (mid - main.h) / CELL + BAR_CELLS.to_f32() } else { continue }
+        assert map[line.to_u64() * 160 + ((at.x + at.w / 2.0 - main.x) / CELL).to_u64()] == [1.0, 0.0, 0.0]
+    }
+    assert strip > 0 && bar > 0
+}
+
+test "the frosted edges are painted anew when the page scrolls or a cover comes, and not while nothing moves" {
+    let s = liked_covers(100)
+    s.panes[0].y = 1000.0
+    let first = behind_edges(mut ui.Scene.new(WINDOW_W, WINDOW_H), mut s)
+    assert first.len() > 8 && behind_edges(mut ui.Scene.new(WINDOW_W, WINDOW_H), mut s) == first
+    s.panes[0].y = 1001.0
+    assert behind_edges(mut ui.Scene.new(WINDOW_W, WINDOW_H), mut s) != first
+    s.panes[0].y = 1000.0
+    s.pics = Pics {}
+    assert behind_edges(mut ui.Scene.new(WINDOW_W, WINDOW_H), mut s) != first
+}
+
+test "a round shape is round on the map, and the numbers of its colour are those one sees" {
+    let main = ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 800.0 }
+    let disc = ui.Rect { x: 0.0, y: -84.0, w: 150.0, h: 150.0 }
+    let map = map_of([Behind.Flat { at: disc, all: disc, r: 75.0, ink: [1.0, 1.0, 1.0, 1.0] }], Pics {}, main, 100)
+    // The last row but one of the strip's cells is 9 points from the disc's foot, where it is 71 points wide.
+    let line: Vec<f32> = []
+    for x in 0u64..26 { line.push(map[9 * 100 + x][0]) }
+    assert line[5] == 0.0 && line[7] == 1.0 && line[17] == 1.0 && line[19] == 0.0
+    // Half of white over black is half as bright, and looks brighter than half: the numbers of sRGB tell what one sees.
+    let half = seen_ink(rgb(0x000000u32), rgb(0xffffffu32).with_alpha(0.5), 1.0)
+    assert half[0] == 1.0 && std.f32.abs(half[3] - 0.737) < 0.003
+}
+
+test "the page shows through the strip once it is scrolled, and through the bar until its end, with a hairline at each" {
+    for (y, above, below) in [(0.0f32, false, true), (300.0, true, true), (99999.0, true, false)] {
+        let s = State { page: .Love, loved: pictured(0, 100), frost: Frost { pic: ui.ImageId { raw: 9 }, cols: 160 } }
+        s.panes[0].y = y
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let _ = behind_edges(mut w, mut s)
+        // The springs start where the page stands: a window that is drawn for the first time.
+        let fresh: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        lay_out(mut fresh, mut sh, s)
+        let window = ui.Id.root().child("window")
+        let main = window.child("root").child("main")
+        let line = fresh.rect_of(window.child("edges").child("above").child("line"))
+        assert (line is .Some(_)) == above && (!above || line == .Some(ui.Rect { x: SIDEBAR_W + 1.0, y: STRIP_H + HAIR_OFF, w: WINDOW_W - SIDEBAR_W - 1.0, h: 0.5 }))
+        let line = fresh.rect_of(window.child("edges").child("below").child("line"))
+        assert (line is .Some(_)) == below && (!below || line == .Some(ui.Rect { x: SIDEBAR_W + 1.0, y: WINDOW_H - (BAR_H - HAIR_OFF) - 0.5, w: WINDOW_W - SIDEBAR_W - 1.0, h: 0.5 }))
+        // One picture has both: its head lies at the window's top, its foot at the window's foot.
+        let glass = fresh.rect_of(main.child("strip").child("frost").child("glass"))
+        assert (glass is .Some(_)) == above && (glass is .None || glass is .Some(at) && at.y == 0.0)
+        let glass = fresh.rect_of(main.child("bar").child("frost").child("glass"))
+        assert (glass is .Some(_)) == below && (glass is .None || glass is .Some(at) && at.y + at.h == WINDOW_H)
+    }
+}
+
+test "behind the strip of the search page nothing goes on, as its head stays in its place" {
+    let s = after_search(7, 9, 5)
+    s.panes[0].y = 200.0
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let seen = behind_edges(mut w, mut s)
+    let .Some(area) = w.rect_of(Area.Page.id()) else { assert false; return }
+    assert area.y > STRIP_H && seen.len() > 1
+    for what in seen[1..] {
+        let at = match what { .Flat { at, .. } => at, .Cover { at, .. } => at, .Net { .. } => continue }
+        assert at.y >= area.y
+    }
+    assert page_goes_on(State { page: .Search }) == (false, false)
+}

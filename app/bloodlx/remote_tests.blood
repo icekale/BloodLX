@@ -25,6 +25,19 @@ test "the address of a file carries the login, with its parts percent-encoded, a
     assert configured(open) && !configured(Webdav {}) && !configured(Webdav { url: "ftp://example.com/" })
 }
 
+test "an address works as it is typed, with spaces in it and round it, and so does a name that the server does not encode" {
+    let w = Webdav { url: " HTTP://192.168.1.5:5005/我的 音乐 " }
+    assert configured(w) && !configured(Webdav { url: "192.168.1.5:5005/music" })
+    let root = root_of(w.url)
+    assert root == "/我的 音乐" && url_of(w, root) == "HTTP://192.168.1.5:5005/%E6%88%91%E7%9A%84%20%E9%9F%B3%E4%B9%90"
+    assert url_of(w, "/a%20b/100% #1?.mp3") == "HTTP://192.168.1.5:5005/a%20b/100%25%20%231%3F.mp3"
+    // What is lawful in a path stays as the server wrote it.
+    assert url_of(w, "/Tom%20&%20Jerry's/(1)+[2];=,!~.mp3") == "HTTP://192.168.1.5:5005/Tom%20&%20Jerry's/(1)+%5B2%5D;=,!~.mp3"
+    let xml = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/我的 音乐/歌 1.mp3</D:href></D:response><D:response><D:href>/我的 音乐/._歌 1.mp3</D:href></D:response></D:multistatus>"
+    let list = entries_of(xml, "/%E6%88%91%E7%9A%84%20%E9%9F%B3%E4%B9%90/")
+    assert list.len() == 1 && list[0].name == "歌 1.mp3"
+}
+
 test "the folder a server starts in, and the folder above one, stay under the server's folder" {
     assert root_of("http://example.com:8384/main/") == "/main/"
     assert root_of("http://example.com:8384") == "/"
@@ -59,25 +72,67 @@ test "an entry with a relative, empty or outside href is left out of the folder'
     assert list.len() == 1 && list[0].name == "ok.mp3" && list[0].href == "/music/ok.mp3"
 }
 
-@tag("sdk-engine")
-test "a first listing that finds another request running waits for it, and starts nothing" {
-    provide { lxsdk.Native } {
-        let s = State {}
-        s.webdav = Webdav { url: "http://example.com:8384/" }
-        s.job = 5
-        assert !begin_remote(mut s, "/")
-        assert s.remote_wait && s.job == 5 && s.remote.is_empty()
-        assert s.remote_note == "上一个请求还没有结束，列表会在它结束后读取。"
+test "a folder waits in line behind the request that runs, once, and an answer counts only for the folder opened last" {
+    let s = State { page: .Remote, webdav: Webdav { url: "http://example.com:8384/" }, job: 5 }
+    need(mut s)
+    need(mut s)
+    assert s.remote.load == .Coming && s.remote.folders.is_empty() && s.net.wants == [Want.Folder("/")] && s.job == 5
+    open_folder(mut s, "/a/")
+    assert !useful(s, .Folder("/")) && useful(s, .Folder("/a/"))
+    // Without an address there is nothing to ask.
+    let none = State { page: .Remote }
+    need(mut none)
+    open_folder(mut none, "/")
+    assert none.remote.load == .None && none.net.wants.is_empty()
+}
+
+test "a folder's answer shows its folders and songs, and one that is no folder says so and can be asked again" {
+    let xml = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/m/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/m/b/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response><D:response><D:href>/m/a.mp3</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>"
+    let s = State { page: .Remote, webdav: Webdav { url: "http://example.com/m/" } }
+    need(mut s)
+    folder_arrived(mut s, "/m/", xml)
+    assert s.remote.load == .Here && s.remote.path == "/m/" && s.remote.folders.len() == 1 && s.remote.folders[0].href == "/m/b/"
+    let songs = table_list(s)
+    assert songs.len() == 1 && songs[0].id == "webdav:/m/a.mp3" && songs[0].name == "a" && songs[0].source == "webdav"
+    // Read again, the folder keeps its rows and its place until the answer is here.
+    s.panes[0].y = 90.0
+    open_folder(mut s, "/m/")
+    assert s.remote.load == .Coming && table_list(s).len() == 1 && s.panes[0].y == 90.0
+    // Another one begins empty and at the top.
+    open_folder(mut s, "/m/b/")
+    assert table_list(s).is_empty() && s.remote.folders.is_empty() && s.panes[0].y == 0.0
+    folder_arrived(mut s, "/m/b/", "<html>login</html>")
+    assert s.remote.load is .Failed(_) && s.remote.path == "/m/b/"
+    again(mut s, .Remote)
+    assert s.remote.load == .Coming && s.net.wants.contains(.Folder("/m/b/"))
+}
+
+test "a server that is not there or refuses is told in words, not in numbers" {
+    let s = State { lang: .En, remote: Remote { path: "/m/" } }
+    let refused = "The server refused access. Check the login in the settings"
+    for (why, words) in [
+        ("curl exit 7", "Can't reach the server. Check its address and your network"),
+        ("WebDAV HTTP 401", refused.clone()),
+        ("WebDAV HTTP 403", refused),
+        ("WebDAV HTTP 404", "The server has no such folder"),
+        ("WebDAV HTTP 502", "The server answered with an error: HTTP 502"),
+        ("No answer came", "No answer came"),
+    ] {
+        folder_failed(mut s, why)
+        assert s.remote.load == .Failed(words.clone()) && s.remote.path == "/m/"
     }
 }
 
-@tag("sdk-engine")
-test "a first listing that finds the same listing running starts nothing and does not wait for a second one" {
-    provide { lxsdk.Native } {
-        let s = State {}
-        s.webdav = Webdav { url: "http://example.com:8384/" }
-        s.job = 16
-        assert !begin_remote(mut s, "/")
-        assert !s.remote_wait && s.job == 16
-    }
+/// The names and paths on the way to the folder at `path`, in one line.
+priv fn way_words(url: str, path: str) -> str {
+    let out: Vec<str> = Vec.new()
+    for (name, at) in way_to(State { webdav: Webdav { url: url.clone() }, remote: Remote { path: path.clone() } }) { out.push("$name $at") }
+    std.text.join(out, ", ")
+}
+
+test "the way to a folder names each one from the server down to it, without the login" {
+    assert way_words("http://nas:5005/", "") == "nas:5005 /"
+    assert way_words("http://nas:5005/", "/") == "nas:5005 /"
+    assert way_words("http://nas/dav/", "/dav") == "nas /dav/"
+    assert way_words("https://me@nas/dav", "/dav/Pop%20Rock/1999/") == "nas /dav, Pop Rock /dav/Pop%20Rock/, 1999 /dav/Pop%20Rock/1999/"
 }

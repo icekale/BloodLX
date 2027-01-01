@@ -12,11 +12,12 @@ priv fn near_byte(a: u8, b: u8) -> bool {
     d <= 6
 }
 
-test "a picture's name ranks cover, folder, front, album as jpg, jpeg, png; any other name is none" {
+test "a picture's name ranks cover, folder, front, album as jpg, jpeg, png, webp; any other name is none" {
     assert cover_rank("cover.jpg") == .Some(0)
-    assert cover_rank("Folder.PNG") == .Some(5)
-    assert cover_rank("front.jpeg") == .Some(7)
-    assert cover_rank("album.png") == .Some(11)
+    assert cover_rank("cover.webp") == .Some(3)
+    assert cover_rank("Folder.PNG") == .Some(6)
+    assert cover_rank("front.jpeg") == .Some(9)
+    assert cover_rank("album.png") == .Some(14)
     assert cover_rank("song.jpg") == .None
     assert cover_rank("cover.gif") == .None
     assert cover_rank("cover.jpg.bak") == .None
@@ -39,6 +40,12 @@ test "a JPEG and a PNG from their files decode to RGBA8 of their size; text is n
         assert p.pixels[8] == 0 && p.pixels[9] == 0 && p.pixels[10] == 255 && p.pixels[11] == 255
         assert p.pixels[12] == 255 && p.pixels[15] == 128
 
+        // Some programs leave something after the end of a picture.
+        for name in ["cover.jpg", "cover.png"] {
+            let more = std.sys.Fs.read("app/bloodlx/testdata/$name")?
+            more.push_bytes(std.bytes.of_str("\0 more"))
+            assert is_some(decode_cover(more))
+        }
         assert !is_some(decode_cover(std.bytes.of_str("not a picture")))
     }
 }
@@ -58,18 +65,6 @@ test "the picture beside a song is the one in its folder that is named for a cov
     }
 }
 
-test "the cache rule: a song's picture is due when the song starts, and not again while that song plays" {
-    let s = State { queue: Queue { tracks: [Track { id: "a", name: "a", path: "music/a.flac" }, Track { id: "b", name: "b", path: "music/b.flac" }], at: .Some(0) } }
-    assert cover_due(s)
-    s.cover_path = "music/a.flac"
-    assert !cover_due(s)
-    s.queue.at = .Some(1)
-    assert cover_due(s)
-    s.cover_path = "music/b.flac"
-    assert !cover_due(s)
-    assert !cover_due(State {})
-}
-
 /// The number of pictures the window draws for `s`: the one on the play page and the one in the bar, as the window holds them.
 priv fn drawn_images(s: State) -> u64 {
     let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
@@ -86,10 +81,13 @@ priv fn one_song() -> Queue {
 }
 
 test "a held picture is drawn on the play page and in the bar; with none, the placeholder is drawn" {
-    let held = ui.ImageId { raw: 1u32 }
-    assert drawn_images(State { queue: one_song(), now_open: true, now_tab: 2, cover: .Some(held) }) == 2
-    assert drawn_images(State { queue: one_song(), cover: .Some(held) }) == 1
-    assert drawn_images(State { queue: one_song(), now_open: true, now_tab: 2 }) == 0
+    let held = Pics {}
+    let own = Wanted { img: "file:music/a.flac", size: .Row }
+    let _ = pics_want(mut held, [own.clone()], 0)
+    hold(mut held, own, 1, 36_864)
+    assert drawn_images(State { queue: one_song(), now_open: true, now: Now { pane: .Queue }, pics: held.clone() }) == 2
+    assert drawn_images(State { queue: one_song(), pics: held }) == 1
+    assert drawn_images(State { queue: one_song(), now_open: true, now: Now { pane: .Queue } }) == 0
 }
 
 test "a picture answered as hex text decodes to its picture, and text that is not a picture decodes to none" {
@@ -100,34 +98,3 @@ test "a picture answered as hex text decodes to its picture, and text that is no
     assert !is_some(decode_cover(lxsdk.hex_bytes("6e6f7420612070696374757265")))
 }
 
-test "a picture found online shows only on the song it was found for, and a song with none has none" {
-    let s = State { queue: Queue { tracks: [Track { id: "a", name: "a", path: "music/a.flac" }, Track { id: "b", name: "b", path: "music/b.flac" }], at: .Some(0) } }
-    // A picture that arrives for b while a plays is kept for b, and does not show on a.
-    s.online_covers.insert("music/b.flac", Vec.filled(3u64, 7u8))
-    assert online_cover(s).is_empty()
-    s.queue.at = .Some(1)
-    assert online_cover(s).len() == 3
-    s.online_covers.insert("music/b.flac", Vec.new())
-    assert online_cover(s).is_empty()
-    assert online_cover(State {}).is_empty()
-}
-
-test "a picture's colour is the one most of its saturated pixels share; a grey picture gives its average" {
-    let red: Vec<u8> = Vec.new()
-    for _ in 0..4 {
-        red.push(200u8)
-        red.push(40u8)
-        red.push(40u8)
-        red.push(255u8)
-    }
-    assert picture_tint(red) == 0xc82828u32
-    let grey: Vec<u8> = Vec.new()
-    for _ in 0..4 {
-        grey.push(128u8)
-        grey.push(128u8)
-        grey.push(128u8)
-        grey.push(255u8)
-    }
-    assert picture_tint(grey) == 0x808080u32
-    assert picture_tint(Vec.new()) == 0u32
-}

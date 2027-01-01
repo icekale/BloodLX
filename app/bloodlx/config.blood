@@ -34,24 +34,24 @@ fn theme_key(mode: ThemeMode) -> str {
     }
 }
 
-/// The page's name in config.json. Mine needs a list open, and Charts is the leaderboards on the recommended page, so both are saved as that page.
+/// The page's name in config.json. A playlist and a page of the network need more than their name to open again, so they are saved as the home page.
 fn page_key(p: Page) -> str {
     match p {
-        .Discover => "discover"
-        .Charts => "discover"
+        .Home | .Mine | .Shelf | .Square => "discover"
+        .Charts => "charts"
         .Search => "search"
         .Local => "local"
         .Remote => "remote"
         .Love => "love"
         .Recent => "recent"
         .Settings => "settings"
-        .Mine => "discover"
     }
 }
 
 /// The page named in config.json; a missing or unknown name opens the local music. The names of pages that moved open where they are now.
 fn page_of(key: str) -> Page {
-    if key == "discover" || key == "charts" { return .Discover }
+    if key == "discover" { return .Home }
+    if key == "charts" { return .Charts }
     if key == "sources" { return .Settings }
     if key == "search" { return .Search }
     if key == "remote" { return .Remote }
@@ -61,10 +61,14 @@ fn page_of(key: str) -> Page {
     .Local
 }
 
-/// Whether a message changes a saved setting. A song's start, and so the queue and its place, is marked by start_current instead.
+/// Whether a message changes a saved setting. What several messages change is marked where it changes: the queue and its place as a song starts
+/// (start_track), the volume (set_volume), the page that is open (turn_to).
 pub fn saves_config(msg: Msg) -> bool {
     match msg {
-        .SetVolume(_) | .VolumeBy(_) | .LyricSize(_) | .ToggleTranslation | .SetEq(_, _) | .ResetEq | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .Mode | .SetMode(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .NewList | .AddTo(_) | .RemoveRow(_) | .PlayNext(_) | .MoveRow(_, _, _) | .DeleteList | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetLang(_) | .SetStartPage(_) | .DownloadDir(_) | .MusicDir(_) | .PickMusicDir | .ToggleNextOnError | .Go(_) | .OpenList(_) => true
+        .LyricSize(_) | .ToggleTranslation | .SetEq(_, _) | .ResetEq | .ToggleExclusive | .ToggleQuality(_) | .QualityUp(_) | .QualityDown(_) | .StageStyle(_) | .PlatformAt(_) | .SetShuffle(_) | .SetRepeat(_) | .PlayAll | .Shuffle | .Love(_) | .LoveShelf(_) | .MoveRow(_, _) | .WebdavUrl(_) | .WebdavUser(_) | .WebdavPassword(_) | .SetTheme(_) | .SetLang(_) | .SetStartPage(_) | .DownloadDir(_) | .MusicDir(_) | .PickMusicDir | .ToggleNextOnError | .ForgetSearch(_) | .ForgetSearches => true
+        .Home(.Love(_, _)) | .Local(.Open) => true
+        .Prefs(.ToggleFlow) | .Prefs(.Side(_)) | .Prefs(.Wave(_)) | .Prefs(.DownloadQuality(_)) | .Prefs(.Fades(_)) | .Prefs(.LyricFont(_)) | .Prefs(.CacheLimit(_)) | .Prefs(.ToTray(_)) | .Prefs(.PickDownloadDir) | .Prefs(.DropMusicDir) => true
+        .Now(.Sparks) | .Now(.Pane(_)) => true
         _ => false
     }
 }
@@ -95,7 +99,6 @@ pub fn set_aside(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// Writes the settings to `path` as JSON. False when the file cannot be written, or holds settings that could not be read (config_off).
-/// shortcut: a volume drag writes the file on each move, upgrade when the window reports the end of a drag.
 pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
     if s.config_off { return false }
     let vol = (s.volume * 100.0 + 0.5).to_i64()
@@ -103,15 +106,26 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
         .Some(i) => "$i"
         .None => "null"
     }
-    let mode: u64 = match s.queue.mode {
-        .ListLoop => 0
-        .SingleLoop => 1
-        .Random => 2
-        .Sequence => 3
+    // 2 was the random play of older versions, which went round.
+    let mode: u64 = match s.queue.repeat {
+        .All => 0
+        .One => 1
+        .Off => 3
     }
+    let shuffle = if s.queue.shuffle { "true" } else { "false" }
+    let order: Vec<str> = Vec.new()
+    for i in s.queue.home { order.push("$i") }
     let exclusive = if s.exclusive { "true" } else { "false" }
     let next_on_error = if s.next_on_error { "true" } else { "false" }
     let translation = if s.show_translation { "true" } else { "false" }
+    let flow = if s.flow { "true" } else { "false" }
+    let solid = if s.solid { "true" } else { "false" }
+    let acrylic = if s.acrylic { "true" } else { "false" }
+    let wave = if s.wave { "true" } else { "false" }
+    let to_tray = if s.to_tray { "true" } else { "false" }
+    let fades = if s.fades { "true" } else { "false" }
+    let sparks = if s.now.sparks { "true" } else { "false" }
+    let on_stage = if s.now.on_stage { "true" } else { "false" }
     let eqs: Vec<str> = Vec.new()
     for b in 0..EQ_BANDS {
         let x = s.eq[b] * 10.0
@@ -122,14 +136,39 @@ pub fn save_config(path: str, s: State) -> bool needs { std.sys.Fs } {
     let names: Vec<str> = Vec.new()
     for q in s.play_qualitys.clone() { names.push(lxsdk.json_string(q)) }
     let qs = std.text.join(names, ",")
-    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"lang\":${lxsdk.json_string(lang_key(s.lang))},\"qualitys\":[$qs],\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"mode\":$mode,\"next_on_error\":$next_on_error,\"translation\":$translation,\"lyric_size\":${s.lyric_size},\"eq\":[$eq],\"start\":${s.start_page},\"download_dir\":${lxsdk.json_string(s.download_dir)},\"music_dir\":${lxsdk.json_string(s.music_dir)},\"last_page\":${lxsdk.json_string(page_key(s.page))},\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
+    let words: Vec<str> = Vec.new()
+    for w in s.searches { words.push(lxsdk.json_string(w)) }
+    let searches = std.text.join(words, ",")
+    let gone: Vec<str> = Vec.new()
+    for id in s.local.hidden.items_view() { gone.push(lxsdk.json_string(id)) }
+    let hidden = std.text.join(gone, ",")
+    let window = match s.place {
+        .Some(at) => "${at.x},${at.y},${at.w},${at.h},${if at.zoomed { 1u8 } else { 0u8 }}"
+        .None => ""
+    }
+    let body = "{\"volume\":$vol,\"exclusive\":$exclusive,\"theme\":${lxsdk.json_string(theme_key(s.theme))},\"lang\":${lxsdk.json_string(lang_key(s.lang))},\"qualitys\":[$qs],\"download_quality\":${lxsdk.json_string(s.download_quality)},\"platform\":${lxsdk.json_string(s.platform_id.clone())},\"stage_style\":${s.stage_style},\"sparks\":$sparks,\"on_stage\":$on_stage,\"mode\":$mode,\"shuffle\":$shuffle,\"order\":[${std.text.join(order, ",")}],\"skip_failed\":$next_on_error,\"translation\":$translation,\"flow\":$flow,\"solid\":$solid,\"acrylic\":$acrylic,\"wave\":$wave,\"to_tray\":$to_tray,\"fades\":$fades,\"cache_mb\":${s.cache_mb},\"lyric_font\":${lxsdk.json_string(s.lyric_font)},\"lyric_size\":${s.lyric_size},\"eq\":[$eq],\"start\":${s.start_page},\"window\":[$window],\"download_dir\":${lxsdk.json_string(s.download_dir)},\"music_dir\":${lxsdk.json_string(s.music_dir)},\"opened\":[${tracks_json(s.local.opened)}],\"hidden\":[$hidden],\"last_page\":${lxsdk.json_string(page_key(s.page))},\"searches\":[$searches],\"queue_at\":$at,\"loved\":[${tracks_json(s.loved.clone())}],\"recent\":[${tracks_json(s.recent.clone())}],\"lists\":[${lists_json(s.mine.clone())}],\"webdav\":{\"url\":${lxsdk.json_string(s.webdav.url.clone())},\"user\":${lxsdk.json_string(s.webdav.user.clone())},\"password\":${lxsdk.json_string(s.webdav.password.clone())}},\"queue\":[${tracks_json(s.queue.tracks.clone())}]}"
     write_json(path, body)
 }
 
-/// Saves the settings of the window to the config file. A note on the status line when they cannot be written.
+/// How long the settings have to be left alone before they are written, in ns.
+priv const CONFIG_REST: u64 = 400_000_000
+
+/// Whether the settings are to be written now: once nothing has changed them for a moment, or as the window closes. A slider changes one at every move
+/// of the pointer, and each save keeps the window waiting for the disk.
+pub fn config_due(mut s: State, now: u64, closing: bool) -> bool {
+    if s.config_dirty { s.config_at = .Some(now + CONFIG_REST) }
+    s.config_dirty = false
+    let due = s.config_at is .Some(at) && (closing || now >= at)
+    if due { s.config_at = .None }
+    due
+}
+
+/// Saves the settings of the window to the config file. A toast says when they cannot be written.
 pub fn persist_config(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     if !save_config(config_file(), s) {
-        s.problem = t(s.lang, "设置没有保存下来，下次启动会恢复原来的设置。", "Settings were not saved; the next start will restore the old ones.")
+        // It is tried again as the window closes: another program may have held the file for a moment.
+        s.config_at = .Some(std.u64.MAX)
+        say_failed(mut s, t(s.lang, "设置没有保存下来，下次启动会恢复原来的设置。", "Settings were not saved; the next start will restore the old ones."))
     }
 }
 
@@ -147,7 +186,7 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
         s.problem = if s.config_off { t(s.lang, "设置文件读不了，这次的更改不会保存：$name", "$name cannot be read; changes are not saved this time.") } else { t(s.lang, "设置文件损坏，已用默认设置。原文件改名为 $name", "Settings were damaged; defaults are used. Old file: $name") }
         return
     }
-    if int_of(doc.clone(), "volume") is .Some(n) {
+    if int_of(doc, "volume") is .Some(n) {
         let pct = if n < 0 { 0 } else if n > 100 { 100 } else { n }
         s.volume = pct.to_f32() / 100.0
     }
@@ -158,7 +197,7 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
         }
         .Err(_) => s.exclusive
     }
-    let theme = lxsdk.text_of(doc.clone(), "theme")
+    let theme = lxsdk.text_of(doc, "theme")
     if theme == "system" {
         s.theme = .System
     } else if theme == "light" {
@@ -166,48 +205,106 @@ pub fn load_config(path: str, mut s: State) needs { std.sys.Fs } {
     } else if theme == "dark" {
         s.theme = .Dark
     }
-    if lxsdk.text_of(doc.clone(), "lang") == "en" { s.lang = .En }
-    let qs = qualitys_of(doc.clone())
+    if lxsdk.text_of(doc, "lang") == "en" { s.lang = .En }
+    let qs = qualitys_of(doc)
     if !qs.is_empty() { s.play_qualitys = qs }
-    let platform = lxsdk.text_of(doc.clone(), "platform")
+    let saved = lxsdk.text_of(doc, "download_quality")
+    if is_quality(saved) { s.download_quality = saved }
+    let platform = lxsdk.text_of(doc, "platform")
     for i in 0..8 {
         if platform_id_at(i) == platform { s.platform_id = platform.clone() }
     }
-    if int_of(doc.clone(), "stage_style") is .Some(k) {
+    if int_of(doc, "stage_style") is .Some(k) {
         if k >= 0 && k <= 2 { s.stage_style = k.to_u64() }
     }
-    if int_of(doc.clone(), "mode") is .Some(m) {
-        s.queue.mode = if m == 1 { .SingleLoop } else if m == 2 { .Random } else if m == 3 { .Sequence } else { .ListLoop }
+    if int_of(doc, "mode") is .Some(m) {
+        s.queue.repeat = if m == 1 { .One } else if m == 3 { .Off } else { .All }
+        s.queue.shuffle = m == 2
     }
-    if bool_of(doc.clone(), "next_on_error") is .Some(on) { s.next_on_error = on }
-    if bool_of(doc.clone(), "translation") is .Some(on) { s.show_translation = on }
-    if int_of(doc.clone(), "lyric_size") is .Some(k) {
+    if bool_of(doc, "shuffle") is .Some(on) { s.queue.shuffle = on }
+    // Versions before this one saved "next_on_error" as off in every file, as it was off unless the user turned it on.
+    if bool_of(doc, "skip_failed") is .Some(on) { s.next_on_error = on }
+    if bool_of(doc, "translation") is .Some(on) { s.show_translation = on }
+    if bool_of(doc, "flow") is .Some(on) { s.flow = on }
+    if bool_of(doc, "solid") is .Some(on) { s.solid = on }
+    if bool_of(doc, "acrylic") is .Some(on) { s.acrylic = on }
+    if bool_of(doc, "wave") is .Some(on) { s.wave = on }
+    if bool_of(doc, "to_tray") is .Some(on) { s.to_tray = on }
+    if bool_of(doc, "fades") is .Some(on) { s.fades = on }
+    if int_of(doc, "cache_mb") is .Some(n) { for mb in CACHE_MBS { if mb.to_i64() == n { s.cache_mb = mb } } }
+    if bool_of(doc, "sparks") is .Some(on) { s.now.sparks = on }
+    if bool_of(doc, "on_stage") is .Some(on) {
+        s.now.on_stage = on
+        s.now.pane = if on { .Stage } else { .Lyrics }
+    }
+    s.lyric_font = lxsdk.text_of(doc, "lyric_font")
+    if int_of(doc, "lyric_size") is .Some(k) {
         if k >= LYRIC_MIN.to_i64() && k <= LYRIC_MAX.to_i64() { s.lyric_size = k.to_u64() }
     }
-    let eq = eq_of(doc.clone())
+    let eq = eq_of(doc)
     if !eq.is_empty() { s.eq = eq }
-    if int_of(doc.clone(), "start") is .Some(k) {
-        if k >= 0 && k <= 2 { s.start_page = k.to_u64() }
+    if int_of(doc, "start") is .Some(k) {
+        // Versions before this one started in the library unless told otherwise; this one, as Lilt does, on the home page.
+        let old = k == 1 && !(try doc.get("opened")).is_ok()
+        if k >= 0 && k <= 2 { s.start_page = if old { 0 } else { k.to_u64() } }
     }
-    s.page = if s.start_page == 0 { .Discover } else if s.start_page == 2 { page_of(lxsdk.text_of(doc.clone(), "last_page")) } else { .Local }
-    s.music_dir = lxsdk.text_of(doc.clone(), "music_dir")
+    s.place = window_of(doc)
+    if s.library.is_empty() {
+        s.page = if s.start_page == 0 { .Home } else if s.start_page == 2 { page_of(lxsdk.text_of(doc, "last_page")) } else { .Local }
+    }
+    s.music_dir = lxsdk.text_of(doc, "music_dir")
     s.download_dir = lxsdk.text_of(doc, "download_dir")
     // A loved song is found again by its id, so a saved one without an id is left out.
-    s.loved = without(tracks_of(doc.clone(), "loved"), "")
-    s.recent = tracks_of(doc.clone(), "recent")
-    s.mine = lists_of(doc.clone())
+    s.loved = without(tracks_of(doc, "loved"), "")
+    s.recent = tracks_of(doc, "recent")
+    s.mine = lists_of(doc)
+    s.searches = searches_of(doc)
     // The server's login is read as it is saved; a config without the webdav block keeps none.
     match try doc.get("webdav") {
         .Ok(w) => s.webdav = Webdav { url: lxsdk.text_of(w.clone(), "url"), user: lxsdk.text_of(w.clone(), "user"), password: lxsdk.text_of(w.clone(), "password") }
         .Err(_) => {}
     }
-    // shortcut: a hand-edited file can hold more than 100 recent songs, or one twice, and the page shows them as saved; upgrade when loading checks the list as recent_add does.
+    // shortcut: a hand-edited file can hold more than 200 recent songs, or one twice, and the page shows them as saved,
+    // upgrade when loading checks the list as recent_add does.
+    let order: Vec<u64> = Vec.new()
     if s.queue.tracks.is_empty() {
-        s.queue.tracks = tracks_of(doc.clone(), "queue")
+        s.queue.tracks = tracks_of(doc, "queue")
         if int_of(doc, "queue_at") is .Some(n) {
             if n >= 0 && n.to_u64() < s.queue.tracks.len() { s.queue.at = .Some(n.to_u64()) }
         }
+        order = order_of_doc(doc)
     }
+    if s.queue.shuffle { s.queue.resume(order) }
+    s.local.opened = tracks_of(doc, "opened")
+    for x in items(doc, "hidden") { if x.as_str() is .Some(id) { let _ = s.local.hidden.insert(saved_id(id)) } }
+    // Versions before this one showed the saved queue when there was no music folder: its files stay on the page.
+    if !(try doc.get("opened")).is_ok() && s.music_dir.is_empty() {
+        for tr in tracks_of(doc, "queue") { if tr.source == "local" { s.local.opened.push(tr.clone()) } }
+    }
+}
+
+/// The places saved under "order"; anything that is no list of them gives none.
+priv fn order_of_doc(doc: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let .Ok(list) = try doc.get("order") else { return out }
+    loop {
+        let .Ok(item) = try list.at(out.len()) else { return out }
+        let .Some(n) = item.as_i64() else { return Vec.new() }
+        if n < 0 { return Vec.new() }
+        out.push(n.to_u64())
+    }
+}
+
+/// The place saved under "window": its corner, its size and whether it is maximized. Anything that is not such a place gives none.
+priv fn window_of(doc: std.json.Value) -> Option<tray.Place> {
+    let n: Vec<i32> = Vec.new()
+    for item in items(doc, "window") {
+        let .Some(x) = item.as_i64() else { return .None }
+        if x < -100_000 || x > 100_000 { return .None }
+        n.push(x.to_i32())
+    }
+    if n.len() != 5 || n[2] <= 0 || n[3] <= 0 { return .None }
+    .Some(tray.Place { x: n[0], y: n[1], w: n[2], h: n[3], zoomed: n[4] == 1 })
 }
 
 /// The ten equalizer gains saved under "eq" in tenths of a dB, each kept to EQ_MIN..EQ_MAX; anything but ten numbers gives an empty list.
@@ -261,6 +358,15 @@ priv fn qualitys_of(doc: std.json.Value) -> Vec<str> {
     out
 }
 
+/// The last searches saved under "searches", the newest first, without empty ones and no more than are kept.
+priv fn searches_of(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in items(doc, "searches") {
+        if x.as_str() is .Some(w) && !w.is_empty() && out.len() < SEARCHES_KEPT { out.push(w.clone()) }
+    }
+    out
+}
+
 /// A yes or no under `key` of a saved object, or None when it is missing or not one.
 priv fn bool_of(v: std.json.Value, key: str) -> Option<bool> {
     match try v.get(key) {
@@ -298,24 +404,29 @@ priv fn tracks_of(doc: std.json.Value, key: str) -> Vec<Track> {
     out
 }
 
+/// A saved song's id. Versions before this one wrote a local song's path into it as it came, so that one file could have two.
+priv fn saved_id(id: str) -> str { if id.starts_with("local:") { local_id(id[6..].clone()) } else { id.clone() } }
+
 /// A saved track. Its length is kept to a day at most, so that adding up a queue cannot overflow.
 priv fn track_of(v: std.json.Value) -> Track {
-    let ms = int_of(v.clone(), "interval_ms") ?? 0
-    let source = lxsdk.text_of(v.clone(), "source")
+    let ms = int_of(v, "interval_ms") ?? 0
+    let source = lxsdk.text_of(v, "source")
     // A download from an older save may be gone, so the song is asked again when it plays, as tracks_json saves it.
-    let path = if is_fetched(source.clone()) { "" } else { lxsdk.text_of(v.clone(), "path") }
+    let path = if is_fetched(source.clone()) { "" } else { lxsdk.text_of(v, "path") }
     Track {
-        id: lxsdk.text_of(v.clone(), "id"),
-        name: lxsdk.text_of(v.clone(), "name"),
-        singer: lxsdk.text_of(v.clone(), "singer"),
-        album: lxsdk.text_of(v.clone(), "album"),
+        id: saved_id(lxsdk.text_of(v, "id")),
+        name: lxsdk.text_of(v, "name"),
+        singer: lxsdk.text_of(v, "singer"),
+        album: lxsdk.text_of(v, "album"),
         interval_ms: if ms < 0 { 0 } else if ms > 86400000 { 86400000 } else { ms.to_u64() },
         source: source,
         path: path,
-        tiers: lxsdk.text_of(v.clone(), "tiers"),
-        hash: lxsdk.text_of(v.clone(), "hash"),
-        song_id: lxsdk.text_of(v.clone(), "song_id"),
-        copyright_id: lxsdk.text_of(v, "copyright_id")
+        tiers: lxsdk.text_of(v, "tiers"),
+        hash: lxsdk.text_of(v, "hash"),
+        song_id: lxsdk.text_of(v, "song_id"),
+        copyright_id: lxsdk.text_of(v, "copyright_id"),
+        album_id: lxsdk.text_of(v, "album_id"),
+        img: lxsdk.text_of(v, "img")
     }
 }
 
@@ -325,7 +436,7 @@ priv fn tracks_json(list: Vec<Track>) -> str {
     for t in list {
         // A platform or WebDAV song's file is a download that may be gone by the next run, so only its ids are kept; it is asked again when it plays.
         let path = if is_fetched(t.source.clone()) { "" } else { t.path.clone() }
-        parts.push("{\"id\":${lxsdk.json_string(t.id.clone())},\"name\":${lxsdk.json_string(t.name.clone())},\"singer\":${lxsdk.json_string(t.singer.clone())},\"album\":${lxsdk.json_string(t.album.clone())},\"interval_ms\":${t.interval_ms},\"source\":${lxsdk.json_string(t.source.clone())},\"path\":${lxsdk.json_string(path)},\"tiers\":${lxsdk.json_string(t.tiers.clone())},\"hash\":${lxsdk.json_string(t.hash.clone())},\"song_id\":${lxsdk.json_string(t.song_id.clone())},\"copyright_id\":${lxsdk.json_string(t.copyright_id.clone())}}")
+        parts.push("{\"id\":${lxsdk.json_string(t.id.clone())},\"name\":${lxsdk.json_string(t.name.clone())},\"singer\":${lxsdk.json_string(t.singer.clone())},\"album\":${lxsdk.json_string(t.album.clone())},\"interval_ms\":${t.interval_ms},\"source\":${lxsdk.json_string(t.source.clone())},\"path\":${lxsdk.json_string(path)},\"tiers\":${lxsdk.json_string(t.tiers.clone())},\"hash\":${lxsdk.json_string(t.hash.clone())},\"song_id\":${lxsdk.json_string(t.song_id.clone())},\"copyright_id\":${lxsdk.json_string(t.copyright_id.clone())},\"album_id\":${lxsdk.json_string(t.album_id.clone())},\"img\":${lxsdk.json_string(t.img.clone())}}")
     }
     std.text.join(parts, ",")
 }

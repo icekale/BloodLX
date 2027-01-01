@@ -1,0 +1,602 @@
+/// The stage of the play page: the words of the line sung, large over the whole page, each coming up as its time comes, in one of three styles; over a pause
+/// three dots that breathe. Under them the translation and the next line, and along the foot a slim bar with the song's progress and buttons. It looks and
+/// moves as Lilt's does (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_stage.go, ui_stage_styles.go and the stage's bar in
+/// ui_nowplaying.go. The maths is in model/lyric_stage.blood and model/lyric_styles.blood.
+/// shortcut: a letter cannot be turned, so a turned word is set letter by letter on a line that slopes, and a word of one letter stands upright; a word is
+/// blurred by faint copies around it, and its light by a net of colours; and the leaning part of Tilt is light but not slanted, upgrade when pkg/ui turns,
+/// blurs or slants text.
+namespace bloodlx
+
+/// The height of the bar at the foot, with the room under it.
+priv const STAGE_FOOT: f32 = 96.0
+
+/// What the words of a line are painted with: the window's size, the height of the stage in it, the size of the letters, the ground they stand on, the
+/// song's colour, the song's time in ms, how much of the line shows, and whether its words throw sparks.
+@derive(Copy)
+priv struct StageLook {
+    w: f32
+    h: f32
+    high: f32
+    size: f32
+    ground: ui.Color
+    accent: ui.Color
+    pos: u64
+    fade: f32
+    sparks: bool
+    face: u8
+}
+
+/// The same for what stands at x, y of the stage, over the ground that shows there.
+priv fn StageLook.on(l: StageLook, s: State, x: f32, y: f32) -> StageLook { StageLook { ground: s.now.flow.at(x / l.w, (NOW_HEAD + y) / l.h), ..l } }
+
+/// Where the middle of a word's box stands on the stage, how much larger than laid out it is, and how many degrees it is turned, its right end down.
+@derive(Copy)
+priv struct Pose {
+    x: f32
+    y: f32
+    scale: f32
+    turn: f32
+}
+
+/// A letter of a word: its bytes, how far its middle is from the word's left end, and its width.
+@derive(Copy)
+priv struct Letter {
+    from: u64
+    to: u64
+    x: f32
+    w: f32
+}
+
+/// The sparks of a word: where its box stands and how large that is, which of them fly (`seed` and `last`, see spark_seg), how far through their flight they
+/// are, and how much of them shows.
+@derive(Copy)
+priv struct Burst {
+    at: Pose
+    w: f32
+    h: f32
+    seed: f64
+    last: bool
+    t: f32
+    a: f32
+}
+
+/// The light of a word that is sung: its letters, whose box is `wide` points wide, where that box stands and on what ground, and how strong the light is.
+priv struct WordGlow {
+    text: str
+    letters: Vec<Letter>
+    wide: f32
+    at: Pose
+    ground: ui.Color
+    a: f32
+}
+
+/// What lies over the words of a line: the light of those that are sung, and their sparks.
+priv struct Over {
+    glows: Vec<WordGlow>
+    bursts: Vec<Burst>
+}
+
+pub fn stage_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
+    let high = z.h - NOW_HEAD - STAGE_FOOT
+    let c = now_inks(s, z, z.w / 2.0, NOW_HEAD + high / 2.0)
+    part(mut v, z, 1, "now-stage", 0.0, NOW_HEAD, z.w, high) { mut v =>
+        let at = stage_at(s.lrc, s.position_ms)
+        if at.next.is_none() && at.line.is_none() {
+            if waits_for_words(s) { stage_to_come(mut v, c, z, high, stage_size(z.w)) } else { no_words(s, mut v, c, high, 28.0) }
+            return
+        }
+        let accent = song_tint(s).mix_srgb(c.text, 0.45)
+        let face = lyric_face(s, ui.FACE_BOLD)
+        let look = StageLook { w: z.w, h: z.h, high, size: stage_size(z.w), ground: c.bg, accent, pos: s.position_ms, fade: 1.0, sparks: s.now.sparks, face }
+        let over = Over { glows: Vec.new(), bursts: Vec.new() }
+        if at.gone is .Some((i, left)) { stage_line(s, mut v, StageLook { fade: left, ..look }, i, mut over) }
+        if at.pause is .Some((from, to)) {
+            stage_dots(mut v, look, from, to)
+        } else if at.line is .Some(i) {
+            v.describe(0u8, s.lrc[i].text)
+            stage_line(s, mut v, look, i, mut over)
+        }
+        if !over.glows.is_empty() { v.stack("light", ui.Box { w: .Fill, h: .Fill }) { mut v => v.tris(light_net(look, over.glows)) } }
+        if !over.bursts.is_empty() {
+            v.canvas("sparks", ui.Size { w: z.w, h: high }) { mut cx, _t => for b in over.bursts { paint_burst(mut cx, look.on(s, b.at.x, b.at.y), b) } }
+            v.decorative()
+        }
+        stage_under(s, mut v, now_inks(s, z, z.w / 2.0, NOW_HEAD + high - 48.0), at, z.w)
+    }
+    stage_bar(s, mut v, z)
+}
+
+/// The size of the words in a window `w` points wide.
+priv fn stage_size(w: f32) -> f32 { std.num.clamp(0.045 * w, 36.0, 64.0) }
+
+/// The main colour of the song's cover.
+priv fn song_tint(s: State) -> ui.Color {
+    let .Some(t) = s.now.tint else { return rgb(0x63706bu32) }
+    ui.Color.srgb((255.0 * t[0]).to_u8(), (255.0 * t[1]).to_u8(), (255.0 * t[2]).to_u8(), 1.0)
+}
+
+/// The words of line `i` in the stage's style.
+priv fn stage_line(s: State, mut v: ui.View<Msg>, l: StageLook, i: u64, mut over: Over) {
+    let start = s.lrc[i].start
+    let words = line_words(s.lrc, i)
+    match s.stage_style {
+        STYLE_STEPS => steps_line(s, mut v, l, words, start, mut over)
+        STYLE_TILT => tilt_line(s, mut v, l, words, start, mut over)
+        _ => flow_line(s, mut v, l, words, start, mut over)
+    }
+}
+
+// ---- Words ----
+
+/// The size letters are painted at that are shown up to 1.68 times as large as laid out: a picture of a letter that is made larger loses its sharp edges.
+/// Beyond 85 points a letter would be larger than the pictures of letters may be on a screen of three dots a point.
+priv fn paint_size(size: f32) -> f32 { std.num.min(1.68 * size, 85.0) }
+
+/// The letters of a word at `size` points.
+priv fn letters_of(mut v: ui.View<Msg>, text: str, size: f32, face: u8) -> Vec<Letter> {
+    let (big, bytes) = (font(paint_size(size), face), std.bytes.of_str(text))
+    let k = size / paint_size(size)
+    let all: Vec<Letter> = Vec.new()
+    let (at, left) = (0u64, 0.0f32)
+    let apart = letters_apart(text)
+    while at < text.len {
+        let to = if apart { ui.next_utf8_cluster(bytes, at, text.len) } else { text.len }
+        let right = k * v.measure_text(text[0..to], big)
+        all.push(Letter { from: at, to, x: (left + right) / 2.0, w: k * v.measure_text(text[at..to], big) })
+        at = to
+        left = right
+    }
+    all
+}
+
+/// The room each word takes at the size of the line: its letters alone, for the room after a word (WordShape.margin) is also that of its space.
+priv fn word_widths(mut v: ui.View<Msg>, l: StageLook, words: [StageWord]) -> Vec<f32> {
+    let (big, k) = (font(paint_size(l.size), l.face), l.size / paint_size(l.size))
+    let out: Vec<f32> = Vec.new()
+    for w in words { out.push(k * v.measure_text(w.text, big)) }
+    out
+}
+
+/// Paints one letter, `size` points large and `wide` points wide, with its middle at x, y, `scale` times as large. Its run starts on a grid and is shifted
+/// from there, so the graphics card keeps one picture of a letter however that moves, and not one for each part of a dot it starts at.
+priv fn paint_letter(mut v: ui.View<Msg>, text: str, size: f32, face: u8, wide: f32, x: f32, y: f32, scale: f32, ink: ui.Color) {
+    let big = paint_size(size)
+    let k = scale * size / big
+    let (w, h, grid) = (wide * big / size + 32.0, 1.5 * big, 4.0 * k)
+    let left = x - 0.5 * w * k
+    let from = grid * (left / grid).floor() + 0.06 * k
+    let at = ui.Rect.new(from - 0.5 * w * (1.0 - k), y - 0.5 * h, w, h)
+    let _ = v.paint_text(text, ui.PaintText { at, color: ink, font: ui.Font { align: .Center, ..font(big, face) }, scale: k, shift_x: left - from })
+}
+
+/// The places of the copies a blurred word is painted in: rings, each with its radius as a share of the blur, the angle of its first copy, how many
+/// it has, and the share of the ink one has.
+priv const RINGS: [(f32, f32, u64, f32); 4] = [(0.0, 0.0, 1, 0.1255), (0.72, 0.0, 6, 0.0837), (1.247, 0.5236, 6, 0.0373), (1.44, 0.0, 6, 0.0248)]
+
+/// Paints a word of `wide` points in `ink` as strong as `a`, blurred by `blur` points.
+priv fn paint_blurred(mut v: ui.View<Msg>, l: StageLook, text: str, letters: [Letter], wide: f32, p: Pose, blur: f32, ink: ui.Color, a: f32) {
+    let turn = p.turn * 0.01745329
+    let (cos, sin) = (std.f32.cos(turn), std.f32.sin(turn))
+    // A blurred stroke keeps less of its ink in its middle the wider the blur is; the copies are as strong there as Lilt's word.
+    let left = if blur < 0.5 { 1.0 } else { 1.0 / (1.0 + 6.0 * blur / (l.size * p.scale)) }
+    let whole = wash(l.ground, ink, a * left)
+    for (r, first, n, share) in RINGS {
+        let one = if left == 1.0 { whole } else { whole.with_alpha(1.0 - (1.0 - whole.a).pow(share / left)) }
+        for i in 0..n {
+            let angle = first + TAU * i.to_f32() / n.to_f32()
+            let (dx, dy) = (r * blur * std.f32.cos(angle), r * blur * std.f32.sin(angle))
+            for t in letters {
+                let far = (t.x - wide / 2.0) * p.scale
+                paint_letter(mut v, text[t.from..t.to], l.size, l.face, t.w, p.x + dx + far * cos, p.y + dy + far * sin, p.scale, one)
+            }
+        }
+        if left == 1.0 { return }
+    }
+}
+
+/// Paints a word, whose box is `wide` points wide, as it looks at the moment, and adds its sparks.
+priv fn paint_word(mut v: ui.View<Msg>, l: StageLook, w: StageWord, wide: f32, p: Pose, look: WordLook, last: bool, mut over: Over) {
+    let a = look.opacity * l.fade
+    if a <= 0.0 { return }
+    let letters = letters_of(mut v, w.text, l.size, l.face)
+    paint_blurred(mut v, l, w.text, letters, wide, p, look.blur * p.scale, rgb(WHITE), look.ink * a)
+    if look.glow > 0.01 { over.glows.push(WordGlow { text: w.text.clone(), letters, wide, at: p, ground: l.ground, a: 0.85 * look.glow * a }) }
+    burst(l, w, Burst { at: p, w: wide, h: 1.33 * l.size, seed: 0.0, last, t: 0.0, a }, mut over)
+}
+
+/// From where to where the ink of a letter reaches, from the middle of its line down, as shares of the line's size. Those of one group do so alike.
+priv const INK: [(f32, f32); 4] = [(-0.3, 0.38), (-0.11, 0.38), (-0.11, 0.56), (-0.41, 0.43)]
+
+/// The group of a letter in INK: tall ones, low ones, low ones with a tail, and the characters of CJK text.
+priv fn ink_group(letter: str) -> u64 {
+    for c in letter.chars() {
+        return match c {
+            'a' | 'c' | 'e' | 'm' | 'n' | 'o' | 'r' | 's' | 'u' | 'v' | 'w' | 'x' | 'z' => 1
+            'g' | 'p' | 'q' | 'y' => 2
+            _ => if cjk_char(c) { 3 } else { 0 }
+        }
+    }
+    0
+}
+
+/// How much of an even span from `from` to `to` is at x after a blur, `r` being its standard deviation.
+priv fn spread(x: f32, from: f32, to: f32, r: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(1.7 * (from - x) / r)) - 1.0 / (1.0 + std.f32.exp(1.7 * (to - x) / r)) }
+
+/// The light of the words: each word in the song's colour over itself, blurred by a fifth of its size. So wide a blur leaves nothing of the letters but how
+/// much ink each has and how high it stands, so each counts as an even box, and a net of triangles shows the sum.
+priv fn light_net(l: StageLook, glows: [WordGlow]) -> Vec<ui.engine.TriInst> {
+    let r = 0.2 * l.size
+    let (high, area) = (2.2 * l.size, 0.0f32)
+    for g in glows { area += (g.wide + 6.0 * r) * high }
+    // Windows shows 4096 triangles in all, so the knots of many words are further apart.
+    let step = std.num.max(0.55 * r, std.f32.sqrt(area / 1400.0))
+    let rows = std.f32.ceil(high / step).to_u64() + 1
+    let out: Vec<ui.engine.TriInst> = Vec.new()
+    for g in glows {
+        let turn = g.at.turn * 0.01745329
+        let (cos, sin) = (g.at.scale * std.f32.cos(turn), g.at.scale * std.f32.sin(turn))
+        let above: Vec<(f32, f32, f32, ui.Color)> = Vec.new()
+        for n in 0..std.f32.ceil((g.wide + 6.0 * r) / step).to_u64() + 1 {
+            let x = step * n.to_f32() - 3.0 * r
+            // The ink of each group of letters over this place of the word.
+            let ink: [f32; 4] = [0.0; 4]
+            for t in g.letters { ink[ink_group(g.text[t.from..t.to])] += spread(x, t.x - t.w / 2.0, t.x + t.w / 2.0, r) }
+            let here: Vec<(f32, f32, f32, ui.Color)> = Vec.new()
+            for m in 0..rows {
+                let y = step * m.to_f32() - 1.02 * l.size
+                let a: f32 = 0.0
+                for k in 0u64..4 { a += 0.5 * g.a * ink[k] * spread(y, INK[k].0 * l.size, INK[k].1 * l.size, r) }
+                let dx = x - g.wide / 2.0
+                here.push((g.at.x + dx * cos - y * sin, g.at.y + dx * sin + y * cos, a, wash(g.ground, l.accent, a)))
+            }
+            if n > 0 {
+                for m in 1..rows {
+                    let (q, w, e, t) = (above[m - 1], here[m - 1], here[m], above[m])
+                    if q.2 + w.2 + e.2 + t.2 < 0.012 { continue }
+                    for (b, d) in [(w, e), (e, t)] { out.push(ui.engine.tri_inst(q.0, q.1, b.0, b.1, d.0, d.1, q.3, b.3, d.3, 1.0, ui.engine.NO_CLIP, SHARP)) }
+                }
+            }
+            above = here
+        }
+    }
+    out
+}
+
+/// Adds the sparks of a word while they fly.
+priv fn burst(l: StageLook, w: StageWord, b: Burst, mut over: Over) {
+    let t = (l.pos.to_f32() - w.start.to_f32()) / 1000.0 / SPARK_TIME
+    if l.sparks && t >= 0.0 && t < 1.0 { over.bursts.push(Burst { seed: w.start.to_f64(), t, ..b }) }
+}
+
+/// Paints the sparks of a word: streaks in the song's colour, white hot at first.
+priv fn paint_burst(mut cx: ui.canvas.Ctx, l: StageLook, b: Burst) {
+    let (n, reach, k) = (spark_count(b.last), spark_reach(b.w, b.h, b.last), 1.0 - b.t)
+    let ink = wash(l.ground, l.accent.mix_srgb(rgb(WHITE), 0.6 * k), 0.9 * k * k * b.a)
+    let st = ui.canvas.StrokeStyle { width: (0.8 + 1.6 * k) * b.at.scale, ..ui.canvas.StrokeStyle.plain(ink) }
+    let turn = b.at.turn * 0.01745329
+    let (cos, sin) = (b.at.scale * std.f32.cos(turn), b.at.scale * std.f32.sin(turn))
+    for i in 0..n {
+        let g = spark_seg(b.seed, i, n, b.w, b.h, reach, b.t)
+        let tail = ui.canvas.Pt.new(b.at.x + g.x1 * cos - g.y1 * sin, b.at.y + g.x1 * sin + g.y1 * cos)
+        cx.line(tail, ui.canvas.Pt.new(b.at.x + g.x2 * cos - g.y2 * sin, b.at.y + g.x2 * sin + g.y2 * cos), st)
+    }
+}
+
+// ---- The styles ----
+
+/// Flow: the words stand in rows to one side of the stage, or in its middle, and each is thrown in from aside.
+priv fn flow_line(s: State, mut v: ui.View<Msg>, l: StageLook, words: [StageWord], start: u64, mut over: Over) {
+    let (wide, row) = (word_widths(mut v, l, words), 1.33 * l.size)
+    let shapes = word_shapes(start, wide, l.size)
+    let cells: Vec<f32> = Vec.new()
+    for i in 0..words.len() { cells.push(wide[i] + shapes[i].margin) }
+    let places = place_words(cells, 0.1 * l.w, 0.8 * l.w, l.high, row, stage_share(start), stage_lift(start) * l.h)
+    for i in 0..words.len() {
+        let look = word_look(words[i], shapes[i], l.pos)
+        let p = Pose { x: places[i].x + wide[i] / 2.0 + look.x, y: places[i].y + row / 2.0 + look.y, scale: look.scale, turn: look.turn }
+        paint_word(mut v, l.on(s, p.x, p.y), words[i], wide[i], p, look, i + 1 == words.len(), mut over)
+    }
+}
+
+/// Steps: rows under each other, one to the left and one to the right of the middle. Each slides in from its side as its first word is due, with two thin
+/// lines at its corner, which dim once it is sung. A line that goes grows a little.
+priv fn steps_line(s: State, mut v: ui.View<Msg>, look: StageLook, words: [StageWord], start: u64, mut over: Over) {
+    let units = stage_units(words)
+    let rows = step_rows(words, units, start, look.h)
+    let l = StageLook { size: look.size * if words_length(words) > 40 { 0.64 } else { 0.8 }, ..look }
+    let (wide, high) = (word_widths(mut v, l, words), 1.33 * l.size + 6.0)
+    let all: f32 = 0.0
+    for r in rows { all += 2.0 * step_room(l.size, r) + high + 10.0 }
+    let y = (l.high - all) / 2.0
+    let swell = 1.0 + 0.05 * (1.0 - l.fade)
+    let thin = hair(s, 1.0)
+    for n in 0..rows.len() {
+        let (r, count) = (rows[n], rows[n].to - rows[n].from)
+        let widths = wide[r.from..r.to]
+        let shapes = step_shapes(words, r, widths, l.size)
+        let across: f32 = 16.0
+        for i in 0..count { across += widths[i] + shapes[i].margin }
+        let mid = y + step_room(l.size, r) + high / 2.0 + r.y
+        y += 2.0 * step_room(l.size, r) + high + 10.0
+        let since = (l.pos.to_f32() - words[r.from].start.to_f32() + WORD_LEAD_MS) / 1000.0
+        if since <= 0.0 { continue }
+        // Where the row's middle is, and how much larger the row is than laid out.
+        let e = spring_step(since)
+        let k = lerp(0.85, 1.0, e) * swell
+        let (cx, cy) = (l.w / 2.0 + (r.x + (if r.left { -40.0 } else { 40.0 }) * (1.0 - e)) * swell, l.high / 2.0 + (mid - l.high / 2.0) * swell)
+        let row = StageLook { fade: l.fade * clamp01(since / 0.1), ..l }.on(s, cx, cy)
+        let t = ease_out_cubic(since / 0.4)
+        let sung = l.pos.to_f32() > std.num.max(words[r.to - 1].end.to_f32(), words[r.to - 1].start.to_f32() + WORD_MIN_MS)
+        let ink = if sung { wash(row.ground, rgb(WHITE), 0.22 * t * row.fade) } else { wash(row.ground, l.accent, t * row.fade) }
+        let (way, foot) = (if r.left { 1.0f32 } else { -1.0f32 }, cy + k * high / 2.0)
+        let (corner, long) = (cx - way * k * across / 2.0, way * k * (across + 36.0) * t)
+        let from = corner - way * 16.0 * k
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(corner - way * 8.0 * k - thin / 2.0, foot + k * (16.0 - 32.0 * t), thin, 32.0 * k * t), fill: ink })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(from, from + long), foot + 8.0 * k - thin / 2.0, std.f32.abs(long), thin), fill: ink })
+        let x = 8.0 - across / 2.0
+        for i in 0..count {
+            let word = word_look(words[r.from + i], shapes[i], l.pos)
+            let p = Pose { x: cx + k * (x + widths[i] / 2.0 + word.x), y: cy + k * word.y, scale: k * word.scale, turn: word.turn }
+            paint_word(mut v, row.on(s, p.x, p.y), words[r.from + i], widths[i], p, word, i + 1 == count, mut over)
+            x += widths[i] + shapes[i].margin
+        }
+    }
+}
+
+/// The room over and under a row of Steps: as much as its words grow.
+priv fn step_room(size: f32, r: StepRow) -> f32 { std.num.max(size * (1.4 * r.scale - 1.0) / 2.0, 0.0) }
+
+/// How a thing of Tilt comes in: fast at first, 0 to 1.
+priv fn tilt_ease(t: f32) -> f32 { 1.0 - (1.0 - clamp01(t)) * (1.0 - clamp01(t)) }
+
+/// Tilt: a few large parts under each other. Each comes up as it is due, letter after letter, and its letters swell as they are sung. The part that leans is
+/// light, in the song's colour, its letters up and down by turns. A line that goes moves up.
+priv fn tilt_line(s: State, mut v: ui.View<Msg>, l: StageLook, words: [StageWord], start: u64, mut over: Over) {
+    let (first, room) = (std.num.min(0.06875 * l.w, 90.0), 0.85 * l.w)
+    let (upright, light): (Vec<f32>, Vec<f32>) = (Vec.new(), Vec.new())
+    let (upright_face, light_face) = (lyric_face(s, ui.FACE_REGULAR), lyric_face(s, ui.FACE_LIGHT))
+    let (reg, thin, k) = (font(paint_size(first), upright_face), font(paint_size(first), light_face), first / paint_size(first))
+    for w in words {
+        upright.push(k * v.measure_text(w.text, reg))
+        light.push(k * v.measure_text(w.text, thin))
+    }
+    let space = k * v.measure_text(" ", reg)
+    let parts = tilt_parts(words, stage_units(words), upright, light, space, first, room, start)
+    let size = first * std.num.clamp(room / std.num.max(tilt_widest(words, parts, upright, light, space, first), 1.0), 0.5, 1.0)
+    let y = l.high / 2.0 - 7.0 * (parts.len().to_f32() - 1.0) - 12.0 * (1.0 - l.fade)
+    for p in parts { y -= tilt_high(size, p) / 2.0 }
+    for n in 0..parts.len() {
+        let p = parts[n]
+        let (high, big, face) = (tilt_high(size, p), if p.tail { 1.18 * size } else { size }, if p.lean { light_face } else { upright_face })
+        let mid = y + high / 2.0
+        y += high + 14.0
+        let since = (l.pos.to_f32() + TILT_LEAD_MS.to_f32() - words[p.from].start.to_f32()) / 1000.0
+        if since <= 0.0 { continue }
+        let spelled: Vec<Vec<Letter>> = Vec.new()
+        let (gap, space) = (part_spacing(p.lean) * big, big * if p.lean { 0.35 } else { 0.25 })
+        let across: f32 = 0.0
+        for i in p.from..p.to {
+            let letters = letters_of(mut v, words[i].text, big, face)
+            for t in letters { across += t.w + gap }
+            if words[i].space && i + 1 < p.to { across += space }
+            spelled.push(letters)
+        }
+        let come = tilt_ease(since / if p.lean { 0.6 } else { 0.55 })
+        let k = if p.lean { lerp(0.92, 1.0, come) } else { 1.0 }
+        let (x, step) = (0.0 - across / 2.0, 0u64)
+        for i in p.from..p.to {
+            let w = words[i]
+            let many = spelled[i - p.from].len()
+            let each = (w.end - w.start).to_f32() / 1000.0 / std.num.max(many, 1).to_f32()
+            for m in 0..many {
+                let t = spelled[i - p.from][m]
+                let shown = tilt_ease((since - step.to_f32() * if p.lean { 0.05 } else { 0.04 }) / 0.5)
+                let swell = tilt_swell((l.pos.to_f32() - w.start.to_f32()) / 1000.0 - m.to_f32() * each, std.num.clamp(each, 0.2, 0.9))
+                let off = if !p.lean { 0.0 } else if step % 2 == 0 { big / 6.0 * (shown - 2.0) } else { big / 6.0 * (2.0 - shown) }
+                let up = (if p.lean { 24.0 } else { 20.0 }) * (1.0 - come)
+                let grown = 1.0 + swell * if p.lean { 0.18 } else { 0.15 }
+                let at = Pose { x: l.w / 2.0 + k * (x + t.w / 2.0), y: mid + up + k * off, scale: k * grown, turn: 0.0 }
+                let a = shown * come * l.fade
+                let ink = wash(l.on(s, at.x, at.y).ground, if p.lean { l.accent } else { rgb(WHITE) }, a)
+                paint_letter(mut v, w.text[t.from..t.to], big, face, t.w, at.x, at.y, at.scale, ink)
+                if m == 0 { burst(l, w, Burst { at, w: t.w, h: high, seed: 0.0, last: n + 1 == parts.len() && i + 1 == p.to, t: 0.0, a }, mut over) }
+                x += t.w + gap
+                step += 1
+            }
+            if w.space && i + 1 < p.to { x += space }
+        }
+    }
+}
+
+/// The height of a part of Tilt in a line `size` points large.
+priv fn tilt_high(size: f32, p: TiltPart) -> f32 { size * if p.lean { 1.25 } else if p.tail { 1.18 * 1.35 } else { 1.35 } }
+
+/// How far a letter of Tilt is swollen, `t` seconds after its time comes, which lasts `long` seconds: it swells and goes back, and then keeps a quarter.
+pub fn tilt_swell(t: f32, long: f32) -> f32 {
+    if t < 0.0 { 0.0 } else if t <= long { std.f32.sin(t / long * TAU / 2.0) } else { 0.25 * clamp01((t - long) / (1.2 * long)) }
+}
+
+// ---- What stands beside the words ----
+
+/// Three dots over a pause from `from` to `to` ms, which light up one after another and breathe.
+priv fn stage_dots(mut v: ui.View<Msg>, l: StageLook, from: u64, to: u64) {
+    let d = 16.0 * dot_scale(l.pos)
+    for i in 0u64..3u64 {
+        let fill = wash(l.ground, rgb(WHITE), dot_alpha(l.pos, from, to, i))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(34.0 * (i.to_f32() - 1.0), 0.0, d, d), fill, radius: d / 2.0, pin_x: .Center, pin_y: .Center })
+    }
+}
+
+/// The translation of the line sung, which stays over a pause, and the line that comes next, at the foot of the stage.
+priv fn stage_under(s: State, mut v: ui.View<Msg>, c: Palette, at: StageAt, w: f32) {
+    v.col("under", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: .End, pad: sides(0.0, 0.0, 0.0, 24.0) }) { mut v =>
+        if s.show_translation && at.line is .Some(i) && !s.lrc[i].translation.is_empty() {
+            let face = lyric_face(s, ui.FACE_SEMIBOLD)
+            let rows = lines(mut v, s.lrc[i].translation, font(18.0, face), w, MOST_ROWS)
+            v.col("translation", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                for n in 0..rows.len() { middle_line(mut v, "row-$n", rows[n], 18.0, face, pale(c, 0.72)) }
+            }
+        }
+        if at.next is .Some(i) { middle_line(mut v, "next", s.lrc[i].text, 14.0, lyric_face(s, ui.FACE_REGULAR), pale(c, 0.32)) }
+    }
+}
+
+/// One line of text in the middle of its box, a third higher than its size.
+priv fn middle_line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
+    let look = v.style(ui.Style { font: ui.Font { align: .Center, ..font(size, face) }, color: .Some(ink) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.33 * size }, align: .Center }) { mut v =>
+        v.text_box("words", text, .Fill, .Fixed { pt: 2.0 * size }, look)
+    }
+}
+
+/// Grey blocks in place of the words that are still to come, `size` points large.
+priv fn stage_to_come(mut v: ui.View<Msg>, c: Palette, z: NowSheet, high: f32, size: f32) {
+    let x = (z.w - 9.45 * size) / 2.0
+    v.row("words-to-come", ui.Box { w: .Fill, h: .Fixed { pt: high }, gap: 0.35 * size, align: .Center, justify: .Center }) { mut v =>
+        for i in 0u64..4u64 {
+            let wide = [2.2f32, 1.3, 3.1, 1.8][i] * size
+            grey_bar(mut v, c, z.w, i, x, wide, 0.85 * size, 0.22 * size)
+            x += wide + 0.35 * size
+        }
+    }
+}
+
+/// The bar along the foot: the song's progress, and under it its cover, name, heart and menu, the buttons, and the time.
+priv fn stage_bar(s: State, mut v: ui.View<Msg>, z: NowSheet) {
+    let (top, room) = (z.h - STAGE_FOOT, z.w - 96.0)
+    let c = now_inks(s, z, z.w / 2.0, top + 30.0)
+    part(mut v, z, 2, "now-bar", 48.0, top, room, 14.0) { mut v => now_seek(s, mut v, c, room, 14.0) }
+    // What lies left of the buttons is as wide as what lies right of them.
+    let side = (room - 28.0 - 216.2) / 2.0
+    let pictured = small_picture(s) is .Some(_)
+    if pictured { now_cover(s, mut v, z, 48.0, top + 24.0, 44.0, 8.0, 1.0, false, 0.0, 0.0) }
+    let x = if pictured { 48.0f32 + 56.0 } else { 48.0f32 }
+    part(mut v, z, 3, "now-title", x, top + 24.0, 48.0 + side - x, 44.0) { mut v =>
+        stage_title(s, mut v, now_inks(s, z, x, top + 46.0), 48.0 + side - x, x, top + 46.0)
+    }
+    part(mut v, z, 3, "now-buttons", z.w / 2.0 - 108.1, top + 24.25, 216.2, 43.5) { mut v => now_transport(s, mut v, c, 22.0) }
+    part(mut v, z, 4, "now-times", z.w - 48.0 - side, top + 24.0, side, 44.0) { mut v =>
+        let (at, looked) = bar_time(s)
+        let look = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, ui.TextAlign.Right), color: .Some(pale(c, if looked { 0.9 } else { 0.5 })) })
+        v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.text_box("time", "${clock(at)} / ${clock(song_length(s))}", .Fill, .Fixed { pt: 20.0 }, look)
+        }
+    }
+}
+
+/// The song's name over its singers, `room` points wide at most with the heart and the menu's button behind them. It starts at `left`, its middle at `mid`.
+priv fn stage_title(s: State, mut v: ui.View<Msg>, c: Palette, room: f32, left: f32, mid: f32) {
+    let (.Some(tr), .Some(i)) = (s.queue.current(), s.queue.at) else { return }
+    let wide = std.num.min(std.num.max(v.measure_text(tr.name, font(14.0, ui.FACE_BOLD)), by_width(s, mut v, tr, 12.0)), room - 80.0)
+    v.row("now-title-row", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+        v.col("now-words", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 2.0 }) { mut v =>
+            line_of_text(mut v, "now-name", tr.name.clone(), 14.0, ui.FACE_BOLD, c.text)
+            by_line(s, mut v, c, tr, false, wide, 12.0, 0.55)
+        }
+        v.spacer("gap", .Fixed { pt: 8.0 }, .Fill)
+        now_heart(s, mut v, c, tr, i, 17.0, 0.6)
+        more_button(s, mut v, c, i, 17.0, 0.6, left + wide + 47.0, mid - 16.5)
+    }
+}
+
+// ---- The styles' popover ----
+
+/// What a style of the stage is called, and a word on how it looks.
+pub fn stage_style_name(s: State, style: u64) -> (str, str) {
+    match style {
+        STYLE_STEPS => (t(s.lang, "云阶", "Steps"), t(s.lang, "错落阶梯", "Uneven stairs"))
+        STYLE_TILT => (t(s.lang, "倾诉", "Tilt"), t(s.lang, "倾斜大字", "Large leaning words"))
+        _ => (t(s.lang, "流光", "Flow"), t(s.lang, "经典浮字", "Floating words"))
+    }
+}
+
+/// Where a row of the popover starts, under the panel's padding: the three styles, and as the fourth, under a thin line, the switch of the sparks.
+priv fn style_top(i: u64) -> f32 { if i > 2 { 155.1 } else { 24.6 + 40.0 * i.to_f32() } }
+priv fn style_high(i: u64) -> f32 { if i > 2 { 36.0 } else { 38.0 } }
+
+/// The row of the popover `y` points down in it.
+pub fn style_at(y: f32) -> Option<u64> {
+    for i in 0u64..4u64 { if y >= style_top(i) && y < style_top(i) + style_high(i) { return .Some(i) } }
+    .None
+}
+
+/// The row under a place of the window, which is `w` wide.
+pub fn style_under(w: f32, x: f32, y: f32) -> Option<u64> {
+    let left = w - head_right() - 202.0
+    if x < left || x >= left + 196.0 { .None } else { style_at(y - 54.0) }
+}
+
+/// What a row of the popover does.
+pub fn style_msg(i: u64) -> Msg { if i > 2 { .Now(.Sparks) } else { .StageStyle(i) } }
+
+/// The popover with the styles of the stage and the switch of the sparks. Each choice closes it.
+pub fn style_pop(s: State, mut v: ui.View<Msg>, z: NowSheet, open: bool) {
+    head_pop(s, mut v, z, "style-pop", open, 208.0, 203.1) { mut v, c =>
+        style_keys(s, mut v)
+        v.col("style-in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0) }) { mut v =>
+            v.stack("style-rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(10.0, 148.6, 176.0, hair(s, 0.5)), fill: pale(c, 0.1) })
+                let at = s.now.mark ?? 0
+                glide_pill(mut v, "style-light", s.now.mark is .Some(i) && i != s.stage_style, style_top(at), style_high(at), 9.0, pale(c, 0.1), 0.08, 0.12)
+                v.col("style-names", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                    v.row("style-head", ui.Box { w: .Fill, h: .Fixed { pt: 22.6 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                        v.text("name", t(s.lang, "律动样式", "Stage style"), v.style(ui.Style { font: font(11.0, ui.FACE_SEMIBOLD), color: .Some(pale(c, 0.4)) }))
+                    }
+                    for i in 0u64..3u64 { style_row(s, mut v, c, i) }
+                    v.rect("style-rule", ui.Box { w: .Fill, h: .Fixed { pt: 8.5 } })
+                    v.decorative()
+                    sparks_row(s, mut v, c)
+                }
+            }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Move => if s.now.mark == style_at(e.y) { .Pass } else { .Send(.Now(.Mark(style_at(e.y)))) }
+                    .Leave => .Send(.Now(.Mark(.None)))
+                    _ => .Pass
+                }
+            })
+        }
+    }
+}
+
+/// The keys of the popover: up and down go round its rows, Tab closes it like Escape.
+priv fn style_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    for shift in [false, true] { v.key(.Tab, ui.Mods { shift }, .Now(.Pop(false))) }
+    let (up, down) = match s.now.mark { .Some(i) => ((i + 3) % 4, (i + 1) % 4), .None => (3u64, 0u64) }
+    for (key, i) in [(ui.KeyIn.Up, up), (.Down, down), (.Home, 0u64), (.PageUp, 0), (.End, 3), (.PageDown, 3)] { v.key(key, none, .Now(.Mark(.Some(i)))) }
+    for key in [ui.KeyIn.Enter, .Space] {
+        v.key(key, none, match s.now.mark { .Some(i) => style_msg(i), .None => .Now(.Mark(.None)) })
+    }
+}
+
+/// The row of one style, with a tick on the one in use.
+priv fn style_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64) {
+    let ((name, hint), on) = (stage_style_name(s, i), i == s.stage_style)
+    let look = v.style(ui.Style { bg: .Some(pale(c, if on { 0.12 } else { 0.0 })), pressed_bg: .Some(pale(c, 0.16)), radius: 9.0, transition: .Snap })
+    v.row_at("style", i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
+        v.on_click(style_msg(i))
+        v.describe_radio(on)
+        v.describe(0u8, name)
+        v.text("name", name, v.style(ui.Style { font: font(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) }))
+        v.text("hint", hint, v.style(ui.Style { font: font(11.0, ui.FACE_REGULAR), color: .Some(pale(c, 0.45)) }))
+        v.spacer("gap", .Fill, .Fill)
+        if on { draw_icon(mut v, c, "tick", .Check, 15.0, c.text) }
+    }
+}
+
+/// The row that switches the sparks.
+priv fn sparks_row(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let on = s.now.sparks
+    let name = t(s.lang, "火花", "Sparks")
+    let look = v.style(ui.Style { pressed_bg: .Some(pale(c, 0.16)), radius: 9.0, transition: .Snap })
+    v.row("style-sparks", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
+        v.on_click(style_msg(3))
+        v.describe_switch(on)
+        v.describe(0u8, name)
+        let (track, knob) = (ui.Rect.new(-10.0, 0.0, 30.0, 17.0), ui.Rect.new(if on { -12.0 } else { -25.0 }, 0.0, 13.0, 13.0))
+        let _ = v.paint_rect(ui.PaintRect { at: track, fill: pale(c, if on { 0.9 } else { 0.18 }), radius: 8.5, pin_x: .End, pin_y: .Center })
+        let _ = v.paint_rect(ui.PaintRect { at: knob, fill: if on { rgb(BLACK) } else { pale(c, 0.8) }, radius: 6.5, pin_x: .End, pin_y: .Center })
+        v.text("name", name, v.style(ui.Style { font: font(13.0, ui.FACE_MEDIUM), color: .Some(c.text) }))
+    }
+}

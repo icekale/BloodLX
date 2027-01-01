@@ -1,0 +1,54 @@
+namespace lxsdk
+
+test "the address of a picture or a song is a web address on one line" {
+    assert is_web_url("https://y.gtimg.cn/music/photo_new/T002R120x120M000001.jpg")
+    assert is_web_url("http://p.qpic.cn/a\"b'/600?n=1&x=%20")
+    for bad in ["", "@/etc/passwd", "file:///etc/passwd", "-o x", "http", "//h/a.jpg", "http://h/a b", "http://h/a\n-o x", "http://h/a\0b", "https://h/${"a".repeat(2048)}"] {
+        assert !is_web_url(bad)
+    }
+}
+
+// The server never answers the SDK's own request, and the batch does not wait for it.
+@tag("sdk-engine")
+test "a batch of pictures lands in its folder beside a running request, and only a new one waits for it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk pictures 封面 한글 ä")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+        provide { Native } {
+            assert begin_fetch("$at/x.flac")
+            let song = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move song)
+            assert begin_pictures(t.path(), [
+                PictureFile { url: "file:///etc/passwd", name: "secret" }
+                PictureFile { url: "$at/${"a".repeat(11_000_000)}", name: "long" }
+                PictureFile { url: "$at/cover.jpg", name: "cover" }
+            ])
+            assert pictures_running()
+            assert !begin_pictures(t.path(), [PictureFile { url: "$at/late.jpg", name: "late" }])
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            let asked = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(peer, mut asked)?
+            assert asked.to_str()?.starts_with("GET /cover.jpg HTTP/1.1")
+            std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\ncover"))?
+            while pictures_running() {}
+            let files = std.sys.Fs.list(t.path())?
+            assert files.len() == 1 && files[0].name == "cover"
+            assert std.sys.Fs.read_text(std.path.join(t.path(), "cover"))? == "cover"
+            assert poll_text() is .Pending
+
+            // A stop does not wait: the batch ends by itself soon after.
+            assert begin_pictures(t.path(), [PictureFile { url: "$at/slow.jpg", name: "slow" }])
+            let slow = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move slow)
+            stop_pictures()
+            while pictures_running() {}
+            assert std.sys.Fs.list(t.path())?.len() == 1
+            stop()
+            assert wait_text() is .Failed(_)
+        }
+    }
+}

@@ -1,135 +1,103 @@
-/// The wall: the queue as a wall of its covers, on the play page's wall tab. Its sizes and columns follow mygo-music's (internal/app/ui_wall.go:
-/// wallTile, wallGap, layWall), kept as plain functions, with the shortcuts noted where it differs; the pictures are held in the window a few
-/// at a time. See NOTICE.
+/// The wall: the queue as a wall of its covers, which the pointer moves every way. Here is how the covers lie and how far the wall goes; it is drawn in
+/// now_wall.blood. The numbers are Lilt's (internal/app/ui_wall.go); see NOTICE.
 namespace bloodlx
 
-/// The tab of the play page the wall is on: after the songs to play next.
-pub const WALL_TAB: u64 = 3
-/// A cover on the wall, the gap between covers, and how far one is from the next, in points (wallTile, wallGap, wallPitch).
+/// The side of a cover on the wall, and how far one is from the next, in points.
 pub const WALL_TILE: f32 = 112.0
-pub const WALL_GAP: f32 = 14.0
 pub const WALL_PITCH: f32 = 126.0
-/// The corner radius of a cover (ui_wall.go:612).
-pub const WALL_R: f32 = 12.0
-/// The room above and below the rows, so that the song playing, lifted, is not cut by the pane's edge.
-pub const WALL_TOP: f32 = 6.0
-/// The width of the wall's pane: the stage's.
-pub const WALL_W: f32 = 520.0
-/// A picture on the wall is held this many pixels square, twice the tile's points.
-pub const WALL_PX: u32 = 224
-/// The most songs the wall shows. It holds one picture per song on the wall, and refresh_wall lets go of the pictures of songs that leave it,
-/// so the wall holds no more than this many, however the queue changes.
-// shortcut: the wall shows only the first 200 songs, so a longer queue has no tile past them, where mygo-music lays out every song (ui_wall.go:282), since the window keeps 256 pictures; upgrade when the wall holds only the pictures of the rows in view.
-pub const WALL_MAX: u64 = 200
+/// How much of the wall lies under the frost below the song, and how much under the controls: only covers that go by do, at rest the first row lies
+/// below the one and the last above the other.
+pub const WALL_FROST: f32 = 72.0
+pub const WALL_FOOT: f32 = 112.0
+/// How far the rows sway to either side, and how long they take from one to the other, in nanoseconds.
+priv const WALL_SWAY: f32 = 36.0
+priv const WALL_HALF: u64 = 7_000_000_000
 
-/// Whether the play page shows the wall: it is open, on the wall's tab.
-pub fn wall_open(s: State) -> bool { s.now_open && s.now_tab == WALL_TAB }
-
-/// How many songs the wall shows: the first WALL_MAX of the queue.
-pub fn wall_count(n: u64) -> u64 { if n < WALL_MAX { n } else { WALL_MAX } }
-
-/// How many columns the wall has in a pane `w` points wide: as many covers as fit, no more than there are songs, and at least one.
-// shortcut: the wall is only as wide as its pane, so a long queue grows down and not out, where mygo-music widens it to about 2.5 times as wide as tall and pans it (ui_wall.go:70), upgrade when the pane pans both ways.
-// shortcut: the columns fit the pane's full width with no margin of their own, where mygo-music keeps 48 pt either side (ui_wall.go:68), upgrade when the wall fills the window under the song.
-pub fn wall_cols(n: u64, w: f32) -> u64 {
-    if n == 0 { return 1 }
-    let fit = ((fmax(w, 0.0) + WALL_GAP) / WALL_PITCH).to_u64()
-    if fit < 1 { 1 } else if fit > n { n } else { fit }
+/// A place, or a way from one to another, in points.
+@derive(Copy, Eq)
+pub struct WallAt {
+    pub x: f32
+    pub y: f32
 }
 
-/// How wide `cols` columns of covers are, in points: from the first cover's left edge to the last one's right.
-pub fn wall_span(cols: u64) -> f32 { cols.to_f32() * WALL_PITCH - WALL_GAP }
-
-/// How many rows `n` songs make in `cols` columns: the last row is partly filled when `n` is not a multiple.
-pub fn wall_rows(n: u64, cols: u64) -> u64 { if cols == 0 { 0 } else { (n + cols - 1) / cols } }
-
-/// The song at row `r`, column `k` of a wall `cols` columns wide: the rows run on in queue order, from the top left.
-pub fn wall_at(r: u64, k: u64, cols: u64) -> u64 { r * cols + k }
-
-/// Whether the i-th song is the one playing, which the wall marks.
-pub fn wall_marked(i: u64, playing: Option<u64>) -> bool { playing == .Some(i) }
-
-/// The window's picture for a wall tile: `pic` shrunk to WALL_PX pixels square and uploaded. None when there is no picture, or the window keeps none.
-priv fn upload_wall(host: u64, pic: Option<image.Image>) -> Option<ui.ImageId> needs { ui.WindowHost } {
-    match pic {
-        .Some(img) => match try image.resize(img, WALL_PX, WALL_PX) {
-            .Ok(small) => upload_picture(host, .Some(small))
-            .Err(_) => .None
-        }
-        .None => .None
-    }
+/// How `n` covers lie in a pane `w` by `h` points large: in `rows` of `cols` from the top left, in the order of the queue. The first one's corner rests
+/// anywhere from `low` to `high`.
+@derive(Copy, Eq)
+pub struct WallPlan {
+    pub n: u64
+    pub cols: u64
+    pub rows: u64
+    pub w: f32
+    pub h: f32
+    pub low: WallAt
+    pub high: WallAt
 }
 
-/// Lets go of the pictures of the songs that are no longer on the wall, and forgets those songs in all three sets, so the window holds the
-/// wall's pictures and no others. refresh_wall calls it first, so the pictures go whether or not the wall tab is open.
-priv fn drop_off_wall(mut s: State, host: u64) needs { ui.WindowHost } {
-    let on: Set<str> = Set.new()
-    for i in 0..wall_count(s.queue.tracks.len()) { let _ = on.insert(s.queue.tracks[i].path.clone()) }
-    for path in s.wall_pics.keys() {
-        if !on.contains(path.clone()) {
-            match s.wall_pics.remove(path) {
-                .Some(id) => release_picture(host, id)
-                .None => {}
-            }
-        }
-    }
-    for path in s.wall_looked.items() {
-        if !on.contains(path.clone()) { let _ = s.wall_looked.remove(path) }
-    }
-    for path in s.wall_online.items() {
-        if !on.contains(path.clone()) { let _ = s.wall_online.remove(path) }
-    }
+/// A long queue makes a wall about two and a half times as wide as high, wider than the pane; a short one is as wide as the pane has room, or as it needs.
+pub fn wall_plan(n: u64, w: f32, h: f32) -> WallPlan {
+    let fit = (std.num.max(w - 82.0, WALL_PITCH) / WALL_PITCH).to_u64()
+    let cols = std.num.max(std.num.min(std.num.max(std.num.min(n, fit), std.f32.ceil(std.f32.sqrt(2.5 * n.to_f32())).to_u64()), n), 1)
+    let rows = (n + cols - 1) / cols
+    let (x, y) = (w - 34.0 - cols.to_f32() * WALL_PITCH, h - WALL_FOOT + 14.0 - rows.to_f32() * WALL_PITCH)
+    // A side that has room for all of the wall leaves it no way to go: it is in the middle across, and at the top down.
+    let (low_x, high_x) = if x > 48.0 { ((x + 48.0) / 2.0, (x + 48.0) / 2.0) } else { (x, 48.0f32) }
+    WallPlan { n, cols, rows, w, h, low: WallAt { x: low_x, y: std.num.min(y, WALL_FROST) }, high: WallAt { x: high_x, y: WALL_FROST } }
 }
 
-/// Holds the first picture the wall lacks, and says whether it held one: the caller asks again, on a tick, while it says so. A song's
-/// picture beside it is looked for once; the picture found online for it is held once that has come (see online_cover).
-// shortcut: one picture is held per message the window handles, decoded on the window's own thread, so the first covers of a long queue come in over seconds and a large cover stalls the window for a moment, upgrade when decoding runs on a thread of its own.
-// shortcut: only the song that plays is searched online, so a song shows its online picture on the wall only after it has played, upgrade when the wall searches its songs one at a time.
-// shortcut: a wall picture is stretched to the tile, where mygo-music fits its covers with ui.Cover (ui_kit.go:284), upgrade when ui.View.image takes a fit.
-pub fn refresh_wall(mut s: State, host: u64) -> bool needs { std.sys.Fs, ui.WindowHost } {
-    drop_off_wall(mut s, host)
-    if !wall_open(s) || host == 0 { return false }
-    let n = wall_count(s.queue.tracks.len())
-    for i in 0..n {
-        let path = s.queue.tracks[i].path.clone()
-        if s.wall_pics.contains(path.clone()) { continue }
-        if !s.wall_looked.contains(path.clone()) {
-            let _ = s.wall_looked.insert(path.clone())
-            match upload_wall(host, read_cover(path)) {
-                .Some(id) => {
-                    s.wall_pics.insert(path, id)
-                    return true
-                }
-                .None => {}
-            }
-        }
-        if !s.wall_online.contains(path.clone()) && s.online_covers.contains(path.clone()) {
-            let _ = s.wall_online.insert(path.clone())
-            let bytes = s.online_covers.lookup(path.clone()) ?? Vec.new()
-            let pic: Option<image.Image> = if bytes.is_empty() { .None } else { decode_cover(bytes) }
-            match upload_wall(host, pic) {
-                .Some(id) => {
-                    s.wall_pics.insert(path, id)
-                    return true
-                }
-                .None => {}
-            }
-        }
-    }
-    false
+/// The nearest place to `at` where the wall rests.
+pub fn WallPlan.hold(p: WallPlan, at: WallAt) -> WallAt {
+    WallAt { x: std.num.clamp(at.x, p.low.x, p.high.x), y: std.num.clamp(at.y, p.low.y, p.high.y) }
 }
 
-/// Holds the wall's next picture, and says whether a Wall tick must be started to hold the one after: a picture was held and no tick is on its
-/// way. The tick holds the next, and stops when none is left.
-pub fn wall_tick(mut s: State, host: u64) -> bool needs { std.sys.Fs, ui.WindowHost } {
-    if refresh_wall(mut s, host) && !s.wall_timer {
-        s.wall_timer = true
-        return true
-    }
-    false
+/// Where cover `i` lies in a wall at `at`.
+priv fn WallPlan.cell(p: WallPlan, i: u64, at: WallAt) -> WallAt {
+    WallAt { x: at.x + (i % p.cols).to_f32() * WALL_PITCH, y: at.y + (i / p.cols).to_f32() * WALL_PITCH }
 }
 
-/// Holds every picture the wall shows at once. The shots use it, to draw the window at rest.
-pub fn load_wall(mut s: State, host: u64) needs { std.sys.Fs, ui.WindowHost } {
-    while refresh_wall(mut s, host) {}
+/// The place that brings cover `i` to the middle of the pane, as near as the wall goes.
+pub fn WallPlan.centre(p: WallPlan, i: u64) -> WallAt {
+    let cell = p.cell(i, WallAt { x: 0.0, y: 0.0 })
+    p.hold(WallAt { x: (p.w - WALL_TILE) / 2.0 - cell.x, y: (WALL_FROST + p.h - WALL_FOOT - WALL_TILE) / 2.0 - cell.y })
+}
+
+/// Whether all of cover `i` is to be seen in a wall at `at`.
+pub fn WallPlan.shows(p: WallPlan, i: u64, at: WallAt) -> bool {
+    let c = p.cell(i, at)
+    c.x >= 0.0 && c.x + WALL_TILE <= p.w && c.y >= WALL_FROST && c.y + WALL_TILE <= p.h - WALL_FOOT
+}
+
+/// The rows and the columns in sight of a wall at `at`, with those that only sway into it: the first of each, and the one after the last.
+pub fn WallPlan.sight(p: WallPlan, at: WallAt) -> (u64, u64, u64, u64) {
+    let (rows, cols) = (std.num.min(covers_in(p.h - at.y) + 1, p.rows), std.num.min(covers_in(p.w - at.x + WALL_SWAY) + 1, p.cols))
+    (covers_in(7.2 - at.y), rows, covers_in(0.0 - at.x - WALL_SWAY), cols)
+}
+
+/// How many covers with their gaps go into `x` points.
+priv fn covers_in(x: f32) -> u64 { (std.num.max(x, 0.0) / WALL_PITCH).to_u64() }
+
+/// Whether the place `to` of the pane is on a wall at `at`: on a cover, or between two.
+pub fn WallPlan.has(p: WallPlan, at: WallAt, to: WallAt) -> bool {
+    to.x >= at.x && to.y >= at.y && to.x < at.x + p.cols.to_f32() * WALL_PITCH && to.y < at.y + p.rows.to_f32() * WALL_PITCH
+}
+
+/// The cover under the place `to` of the pane, in a wall at `at` whose rows sway by `sway` of their way at the time `now`. Deep in the frost and under
+/// the controls there is none to take.
+pub fn WallPlan.pick(p: WallPlan, at: WallAt, to: WallAt, now: u64, sway: f32) -> Option<u64> {
+    let y = to.y - at.y
+    if to.y <= WALL_FROST / 2.0 || to.y >= p.h - WALL_FOOT || y < 0.0 { return .None }
+    let row = covers_in(y)
+    let x = to.x - at.x - sway * wall_sway(row, now)
+    if x < 0.0 || y - row.to_f32() * WALL_PITCH >= WALL_TILE { return .None }
+    let col = covers_in(x)
+    let i = row * p.cols + col
+    if col < p.cols && i < p.n && x - col.to_f32() * WALL_PITCH < WALL_TILE { .Some(i) } else { .None }
+}
+
+/// How far row `r` is aside at the time `now` of the clock: it goes from one side to the other and back, its neighbours the other way.
+pub fn wall_sway(r: u64, now: u64) -> f32 {
+    let t = (now % WALL_HALF).to_f32() / WALL_HALF.to_f32()
+    let back = 2.0 - 2.0 * t
+    let part = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - back * back * back / 2.0 }
+    let way = WALL_SWAY * (2.0 * part - 1.0)
+    if (now / WALL_HALF + r) % 2 == 0 { way } else { 0.0 - way }
 }

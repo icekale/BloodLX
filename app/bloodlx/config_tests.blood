@@ -10,7 +10,9 @@ test "settings, loved songs and the queue come back from the file" {
         s.exclusive = true
         s.platform_id = "tx"
         s.stage_style = 2
-        s.queue.mode = .Random
+        provide { playback.Native } { for msg in [NowMsg.Pane(.Stage), .Sparks, .Pane(.Wall)] { update(mut s, .Now(msg)) } }
+        s.queue.shuffle = true
+        s.queue.home = [1, 0]
         s.queue.tracks = [Track { id: "a", name: "甲\t\"x\"", singer: "乙", interval_ms: 215000, path: "/m/a.flac" }, Track { id: "b", name: "B", source: "kw" }]
         s.queue.at = .Some(1)
         s.loved = [s.queue.tracks[0].clone()]
@@ -19,7 +21,9 @@ test "settings, loved songs and the queue come back from the file" {
         let back = start_state("")
         load_config(file, mut back)
         assert back.volume == 0.35 && back.exclusive && back.platform_id == "tx" && back.stage_style == 2
-        assert back.queue.mode == .Random && back.queue.tracks.len() == 2
+        // The page opens on the stage or the lyrics, whichever was used last, and never on the wall.
+        assert back.now.sparks && back.now.pane is .Stage
+        assert back.queue.shuffle && back.queue.home == [1, 0] && back.queue.repeat == .Off && back.queue.tracks.len() == 2
         assert back.queue.tracks[0].name == "甲\t\"x\"" && back.queue.tracks[0].interval_ms == 215000 && back.queue.tracks[1].source == "kw"
         if back.queue.at is .Some(i) {
             assert i == 1
@@ -37,12 +41,12 @@ test "a saved track keeps its platform ids and qualities, and a file without the
         defer std.r#test.TempDir.close_quiet(move t)
         let file = std.path.join(t.path(), "config.json")
         let s = start_state("")
-        s.queue.tracks = [Track { id: "kg:1", name: "K", source: "kg", path: "/tmp/kg.mp3", tiers: "128k flac", hash: "ABC123", song_id: "42", copyright_id: "6001" }, Track { id: "local:/x.mp3", name: "L", path: "/x.mp3" }]
+        s.queue.tracks = [Track { id: "kg:1", name: "K", source: "kg", path: "/tmp/kg.mp3", tiers: "128k flac", hash: "ABC123", song_id: "42", copyright_id: "6001", album_id: "9" }, Track { id: "local:/x.mp3", name: "L", path: "/x.mp3" }]
         assert save_config(file.clone(), s)
         let back = start_state("")
         load_config(file, mut back)
         let kept = back.queue.tracks[0].clone()
-        assert kept.tiers == "128k flac" && kept.hash == "ABC123" && kept.song_id == "42" && kept.copyright_id == "6001"
+        assert kept.tiers == "128k flac" && kept.hash == "ABC123" && kept.song_id == "42" && kept.copyright_id == "6001" && kept.album_id == "9"
         // the download of a platform song is not kept: it asks for its link again when it plays
         assert kept.path == "" && back.queue.tracks[1].path == "/x.mp3"
         let plain = Track { id: "local:x", name: "X" }
@@ -67,6 +71,25 @@ test "a WebDAV song is saved without its temporary file, and one an older run sa
     }
 }
 
+test "a saved track keeps the address of its cover, and a file from before covers opens as it did" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config-img")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        let s = start_state("")
+        s.loved = [Track { id: "tx:1", name: "Q", source: "tx", img: "https://y.gtimg.cn/a\"b.jpg" }, Track { id: "local:/x.mp3", name: "L", path: "/x.mp3" }]
+        assert save_config(file.clone(), s)
+        let back = start_state("")
+        load_config(file.clone(), mut back)
+        assert back.loved.len() == 2 && back.loved[0].img == "https://y.gtimg.cn/a\"b.jpg" && back.loved[1].img == ""
+        // what BloodLX 0.1.0 wrote for a song, and a null
+        std.sys.write_text(file.clone(), "{\"loved\":[{\"id\":\"kg:1\",\"name\":\"K\",\"source\":\"kg\",\"hash\":\"ABC\"},{\"id\":\"kg:2\",\"name\":\"M\",\"img\":null}]}")?
+        let old = start_state("")
+        load_config(file, mut old)
+        assert old.loved.len() == 2 && old.loved[0].hash == "ABC" && old.loved[0].img == "" && old.loved[1].img == ""
+    }
+}
+
 test "a missing or broken file keeps the defaults, and bad values are clamped or ignored" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
@@ -77,10 +100,10 @@ test "a missing or broken file keeps the defaults, and bad values are clamped or
         assert s.volume == 0.8 && s.queue.tracks.is_empty() && s.loved.is_empty()
         std.sys.write_text(file.clone(), "{not json")?
         load_config(file.clone(), mut s)
-        assert s.volume == 0.8 && s.queue.mode == .ListLoop
+        assert s.volume == 0.8 && s.queue.repeat == .Off && !s.queue.shuffle
         std.sys.write_text(file.clone(), "{\"volume\":250,\"mode\":7,\"lyric_size\":99,\"stage_style\":9,\"platform\":\"zz\",\"loved\":[{\"name\":\"no id\"}],\"queue\":[{\"name\":\"no id\",\"interval_ms\":9000000000000000000}],\"queue_at\":5}")?
         load_config(file, mut s)
-        assert s.volume == 1.0 && s.queue.mode == .ListLoop && s.stage_style == 0 && s.platform_id == "kw" && s.lyric_size == 30
+        assert s.volume == 1.0 && s.queue.repeat == .All && !s.queue.shuffle && s.stage_style == 0 && s.platform_id == "kw" && s.lyric_size == 30
         assert s.queue.tracks.len() == 1 && s.queue.tracks[0].interval_ms == 86400000 && s.queue.at.is_none()
         assert s.loved.is_empty()
     }
@@ -207,19 +230,55 @@ test "the start page, the page last open, the move on after an error, the play m
         let file = std.path.join(t.path(), "config.json")
         let s = start_state("")
         s.start_page = 2
-        s.page = .Discover
-        s.next_on_error = true
+        s.page = .Home
+        s.next_on_error = false
         s.show_translation = false
+        s.flow = false
+        s.wave = false
+        s.solid = true
+        s.acrylic = true
+        s.to_tray = false
+        s.fades = false
+        s.lyric_font = "Kai \"A\""
+        s.cache_mb = 0
         s.lyric_size = 36
-        s.queue.mode = .Sequence
+        s.queue.repeat = .One
         s.play_qualitys = ["flac", "128k"]
+        s.download_quality = "320k"
         s.download_dir = "D:\\歌 \"x\""
         assert save_config(file.clone(), s)
         let back = start_state("")
         load_config(file, mut back)
-        assert back.start_page == 2 && back.page == .Discover && back.next_on_error && back.download_dir == "D:\\歌 \"x\""
-        assert !back.show_translation && back.lyric_size == 36
-        assert back.queue.mode == .Sequence && back.play_qualitys.len() == 2 && back.play_qualitys[0] == "flac" && back.play_qualitys[1] == "128k"
+        assert back.start_page == 2 && back.page == .Home && !back.next_on_error && back.download_dir == "D:\\歌 \"x\""
+        assert !back.show_translation && back.lyric_size == 36 && !back.flow && !back.wave && back.solid && back.acrylic && !back.to_tray && !back.fades && back.cache_mb == 0
+        assert back.queue.repeat == .One && !back.queue.shuffle && back.play_qualitys.len() == 2 && back.play_qualitys[0] == "flac" && back.play_qualitys[1] == "128k"
+        assert back.download_quality == "320k" && back.lyric_font == "Kai \"A\""
+        // A quality or a limit there is none of is no choice, and neither is the move on that earlier versions saved as off in every file.
+        std.sys.write_text(std.path.join(t.path(), "odd.json"), "{\"download_quality\":\"wav\",\"cache_mb\":300,\"next_on_error\":false}")?
+        let odd = start_state("")
+        load_config(std.path.join(t.path(), "odd.json"), mut odd)
+        assert odd.download_quality == "" && odd.lyric_font == "" && odd.to_tray && odd.fades && odd.next_on_error && odd.cache_mb == 2048
+    }
+}
+
+test "the window's place comes back from the file, and one that is no place is none" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        // A screen to the left of the first one, or above it, counts below zero.
+        for at in [Option<tray.Place>.None, .Some(tray.Place { x: -1900, y: -7, w: 1400, h: 900 }), .Some(tray.Place { x: 40, y: 30, w: 900, h: 600, zoomed: true })] {
+            assert save_config(file.clone(), State { place: at, ..start_state("") })
+            let back = start_state("")
+            load_config(file.clone(), mut back)
+            assert back.place == at
+        }
+        for bad in ["5", "[]", "[1,2,3,4]", "[1,2,0,600,0]", "[1,2,900,-600,0]", "[1,2,900,\"600\",0]", "[3000000000,2,900,600,0]", "[1,2,900,600,0,0]"] {
+            std.sys.write_text(file.clone(), "{\"window\":$bad}")?
+            let back = start_state("")
+            load_config(file.clone(), mut back)
+            assert back.place is .None
+        }
     }
 }
 
@@ -240,6 +299,30 @@ test "the music folder comes back from the file, and a file without one keeps no
     }
 }
 
+test "the app opens on the home page, also with the file of a version before it, whose start page was the library; a folder given at start shows its songs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        let s = start_state("")
+        load_config(file.clone(), mut s)
+        assert s.page == .Home && s.start_page == 0
+        std.sys.write_text(file.clone(), "{\"start\":1}")?
+        load_config(file.clone(), mut s)
+        assert s.page == .Home && s.start_page == 0
+        // Chosen in this version, it stays.
+        s.start_page = 1
+        assert save_config(file.clone(), s)
+        s = start_state("")
+        load_config(file.clone(), mut s)
+        assert s.page == .Local && s.start_page == 1
+        std.sys.write_text(file.clone(), "{\"start\":0}")?
+        let given = start_state("app/playback/testdata")
+        load_config(file, mut given)
+        assert given.page == .Local
+    }
+}
+
 test "the start page is the recommended, or the page last open; an unknown name opens the local music" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-config")?
@@ -248,7 +331,7 @@ test "the start page is the recommended, or the page last open; an unknown name 
         let s = start_state("")
         std.sys.write_text(file.clone(), "{\"start\":0,\"last_page\":\"sources\"}")?
         load_config(file.clone(), mut s)
-        assert s.page == .Discover
+        assert s.page == .Home
         std.sys.write_text(file.clone(), "{\"start\":2,\"last_page\":\"sources\"}")?
         load_config(file.clone(), mut s)
         assert s.page == .Settings
@@ -282,19 +365,52 @@ test "the equalizer gains come back from the file, clamped, and a list of the wr
     }
 }
 
+test "the settings are written once, when nothing has changed them for a moment, or as the window closes" {
+    let s = State {}
+    let ms: u64 = 1_000_000
+    assert !config_due(mut s, 0, false)
+    // A slider on its way: one change after the other.
+    for k in 0u64..50 {
+        s.config_dirty = true
+        assert !config_due(mut s, k * 30 * ms, false)
+    }
+    let last = 49 * 30 * ms
+    assert !config_due(mut s, last + 399 * ms, false) && config_due(mut s, last + 400 * ms, false)
+    assert !config_due(mut s, last + 900 * ms, false)
+    s.config_dirty = true
+    assert config_due(mut s, last + 1000 * ms, true) && !config_due(mut s, last + 1001 * ms, true)
+    // Settings that could not be written are written once more as the window closes.
+    s.config_off = true
+    provide { std.sys.Host } { persist_config(mut s) }
+    assert !config_due(mut s, last + 9000 * ms, false) && config_due(mut s, last + 9001 * ms, true)
+}
+
 test "the changes the settings file keeps save it, and a playback tick does not" {
     assert saves_config(.SetEq(0, 1.0))
     assert saves_config(.ResetEq)
     assert saves_config(.SetStartPage(0))
-    assert saves_config(.SetMode(.Sequence))
+    assert saves_config(.SetRepeat(.One)) && saves_config(.SetShuffle(true))
     assert saves_config(.SetLang(.En))
     assert saves_config(.ToggleNextOnError)
     assert saves_config(.QualityUp(1))
     assert saves_config(.QualityDown(0))
-    assert saves_config(.Go(.Charts))
-    assert saves_config(.OpenList(0))
     assert saves_config(.DownloadDir("x"))
     assert !saves_config(.Poll)
+}
+
+test "the page that was opened last and the volume are saved, whatever changed them" {
+    provide { playback.Native } {
+        let changes: Vec<Msg> = [.Go(.Charts), .OpenList(0), .FocusSearch, .OpenSources, .Now(.Mute), .SetVolume(0.5), .VolumeBy(-0.1)]
+        for msg in changes {
+            let s = State { start_page: 2, mine: [UserList { name: "L" }] }
+            update(mut s, msg.clone())
+            assert s.config_dirty
+        }
+        // With another start page nothing keeps the page.
+        let s = State {}
+        update(mut s, .Go(.Charts))
+        assert !s.config_dirty
+    }
 }
 
 test "a settings file that cannot be read is kept under another name, and the next save does not write over it" {
@@ -317,7 +433,7 @@ test "a settings file that cannot be read is kept under another name, and the ne
         assert std.sys.Fs.read_text("$file.broken-1")?.contains("\"id\":\"a\"")
         // The sources' list is kept the same way.
         std.sys.write_text(file.clone(), "[{\"name\":\"x\",")?
-        assert load_sources(file.clone()).is_empty() && std.sys.Fs.exists("$file.broken-3")? && !std.sys.Fs.exists(file)?
+        assert sources_in(file.clone()).is_empty() && std.sys.Fs.exists("$file.broken-3")? && !std.sys.Fs.exists(file)?
     }
 }
 
@@ -332,6 +448,53 @@ test "settings that can be neither read nor moved are not written over in that r
         let s = start_state("")
         load_config(file.clone(), mut s)
         assert s.config_off && s.problem.contains("config.json")
-        assert !save_config(file.clone(), s) && std.sys.Fs.read_text(file)? == "{"
+        assert !save_config(file.clone(), s)
+        // Nor is the list of the sources, which its page tells.
+        load_sources(file.clone(), mut s)
+        assert s.sources_off && s.source_note.contains("config.json") && !save_sources(file.clone(), s)
+        assert std.sys.Fs.read_text(file)? == "{"
+    }
+}
+
+test "the four play modes of older files become shuffle and repeat, and their songs are mixed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-modes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "config.json")
+        let modes = [(0u64, Repeat.All, false), (1, .One, false), (2, .All, true), (3, .Off, false)]
+        for (mode, repeat, mixed) in modes {
+            let songs: Vec<str> = []
+            for i in 0u64..5 { songs.push("{\"id\":\"$i\",\"name\":\"n\"}") }
+            std.sys.write_text(file.clone(), "{\"mode\":$mode,\"queue\":[${std.text.join(songs, ",")}],\"queue_at\":3}")?
+            let s = start_state("")
+            load_config(file.clone(), mut s)
+            assert s.queue.repeat == repeat && s.queue.shuffle == mixed && s.queue.tracks.len() == 5
+            assert s.queue.current() is .Some(tr) && tr.id == "3"
+            assert s.queue.at == .Some(if mixed { 0u64 } else { 3u64 }) && s.queue.home.len() == (if mixed { 5u64 } else { 0u64 })
+        }
+    }
+}
+
+test "the start reads the settings in about the time their songs take, and does not copy them for each setting" {
+    provide { std.sys.Host, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "settings.json")
+        assert save_config(path, State { loved: many_songs(5000) })
+        let doc = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text(path)?), 64)?
+        // The quickest of some tries: the computer may be busy.
+        let (songs, all) = (1_000_000_000_000u64, 1_000_000_000_000u64)
+        for _ in 0..4 {
+            let a = std.perf.now_ns()
+            let _ = tracks_of(doc, "loved")
+            let b = std.perf.now_ns()
+            let s = State {}
+            load_config(path, mut s)
+            let c = std.perf.now_ns()
+            assert s.loved.len() == 5000
+            if b - a < songs { songs = b - a }
+            if c - b < all { all = c - b }
+        }
+        assert all < songs * 3
     }
 }

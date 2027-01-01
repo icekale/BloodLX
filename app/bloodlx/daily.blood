@@ -1,0 +1,689 @@
+/// The card of the day, 「每日推荐」: its songs' covers in a fan, a record that comes out from behind them and turns while they play, and a ground that
+/// takes its colours from the covers. It looks and moves as Lilt's does (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its
+/// internal/app/ui_daily.go. pkg/ui turns no picture and runs no shader: the covers come turned step by step (model/turned.blood), and the ground is
+/// a net of triangles.
+namespace bloodlx
+
+pub const DAILY_H: f32 = 212.0
+/// From this width on the covers and the record have their place, and from this the first songs.
+priv const DAY_FAN_MIN: f32 = 650.0
+priv const DAY_PICKS_MIN: f32 = 1040.0
+/// The record: its width, its black, and the turns it makes in a second.
+priv const RECORD: f32 = 146.0
+priv const NIGHT: [f32; 3] = [0.0627451, 0.0705882, 0.0666667]
+priv const RECORD_TURNS: f64 = 200.0 / 360.0
+priv const PALE: [f32; 3] = [1.0, 1.0, 1.0]
+
+/// The two rates of a spring that swings.
+priv fn springy(duration: f32, bounce: f32) -> motion.Token {
+    let spring = motion.Spring { duration, bounce }
+    motion.Token { enter: spring, exit: spring }
+}
+
+// ---- What moves ----
+
+/// Something that gets going and comes to rest: the seconds it has run, and its speed as a share of the full one.
+@derive(Copy)
+pub struct Run { pub at: f64 = 0.0, pub speed: f64 = 0.0 }
+
+/// Moves it on by `dt` seconds. Its speed nears `to`, the faster the larger `ease` is.
+priv fn run_on(r: Run, to: f64, ease: f64, dt: f64) -> Run {
+    let speed = r.speed + (to - r.speed) * std.num.min(ease * dt, 1.0)
+    if std.f64.abs(to - speed) < 0.002 { speed = to }
+    Run { at: r.at + speed * dt, speed }
+}
+
+/// How far what moves on the card of the day has come. Its songs are Net.daily (wants.blood).
+pub struct Daily {
+    /// The card, while the pointer is on it.
+    pub on: Option<ui.Id> = .None
+    /// The record, and the colours of the ground.
+    pub spin: Run = Run {}
+    pub drift: Run = Run {}
+    /// The light that runs over the card when the pointer comes: how far it has run, and how bright it is.
+    pub sheen: f32 = 1.0
+    pub glow: f32 = 0.0
+    /// When it was moved on last.
+    pub last: u64 = 0
+}
+
+@derive(Eq)
+pub enum DailyMsg {
+    /// The pointer came to the card, or left it.
+    Over(ui.Id)
+    Out
+    /// Play the songs of the day from this one on; PlayHead plays them from the first.
+    Play(u64)
+    /// Open that song's menu at a place in the window.
+    Menu(u64, f32, f32)
+}
+
+/// What a press or the pointer on the card does.
+pub fn take_daily(mut s: State, m: DailyMsg) needs { playback.Native } {
+    match m {
+        .Over(card) => {
+            // A light that has just begun runs on.
+            if s.daily.glow <= 0.0 || s.daily.sheen >= 0.8 { s.daily.sheen = 0.0 }
+            s.daily.on = .Some(card)
+        }
+        .Out => s.daily.on = .None
+        .Play(i) => if i < s.net.daily.list.len() {
+            s.queue.start(s.net.daily.list.clone(), i)
+            start_current(mut s)
+        }
+        .Menu(i, x, y) => if s.net.daily.list.get_cloned(i) is .Some(song) { open_song_menu(mut s, [song], .Net, x, y) }
+    }
+}
+
+/// Moves on to the time `now` what turns and drifts; `plays` says whether the songs of the day play. Beat calls it (main.blood).
+pub fn Daily.step(mut d: Daily, now: u64, plays: bool) {
+    // After a rest it goes on where it was, and does not leap.
+    let dt = if now > d.last && now - d.last < 200_000_000 { (now - d.last).to_f64() / 1.0e9 } else { 1.0 / 60.0 }
+    d.last = now
+    let on = d.on is .Some(_)
+    d.spin = run_on(d.spin, if plays { 1.0 } else if on { 0.12 } else { 0.0 }, 2.2, dt)
+    d.drift = run_on(d.drift, if plays || on { 1.0 } else { 0.0 }, 2.5, dt)
+    let share = dt.to_f32()
+    d.sheen = std.num.min(d.sheen + share / 0.78 * (if on { 1.0 } else { 0.58 }), 1.0)
+    d.glow = clamp01(d.glow + (if on { share / 0.09 } else { 0.0 - share / 0.24 }))
+}
+
+/// Whether something on the card still moves, so that the next Beat is wanted.
+pub fn Daily.moves(d: Daily) -> bool { d.on is .Some(_) || d.spin.speed > 0.0 || d.drift.speed > 0.0 || d.glow > 0.0 }
+
+/// Whether the queue holds the songs of the day: a press on the card's button then stops them, or goes on with them.
+pub fn day_ours(s: State) -> bool { s.queue.at is .Some(_) && !s.net.daily.list.is_empty() && s.queue.holds(s.net.daily.list) }
+
+// ---- Its words ----
+
+/// The date on the card's head: 「12月31日 · 周四」.
+pub fn day_words(d: std.time.Date, lang: Lang) -> str {
+    let day = std.time.weekday(d)
+    let en = "${std.time.month_short(d.month)} ${d.day.to_u64()} · ${std.time.weekday_short(day)}"
+    t(lang, "${d.month.to_u64()}月${d.day.to_u64()}日 · 周${han_day(day)}", en)
+}
+
+priv fn han_day(day: std.time.Weekday) -> str { match day { .Mon => "一", .Tue => "二", .Wed => "三", .Thu => "四", .Fri => "五", .Sat => "六", .Sun => "日" } }
+
+/// Who sings on the day: the first singers of its first songs, three at the most, and how many songs there are.
+pub fn day_singers(songs: [Track], lang: Lang) -> str {
+    let names: Vec<str> = Vec.new()
+    for song in songs {
+        if singers_of(song).get_cloned(0) is .Some(name) && !names.contains(name) { names.push(name.clone()) }
+        if names.len() == 3 { break }
+    }
+    let count = songs_of(songs.len(), lang)
+    if names.is_empty() { return t(lang, "今日 $count", "$count today") }
+    let list = ""
+    for name in names { list = if list.is_empty() { name.clone() } else { "$list${t(lang, "、", ", ")}$name" } }
+    t(lang, "$list 等 $count", "$list · $count")
+}
+
+// ---- Its colours ----
+
+priv fn mixed(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] { [f32.lerp(a[0], b[0], k), f32.lerp(a[1], b[1], k), f32.lerp(a[2], b[2], k)] }
+
+/// How much light a number of sRGB stands for, 0 to 1 each.
+priv fn linear(n: f32) -> f32 { if n <= 0.04045 { n / 12.92 } else { std.f32.pow((n + 0.055) / 1.055, 2.4) } }
+priv fn colour(c: [f32; 3]) -> ui.Color { ui.Color { r: linear(c[0]), g: linear(c[1]), b: linear(c[2]), a: 1.0 } }
+
+priv fn bright(c: [f32; 3]) -> f32 { luma_of([linear(c[0]), linear(c[1]), linear(c[2])]) }
+
+/// `ink` as strong over the darker `ground` as Lilt shows it at `alpha`: the window mixes light, Lilt the numbers of sRGB.
+priv fn light(ground: [f32; 3], ink: [f32; 3], alpha: f32) -> ui.Color {
+    let from = bright(ground)
+    colour(ink).with_alpha(clamp01((bright(mixed(ground, ink, alpha)) - from) / std.num.max(bright(ink) - from, 0.001)))
+}
+
+/// The colours of the ground, from the main colours of the first three covers: its own dark one, and those of its three glows. A grey cover, or none,
+/// leaves the colour the first cover gives, or Lilt's green.
+pub fn aura_inks(tints: [Option<[f32; 3]>; 3]) -> [[f32; 3]; 4] {
+    // The hue and the strength of each.
+    let of: [(f32, f32); 3] = [(152.0, 0.58), (0.0, 0.0), (0.0, 0.0)]
+    for (i, turn, share) in [(0u64, 0.0f32, 1.0f32), (1, 38.0, 0.86), (2, 332.0, 0.76)] {
+        of[i] = (of[0].0 + turn, of[0].1 * share)
+        if tints[i] is .Some(tint) {
+            let own = hue_of(tint)
+            if own[1] > 0.15 { of[i] = (own[0], own[1]) }
+        }
+    }
+    [
+        hsv(of[0].0, (0.76 * of[0].1).clamp(0.34, 0.58), 0.17), hsv(of[0].0, (1.2 * of[0].1).clamp(0.56, 0.84), 0.68)
+        hsv(of[1].0, (1.12 * of[1].1).clamp(0.5, 0.78), 0.62), hsv(of[2].0, (0.95 * of[2].1).clamp(0.42, 0.72), 0.76)
+    ]
+}
+
+/// One of the glows of the ground: its middle and how far it reaches, as shares of the card, and its colour.
+@derive(Copy)
+priv struct Blob { x: f32, y: f32, rx: f32, ry: f32, ink: [f32; 3] }
+
+/// The ground of the card in one picture: how wide it is, its colours, its glows, the time it has drifted, how far the first cover shows in it, and how
+/// far the words on it go, a share of the width.
+@derive(Copy)
+priv struct Aura { w: f32, inks: [[f32; 3]; 4], blobs: [Blob; 3], t: f32, cover: f32, words: f32 }
+
+/// White words stand out 4.5 to 1 on a ground with less light than this.
+priv const DAY_DARK: f32 = 0.175
+
+/// `record` is where the record's middle lies, as a share of the width; `lit` how far the card is awake; `words` as in Aura.
+priv fn aura_of(w: f32, inks: [[f32; 3]; 4], record: f32, lit: f32, t: f32, cover: f32, words: f32) -> Aura {
+    let none: [f32; 3] = [0.0, 0.0, 0.0]
+    let blobs: [Blob; 3] = [
+        Blob {
+            x: record + 0.04 * std.f32.sin(0.32 * t), y: 0.5 + 0.08 * std.f32.cos(0.27 * t), rx: 0.34, ry: 0.58
+            ink: mixed(none, inks[1], 0.62 + 0.18 * lit)
+        }
+        Blob {
+            x: 0.45 + 0.08 * std.f32.cos(0.23 * t + 1.3), y: 0.22 + 0.06 * std.f32.sin(0.31 * t + 0.7), rx: 0.36, ry: 0.48
+            ink: mixed(none, inks[2], 0.5 + 0.12 * lit)
+        }
+        Blob {
+            x: record - 0.12 + 0.06 * std.f32.sin(0.28 * t + 2.6), y: 0.84 + 0.05 * std.f32.cos(0.24 * t + 1.9), rx: 0.3, ry: 0.44
+            ink: mixed(none, inks[3], 0.44 + 0.14 * lit)
+        }
+    ]
+    Aura { w, inks, blobs, t, cover, words }
+}
+
+/// The ground's colour at x, y, in shares of the card. `soft` is the first cover, blurred (turned.blood). The numbers are Lilt's.
+priv fn aura_at(a: Aura, soft: [[f32; 3]], x: f32, y: f32) -> [f32; 3] {
+    let (base, vivid) = (a.inks[0], a.inks[1])
+    let c = mixed(base, mixed([0.0, 0.0, 0.0], vivid, 0.42), 0.45 * std.f32.smoothstep(0.1, 0.9, x))
+    if a.cover > 0.0 && !soft.is_empty() {
+        let (dx, dy) = (0.035 * std.f32.sin(3.2 * y + 0.25 * a.t), 0.035 * std.f32.cos(2.8 * x - 0.21 * a.t))
+        let p = cover_at(soft, (x + dx - 0.5) / 1.08, (y + dy - 0.5) * DAILY_H / (a.w * 1.08))
+        let l = luma_of(p)
+        let tone = 0.36 * l * (1.4 - 0.4 * l)
+        c = mixed(c, [base[0] + tone + 0.48 * (p[0] - l), base[1] + tone + 0.48 * (p[1] - l), base[2] + tone + 0.48 * (p[2] - l)], a.cover)
+    }
+    for b in a.blobs {
+        let (dx, dy) = ((x - b.x) / b.rx, (y - b.y) / b.ry)
+        let near = std.f32.exp(0.0 - dx * dx - dy * dy)
+        for k in 0u64..3 { c[k] = 1.0 - (1.0 - c[k]) * (1.0 - b.ink[k] * near) }
+    }
+    let edge = (1.0 - std.f32.smoothstep(0.0, 0.16, y)) * (0.045 + 0.04 * std.f32.smoothstep(0.2, 0.85, x))
+    c = mixed(c, mixed(base, vivid, 0.12), 0.44 * (1.0 - std.f32.smoothstep(0.0, 0.46, x)))
+    for k in 0u64..3 { c[k] = clamp01(c[k] + edge) }
+    // Lilt's ground is too bright for white words over some covers: behind them its light nears DAY_DARK and never passes it. What is darker stays.
+    let behind = 1.0 - std.f32.smoothstep(a.words, a.words + 0.35, x)
+    if behind <= 0.0 { return c }
+    let kept = std.f32.pow(1.0 + std.f32.pow(bright(c) / DAY_DARK, 6.0), 0.0 - 0.5 / 6.0)
+    mixed([0.0, 0.0, 0.0], c, f32.lerp(1.0, kept, behind))
+}
+
+/// The brightest ground behind words that go from `from` to `to` points across, and `high` of the card's height up and down from its middle.
+priv fn brightest(a: Aura, soft: [[f32; 3]], from: f32, to: f32, high: f32) -> [f32; 3] {
+    let best: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..6 {
+        for y in [0.5 - high, 0.5, 0.5 + high] {
+            let here = aura_at(a, soft, f32.lerp(from, to, i.to_f32() / 5.0) / a.w, y)
+            if bright(here) > bright(best) { best = here }
+        }
+    }
+    best
+}
+
+/// White as strong over `ground` as Lilt shows it at `alpha`, and stronger where the ground is so bright that words would not stand out 4.5 to 1.
+priv fn word_ink(ground: [f32; 3], alpha: f32) -> ui.Color {
+    let from = bright(ground)
+    let ink = light(ground, PALE, alpha)
+    // 4.7 to 1: between the places that were looked at the ground may be a little brighter.
+    ink.with_alpha(std.num.max(ink.a, clamp01((3.7 * from + 0.185) / std.num.max(1.0 - from, 0.001))))
+}
+
+// ---- What it is made of ----
+
+/// A shape with four corners, in their order round it, and a colour at each.
+priv fn quad(mut v: ui.View<Msg>, at: [(f32, f32); 4], ink: [ui.Color; 4]) {
+    for (b, c) in [(1u64, 2u64), (2, 3)] {
+        v.tri(ui.engine.tri_inst(
+            at[0].0, at[0].1, at[b].0, at[b].1, at[c].0, at[c].1, ink[0], ink[b], ink[c], 1.0, ui.engine.NO_CLIP, SHARP))
+    }
+}
+
+/// How far a piece of the net reaches under the next one: a pixel whose middle lies just on their common edge belongs to neither, and what is under
+/// the net shows there as a line.
+const LAP: f32 = 0.02
+
+/// A net over a box `w` points wide and as high as the last of `ys`, the heights of its rows of knots: each knot has the colour `ink` gives for its
+/// place, 0 to 1 across and down. Of a net one sees through the pieces must not lap.
+priv fn colour_net(mut v: ui.View<Msg>, w: f32, cols: u64, ys: [f32], ink: |f32, f32| -> ui.Color, lap: f32 = LAP) {
+    let above: Vec<ui.Color> = Vec.new()
+    for row in 0..ys.len() {
+        let here: Vec<ui.Color> = Vec.new()
+        for col in 0..cols + 1 { here.push(ink(col.to_f32() / cols.to_f32(), ys[row] / ys[ys.len() - 1])) }
+        if row > 0 {
+            for col in 0..cols {
+                let (left, right) = (w * col.to_f32() / cols.to_f32(), w * (col + 1).to_f32() / cols.to_f32() + lap)
+                let (top, foot) = (ys[row - 1], ys[row] + lap)
+                quad(mut v, [(left, top), (right, top), (right, foot), (left, foot)], [above[col], above[col + 1], here[col + 1], here[col]])
+            }
+        }
+        above = here
+    }
+}
+
+/// The ground: a net of the aura's colours with `white` over them, its knots `mesh` points apart. It is closer at the top, where the light on the edge
+/// fades.
+priv fn day_ground(mut v: ui.View<Msg>, a: Aura, soft: [[f32; 3]], mesh: f32, white: f32) {
+    let ys: [f32; 11] = [0.0, 9.0, 18.0, 27.0, 36.0, 60.0, 90.0, 120.0, 150.0, 181.0, DAILY_H]
+    colour_net(mut v, a.w, (a.w / mesh).to_u64() + 1, ys, |x, y| colour(mixed(aura_at(a, soft, x, y), PALE, white)))
+}
+
+/// The rings that go out from the record as it turns: `turn` is how far the round has come, `middle` where the record is.
+priv fn day_rings(mut v: ui.View<Msg>, a: Aura, soft: [[f32; 3]], middle: f32, turn: f32) {
+    let ink = mixed(a.inks[3], PALE, 0.55)
+    v.canvas("rings", ui.Size { w: a.w, h: DAILY_H }) { mut cx, _t =>
+        for i in 0u64..18 {
+            let r = 79.0 + 18.0 * (i.to_f32() + turn)
+            let strong = 0.045 * (1.0 - (r - 73.0) / 339.2)
+            if strong <= 0.004 { break }
+            let shown = light(aura_at(a, soft, clamp01((middle - r) / a.w), 0.5), ink, strong * std.num.min((r - 79.0) / 18.0, 1.0))
+            cx.arc(ui.canvas.Pt.new(middle, DAILY_H / 2.0), r - 0.5, 0.0, TAU, ui.canvas.StrokeStyle { width: 1.0, ink: shown })
+        }
+    }
+}
+
+/// The light that runs over the card once when the pointer comes: a slanted band, bright in its middle. `run` is how far it has come.
+priv fn day_sheen(mut v: ui.View<Msg>, a: Aura, soft: [[f32; 3]], run: f32, glow: f32) {
+    let strong = std.f32.smoothstep(0.0, 1.0, glow) * std.f32.smoothstep(0.0, 0.06, run) * (1.0 - std.f32.smoothstep(0.88, 1.0, run))
+    if strong <= 0.001 { return }
+    // It leans by 42 points in 100.
+    let lean = 0.42 * DAILY_H
+    let middle = f32.lerp(-135.0, a.w + lean + 135.0, run * (0.55 + run * (1.35 - 0.9 * run)))
+    v.stack("sheen", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let (x0, top0, foot0) = (0.0f32, colour(PALE).with_alpha(0.0), colour(PALE).with_alpha(0.0))
+        for i in 0u64..41 {
+            let d = 7.5 * i.to_f32() - 150.0
+            let x = middle + d
+            let here = strong * (0.062 * std.f32.exp(0.0 - d * d / 4356.0) + 0.072 * std.f32.exp(0.0 - (d - 8.0) * (d - 8.0) / 324.0))
+            let top = light(aura_at(a, soft, clamp01(x / a.w), 0.0), PALE, here)
+            let foot = light(aura_at(a, soft, clamp01((x - lean) / a.w), 1.0), PALE, 0.72 * here)
+            if i > 0 { quad(mut v, [(x0, 0.0), (x, 0.0), (x - lean, DAILY_H), (x0 - lean, DAILY_H)], [top0, top, foot, foot0]) }
+            x0 = x
+            top0 = top
+            foot0 = foot
+        }
+    }
+}
+
+/// A box `side` points wide and high whose middle is at x, y of the box it is drawn in.
+priv fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, side: f32, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: x - side / 2.0, top: y - side / 2.0, right: 0.0, bottom: 0.0 }
+    v.col("${key}-at", ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v => body(mut v) }
+    }
+}
+
+/// The cover `img` turned to `angle` degrees, or to the nearest pose there is, its middle at x, y. Until the store has it a sheet of the colour `blank`
+/// lies there just as it will.
+priv fn turned_art(
+    s: State, mut v: ui.View<Msg>, key: str, img: str, t: Turn, x: f32, y: f32, angle: f32, opacity: f32, blank: Option<ui.Color>
+) {
+    let p = poses_of(t)
+    placed(mut v, key, x, y, p.cell) { mut v =>
+        let id = picture_of(s.pics, img, .Turned(t))
+        let k = v.spring("in", if id.is_none() { 0.0 } else { 1.0 }, over(0.32))
+        if blank is .Some(ink) && k < 0.99 { sheet(mut v, p, angle, ink.with_alpha(opacity)) }
+        if id.is_none() { return }
+        let look = v.style(ui.Style { clip_children: true })
+        v.col("pose", ui.Box { w: .Fill, h: .Fill, justify: .Center, style: look }) { mut v =>
+            // What is too tall for a box stands out of it as far above as below: the empty place moves the pose that is wanted into it.
+            let n = p.n.to_f32()
+            let at = std.f32.floor((angle - p.from) / p.step + 0.5).clamp(0.0, n - 1.0)
+            let room = p.cell * (2.0 * at + 1.0 - n)
+            if room < 0.0 { v.spacer("before", .Fill, .Fixed { pt: 0.0 - room }) }
+            v.image_styled("picture", ui.Size { w: p.cell, h: p.cell * n }, id, v.style(ui.Style { opacity: opacity * k, transition: .Snap }))
+            if room > 0.0 { v.spacer("after", .Fill, .Fixed { pt: room }) }
+        }
+    }
+}
+
+/// A blank sheet that lies as a cover at `angle` does: triangles round its middle.
+priv fn sheet(mut v: ui.View<Msg>, p: Poses, angle: f32, ink: ui.Color) {
+    let (sin, cos) = std.f32.sin_cos(angle * TAU / 360.0)
+    let (mid, far) = (p.cell / 2.0, p.side / 2.0 - p.r)
+    let (bx, by) = (0.0f32, 0.0f32)
+    // Seven points round each corner, and the first one once more.
+    for i in 0u64..29 {
+        let corner = i / 7 % 4
+        let (ry, rx) = std.f32.sin_cos((corner * 90 + i % 7 * 15).to_f32() * TAU / 360.0)
+        let (x, y) = ((if corner == 0 || corner == 3 { far } else { 0.0 - far }) + p.r * rx, (if corner < 2 { far } else { 0.0 - far }) + p.r * ry)
+        let (cx, cy) = (mid + x * cos - y * sin, mid + x * sin + y * cos)
+        if i > 0 {
+            v.tri(ui.engine.tri_inst(
+                mid, mid, bx, by, cx, cy, ink, ink, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA))
+        }
+        bx = cx
+        by = cy
+    }
+}
+
+/// The record, its middle at x, y: it lies still, only the cover on its label turns, as Lilt's light on the grooves does not turn either.
+priv fn day_record(s: State, mut v: ui.View<Msg>, x: f32, y: f32) {
+    placed(mut v, "record", x, y, RECORD) { mut v =>
+        let mid = RECORD / 2.0
+        cast(mut v, "shade", 8.0, 20.0, 4.0, mid, 0.5)
+        v.stack("disc", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(colour(NIGHT)), radius: mid, clip_children: true }) }) { mut v =>
+            // Two fans of light, that begin 20 degrees from the top. Each goes over a fifth of the round, in ten steps.
+            for half in [0.0f32, 0.5] {
+                for i in 0u64..10 {
+                    let (a, b) = (0.02 * i.to_f32(), 0.02 * (i + 1).to_f32())
+                    let ((ay, ax), (by, bx)) = (std.f32.sin_cos(disc_angle(half + a)), std.f32.sin_cos(disc_angle(half + b)))
+                    let (from, to) = (colour(disc_ink(a)), colour(disc_ink(b)))
+                    v.tri(ui.engine.tri_inst(
+                        mid, mid, mid + 75.0 * ax, mid + 75.0 * ay, mid + 75.0 * bx, mid + 75.0 * by, from.mix_srgb(to, 0.5), from, to
+                        1.0, ui.engine.NO_CLIP, SHARP))
+                }
+            }
+            v.canvas_static("grooves", ui.Size { w: RECORD, h: RECORD }) { mut cx =>
+                // Eighteen grooves, and the rim. What is lit is brighter already, so the lines on it are drawn in pieces.
+                for i in 0u64..19 {
+                    let (r, width, strong) = if i == 18 { (mid, 1.0f32, 0.1f32) } else {
+                        (0.21 * RECORD + 2.2 * i.to_f32(), 0.7f32, if i % 3 == 0 { 0.07f32 } else { 0.035f32 })
+                    }
+                    for piece in 0u64..12 {
+                        let (half, k) = (0.5 * (piece / 6).to_f32(), (piece % 6).to_f32())
+                        let end = if piece % 6 == 5 { 0.5 } else { 0.04 * (k + 1.0) }
+                        let ink = light(disc_ink(0.04 * k + 0.02), PALE, strong)
+                        cx.arc(
+                            ui.canvas.Pt.new(mid, mid), r - width / 2.0, disc_angle(half + 0.04 * k), disc_angle(half + end)
+                            ui.canvas.StrokeStyle { width, ink })
+                    }
+                }
+            }
+        }
+        let turn = (s.daily.spin.at * RECORD_TURNS).fract().to_f32() * 360.0
+        let side = 2.0 * poses_of(.Label).r
+        placed(mut v, "paper", mid, mid, side) { mut v =>
+            v.rect("green", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(step(GREEN, false, 9)), radius: 999.0 }) })
+        }
+        turned_art(s, mut v, "label", label_of(s), .Label, mid, mid, turn, 1.0, .None)
+        placed(mut v, "ring", mid, mid, side) { mut v =>
+            v.rect("line", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { border: .Some(black(0.35)), border_w: 1.5, radius: 999.0 }) })
+        }
+        placed(mut v, "hole", mid, mid, 5.0) { mut v =>
+            v.rect("dot", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(colour(NIGHT)), radius: 999.0 }) })
+        }
+    }
+}
+
+/// Where on the record the light has come to after `turns` of the round, as an angle from the right, clockwise.
+priv fn disc_angle(turns: f32) -> f32 { (turns - 70.0 / 360.0) * TAU }
+
+/// The record's colour there, in the half that each fan has.
+priv fn disc_ink(turns: f32) -> [f32; 3] { mixed(NIGHT, PALE, 0.13 * std.num.max(if turns < 0.08 { turns / 0.08 } else { (0.2 - turns) / 0.12 }, 0.0)) }
+
+/// The covers and the record behind the first one, `record` its middle; `fan` is how far they are spread.
+priv fn day_fan(s: State, mut v: ui.View<Msg>, a: Aura, record: f32, fan: f32) {
+    let blank = colour(mixed(a.inks[0], PALE, 0.12))
+    let (x, y) = (a.w - 190.0, DAILY_H / 2.0)
+    for (i, t) in [(2u64, Turn.Far), (1, .Behind)] {
+        if i >= s.net.daily.list.len() { continue }
+        let n = i.to_f32()
+        let (left, top, k) = (x - (39.0 + 10.0 * fan) * n, y + 2.0 - 4.0 * fan, 1.0 - 0.12 * n)
+        placed(mut v, "shade-$i", left, top, poses_of(t).side) { mut v => cast(mut v, "shade", 10.0, 22.0, 6.0, 10.0, 0.45 * k) }
+        turned_art(s, mut v, "cover-$i", cover_of(s.net.daily.list[i]), t, left, top, (-5.0 - 4.0 * fan) * n, k, .Some(blank))
+    }
+    day_record(s, mut v, record, y)
+    placed(mut v, "shade-0", x, y - 3.0 * fan, 156.0) { mut v => cast(mut v, "shade", 16.0, 30.0, 8.0, 12.0, 0.5) }
+    turned_art(s, mut v, "cover-0", cover_of(s.net.daily.list[0]), .Sleeve, x, y - 3.0 * fan, -2.0 * fan, 1.0, .Some(blank))
+}
+
+/// The page with all of the day's songs.
+pub fn day_page(lang: Lang) -> Head { Head { kind: .Daily, id: "", name: t(lang, "每日推荐", "Today's picks") } }
+
+/// The day today, or "" before the clock was read.
+priv fn today(s: State) -> str { if s.day == 0 { "" } else { day_words(std.time.civil_from_days(s.day.to_i64()), s.lang) } }
+
+/// How wide the title is, and the pill with the date beside it: 0 without a date, or when there is no room for it in `w` points.
+priv fn day_title_w(s: State, mut v: ui.View<Msg>, w: f32) -> (f32, f32) {
+    let title = v.measure_text(day_page(s.lang).name, font(30.0, ui.FACE_BOLD))
+    if s.day == 0 { return (title, 0.0) }
+    let pill = v.measure_text(today(s), font(11.5, ui.FACE_SEMIBOLD)) + 20.0
+    (title, if title + 10.0 + pill <= w { pill } else { 0.0 })
+}
+
+/// The title with the date, who sings, and the button. `ground` is the card's colour behind them.
+priv fn day_head(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], w: f32, ours: bool) {
+    let (_, day_w) = day_title_w(s, mut v, w)
+    v.col("words", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 10.0, align: .Center }) { mut v =>
+            v.text("title", day_page(s.lang).name, v.style(ui.Style { font: font(30.0, ui.FACE_BOLD), color: .Some(colour(PALE)) }))
+            if day_w > 0.0 {
+                let look = v.style(ui.Style {
+                    bg: .Some(light(ground, PALE, 0.12)), border: .Some(light(ground, PALE, 0.14)), border_w: 1.0, radius: 999.0
+                })
+                let ink = word_ink(mixed(ground, PALE, 0.12), 0.84)
+                v.row("day", ui.Box { w: .Fixed { pt: day_w }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: look }) { mut v =>
+                    v.text("words", today(s), v.style(ui.Style { font: font(11.5, ui.FACE_SEMIBOLD), color: .Some(ink) }))
+                }
+            }
+        }
+        v.spacer("a", .Fill, .Fixed { pt: 6.0 })
+        v.row("singers", ui.Box { w: .Fill, h: .Fixed { pt: 17.33 }, align: .Center }) { mut v =>
+            words(mut v, "words", day_singers(s.net.daily.list, s.lang), 13.0, ui.FACE_REGULAR, word_ink(ground, 0.78))
+        }
+        v.spacer("b", .Fill, .Fixed { pt: 22.0 })
+        day_button(s, mut v, c, ours)
+    }
+}
+
+/// The white button: it plays the songs of the day, stops them, and goes on with them.
+priv fn day_button(s: State, mut v: ui.View<Msg>, c: Palette, ours: bool) {
+    let plays = ours && s.playing
+    let hot = v.hover_within(v.scope_id().child("play"))
+    let does = if plays { t(s.lang, "暂停播放", "Pause") } else if ours { t(s.lang, "继续播放", "Resume") } else { t(s.lang, "播放", "Play") }
+    let label = if plays && !hot { t(s.lang, "正在播放", "Playing") } else { does.clone() }
+    let look = ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(step(SAGE, false, 12)) }
+    let wide = std.num.max(64.0 + v.measure_text(label, look.font), 96.0)
+    let k = v.spring("play-k", if hot { 1.0 } else { 0.0 }, SNAPPY)
+    // Held down it is 0.97 of its size, whether the pointer is on it or not.
+    let scale = (1.0 + 0.03 * k) * squeeze(s, mut v, "play", 0.942, SNAPPY)
+    v.stack("play", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 40.0 }, style: v.style(ui.Style { scale, transition: .Snap }) }) { mut v =>
+        press(s, mut v, if ours { .Toggle } else { .PlayHead(day_page(s.lang)) })
+        v.describe(0u8, does)
+        cast(mut v, "shade", 6.0, 16.0, 6.0, 20.0, 0.175)
+        let face = v.style(ui.Style { bg: .Some(colour(PALE).mix_srgb(step(SAGE, false, 3), k)), radius: 20.0, transition: .Snap })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, style: face }) { mut v =>
+            if plays && !hot {
+                playing_bars(s, mut v, 18.0, 13.0, c.accent)
+            } else {
+                draw_icon(mut v, c, "icon", if plays { .Pause } else { .Play }, 18.0, step(SAGE, false, 12))
+            }
+            v.text("label", label, v.style(look))
+        }
+    }
+}
+
+/// The first three songs. A press plays the day's songs from that one on; of the one that plays it stops or goes on.
+priv fn day_picks(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], ours: bool) {
+    let n = std.num.min(s.net.daily.list.len(), 3)
+    let high = 47.6
+    v.stack("picks", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fixed { pt: (high + 2.0) * n.to_f32() - 2.0 } }) { mut v =>
+        // One light glides behind the row the pointer or the keyboard is on: it lies between those that it goes from and to.
+        let (sum, place) = (0.0f32, 0.0f32)
+        for i in 0..n {
+            let me = v.scope_id().child("rows").child("pick-$i")
+            let k = v.spring("light-$i", if pointed(s, mut v, me) || s.ring == me { 1.0 } else { 0.0 }, over(0.175))
+            sum += k
+            place += k * (high + 2.0) * i.to_f32()
+        }
+        if sum > 0.01 {
+            let look = v.style(ui.Style { bg: .Some(light(ground, PALE, 0.052)), radius: 12.0, opacity: std.num.min(sum, 1.0), transition: .Snap })
+            v.col("light-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: place / sum, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("light", ui.Box { w: .Fill, h: .Fixed { pt: high }, style: look })
+            }
+        }
+        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..n { day_pick(s, mut v, c, ground, i, ours && s.queue.given_at() == .Some(i), high) }
+        }
+    }
+}
+
+priv fn day_pick(s: State, mut v: ui.View<Msg>, c: Palette, ground: [f32; 3], i: u64, now: bool, high: f32) {
+    let song = s.net.daily.list[i]
+    let me = v.scope_id().child("pick-$i")
+    let (hot, ring) = (pointed(s, mut v, me), s.ring == me)
+    let near = offered(mut v, "pick-$i", hot, ring)
+    // Lilt's .08 lies on the light behind the row.
+    let pushed = if now { step(GREEN, true, 5) } else { light(ground, PALE, 0.128) }
+    let rest = if ring { pushed } else if now { step(GREEN, true, if hot { 4 } else { 3 }) } else { ui.Color.clear() }
+    let look = v.style(ui.Style { bg: .Some(rest), pressed_bg: .Some(pushed), radius: 12.0, transition: .Snap })
+    v.row("pick-$i", ui.Box { w: .Fill, h: .Fixed { pt: high }, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 7.0), style: look }) { mut v =>
+        press(s, mut v, if now { .Toggle } else { .Daily(.Play(i)) })
+        v.describe(0u8, dotted(song.name, song.singer))
+        v.stack("slot", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fill }) { mut v =>
+            if now {
+                v.row("bars-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => playing_bars(s, mut v, 16.0, 14.0, colour(PALE)) }
+            } else {
+                for (name, k) in [("number", 1.0f32 - near), ("play", near)] {
+                    if k <= 0.01 { continue }
+                    let shown = v.style(ui.Style { opacity: k, transition: .Snap })
+                    v.row(name, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shown }) { mut v =>
+                        if name == "play" {
+                            draw_icon(mut v, c, "icon", .Play, 13.0, colour(PALE))
+                        } else {
+                            let ink = light(ground, PALE, 0.46)
+                            v.text("words", "0${i + 1}", v.style(ui.Style { font: font(12.0, ui.FACE_BOLD), color: .Some(ink) }))
+                        }
+                    }
+                }
+            }
+        }
+        v.col("song", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.row("name", ui.Box { w: .Fill, h: .Fixed { pt: 17.3 }, align: .Center }) { mut v =>
+                words(mut v, "words", song.name, 13.0, ui.FACE_SEMIBOLD, colour(PALE))
+            }
+            // The row's 236 points without its edges, the number and the gap after it.
+            singer_links(mut v, song, 11.5, 182.0, word_ink(ground, 0.64), colour(PALE), s.lang)
+        }
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { menu_reply(.Page, e, |x, y| .Daily(.Menu(i, x, y))) })
+}
+
+// ---- The head of its page ----
+
+/// The colour of the picture on the day's page at x, y, 0 to 1 each: the first cover, blurred, with `left` of its light, and darker from its middle to
+/// its foot. Without a cover it is the dark one of Lilt's greys.
+priv fn day_shade(soft: [[f32; 3]], x: f32, y: f32, left: f32) -> [f32; 3] {
+    let p = if soft.is_empty() { [0.180392f32, 0.192157, 0.188235] } else { cover_at(soft, x - 0.5, y - 0.5) }
+    mixed([0.0, 0.0, 0.0], p, left * (1.0 - 0.4 * clamp01((y - 0.35) / 0.65)))
+}
+
+/// How much light the picture keeps, so that the white words on it stand out 3 to 1. Lilt's is too bright for them where the cover is.
+priv fn day_left(soft: [[f32; 3]]) -> f32 {
+    let shown = 0.0f32
+    for x in [0.1f32, 0.3, 0.5, 0.7] { for y in [0.42f32, 0.6, 0.78, 0.92] { shown = std.num.max(shown, bright(day_shade(soft, x, y, 1.0))) } }
+    if shown > DAY_ART_DARK { std.f32.pow(DAY_ART_DARK / shown, 0.4167) } else { 1.0 }
+}
+
+priv const DAY_ART_DARK: f32 = 0.22
+
+/// The picture on the day's page, `side` points wide and high, `r` its corners: the first song's cover, blurred, with the day large on it. It wants that
+/// cover's PicSize.Tones from the store.
+priv fn day_art(s: State, mut v: ui.View<Msg>, side: f32, r: f32) {
+    let none: [[f32; 3]; 0] = []
+    let first = if s.net.daily.list.is_empty() { "" } else { cover_of(s.net.daily.list[0]) }
+    let soft: [[f32; 3]] = match tones_at(s.pics, first) { .Some(tones) => tones.soft, .None => none }
+    let left = day_left(soft)
+    v.stack("art", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { radius: r, clip_children: true }) }) { mut v =>
+        let ys: [f32; 13] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+        for row in 0u64..13 { ys[row] *= side / 12.0 }
+        colour_net(mut v, side, 12, ys, |x, y| colour(day_shade(soft, x, y, left)))
+        if s.day == 0 { return }
+        let d = std.time.civil_from_days(s.day.to_i64())
+        let day = std.time.weekday(d)
+        let under = t(s.lang, "${d.month.to_u64()}月 · 星期${han_day(day)}", "${std.time.month_short(d.month)} · ${std.time.weekday_long(day)}")
+        let pad = ui.Insets { left: 0.09 * side, top: 0.0, right: 0.0, bottom: 0.08 * side }
+        v.col("day", ui.Box { w: .Fill, h: .Fill, justify: .End, pad }) { mut v =>
+            let (room, size, small) = (0.91 * side, 0.44 * side, 0.075 * side)
+            text_block(mut v, "number", "${d.day.to_u64()}", room, 1, size, size, ui.FACE_LIGHT, colour(PALE))
+            text_block(mut v, "month", under, room, 1, small * 1.3333, small, ui.FACE_SEMIBOLD, light(day_shade(soft, 0.5, 0.87, left), PALE, 0.85))
+        }
+    }
+}
+
+// ---- The card ----
+
+/// The covers the card wants from the store in `w` points, the most important first.
+pub fn daily_wants(s: State, w: f32) -> Vec<Wanted> {
+    let out: Vec<Wanted> = Vec.new()
+    let songs = s.net.daily.list
+    let turns = [Turn.Sleeve, .Behind, .Far]
+    for i in 0..std.num.min(songs.len(), 3) {
+        out.push(Wanted { img: cover_of(songs[i]), size: .Tones })
+        if w >= DAY_FAN_MIN { out.push(Wanted { img: cover_of(songs[i]), size: .Turned(turns[i]) }) }
+    }
+    if w >= DAY_FAN_MIN { out.push(Wanted { img: label_of(s), size: .Turned(.Label) }) }
+    out.retain(|key| !key.img.is_empty())
+    out
+}
+
+/// The cover on the record: that of the song that plays, or the first one's.
+priv fn label_of(s: State) -> str {
+    if s.queue.current() is .Some(song) && !cover_of(song).is_empty() { return cover_of(song) }
+    if s.net.daily.list.is_empty() { "" } else { cover_of(s.net.daily.list[0]) }
+}
+
+/// The card, `w` points wide and DAILY_H high. Without songs it is not there. Beat keeps it moving (main.blood).
+pub fn daily_card(s: State, mut v: ui.View<Msg>, c: Palette, key: str, w: f32) {
+    if s.net.daily.list.is_empty() { return }
+    let card = v.scope_id().child(key)
+    let hot = pointed(s, mut v, card)
+    let ours = day_ours(s)
+    let up = v.spring("${key}-up", if hot { 1.0 } else { 0.0 }, SNAPPY)
+    let lit = v.spring("${key}-lit", if ours && s.playing { 1.0 } else if ours { 0.55 } else if hot { 0.35 } else { 0.0 }, over(0.42))
+    let out = v.spring("${key}-out", if ours { 1.0 } else if hot { 0.6 } else { 0.0 }, springy(0.7, 0.25))
+    let fan = v.spring("${key}-fan", if hot { 1.0 } else { 0.0 }, springy(0.6, 0.3))
+    // The record's middle; a narrow card has only the rings round it.
+    let record = if w >= DAY_FAN_MIN { w - 160.0 + 46.0 * out } else { w - 152.0 }
+    let tints: [Option<[f32; 3]>; 3] = [.None, .None, .None]
+    for i in 0..std.num.min(s.net.daily.list.len(), 3) {
+        if tones_at(s.pics, cover_of(s.net.daily.list[i])) is .Some(tones) { tints[i] = .Some(tones.tint) }
+    }
+    let inks = aura_inks(tints)
+    for i in 0u64..4 { for k in 0u64..3 { inks[i][k] = v.spring("${key}-ink-$i-$k", inks[i][k], over(0.5)) } }
+    let first = tones_at(s.pics, cover_of(s.net.daily.list[0]))
+    let cover = v.spring("${key}-cover", if first is .Some(_) { 1.0 } else { 0.0 }, over(0.5))
+    let none: [[f32; 3]; 0] = []
+    let soft: [[f32; 3]] = match first { .Some(tones) => tones.soft, .None => none }
+    let side = (if w >= DAY_FAN_MIN { 328.0 } else { 0.0 }) + (if w >= DAY_PICKS_MIN { 264.0 } else { 0.0 })
+    let room = w - 64.0 - side
+    let (title, day) = day_title_w(s, mut v, room)
+    let singers = std.num.min(v.measure_text(day_singers(s.net.daily.list, s.lang), font(13.0, ui.FACE_REGULAR)), room)
+    let words_end = 32.0 + std.num.max(singers, title + 10.0 + day)
+    let words = if w >= DAY_PICKS_MIN { w - 360.0 } else { words_end }
+    let aura = aura_of(w, inks, record / w, lit, s.daily.drift.at.to_f32(), cover, words / w)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: DAILY_H } }) { mut v =>
+        press(s, mut v, .Open(day_page(s.lang)))
+        v.describe(0u8, day_page(s.lang).name)
+        cast(mut v, "shade", 14.0 + 8.0 * up, 34.0 + 12.0 * up, 14.0, 24.0, if c.is_dark { 0.5 } else { 0.15 })
+        // The bright edge is a ground of its own under this one: one line has one colour, which is too bright on the left or too dark on the right.
+        v.stack("edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(1.0), style: v.style(ui.Style { radius: 24.0, clip_children: true }) }) { mut v =>
+            day_ground(mut v, aura, soft, 120.0, 0.13)
+            v.stack("ground", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { radius: 23.0, clip_children: true }) }) { mut v =>
+                day_ground(mut v, aura, soft, 40.0, 0.0)
+                day_rings(mut v, aura, soft, record, (s.daily.spin.at * RECORD_TURNS).fract().to_f32())
+                day_sheen(mut v, aura, soft, s.daily.sheen, s.daily.glow)
+                grain(s, mut v, w, DAILY_H, 0.82)
+            }
+        }
+        v.row("in", ui.Box { w: .Fill, h: .Fill, gap: 28.0, align: .Center, pad: ui.Insets.xy(32.0, 0.0) }) { mut v =>
+            day_head(s, mut v, c, brightest(aura, soft, 32.0, words_end, 0.04), room, ours)
+            if w >= DAY_PICKS_MIN { day_picks(s, mut v, c, brightest(aura, soft, w - 596.0, w - 360.0, 0.3), ours) }
+        }
+        if w >= DAY_FAN_MIN { day_fan(s, mut v, aura, record, fan) }
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        match e.kind {
+            .Move => if s.daily.on is .Some(on) && on == card { .Pass } else { .Send(.Daily(.Over(card))) }
+            .Leave => .Send(.Daily(.Out))
+            .Wheel { dx: _, dy, precise } => .Send(wheel(.Page, dy, precise))
+            _ => .Pass
+        }
+    })
+}
+
+/// Its place while the songs of the day are on their way; `x` as in bone.
+pub fn daily_bone(mut v: ui.View<Msg>, c: Palette, x: f32, w: f32) { bone(mut v, c, "daily", x, w, DAILY_H, 24.0, c.bg) }

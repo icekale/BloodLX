@@ -1,0 +1,231 @@
+/// The page 首页: the greeting, the card of the day, two shelves of songs and two grids of playlists, laid out as on Lilt's home page
+/// (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_pages.go and ui_recommend.go. Lilt fills them with what QQ Music
+/// recommends to an account. BloodLX has none: the shelves show two of the platform's charts, and the grids the playlists it recommends to everybody.
+namespace bloodlx
+
+/// How many songs of its chart a shelf holds at a time.
+priv const BATCH: u64 = 24
+
+/// What the page's shelves show.
+pub struct Home {
+    /// How many times 换一批 was pressed: each press goes on to the next BATCH songs of the charts.
+    pub batch: u64 = 0
+    /// A song of the page each shelf is turned to.
+    pub first: [u64; 2] = [0, 0]
+    priv swipes: [Swipe; 2] = [Swipe {}, Swipe {}]
+}
+
+@derive(Eq)
+pub enum HomeMsg {
+    /// Other songs on both shelves.
+    Others
+    /// A shelf turns to another page.
+    Turn(u64, ShelfTurn)
+    /// A song of a shelf is played with those beside it, liked, or shows its menu at a place in the window.
+    Play(u64, u64)
+    Love(u64, u64)
+    Menu(u64, u64, f32, f32)
+}
+
+/// What a press on the page's shelves does.
+pub fn take_home(mut s: State, m: HomeMsg) needs { playback.Native } {
+    match m {
+        .Others => s.home = Home { batch: s.home.batch + 1 }
+        .Turn(shelf, .To(first, button)) => {
+            s.home.first[shelf] = first
+            give_focus(mut s, button)
+        }
+        .Turn(shelf, .Swipe(dx, now, sides)) => if s.home.swipes[shelf].turns(dx, now) { s.home.first[shelf] = sides[if dx > 0.0 { 1u64 } else { 0 }] }
+        .Play(shelf, i) => {
+            let songs = shelf_songs(s, shelf)
+            if i < songs.len() {
+                s.queue.start(songs, i)
+                start_current(mut s)
+            }
+        }
+        .Love(shelf, i) => if shelf_songs(s, shelf).get_cloned(i) is .Some(song) { press_heart(mut s, song) }
+        .Menu(shelf, i, x, y) => if shelf_songs(s, shelf).get_cloned(i) is .Some(song) { open_song_menu(mut s, [song], .Net, x, y) }
+    }
+}
+
+// ---- What it shows ----
+
+/// Runs `body` over the chart of a shelf, which is not copied for it.
+priv fn with_chart<R>(s: State, shelf: u64, body: |Paged<Track>| -> R) -> R { if shelf == 0 { body(s.net.heard) } else { body(s.net.newest) } }
+
+/// The songs a shelf holds.
+pub fn shelf_songs(s: State, shelf: u64) -> Vec<Track> { with_chart(s, shelf, |chart: Paged<Track>| -> Vec<Track> { batch_of(chart.list, s.home.batch) }) }
+
+/// The `batch`th BATCH songs of a chart. After its last song it begins anew.
+pub fn batch_of(songs: [Track], batch: u64) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for i in 0..std.num.min(BATCH, songs.len()) { out.push(songs[(batch * BATCH + i) % songs.len()].clone()) }
+    out
+}
+
+/// Why a chart did not come, None while none failed.
+priv fn charts_failed(s: State) -> Option<str> {
+    for load in [s.net.heard.load.clone(), s.net.newest.load.clone(), s.net.daily.load.clone()] { if load is .Failed(why) { return .Some(why.clone()) } }
+    .None
+}
+
+/// Why the page has nothing to show, None while it has something or something still comes.
+priv fn all_failed(s: State) -> Option<str> {
+    let n = s.net
+    if !n.daily.list.is_empty() || !n.heard.list.is_empty() || !n.newest.list.is_empty() || !n.picks.list.is_empty() { return .None }
+    if n.picks.load is .Failed(_) { charts_failed(s) } else { .None }
+}
+
+// ---- Where its parts are ----
+
+priv const HELLO_H: f32 = 60.0
+/// The line about the sources, a line in place of what did not come, and the titles of the two grids: the second one has a link beside it.
+priv const SOURCELESS_H: f32 = 44.0
+priv const MISSED_H: f32 = 56.0
+priv const PICKS_TITLE_H: f32 = 73.33
+priv const MORE_TITLE_H: f32 = 78.0
+
+/// How far the shelves and the grids are below the page's top.
+@derive(Copy)
+priv struct HomeTops { shelves: [f32; 2], grids: [f32; 2] }
+
+/// `tall` is how high the first grid is.
+priv fn home_tops(s: State, w: f32, tall: f32) -> HomeTops {
+    let one = PAGE_TOP + HELLO_H
+    if !any_source_ready(s.sources) { one += SOURCELESS_H }
+    if s.net.daily.awaited() || !s.net.daily.list.is_empty() { one += DAILY_H }
+    let grid = one + shelf_h(s, 0, w) + PICKS_TITLE_H + if charts_failed(s) is .Some(_) { MISSED_H } else { 0.0 }
+    let two = grid + tall
+    HomeTops { shelves: [one, two], grids: [grid, two + shelf_h(s, 1, w) + MORE_TITLE_H] }
+}
+
+/// How high a shelf is: a title over two rows of songs, or grey ones while they come.
+priv fn shelf_h(s: State, shelf: u64, w: f32) -> f32 {
+    let rows = with_chart(s, shelf, |chart: Paged<Track>| -> u64 {
+        if chart.awaited() { 2 } else { std.num.min((chart.list.len() + tile_columns(w) - 1) / tile_columns(w), 2) }
+    })
+    if rows == 0 { 0.0 } else { 66.0 + rows.to_f32() * (TILE_H + 4.0) }
+}
+
+/// The two grids: two rows of playlists under 「今日为你推荐」, and the others.
+priv fn home_grids(s: State, w: f32) -> (Grid, Grid) {
+    let (cols, all) = (card_columns(w, LIST_MIN), s.net.picks.list.len())
+    let n = std.num.min(all, 2 * cols)
+    (Grid { w, cols, n }, Grid { w, cols, n: all - n })
+}
+
+/// How high a grid is whose cards are as high as `high` says.
+priv fn grid_tall(g: Grid, high: |u64| -> f32) -> f32 {
+    let out: f32 = 0.0
+    for row in 0..g.rows() {
+        let tall: f32 = 0.0
+        for i in row * g.cols..std.num.min((row + 1) * g.cols, g.n) { tall = std.num.max(tall, high(i)) }
+        out += tall + if row > 0 { g.down } else { 0.0 }
+    }
+    out
+}
+
+/// The covers the page shows in a window of `win` points: those in sight come first.
+pub fn home_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
+    let (y, view) = (s.panes[Area.Page.ix()].y, win.h - STRIP_H - BAR_H)
+    let w = win.w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD
+    let (one, two) = home_grids(s, w)
+    let lists = s.net.picks.list.view_of()
+    let tops = home_tops(s, w, grid_tall(one, |i: u64| -> f32 { guessed_h(lists[i], one.side()) }))
+    for seen in [true, false] {
+        if (y < tops.shelves[0]) == seen { out.append_move(daily_wants(s, w)) }
+        for shelf in 0u64..2 {
+            let top = tops.shelves[shelf]
+            if (top < y + view && top + shelf_h(s, shelf, w) > y) == seen { shelf_wants(mut out, s, shelf, w) }
+        }
+        if seen {
+            grid_wants(mut out, lists[0..one.n], one, y - tops.grids[0], view)
+            grid_wants(mut out, lists[one.n..], two, y - tops.grids[1], view)
+        }
+    }
+}
+
+/// The covers of the page a shelf is turned to, and of the next one.
+priv fn shelf_wants(mut out: Vec<Wanted>, s: State, shelf: u64, w: f32) {
+    let songs = shelf_songs(s, shelf)
+    let at = shelf_at(songs.len(), tile_columns(w), s.home.first[shelf])
+    for i in at.start..std.num.min(at.start + 2 * at.size, songs.len()) { out.push(Wanted { img: cover_of(songs[i]), size: .Row }) }
+}
+
+// ---- The page ----
+
+pub fn home_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let view = v.height() - STRIP_H - BAR_H
+    let (x, w) = (SIDEBAR_W + 1.0 + PAGE_PAD, v.width() - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD)
+    scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+        if all_failed(s) is .Some(why) {
+            v.col("nothing", ui.Box { w: .Fill, h: .Fixed { pt: view }, justify: .Center }) { mut v => failed_here(s, mut v, c, why, .Again) }
+            return
+        }
+        let pad = ui.Insets { left: PAGE_PAD, top: PAGE_TOP, right: PAGE_PAD, bottom: 48.0, specified: true }
+        v.col("home", ui.Box { w: .Fill, h: .Hug, pad }) { mut v =>
+            let bare = s.net.heard.list.is_empty() && s.net.newest.list.is_empty()
+            greeting_row(s, mut v, c, s.net.heard.awaited() || s.net.newest.awaited(), if bare { .Again } else { .Home(.Others) })
+            if !any_source_ready(s.sources) { sourceless(s, mut v, c) }
+            if s.net.daily.awaited() { daily_bone(mut v, c, x, w) } else { daily_card(s, mut v, c, "daily", w) }
+            home_shelf(s, mut v, c, 0, t(s.lang, "大家都在听", "What everyone hears"), x, w)
+            if charts_failed(s) is .Some(why) { missed(s, mut v, c, "charts-missed", why) }
+            home_lists(s, mut v, c, x, w, y, view)
+        }
+    }
+}
+
+/// A shelf of the page, or its grey stand-in.
+priv fn home_shelf(s: State, mut v: ui.View<Msg>, c: Palette, shelf: u64, title: str, x: f32, w: f32) {
+    if with_chart(s, shelf, |chart: Paged<Track>| -> bool { chart.awaited() }) { return shelf_bones(mut v, c, "shelf-bones-$shelf", x, w) }
+    song_shelf(
+        s, mut v, c, "shelf-$shelf", title, shelf_songs(s, shelf), s.home.first[shelf], w
+        |i| .Home(.Play(shelf, i)), |i| .Home(.Love(shelf, i)), |i, x, y| .Home(.Menu(shelf, i, x, y)), |turn| .Home(.Turn(shelf, turn))
+    )
+}
+
+/// The grids of playlists, and the second shelf between them.
+priv fn home_lists(s: State, mut v: ui.View<Msg>, c: Palette, x: f32, w: f32, y: f32, view: f32) {
+    let (one, two) = home_grids(s, w)
+    let lists = s.net.picks.list.view_of()
+    let coming = s.net.picks.awaited()
+    let side = one.side()
+    let tops = home_tops(s, w, grid_tall(one, |i: u64| -> f32 { list_card_h(mut v, lists[i], side) }))
+    if coming || !lists.is_empty() { section_title(mut v, c, "picks-title", t(s.lang, "今日为你推荐", "Picked for you today")) { mut _v => } }
+    if coming { cards_bones(mut v, c, "picks-bones", x, Grid { w, cols: one.cols, n: one.cols }, false) }
+    list_grid(s, mut v, c, "picks", lists[0..one.n], one, y - tops.grids[0], view)
+    home_shelf(s, mut v, c, 1, t(s.lang, "新歌速递", "New songs"), x, w)
+    if s.net.picks.load is .Failed(why) && lists.is_empty() { return missed(s, mut v, c, "lists-missed", why) }
+    section_title(mut v, c, "more-title", t(s.lang, "精选歌单", "Featured playlists")) { mut v =>
+        v.spacer("room", .Fill, .Fixed { pt: 1.0 })
+        title_link(s, mut v, c, "square", t(s.lang, "歌单广场", "All playlists"), .Go(.Square))
+    }
+    if coming { cards_bones(mut v, c, "more-bones", x, Grid { w, cols: one.cols, n: 2 * one.cols }, false) }
+    list_grid(s, mut v, c, "more", lists[one.n..], two, y - tops.grids[1], view)
+}
+
+/// The cards of these playlists; `y` and `view` as in card_grid.
+priv fn list_grid(s: State, mut v: ui.View<Msg>, c: Palette, key: str, lists: [Head], g: Grid, y: f32, view: f32) {
+    card_grid(mut v, key, g, y, view, |mut v, i, side| list_card_h(mut v, lists[i], side)) { mut v, i, side =>
+        list_card(s, mut v, c, "card", lists[i], side, false)
+    }
+}
+
+/// Without a source only the songs a platform gives away play: a line says so, and leads to the settings of the sources.
+priv fn sourceless(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let pad = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 }
+    v.row("sourceless", ui.Box { w: .Fill, h: .Fixed { pt: SOURCELESS_H }, pad, align: .Center }) { mut v =>
+        let words_ = t(s.lang, "还没有可用的音源，只有部分免费歌曲能播放。", "No source is ready yet: only some free songs can play.")
+        v.text("words", words_, v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) }))
+        title_link(s, mut v, c, "to-sources", t(s.lang, "去设置音源", "Set up a source"), .OpenSources)
+    }
+}
+
+/// A line in place of what did not come, and a button that asks for it again.
+priv fn missed(s: State, mut v: ui.View<Msg>, c: Palette, key: str, why: str) {
+    let pad = ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: MISSED_H }, gap: 10.0, pad, align: .Center }) { mut v =>
+        v.text_box("why", why, .Hug, .Fixed { pt: 16.0 }, v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(c.muted) }))
+        quiet_action(s, mut v, c, "again", t(s.lang, "重试", "Try again"), false, .Again)
+    }
+}

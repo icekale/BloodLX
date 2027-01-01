@@ -1,0 +1,153 @@
+namespace bloodlx
+
+/// The head of the page 网盘.
+priv fn remote_head() -> ui.Id { Area.Page.id().child("list").child("body").child("head") }
+
+/// The page with the folder /m/Pop/ of a server: `n` folders and three songs.
+priv fn remote_state(n: u64) -> State {
+    let s = State { lang: .En, page: .Remote, webdav: Webdav { url: "http://nas/m/" } }
+    s.remote = Remote { path: "/m/Pop/", load: .Here }
+    for i in 0..n { s.remote.folders.push(RemoteEntry { href: "/m/Pop/F$i/", name: "F$i", dir: true }) }
+    for i in 0..3 { s.remote.songs.push(Track { id: "webdav:/m/Pop/$i.mp3", name: "S$i", source: "webdav" }) }
+    s
+}
+
+/// The folder asked for last arrives without songs, with the folder "In" in it.
+priv fn remote_answers(mut s: State) {
+    let path = s.remote.path.clone()
+    folder_arrived(mut s, path, "<multistatus><response><href>${path}In/</href><collection/></response></multistatus>")
+}
+
+test "folders open and go up by pointer and keyboard, and the keyboard stays with the folder shown" {
+    provide { playback.Native } {
+        let s = remote_state(2)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        assert w.a11y.speak(remote_head().child("folders").child("folder-1")).contains("F1")
+        // By pointer: a folder, and up again by its name in the way. The keyboard is nowhere, so it is not moved.
+        click_id(mut w, mut s, remote_head().child("folders").child("folder-1"))
+        assert s.remote.path == "/m/Pop/F1/" && s.remote.load == .Coming && s.layers.errands.is_empty()
+        assert s.net.wants == [Want.Folder("/m/Pop/F1/")]
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, remote_head().child("way").child("crumb-0"))
+        assert s.remote.path == "/m/"
+        remote_answers(mut s)
+        // By keyboard: the row pressed is gone, and the folder's own name has the ring.
+        settle_page(mut w, mut sh, mut s)
+        tab_to(mut w, mut sh, mut s, remote_head().child("folders").child("folder-0"))
+        live_key(mut w, mut sh, mut s, .Enter)
+        assert s.remote.path == "/m/In/" && way_to(s).len() == 2
+        settle_page(mut w, mut sh, mut s)
+        assert s.ring == here_id(s) && here_id(s) == remote_head().child("way").child("crumb-1")
+        remote_answers(mut s)
+        settle_page(mut w, mut sh, mut s)
+        live_key(mut w, mut sh, mut s, .Tab)
+        assert s.ring == remote_head().child("folders").child("folder-0")
+        live_key(mut w, mut sh, mut s, .Space)
+        assert s.remote.path == "/m/In/In/"
+        settle_page(mut w, mut sh, mut s)
+        live_key(mut w, mut sh, mut s, .Tab, ui.Mods { shift: true })
+        assert s.ring == remote_head().child("way").child("crumb-1")
+        live_key(mut w, mut sh, mut s, .Enter)
+        assert s.remote.path == "/m/In/"
+    }
+}
+
+test "the songs of the folder shown play and are marked, and another folder ends the selection" {
+    provide { playback.Native } {
+        let s = remote_state(2)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        update(mut s, .Mark(.All))
+        assert ids_of(marked(s)) == "webdav:/m/Pop/0.mp3 webdav:/m/Pop/1.mp3 webdav:/m/Pop/2.mp3"
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, remote_head().child("folders").child("folder-0"))
+        assert !s.marks.on && marked(s).is_empty()
+        s = remote_state(2)
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, row_id(1))
+        assert s.queue.tracks.len() == 3 && s.queue.at == .Some(1)
+    }
+}
+
+test "only the folders in sight are built, however many there are" {
+    let s = remote_state(3000)
+    let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Light)
+    let box = remote_head().child("folders")
+    lay_out(mut w, mut sh, s)
+    assert w.rect_of(box.child("folder-0")) is .Some(_) && w.rect_of(box.child("folder-60")) is .None
+    settle_page(mut w, mut sh, mut s)
+    assert w.rect_of(box.child("folder-0")) is .Some(_) && w.rect_of(box.child("folder-60")) is .None
+    // Deep in the list, and at its end, where the songs follow.
+    for (y, row, gone) in [(81_000.0f32, 1500u64, 1400u64), (161_600.0, 2999, 2900)] {
+        s.panes[Area.Page.ix()].y = y
+        s.panes[Area.Page.ix()].visit += 1
+        settle_page(mut w, mut sh, mut s)
+        let .Some(r) = w.rect_of(box.child("folder-$row")) else { assert false; return }
+        assert r.y > 0.0 && r.y < WINDOW_H && r.h == TRACK_H && w.rect_of(box.child("folder-$gone")) is .None
+    }
+    let .Some(last) = w.rect_of(box.child("folder-2999")) else { assert false; return }
+    let .Some(first) = w.rect_of(row_id(0)) else { assert false; return }
+    assert std.f32.abs(last.y + last.h - first.y) < 0.6
+}
+
+test "a folder being read again keeps its rows, and the button waits" {
+    provide { playback.Native } {
+        let s = remote_state(1)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        assert remote_line(s) == "1 folder · 3 songs"
+        let reload = ui.Id.index(remote_head().child("top").child("pills").child("line"), 0).child("reload")
+        click_id(mut w, mut s, reload)
+        assert s.remote.load == .Coming && s.remote.songs.len() == 3 && remote_line(s) == "1 folder · 3 songs"
+        s.net.wants = Vec.new()
+        settle_page(mut w, mut sh, mut s)
+        assert w.rect_of(row_id(2)) is .Some(_)
+        click_id(mut w, mut s, reload)
+        assert s.net.wants.is_empty()
+        // What was ticked and is gone, or cannot be shown, does not count any more.
+        update(mut s, .Mark(.All))
+        assert s.layers.tally.all == 3
+        folder_arrived(mut s, "/m/Pop/", "<multistatus><response><href>/m/Pop/1.mp3</href></response></multistatus>")
+        assert s.layers.tally.all == 1
+        folder_failed(mut s, "curl exit 7")
+        assert s.layers.tally.all == 0
+    }
+}
+
+test "without a folder to show the page says why, and its button does what helps" {
+    provide { playback.Native } {
+        let s = State { lang: .En, page: .Remote }
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        let foot = Area.Page.id().child("list").child("body")
+        settle_page(mut w, mut sh, mut s)
+        assert remote_line(s).is_empty() && w.rect_of(remote_head().child("way")) is .None
+        click_id(mut w, mut s, foot.child("set-up").child("to-settings"))
+        assert s.page is .Settings && s.prefs.to_group == "webdav"
+        // On its way, empty, and not to be had.
+        s = remote_state(0)
+        s.remote = Remote { path: "/m/", load: .Coming }
+        assert remote_line(s) == "Loading…"
+        s.remote.load = .Here
+        assert remote_line(s) == "0 songs"
+        folder_failed(mut s, "timed out")
+        assert remote_line(s) == "Couldn't load"
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, foot.child("failed").child("again"))
+        assert s.remote.load == .Coming && s.net.wants == [Want.Folder("/m/")]
+    }
+}
+
+test "a way that is too long for the window leaves out folders after the first one" {
+    assert folders_cut([100.0, 100.0, 100.0], 300.0) == 0
+    assert folders_cut([100.0, 100.0, 100.0], 299.0) == 1
+    assert folders_cut([100.0, 100.0, 100.0, 100.0], 350.0) == 1
+    assert folders_cut([100.0, 100.0, 100.0, 100.0], 300.0) == 2
+    // The first and the last always stay.
+    assert folders_cut([100.0, 100.0, 100.0, 100.0], 50.0) == 2 && folders_cut([100.0, 900.0], 50.0) == 0
+}
