@@ -114,6 +114,10 @@ pub fn poll_stream(mut s: State) -> bool needs { lxsdk.Native, playback.Native, 
         }
         .Coming => {
             let (here, whole) = (playback.file_len(st.path), st.get.whole())
+            if here == 0 && waited_enough(s) {
+                drop_stream(mut s)
+                return silent(mut s)
+            }
             let .Some(at) = s.replay else { return false }
             // It may be for another place of the queue than the one that plays now.
             let its_turn = s.queue.at == .Some(at) && s.queue.current() is .Some(now) && coming(s) == .Some(now.id.clone())
@@ -122,7 +126,9 @@ pub fn poll_stream(mut s: State) -> bool needs { lxsdk.Native, playback.Native, 
             // of the sound says its length at the start.
             // shortcut: a longer clip at a high bit rate starts, and ends too soon; upgrade when one is seen.
             if whole < st.ms * 12 { return false }
-            if playback.quality_of(st.path, whole, 0).bits > 0 && cut_short(st.path, st.ms) {
+            let q = playback.quality_of(st.path, whole, 0)
+            // Of a WAV the decoder counts only what is there by now.
+            if q.bits > 0 && cut_short(st.path, if q.kind == "FLAC" { st.ms } else { st.ms * here / whole }) {
                 drop_stream(mut s)
                 return piece_came(mut s)
             }
@@ -135,6 +141,7 @@ pub fn poll_stream(mut s: State) -> bool needs { lxsdk.Native, playback.Native, 
                 return false
             }
             s.replay = .None
+            song_came(mut s)
             set_source_error(mut s, "")
             play_done(mut s, "")
         }
@@ -154,6 +161,7 @@ pub fn tend_stream(mut s: State) needs { lxsdk.Native, playback.Native, std.sys.
         .Coming => {}
         .Whole => {
             let _ = finish_stream(mut s, st)
+            s.streams = false
             s.broke = ""
         }
         .Failed { message } => {
@@ -187,6 +195,8 @@ priv fn finish_stream(mut s: State, st: Stream) -> str needs { lxsdk.Native, pla
         return st.path.clone()
     }
     for i in 0..s.queue.tracks.len() { if s.queue.tracks[i].path == st.path { s.queue.tracks[i].path = st.keep.clone() } }
+    // What was found in an older file of this name is not true of this one.
+    let _ = s.origins.found.remove(st.keep)
     // The folder is counted again, and its oldest songs go when it is over its limit.
     s.pics.tidy = .Some(s.cache_mb)
     st.keep.clone()

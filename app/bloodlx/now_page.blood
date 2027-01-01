@@ -279,7 +279,7 @@ priv fn now_song(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     part(mut v, z, 1, "now-title", a.x, foot + 36.0, a.side + 8.0, 48.5) { mut v => now_title(s, mut v, now_inks(s, z, mid, foot + 60.0), a) }
     let c = now_inks(s, z, mid, foot + 110.0)
     part(mut v, z, 2, "now-bar", a.x, foot + 102.5, a.side, 16.0) { mut v => now_seek(s, mut v, c, a.side, 16.0) }
-    part(mut v, z, 2, "now-times", a.x, foot + 118.5, a.side, 16.0) { mut v => now_times(s, mut v, c) }
+    part(mut v, z, 2, "now-times", a.x, foot + 118.5, a.side, 16.0) { mut v => now_times(s, mut v, c, a.side) }
     part(mut v, z, 3, "now-buttons", mid - 126.66, foot + 148.5, 253.32, 51.0) { mut v => now_transport(s, mut v, now_inks(s, z, mid, foot + 174.0), 28.0) }
     part(mut v, z, 4, "now-volume", mid - 108.0, foot + 217.5, 216.0, 32.0) { mut v => now_volume(s, mut v, now_inks(s, z, mid, foot + 233.5)) }
 }
@@ -512,30 +512,44 @@ pub fn by_width(s: State, mut v: ui.View<Msg>, tr: Track, size: f32) -> f32 {
     wide
 }
 
-/// What the quality of a file is called. 「Hi-Res」 takes 24 bits at more than 48 kHz: many a song of 24 bits at a CD's rate is only the CD's, filled up.
+/// What the quality of a file is called, its format first. 「Hi-Res」 takes 24 bits at more than 48 kHz: many a song of 24 bits at a CD's rate is only the CD's, filled up.
 priv fn quality_words(q: playback.Quality, l: Lang) -> str {
     if q.bits == 0 { return dotted(q.kind, if q.kbps == 0 { "" } else { "${q.kbps}k" }) }
     let (khz, rest) = (q.rate / 1000, q.rate % 1000 / 100)
     let about = if q.rate == 0 { "" } else if rest == 0 { "${q.bits}bit / ${khz}kHz" } else { "${q.bits}bit / $khz.${rest}kHz" }
-    dotted(if q.bits >= 24 && q.rate > 48_000 { "Hi-Res" } else { t(l, "无损", "Lossless") }, about)
+    dotted(dotted(q.kind, if q.bits >= 24 && q.rate > 48_000 { "Hi-Res" } else { t(l, "无损", "Lossless") }), about)
 }
 
 /// The times under the bar, and between them the quality of the file that plays.
-priv fn now_times(s: State, mut v: ui.View<Msg>, c: Palette) {
+priv fn now_times(s: State, mut v: ui.View<Msg>, c: Palette, side: f32) {
     let (at, looked) = bar_time(s)
-    let small = font(11.0, ui.FACE_REGULAR)
+    let (small, l) = (font(11.0, ui.FACE_REGULAR), s.lang)
+    let end = if buffers(s) { t(l, "正在缓冲…", "Buffering…") } else { progress_end(at, song_length(s), true) }
     v.row("times", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
         v.text("at", clock(at), v.style(ui.Style { font: small, color: .Some(pale(c, if looked { 0.9 } else { 0.5 })) }))
         v.spacer("gap", .Fill, .Fill)
         if !s.quality.kind.is_empty() {
-            let ground = v.style(ui.Style { bg: .Some(pale(c, 0.08)), radius: 999.0 })
-            v.row("badge", ui.Box { w: .Hug, h: .Fixed { pt: 13.4 }, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: ground }) { mut v =>
-                v.text("name", quality_words(s.quality, s.lang), v.style(ui.Style { font: font(9.5, ui.FACE_SEMIBOLD), color: .Some(pale(c, 0.62)) }))
+            let (mark, whole) = (origin_mark(s), quality_words(s.quality, l))
+            // Where the two don't fit the figures give way, as the mark was asked for. 40 points are the paddings of both, and the gaps.
+            let wide = v.measure_text(clock(at), small) + v.measure_text(end, small) + v.measure_text(whole, badge_font()) + v.measure_text(mark, badge_font()) + 40.0
+            let fits = mark.is_empty() || wide <= side
+            now_badge(mut v, c, "badge", if fits { whole } else { quality_words(playback.Quality { kind: s.quality.kind.clone(), bits: s.quality.bits }, l) })
+            if !mark.is_empty() {
+                v.spacer("badge-gap", .Fixed { pt: 4.0 }, .Fill)
+                now_badge(mut v, c, "origin", mark)
             }
         }
         v.spacer("gap-2", .Fill, .Fill)
-        let end = if buffers(s) { t(s.lang, "正在缓冲…", "Buffering…") } else { progress_end(at, song_length(s), true) }
         v.text("end", end, v.style(ui.Style { font: small, color: .Some(pale(c, 0.5)) }))
+    }
+}
+
+priv fn badge_font() -> ui.Font { font(9.5, ui.FACE_SEMIBOLD) }
+
+priv fn now_badge(mut v: ui.View<Msg>, c: Palette, key: str, words: str) {
+    let ground = v.style(ui.Style { bg: .Some(pale(c, 0.08)), radius: 999.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 13.4 }, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: ground }) { mut v =>
+        v.text("name", words, v.style(ui.Style { font: badge_font(), color: .Some(pale(c, 0.62)) }))
     }
 }
 

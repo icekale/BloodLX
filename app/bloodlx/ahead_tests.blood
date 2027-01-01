@@ -1,0 +1,191 @@
+namespace bloodlx
+
+/// Does what the window's loop does for the songs until `done`, for ten seconds at most.
+priv fn goes_on(mut s: State, done: |State| -> bool) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    for _ in 0..1000 {
+        if s.job != 0 { let _ = poll_sources(mut s) }
+        tend_stream(mut s)
+        tend_ahead(mut s)
+        let _ = begin_replay(mut s) || begin_ahead(mut s)
+        if done(s) { return true }
+        playback.sleep_ms(10)
+    }
+    false
+}
+
+/// The first song of `waiting` plays, all of it from `door`.
+priv fn first_plays(mut s: State, door: std.os.Fd) -> bool needs { std.sys.Host, lxsdk.Native, playback.Native } fails { std.sys.IoError } {
+    if !goes_on(mut s, |x| x.job == 10) { return false }
+    let (head, wav) = wav_body()?
+    serve(door, head, wav)?
+    goes_on(mut s, |x| x.playing && x.stream is .None)
+}
+
+priv fn quiet(s: State) -> bool { s.playing && s.queue.at == .Some(0) && s.replay is .None && s.problem.is_empty() && coming(s) is .None && toasts_said(s).is_empty() }
+
+@tag("sdk-engine")
+test "while a song plays the next one comes into the folder of songs, and nothing is said of it; then it plays at once" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-ahead 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let s = waiting(std.path.join(t.path(), "songs"), "mg", [answering(t.path(), "gives", "mg", "'http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'")?])?
+        assert first_plays(mut s, door)?
+        assert goes_on(mut s, |x| x.ahead.runs) && s.job == 9 && quiet(s)
+        assert goes_on(mut s, |x| x.ahead.file is .Some(_)) && s.job == 0 && !s.ahead.runs && quiet(s)
+        let kept = kept_file(s, s.queue.tracks[1])
+        let (head, wav) = wav_body()?
+        serve(door, head, wav)?
+        assert goes_on(mut s, |x| x.ahead.file is .None && x.job == 0) && quiet(s)
+        assert std.sys.Fs.read(kept)? == wav && s.pics.tidy == .Some(s.cache_mb) && s.queue.tracks[1].path.is_empty()
+        // It is there, so nothing is asked any more.
+        assert !begin_ahead(mut s) && s.job == 0
+        advance(mut s)
+        assert s.playing && s.queue.at == .Some(1) && s.queue.tracks[1].path == kept && s.replay_wait is .None
+        finish(mut s)
+        tidy_up(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a song whose turn comes while it is fetched ahead plays from that request and that download" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-ahead")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let late = "new Promise(function (done) { setTimeout(function () { done('http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'); }, 300); })"
+        let source = answering(t.path(), "late", "mg", late)?
+        let (head, wav) = wav_body()?
+        for (k, comes) in [(0u64, false), (1, true)] {
+            let s = waiting(std.path.join(t.path(), "songs$k"), "mg", [source.clone()])?
+            assert first_plays(mut s, door)? && goes_on(mut s, |x| x.ahead.runs)
+            if comes { assert goes_on(mut s, |x| x.ahead.file is .Some(_)) }
+            // One is the end of the song, the other a press on the next one.
+            if comes { update(mut s, .PlayAt(1)) } else { advance(mut s) }
+            assert !s.playing && s.queue.at == .Some(1) && s.replay_wait == .Some(1) && s.play_hit is .Some(_) != comes
+            assert goes_on(mut s, |x| x.replay == .Some(1)) && !s.ahead.runs && s.ahead.file is .None && s.replay_wait is .None && coming(s) == .Some("mg:b")
+            assert s.job == if comes { 10 } else { 9 } && goes_on(mut s, |x| x.job == 10)
+            // There is one call at the door, not a second one for the play. It starts before all of it is there.
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+            std.sys.Net.send(peer, std.bytes.of_str(head))?
+            std.sys.Net.send(peer, wav[0..400_000])?
+            assert goes_on(mut s, |x| x.playing) && s.streams && s.problem.is_empty()
+            std.sys.Net.send(peer, wav[400_000..wav.len()])?
+            assert goes_on(mut s, |x| x.stream is .None) && std.sys.Fs.exists(kept_file(s, s.queue.tracks[1]))?
+            finish(mut s)
+            tidy_up(mut s)
+        }
+    }
+}
+
+@tag("sdk-engine")
+test "a song that cannot be fetched ahead is had from the next source, and when none has it that is said only once it is to play" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-ahead")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let url = "'http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'"
+        let sources = [answering(t.path(), "one", "mg", url)?, answering(t.path(), "two", "mg", url)?]
+        let (head, wav) = wav_body()?
+        for (k, found) in [(0u64, true), (1, false)] {
+            let s = waiting(std.path.join(t.path(), "songs$k"), "mg", sources)?
+            assert first_plays(mut s, door)? && goes_on(mut s, |x| x.ahead.file is .Some(_)) && s.ahead.file is .Some(f) && f.asked.from.ends_with("one.js")
+            serve(door, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", wav[0..0])?
+            assert goes_on(mut s, |x| x.ahead.file is .None) && goes_on(mut s, |x| x.ahead.file is .Some(_)) && s.ahead.file is .Some(g) && g.asked.from.ends_with("two.js")
+            if found { serve(door, head, wav)? } else { serve(door, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", wav[0..0])? }
+            assert goes_on(mut s, |x| x.ahead.file is .None && x.job == 0) && quiet(s) && std.sys.Fs.exists(kept_file(s, s.queue.tracks[1]))? == found
+            // The source whose link was no good is the one to blame when another had the song.
+            assert s.waits.faults.len() == if found { 1 } else { 0 }
+            assert !begin_ahead(mut s) && s.job == 0
+            advance(mut s)
+            assert s.playing == found && s.replay_wait is .Some(_) != found
+            if !found { assert begin_replay(mut s) && s.job == 9 && coming(s) == .Some("mg:b") }
+            finish(mut s)
+            tidy_up(mut s)
+        }
+    }
+}
+
+@tag("sdk-engine")
+test "a song that is no longer the next one is let go of, its request and its download" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-ahead")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let source = answering(t.path(), "gives", "mg", "'http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'")?
+        for (k, comes) in [(0u64, false), (1, true)] {
+            let songs = std.path.join(t.path(), "songs$k")
+            let s = waiting(songs, "mg", [source.clone()])?
+            s.queue.tracks.push(track_of_song(lxsdk.Song { platform: "mg", songmid: "c", ..dav_song("c") }))
+            assert first_plays(mut s, door)? && goes_on(mut s, |x| x.ahead.runs)
+            if comes { assert goes_on(mut s, |x| x.ahead.file is .Some(_)) }
+            update(mut s, .PlayAt(2))
+            assert goes_on(mut s, |x| coming(x) is .Some(_)) && coming(s) == .Some("mg:c") && !s.ahead.runs && s.ahead.file is .None
+            finish(mut s)
+            tidy_up(mut s)
+            assert std.sys.Fs.list(songs)?.len() == 1
+        }
+    }
+}
+
+test "only the song that comes next by itself and is kept is fetched ahead, while one plays" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let (a, b) = (track_of_song(platform_song("a")), track_of_song(lxsdk.Song { platform: "mg", ..dav_song("b") }))
+        let base = State { songs_dir: "/songs", playing: true, queue: Queue { tracks: [Track { path: "app/playback/testdata/tone.wav", ..a }, b.clone()], at: .Some(0) } }
+        // No source has songs of Migu, so nothing starts, but it was tried, and is not tried again. The window's loop does it, once the cover was looked for.
+        let s = base.clone()
+        s.cover_looked.insert(song_key(s.queue.tracks[0]))
+        begin_next(mut s)
+        assert s.ahead.key == kept_file(s, b) && !s.ahead.key.is_empty() && !s.ahead.runs && s.job == 0 && s.problem.is_empty() && !s.ahead.note.is_empty()
+        for k in 0u64..8 {
+            let s = base.clone()
+            match k {
+                0 => s.playing = false
+                1 => s.queue.at = .Some(1)
+                2 => s.cache_mb = 0
+                3 => s.queue.tracks[1].source = "local"
+                4 => s.queue.tracks[1].source = "webdav"
+                5 => s.job = 12
+                6 => s.net.wants = [.Boards]
+                _ => s.songs_dir = ""
+            }
+            s.queue.repeat = .Off
+            assert !begin_ahead(mut s) && s.ahead.key.is_empty()
+        }
+        // The same song again, or one that is there already, is not asked for.
+        s = base.clone()
+        s.queue.repeat = .One
+        assert !begin_ahead(mut s) && s.ahead.note.is_empty()
+    }
+}
+
+test "the request for the next song makes way for a question of a page and another song to play, but not while a source is asked" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let tracks: Vec<Track> = Vec.new()
+        for name in ["a", "b"] { tracks.push(track_of_song(platform_song(name))) }
+        let base = State { songs_dir: "/songs", playing: true, job: 28, play_hit: .Some(platform_song("b")), queue: Queue { tracks, at: .Some(0) } }
+        base.ahead.runs = true
+        base.ahead.key = kept_file(base, base.queue.tracks[1])
+        // 9 is a song nobody waits for.
+        for (job, asked, waits, stays) in [(28u64, false, 9u64, true), (28, true, 9, false), (9, true, 9, true), (9, false, 0, false), (28, true, 1, true)] {
+            let s = base.clone()
+            s.job = job
+            if asked { s.net.wants = [.Boards] }
+            if waits < 9 { s.replay_wait = .Some(waits) }
+            begin_next(mut s)
+            assert s.play_hit is .Some(_) == stays && s.ahead.key.is_empty() != stays
+        }
+        // Nor does it ask the sources that were passed over, which get all the time they need (ask_last).
+        let s = base.clone()
+        s.play_for = s.play_hit.clone()
+        s.sources = [Source { path: "a.js", name: "a", offers: [lxsdk.Offer { platform: "kw", qualitys: ["flac"] }] }]
+        s.waits.left = ["a.js"]
+        assert !ask_last(mut s) && !s.waits.last && s.job == 28
+    }
+}

@@ -1,0 +1,175 @@
+/// Whether a file that keeps all of its sound was made from one that had lost some: an encoder such as MP3 cuts the highest tones off at once, and what
+/// it cut does not come back with another format. Measured on eleven lossless songs and on copies of them that were MP3 in between: within 400 Hz the
+/// lossless ones fall by 12 dB at most, the copies by 20 or more.
+/// shortcut: an MP3 of the best variable rate, AAC from 256k and Vorbis cut too high or too gently to be told from a lossless song, upgrade when the
+/// frames of the encoder are looked for too. A recording whose makers cut its tones sharply below 20.2 kHz looks like a copy. A song raised to a high
+/// rate by a gentle filter, as ffmpeg's own, is not told from a real one.
+namespace playback
+
+@derive(Copy, Eq)
+pub enum Origin {
+    /// Nothing in the sound speaks against the file. That is no proof.
+    Clean
+    /// The tones end at once at so many Hz, as those of a file that has lost some.
+    Cut { hz: u32 }
+    /// The file has a high rate, but its tones end at once at so many Hz, as those of a song at 44.1 or 48 kHz.
+    Raised { hz: u32 }
+    /// The last 8 of its 24 bits are empty: it keeps 16.
+    Padded
+    /// It is too short, too quiet or too low to tell.
+    Unclear
+}
+
+/// The spectrum is looked at in bands of so many Hz.
+priv const BAND: u64 = 100
+/// How far the level falls within WIDE bands where tones were cut off, in dB.
+priv const FALL: f32 = 18.0
+priv const WIDE: u64 = 4
+/// The bands a lossy format ends in, and after them those the tones of a song at 44.1 or 48 kHz end in.
+priv const LOW: u64 = 140
+priv const HIGH: u64 = 202
+priv const HIGHEST: u64 = 243
+/// About so many pieces of the song are looked at, and so many have to have sound.
+priv const PIECES: u64 = 400
+priv const ENOUGH: u64 = 20
+
+/// Reads the whole file at `path`, which has to be one that keeps all of its sound (quality_of).
+pub fn origin_of(path: str) -> Origin needs { Native } fails { Error } {
+    let bits = quality_of(path, 0, 0).bits
+    let d = Decoder.open(path)?
+    defer d.close()
+    let (rate, parts) = (d.rate().to_u64(), d.channels().to_u64())
+    if rate < 44_100 || parts == 0 { return .Unclear }
+    // A piece lasts about a tenth of a second at any rate, so a band holds several tones.
+    let n = 4096u64
+    while n * 48_000 < rate * 4096 { n *= 2 }
+    let wave = Wave.new(n)
+    let sums: Vec<f32> = Vec.filled(rate / 2 / BAND + 1, 0.0)
+    let sound: Vec<f32> = Vec.filled(n * parts, 0.0)
+    let every = std.num.max(d.length() / n / PIECES, 1)
+    let (at, heard) = (0u64, 0u64)
+    // How many samples are not silent, and how many of those need more than 16 bits.
+    let (samples, fine) = (0u64, 0u64)
+    loop {
+        if d.read(mut sound)? < n { break }
+        at += 1
+        if at % every != 0 { continue }
+        for x in sound {
+            if x != 0.0 { samples += 1 }
+            if std.f32.fract(x * 32768.0) != 0.0 { fine += 1 }
+        }
+        let loud: f32 = 0.0
+        for i in 0..n {
+            let x = if parts == 1 { sound[i] } else { (sound[i * parts] + sound[i * parts + 1]) / 2.0 }
+            wave.re[i] = x
+            loud += x * x
+        }
+        if loud / n.to_f32() < 0.000001 { continue }
+        heard += 1
+        wave.turn()
+        // Over the square of a quarter of its length, a tone at full level has the power 1.
+        let whole = n.to_f32() * n.to_f32() / 16.0
+        for i in 0..n / 2 { sums[i * rate / n / BAND] += (wave.re[i] * wave.re[i] + wave.im[i] * wave.im[i]) / whole }
+    }
+    if heard < ENOUGH { return .Unclear }
+    // A band has the mean of its tones, of which there are so many.
+    let tones = (n * BAND).to_f32() / rate.to_f32() * heard.to_f32()
+    let levels: Vec<f32> = Vec.new()
+    for sum in sums { levels.push(10.0 * std.f32.log10(sum / tones + 0.00000000000000000001)) }
+    if cliff(levels, HIGH) is .Some(k) { return .Cut { hz: (k * BAND).to_u32() } }
+    if rate > 48_000 && cliff(levels, HIGHEST) is .Some(k) { return .Raised { hz: (k * BAND).to_u32() } }
+    // A fade may be made at 24 bits over a song of 16, while nearly every sample of a real one needs them.
+    if bits > 16 && fine * 10 < samples { return .Padded }
+    if mean(levels[LOW..LOW + 20]) < -120.0 { .Unclear } else { .Clean }
+}
+
+priv fn mean(levels: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for x in levels { sum += x }
+    sum / levels.len().to_f32()
+}
+
+/// The band, `most` at the highest, where the tones end at once: it is the steepest fall, and nothing over it comes back. The last bands are left out,
+/// as every song ends there.
+pub fn cliff(levels: [f32], most: u64) -> Option<u64> {
+    let (best, at): (f32, Option<u64>) = (FALL, .None)
+    let end = levels.len() - 3
+    // The loudest level from a band up, found from the top down.
+    let over: f32 = -200.0
+    let k = end
+    while k > LOW + WIDE {
+        k -= 1
+        over = std.f32.max(over, levels[k])
+        let foot = k - WIDE
+        if foot > most { continue }
+        let fall = mean(levels[foot - 3..foot]) - over
+        if fall >= best {
+            best = fall
+            at = .Some(foot)
+        }
+    }
+    at
+}
+
+/// The tones of a piece of sound, by a fast Fourier transform. `n` is a power of 2.
+priv struct Wave {
+    re: Vec<f32>
+    im: Vec<f32>
+    /// The weights of the samples (Hann), and the turns.
+    hann: Vec<f32>
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+priv fn Wave.new(n: u64) -> Wave {
+    let (hann, cos, sin): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.new(), Vec.new(), Vec.new())
+    for i in 0..n {
+        let (s, c) = std.f32.sin_cos(6.2831853 * i.to_f32() / n.to_f32())
+        hann.push(0.5 - 0.5 * c)
+        if i < n / 2 {
+            cos.push(c)
+            sin.push(0.0 - s)
+        }
+    }
+    Wave { re: Vec.filled(n, 0.0), im: Vec.filled(n, 0.0), hann, cos, sin }
+}
+
+/// Turns the samples in `re` into their tones.
+priv fn Wave.turn(mut w: Wave) {
+    let n = w.re.len()
+    for i in 0..n {
+        w.re[i] *= w.hann[i]
+        w.im[i] = 0.0
+    }
+    let j = 0u64
+    for i in 1..n {
+        let bit = n / 2
+        while j & bit != 0 {
+            j ^= bit
+            bit /= 2
+        }
+        j |= bit
+        if i < j {
+            let x = w.re[i]
+            w.re[i] = w.re[j]
+            w.re[j] = x
+        }
+    }
+    let half = 1u64
+    while half < n {
+        let step = n / 2 / half
+        let from = 0u64
+        while from < n {
+            for k in 0..half {
+                let (a, b, c, s) = (from + k, from + k + half, w.cos[k * step], w.sin[k * step])
+                let (x, y) = (w.re[b] * c - w.im[b] * s, w.re[b] * s + w.im[b] * c)
+                w.re[b] = w.re[a] - x
+                w.im[b] = w.im[a] - y
+                w.re[a] += x
+                w.im[a] += y
+            }
+            from += 2 * half
+        }
+        half *= 2
+    }
+}

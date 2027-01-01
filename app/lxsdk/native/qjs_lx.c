@@ -163,9 +163,28 @@ static const char *SHIM =
 "    function (e) { if (id === globalThis.__cur) globalThis.__result = { ok: false, error: String(e && e.message || e) }; });"
 "};";
 
-/* shortcut: an answer over 8 MB of text is cut off, so a picture over 4 MB as hex shows none; upgrade when pictures stream to the app. */
-static char g_out[8 << 20];
-static char g_err[2048];
+#ifdef _MSC_VER
+#define JS_TLS __declspec(thread)
+#else
+#define JS_TLS _Thread_local
+#endif
+
+/* A line of requests: one runs on it at a time. What a play waits for goes on the first one, and the words and the cover of its song on the second,
+ * so that they come while a source still looks for its link.
+ * shortcut: an answer over 8 MB of text is cut off, so a picture over 4 MB as hex shows none; upgrade when pictures stream to the app. */
+struct line {
+    _Atomic int stop; /* set by lx_job_stop: the request is no longer wanted, so its script and its curl end. Cleared when it has ended. */
+    int busy;         /* a thread is running; cleared with `done`, under the same lock */
+    int done;         /* the answer is ready */
+    char *answer;     /* the answer, until the next start */
+    char out[8 << 20];
+};
+static struct line lines[2];
+/* The line of the request this thread runs. */
+static JS_TLS struct line *here = &lines[0];
+#define g_out (here->out)
+/* What went wrong, for the thread it went wrong on. */
+static JS_TLS char g_err[2048];
 
 static long long mono_ms(void) {
 #if defined(_WIN32)
@@ -239,20 +258,19 @@ static int url_config(char *path, size_t cap, const char *list, size_t len) {
 /* The time (mono_ms) when the script running now is interrupted. Each call into QuickJS gets DEADLINE_MS, and a request restarts
  * it when its download ends, so a script that never returns fails instead of holding the job thread. */
 /* Thread-local: each call sets it on the thread that runs the script, so two threads never reset each other's budget. */
-#ifdef _MSC_VER
-#define JS_TLS __declspec(thread)
-#else
-#define JS_TLS _Thread_local
-#endif
 static JS_TLS long long js_deadline;
 
-/* Set by lx_job_stop: the job running now is no longer wanted, so its script and its curl end. Cleared when that job has ended. */
-static _Atomic int job_stop;
+/* On a thread that loads a script: set when that script is no longer wanted. NULL on the others, which end with their job. */
+static JS_TLS _Atomic int *load_stop;
+
+static _Atomic int *stop_flag(void) {
+    return load_stop ? load_stop : &here->stop;
+}
 
 static int js_interrupted(JSContext *ctx, void *opaque) {
     (void)ctx;
     (void)opaque;
-    return job_stop || mono_ms() > js_deadline;
+    return *stop_flag() || mono_ms() > js_deadline;
 }
 
 static JSValue eval_js(JSContext *ctx, const char *code, size_t len, const char *name) {
@@ -282,8 +300,7 @@ static int run_js(JSContext *ctx, const char *code, size_t len, const char *name
 
 /* Writes {"ok":false,"error":msg} into g_out. Built here, not by the script: a context that cannot evaluate
  * anything any more still reports the failure it was given, instead of losing it. */
-static void out_error(JSContext *ctx, const char *msg) {
-    (void)ctx;
+static void out_error(const char *msg) {
     size_t n = 0;
     const char *head = "{\"ok\":false,\"error\":\"";
     while (*head && n + 1 < sizeof g_out) g_out[n++] = *head++;
@@ -306,7 +323,7 @@ static void out_js(JSContext *ctx, const char *code) {
     JSValue v = eval_js(ctx, code, strlen(code), "<out>");
     if (JS_IsException(v)) {
         take_exception(ctx, "output");
-        out_error(ctx, g_err);
+        out_error(g_err);
         return;
     }
     const char *s = JS_ToCString(ctx, v);
@@ -343,7 +360,7 @@ static int64_t js_int(JSContext *ctx, const char *code) {
 static void pump(JSRuntime *rt, JSContext *ctx, long long until) {
     for (;;) {
         JSContext *c1 = NULL;
-        if (job_stop || mono_ms() > until) return;
+        if (*stop_flag() || mono_ms() > until) return;
         js_deadline = mono_ms() + DEADLINE_MS;
         int e = JS_ExecutePendingJob(rt, &c1);
         if (e == 0) return;
@@ -362,7 +379,7 @@ static int wait_for(JSRuntime *rt, JSContext *ctx, const char *done) {
         pump(rt, ctx, until);
         if (js_bool(ctx, done)) return 1;
         int64_t wait = js_int(ctx, "globalThis.__nextDelay()");
-        if (wait < 0 || job_stop || mono_ms() - t0 > ANSWER_MS) return 0;
+        if (wait < 0 || *stop_flag() || mono_ms() - t0 > ANSWER_MS) return 0;
         sleep_ms(wait < 20 ? wait : 20);
     }
 }
@@ -849,7 +866,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     char code[64] = "";
     char *data_for_trace = NULL;
     size_t body_len_trace = 0;
-    int rc = !made_cfg ? -1 : run_curl(argvc, code, sizeof code, NULL, &job_stop);
+    int rc = !made_cfg ? -1 : run_curl(argvc, code, sizeof code, NULL, stop_flag());
     if (rc == 0) {
         size_t len = 0;
         /* With -I, curl writes the headers into the output file too; a HEAD has no body, so it is not read. */
@@ -947,37 +964,235 @@ static int load_script(JSRuntime *rt, JSContext *ctx, const char *path) {
     return rc;
 }
 
-/* The script kept between calls, so a link request reuses it instead of loading it again. */
-static JSRuntime *kept_rt;
-static JSContext *kept_ctx;
-/* shortcut: one script is kept, so a source played after another one loads its script again; upgrade to one kept script per source when several play. */
-static char *kept_path; /* NULL when the kept script did not load */
+/* ---- background requests -----------------------------------------------------
+ * The window thread starts a request, polls it on a timer and takes the answer. The request runs on its own thread, one on each line. */
+#if defined(_WIN32)
+/* An SRWLOCK has a static initialiser; a CRITICAL_SECTION needs InitializeCriticalSection before its first use. */
+static SRWLOCK job_lock = SRWLOCK_INIT;
+#define JOB_LOCK() AcquireSRWLockExclusive(&job_lock)
+#define JOB_UNLOCK() ReleaseSRWLockExclusive(&job_lock)
+#else
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+#define JOB_LOCK() pthread_mutex_lock(&job_lock)
+#define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
+#endif
 
-static void drop_script(void) {
-    if (kept_ctx) JS_FreeContext(kept_ctx);
-    if (kept_rt) JS_FreeRuntime(kept_rt);
-    free(kept_path);
-    kept_ctx = NULL;
-    kept_rt = NULL;
-    kept_path = NULL;
+struct job {
+    void (*run)(struct job *);
+    int op;
+    struct line *line;
+    char *a;
+    char *b;
+    size_t len; /* of b, when it is a list of pictures or a song */
+    struct song *song;
+    struct script *script;
+};
+
+static void job_free(struct job *j) {
+    free(j->a);
+    free(j->b);
+    free(j);
 }
 
-/* The context with the script at path loaded: the kept one when reuse is set and it holds this path, else a new one.
- * Returns -1 with g_err set when the script does not load; the context is still set, so the caller can write the error into it. */
-static int script_at(const char *path, int reuse, JSContext **ctx) {
-    if (reuse && kept_ctx && kept_path && strcmp(kept_path, path) == 0) {
-        *ctx = kept_ctx;
-        JS_UpdateStackTop(kept_rt); /* each job has its own thread, and QuickJS measures its stack use from this address */
-        return 0;
+#if defined(_WIN32)
+static DWORD WINAPI job_main(LPVOID arg) {
+    struct job *j = (struct job *)arg;
+    j->run(j);
+    job_free(j);
+    return 0;
+}
+#else
+static void *job_main(void *arg) {
+    struct job *j = (struct job *)arg;
+    j->run(j);
+    job_free(j);
+    return NULL;
+}
+#endif
+
+/* Runs j on a thread of its own, which frees it. Returns 0 when it started. */
+static int job_thread(struct job *j) {
+#if defined(_WIN32)
+    HANDLE t = CreateThread(NULL, 0, job_main, j, 0, NULL);
+    if (!t) return -1;
+    CloseHandle(t);
+#else
+    /* QuickJS stops a script at 1 MB of stack, and a macOS thread has 512 KB unless asked for more. */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20);
+    pthread_t t;
+    int failed = pthread_create(&t, &attr, job_main, j);
+    pthread_attr_destroy(&attr);
+    if (failed) return -1;
+    pthread_detach(t);
+#endif
+    return 0;
+}
+
+/* ---- source scripts ----------------------------------------------------------
+ * A script is loaded on a thread of its own, which can begin before a song needs it (lx_script_load), and goes on when the request that waits for
+ * it ends. It is kept for the requests that follow.
+ * shortcut: three scripts are kept, and another one takes the place of the one that was used longest ago; upgrade when someone plays from more. */
+struct script {
+    char *path;       /* NULL in a free place, and once nobody wants the script any more */
+    JSRuntime *rt;    /* they are its thread's own while it loads, and the request's while that uses them */
+    JSContext *ctx;
+    int loading;
+    int in_use;
+    int failed;       /* it did not load, as `why` says */
+    int ready;        /* it has declared its platforms */
+    _Atomic int stop; /* ends its loading */
+    long long used;
+    char why[sizeof g_err];
+};
+static struct script scripts[3];
+
+/* Takes a script out of its place, with the lock held. One that is at work leaves as soon as its thread, or the request, is done. */
+static void script_drop(struct script *s) {
+    free(s->path);
+    s->path = NULL;
+    if (s->loading) s->stop = 1;
+    if (s->loading || s->in_use) return;
+    if (s->ctx) JS_FreeContext(s->ctx);
+    if (s->rt) JS_FreeRuntime(s->rt);
+    s->ctx = NULL;
+    s->rt = NULL;
+}
+
+static struct script *script_kept(const char *path) {
+    for (int i = 0; i < 3; i++)
+        if (scripts[i].path && strcmp(scripts[i].path, path) == 0) return &scripts[i];
+    return NULL;
+}
+
+static void script_run(struct job *j) {
+    struct script *s = j->script;
+    load_stop = &s->stop;
+    JSRuntime *rt = NULL;
+    JSContext *ctx = new_host(&rt);
+    int rc = load_script(rt, ctx, j->a);
+    int ready = rc == 0 && js_bool(ctx, "globalThis.__inited !== null");
+    JOB_LOCK();
+    s->rt = rt;
+    s->ctx = ctx;
+    s->loading = 0;
+    s->failed = rc != 0;
+    s->ready = ready;
+    snprintf(s->why, sizeof s->why, "%s", g_err);
+    if (!s->path) script_drop(s);
+    JOB_UNLOCK();
+}
+
+/* Starts loading the script at path, with the lock held: in a free place, or with `push` in that of the script used longest ago. NULL when there is
+ * no place, or no thread for it. */
+static struct script *script_start(const char *path, int push) {
+    struct script *s = NULL;
+    for (int i = 0; i < 3; i++) {
+        struct script *x = &scripts[i];
+        if (x->loading || x->in_use || (x->path && !push)) continue;
+        if (!s || (s->path && (!x->path || x->used < s->used))) s = x;
     }
-    drop_script();
-    kept_ctx = new_host(&kept_rt);
-    kept_path = strdup(path);
-    *ctx = kept_ctx;
-    if (load_script(kept_rt, kept_ctx, path) == 0) return 0;
-    free(kept_path);
-    kept_path = NULL;
-    return -1;
+    struct job *j = s ? calloc(1, sizeof *j) : NULL;
+    if (!j) return NULL;
+    script_drop(s);
+    j->run = script_run;
+    j->script = s;
+    j->a = strdup(path);
+    s->path = strdup(path);
+    s->stop = 0;
+    s->failed = 0;
+    s->loading = 1;
+    s->used = mono_ms();
+    if (j->a && s->path && job_thread(j) == 0) return s;
+    job_free(j);
+    s->loading = 0;
+    script_drop(s);
+    return NULL;
+}
+
+/* Loads the script at path ahead of its first request, unless it is there already. It takes the place of no other script. */
+void lx_script_load(const char *path) {
+    JOB_LOCK();
+    if (!script_kept(path)) script_start(path, 0);
+    JOB_UNLOCK();
+}
+
+/* The file at `from` now is the one at `to`: the script loaded from it answers for `to`, in place of the one that did. */
+void lx_script_moved(const char *from, const char *to) {
+    JOB_LOCK();
+    struct script *old = script_kept(to), *s = script_kept(from);
+    if (old) script_drop(old);
+    if (s) {
+        free(s->path);
+        s->path = strdup(to);
+        if (!s->path) script_drop(s);
+    }
+    JOB_UNLOCK();
+}
+
+/* Ends the loading of all scripts. Returns 1 while one of their threads still runs. */
+int32_t lx_scripts_end(void) {
+    int on = 0;
+    JOB_LOCK();
+    for (int i = 0; i < 3; i++) {
+        if (scripts[i].loading) scripts[i].stop = on = 1;
+    }
+    JOB_UNLOCK();
+    return on;
+}
+
+/* Whether the request running now still waits for its script, which takes longer to load than to answer. */
+static _Atomic int loading;
+
+int32_t lx_loading(void) {
+    return loading;
+}
+
+/* The script at path for the request running now, until script_done: the kept one when reuse is set, else a new one. NULL with g_err set when it does
+ * not load, or the request is stopped. One that did not load before is tried again, and so is one that declared nothing: its server may not have been
+ * there when it asked. */
+static struct script *script_at(const char *path, int reuse) {
+    JOB_LOCK();
+    struct script *s = script_kept(path);
+    if (s && (!reuse || (!s->loading && !s->ready))) script_drop(s);
+    for (;;) {
+        s = script_kept(path);
+        if (!s) s = script_start(path, 1);
+        if (s && !s->loading) break;
+        loading = 1;
+        JOB_UNLOCK();
+        if (here->stop) {
+            loading = 0;
+            snprintf(g_err, sizeof g_err, "stopped");
+            return NULL;
+        }
+        sleep_ms(10);
+        JOB_LOCK();
+    }
+    loading = 0;
+    if (s->failed) {
+        snprintf(g_err, sizeof g_err, "%s", s->why);
+        script_drop(s);
+        s = NULL;
+    } else {
+        s->in_use = 1;
+        s->used = mono_ms();
+        JS_UpdateStackTop(s->rt); /* each job has its own thread, and QuickJS measures its stack use from this address */
+    }
+    JOB_UNLOCK();
+    return s;
+}
+
+/* The request is done with the script. One that was stopped halfway is loaded again at once, for the next song. */
+static void script_done(struct script *s) {
+    JOB_LOCK();
+    s->in_use = 0;
+    char *path = here->stop && s->path ? strdup(s->path) : NULL;
+    if (here->stop || !s->path) script_drop(s);
+    if (path) script_start(path, 0);
+    JOB_UNLOCK();
+    free(path);
 }
 
 /* The SDK bundle, compiled in from resources/lx-sdk.js by sdk/build.mjs (native/lx_sdk_bundle.c). */
@@ -989,11 +1204,12 @@ extern const size_t lx_sdk_bundle_len;
 const char *lx_probe(const char *script_path) {
     g_out[0] = 0;
     g_err[0] = 0;
-    JSContext *ctx = NULL;
-    if (script_at(script_path, 0, &ctx) != 0) {
-        out_error(ctx, g_err);
+    struct script *s = script_at(script_path, 0);
+    if (!s) {
+        out_error(g_err);
     } else {
-        out_js(ctx, "JSON.stringify({ok: true, value: {inited: globalThis.__inited, handler: typeof globalThis.__handler}})");
+        out_js(s->ctx, "JSON.stringify({ok: true, value: {inited: globalThis.__inited, handler: typeof globalThis.__handler}})");
+        script_done(s);
     }
     return g_out;
 }
@@ -1003,32 +1219,32 @@ const char *lx_probe(const char *script_path) {
 static const char *lx_resolve(const char *script_path, const char *request_json) {
     g_out[0] = 0;
     g_err[0] = 0;
-    JSContext *ctx = NULL;
-    if (script_at(script_path, 1, &ctx) != 0) {
-        out_error(ctx, g_err);
+    struct script *s = script_at(script_path, 1);
+    if (!s) {
+        out_error(g_err);
         return g_out;
     }
-    if (js_bool(ctx, "typeof globalThis.__handler === 'function'") == 0) {
-        out_error(ctx, "the script did not register a request handler");
-        return g_out;
-    }
+    JSContext *ctx = s->ctx;
     char *call = malloc(strlen(request_json) + 128);
+    if (js_bool(ctx, "typeof globalThis.__handler === 'function'") == 0) {
+        out_error("the script did not register a request handler");
+        goto done;
+    }
     if (!call) {
-        out_error(ctx, "out of memory");
-        return g_out;
+        out_error("out of memory");
+        goto done;
     }
     sprintf(call, "globalThis.__req = (%s); __start(globalThis.__req); 0", request_json);
-    int rc = run_js(ctx, call, strlen(call), "<request>");
-    free(call);
-    if (rc != 0) {
-        out_error(ctx, g_err);
-        return g_out;
-    }
-    if (!wait_for(kept_rt, ctx, "globalThis.__result !== null")) {
-        out_error(ctx, "no answer from the script before the deadline");
+    if (run_js(ctx, call, strlen(call), "<request>") != 0) {
+        out_error(g_err);
+    } else if (!wait_for(s->rt, ctx, "globalThis.__result !== null")) {
+        out_error("no answer from the script before the deadline");
     } else {
         out_js(ctx, "JSON.stringify(globalThis.__result)");
     }
+done:
+    free(call);
+    script_done(s);
     return g_out;
 }
 
@@ -1041,24 +1257,24 @@ const char *lx_sdk(const char *call_json) {
     JSContext *ctx = new_host(&rt);
     if (run_js(ctx, SHIM, strlen(SHIM), "<shim>") != 0 ||
         run_js(ctx, (const char *)lx_sdk_bundle, (size_t)lx_sdk_bundle_len, "<lx-sdk>") != 0) {
-        out_error(ctx, g_err);
+        out_error(g_err);
         goto done;
     }
     pump(rt, ctx, mono_ms() + DEADLINE_MS);
     char *call = malloc(strlen(call_json) + 128);
     if (!call) {
-        out_error(ctx, "out of memory");
+        out_error("out of memory");
         goto done;
     }
     sprintf(call, "globalThis.__sdkCall(%s); 0", call_json);
     if (run_js(ctx, call, strlen(call), "<call>") != 0) {
         free(call);
-        out_error(ctx, g_err);
+        out_error(g_err);
         goto done;
     }
     free(call);
     if (!wait_for(rt, ctx, "globalThis.__sdkResult !== null")) {
-        out_error(ctx, "no answer from the SDK before the deadline");
+        out_error("no answer from the SDK before the deadline");
     } else {
         out_js(ctx, "JSON.stringify(globalThis.__sdkResult)");
     }
@@ -1068,21 +1284,7 @@ done:
     return g_out;
 }
 
-/* ---- one background request at a time ----------------------------------------
- * The window thread starts a request, polls it on a timer and takes the answer. The request runs on its own thread, and
- * only one runs at a time because the host keeps its output in shared buffers. */
-#if defined(_WIN32)
-/* An SRWLOCK has a static initialiser; a CRITICAL_SECTION needs InitializeCriticalSection before its first use. */
-static SRWLOCK job_lock = SRWLOCK_INIT;
-#define JOB_LOCK() AcquireSRWLockExclusive(&job_lock)
-#define JOB_UNLOCK() ReleaseSRWLockExclusive(&job_lock)
-#else
-static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
-#define JOB_LOCK() pthread_mutex_lock(&job_lock)
-#define JOB_UNLOCK() pthread_mutex_unlock(&job_lock)
-#endif
-
-/* The file of the download running now ("" when there is none) and the file of its headers, and what is known of its bytes: how many have come,
+/* The file of the download running now on the first line ("" when there is none) and the file of its headers, and what is known of its bytes: how many have come,
  * and how many it has. Under the lock, as the window's thread asks for them. */
 static char fetch_file[512], fetch_head[512];
 static int64_t fetch_got, fetch_whole;
@@ -1099,16 +1301,17 @@ static const char *lx_fetch(const char *url) {
         snprintf(g_out, sizeof g_out, "{\"ok\":false,\"error\":\"could not make a temporary file\"}");
         return g_out;
     }
+    int counted = here == &lines[0];
     JOB_LOCK();
-    snprintf(fetch_file, sizeof fetch_file, "%s", path);
-    snprintf(fetch_head, sizeof fetch_head, "%s", head);
+    if (counted) snprintf(fetch_file, sizeof fetch_file, "%s", path);
+    if (counted) snprintf(fetch_head, sizeof fetch_head, "%s", head);
     JOB_UNLOCK();
     char *argv[] = {"curl", "-gfsSL", "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "209715200", "-D", head, "-o", path, "-K", cfg, NULL};
     char sink[256];
-    int rc = run_curl(argv, sink, sizeof sink, NULL, &job_stop);
+    int rc = run_curl(argv, sink, sizeof sink, NULL, &here->stop);
     /* From here on lx_fetched opens neither file: Windows does not delete one that is open. */
     JOB_LOCK();
-    fetch_file[0] = 0;
+    if (counted) fetch_file[0] = 0;
     JOB_UNLOCK();
     lx_remove(head);
     lx_remove(cfg);
@@ -1160,98 +1363,44 @@ int64_t lx_fetched(int32_t whole) {
     return n;
 }
 
-static int job_busy;     /* a thread is running; cleared with job_done, under the same lock */
-static int job_done;     /* the answer is ready */
-static char *job_answer; /* the answer, until the next start */
-
-/* Publishes the answer and frees the slot in one step. The thread must not clear job_busy after this: a new job may have started. */
+/* Publishes the answer and frees the line in one step. The thread must not clear `busy` after this: a new job may have started. */
 static void job_finish(char *answer) {
     JOB_LOCK();
-    job_answer = answer;
-    job_done = 1;
-    job_busy = 0;
-    job_stop = 0;
+    here->answer = answer;
+    here->done = 1;
+    here->busy = 0;
+    here->stop = 0;
     JOB_UNLOCK();
 }
 
 /* What a job runs: an SDK call (JOB_SDK), or the handshake (JOB_PROBE), the link (JOB_RESOLVE) and the download (JOB_FETCH) of a source. */
 enum { JOB_SDK, JOB_PROBE, JOB_RESOLVE, JOB_FETCH };
 
-struct job {
-    void (*run)(struct job *);
-    int op;
-    char *a;
-    char *b;
-    size_t len; /* of b, when it is a list of pictures or a song */
-    struct song *song;
-};
-
 static const char *run_job(int op, const char *a, const char *b) {
-    const char *answer = op == JOB_PROBE ? lx_probe(a) : op == JOB_RESOLVE ? lx_resolve(a, b) : op == JOB_FETCH ? lx_fetch(a) : lx_sdk(a);
-    if (job_stop) drop_script(); /* it may have been stopped halfway, so the next link loads it again */
-    return answer;
+    return op == JOB_PROBE ? lx_probe(a) : op == JOB_RESOLVE ? lx_resolve(a, b) : op == JOB_FETCH ? lx_fetch(a) : lx_sdk(a);
 }
 
-static void job_free(struct job *j) {
-    free(j->a);
-    free(j->b);
-    free(j);
-}
-
-/* A job that could not start: the slot it took is freed here, since no thread ever will. */
+/* A job that could not start: the line it took is freed here, since no thread ever will. */
 static void job_refused(struct job *j) {
     JOB_LOCK();
-    job_busy = 0;
+    j->line->busy = 0;
     JOB_UNLOCK();
     job_free(j);
 }
 
 static void job_run(struct job *j) {
+    here = j->line;
     job_finish(strdup(run_job(j->op, j->a, j->b)));
 }
 
-#if defined(_WIN32)
-static DWORD WINAPI job_main(LPVOID arg) {
-    struct job *j = (struct job *)arg;
-    j->run(j);
-    job_free(j);
-    return 0;
-}
-#else
-static void *job_main(void *arg) {
-    struct job *j = (struct job *)arg;
-    j->run(j);
-    job_free(j);
-    return NULL;
-}
-#endif
-
-/* Runs j on a thread of its own, which frees it. Returns 0 when it started. */
-static int job_thread(struct job *j) {
-#if defined(_WIN32)
-    HANDLE t = CreateThread(NULL, 0, job_main, j, 0, NULL);
-    if (!t) return -1;
-    CloseHandle(t);
-#else
-    /* QuickJS stops a script at 1 MB of stack, and a macOS thread has 512 KB unless asked for more. */
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8 << 20);
-    pthread_t t;
-    int failed = pthread_create(&t, &attr, job_main, j);
-    pthread_attr_destroy(&attr);
-    if (failed) return -1;
-    pthread_detach(t);
-#endif
-    return 0;
-}
-
-/* Starts a job on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
-int32_t lx_job_start(int32_t op, const char *a, const char *b) {
+/* Starts a job on a thread, on line `at`. Returns 0 when it started, -1 when another request still runs on that line or it could not start. */
+int32_t lx_job_start(int32_t op, const char *a, const char *b, int32_t at) {
+    struct line *l = &lines[at];
     struct job *j = malloc(sizeof *j);
     if (!j) return -1;
     j->run = job_run;
     j->op = op;
+    j->line = l;
     j->a = strdup(a);
     j->b = strdup(b ? b : "");
     if (!j->a || !j->b) {
@@ -1261,18 +1410,18 @@ int32_t lx_job_start(int32_t op, const char *a, const char *b) {
         return -1;
     }
     JOB_LOCK();
-    if (job_busy) {
+    if (l->busy) {
         JOB_UNLOCK();
         free(j->a);
         free(j->b);
         free(j);
         return -1;
     }
-    job_busy = 1;
-    job_done = 0;
-    fetch_got = fetch_whole = 0;
-    free(job_answer);
-    job_answer = NULL;
+    l->busy = 1;
+    l->done = 0;
+    if (at == 0) fetch_got = fetch_whole = 0;
+    free(l->answer);
+    l->answer = NULL;
     JOB_UNLOCK();
     if (job_thread(j) != 0) {
         job_refused(j);
@@ -1281,30 +1430,30 @@ int32_t lx_job_start(int32_t op, const char *a, const char *b) {
     return 0;
 }
 
-/* Starts the SDK call `call` on a thread. Returns 0 when it started, -1 when another request is still running or it could not start. */
-int32_t lx_sdk_start(const char *call) {
-    return lx_job_start(JOB_SDK, call, NULL);
+/* Starts the SDK call `call` on a thread. Returns 0 when it started, -1 when another request still runs on that line or it could not start. */
+int32_t lx_sdk_start(const char *call, int32_t at) {
+    return lx_job_start(JOB_SDK, call, NULL, at);
 }
 
-/* Ends the job running now, if any: its answer is a failure, and comes at once. */
-void lx_job_stop(void) {
+/* Ends the job running now on line `at`, if any: its answer is a failure, and comes at once. */
+void lx_job_stop(int32_t at) {
     JOB_LOCK();
-    if (job_busy) job_stop = 1;
+    if (lines[at].busy) lines[at].stop = 1;
     JOB_UNLOCK();
 }
 
 /* 1 when the answer is ready, else 0. */
-int32_t lx_sdk_poll(void) {
+int32_t lx_sdk_poll(int32_t at) {
     JOB_LOCK();
-    int32_t done = job_done;
+    int32_t done = lines[at].done;
     JOB_UNLOCK();
     return done;
 }
 
-/* The answer of the finished request. Valid until the next start. */
-const char *lx_sdk_take(void) {
+/* The answer of the finished request. Valid until the next start on that line. */
+const char *lx_sdk_take(int32_t at) {
     JOB_LOCK();
-    const char *answer = job_answer ? job_answer : "";
+    const char *answer = lines[at].answer ? lines[at].answer : "";
     JOB_UNLOCK();
     return answer;
 }

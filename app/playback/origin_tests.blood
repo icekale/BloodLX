@@ -1,0 +1,78 @@
+namespace playback
+
+/// Four seconds of noise at `rate`, without what is over `cut` Hz when that is not 0, as a WAV file of `bits` bits whose samples keep only `kept` of them.
+priv fn noise(rate: u64, cut: f32, bits: u64, kept: u64) -> Vec<u8> {
+    let raw: Vec<f32> = Vec.new()
+    let seed: u64 = 88172645463325252
+    for _ in 0..rate * 4 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        raw.push((seed >> 40).to_f32() / 16_777_216.0 - 0.5)
+    }
+    // A filter of 401 steps, which ends the tones within some 200 Hz at 44.1 kHz.
+    let steps: Vec<f32> = Vec.new()
+    if cut > 0.0 {
+        for i in 0..401u64 {
+            let (x, f) = (i.to_f32() - 200.0, 2.0 * cut / rate.to_f32())
+            let sinc = if x == 0.0 { f } else { std.f32.sin(3.1415927 * f * x) / (3.1415927 * x) }
+            steps.push(sinc * (0.42 - 0.5 * std.f32.cos(6.2831853 * i.to_f32() / 400.0) + 0.08 * std.f32.cos(12.566371 * i.to_f32() / 400.0)))
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    let (wide, data) = (bits / 8, rate * 4 * bits / 8)
+    b.push_str("RIFF")
+    b.push_u32_le((36 + data).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * wide).to_u32())
+    b.push_u16_le(wide.to_u16())
+    b.push_u16_le(bits.to_u16())
+    b.push_str("data")
+    b.push_u32_le(data.to_u32())
+    let top = (1u64 << (kept - 1)).to_f32()
+    for i in 0..raw.len() {
+        let x = raw[i]
+        if cut > 0.0 {
+            x = 0.0
+            for k in 0..std.num.min(401, i + 1) { x += steps[k] * raw[i - k] }
+        }
+        // As a whole number over 0, so that its bytes can be taken; a sample of two's complement is that much less.
+        let n = ((x * 0.9 * top).floor() + top).to_u64() << (bits - kept)
+        let v = (n + (1u64 << (bits - 1))) & ((1u64 << bits) - 1)
+        for k in 0..wide { b.push_byte((v >> (8 * k) & 255).to_u8()) }
+    }
+    b.into_vec()
+}
+
+test "where a lossless file came from is told by its sound: whole, cut by an encoder, raised from a CD's rate, or 16 bits in 24" {
+    provide { Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "a.wav")
+        for (rate, cut, bits, kept, want) in [
+            (44_100u64, 0.0f32, 16u64, 16u64, "clean"), (44_100, 16_000.0, 16, 16, "cut 16"), (44_100, 19_900.0, 16, 16, "cut 20"), (48_000, 20_000.0, 24, 24, "cut 20")
+            // The makers of a song may end its tones just under the highest a CD has.
+            (44_100, 21_000.0, 16, 16, "clean"), (44_100, 0.0, 24, 24, "clean"), (44_100, 0.0, 24, 16, "padded")
+            (96_000, 0.0, 24, 24, "clean"), (96_000, 22_000.0, 24, 24, "raised 22"), (96_000, 16_000.0, 24, 24, "cut 16")
+            // A song without any high tones may have lost them or never had them.
+            (44_100, 3_000.0, 24, 24, "unclear")
+        ] {
+            std.sys.Fs.write(path, noise(rate, cut, bits, kept))?
+            let said = match origin_of(path)? {
+                .Clean => "clean"
+                .Cut { hz } => "cut ${(hz + 500) / 1000}"
+                .Raised { hz } => "raised ${(hz + 500) / 1000}"
+                .Padded => "padded"
+                .Unclear => "unclear"
+            }
+            assert said == want
+        }
+        // Too short.
+        assert origin_of(fixture("tone.flac"))? == .Unclear
+        assert (try origin_of("no such file")).is_err()
+    }
+}

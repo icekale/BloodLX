@@ -1,0 +1,99 @@
+/// How long a play waits for a source, and which sources are asked last for a while. A source that says nothing is left after PATIENCE for the next way
+/// to the song: the next source, the platform's own site, then the other platforms. Kuwo's own site is asked before the sources as well (own_first),
+/// and then counts as one of them, with "" for its path. Only when none of them has it are the sources that were passed over asked for it, with all the
+/// time they need, so a slow source that is the only way still plays. Downloads to the folder and self-tests wait as long as the source takes. Nothing
+/// of this is kept when the app closes.
+namespace bloodlx
+
+/// How long a play waits for a link, and then for the first bytes of its file, before it goes on without the source.
+priv const PATIENCE: u64 = 5_000_000_000
+
+/// For how long a source that failed rests, and at how many points: two songs in a row that another way on the same platform had, or one silence.
+priv const RESTS: u64 = 600_000_000_000
+priv const TIRED: u64 = 2
+
+/// What a source failed at lately: on `platform`, or on all of them when that is "" (it said nothing at all).
+priv struct Fault {
+    path: str
+    platform: str
+    points: u64
+    /// It counts until then (std.perf.now_ns).
+    until: u64
+}
+
+pub struct Waits {
+    /// When the source asked now is left (std.perf.now_ns).
+    until: u64 = 0
+    /// The sources this play has left as they said nothing.
+    left: Vec<str> = Vec.new()
+    /// Those of them whose script was still loading.
+    loads: Vec<str> = Vec.new()
+    /// Kuwo itself is asked now, before the sources (own_first).
+    own: bool = false
+    /// The play has come to its last stage: the sources that were passed over.
+    last: bool = false
+    /// The sources asked on the song's own platform, and what each of them said, while copies on other platforms are asked for.
+    tries: Vec<str> = Vec.new()
+    fails: Vec<str> = Vec.new()
+    faults: Vec<Fault> = Vec.new()
+    /// The sources that gave a song nothing else had, though they took longer than PATIENCE: they get their time from then on, until they fail.
+    slow: Vec<str> = Vec.new()
+}
+
+/// The source asked now has PATIENCE from here.
+pub fn wait_from_now(mut s: State) { s.waits.until = std.perf.now_ns() + PATIENCE }
+
+/// Whether the play leaves the source it asked now, which has said nothing for so long.
+pub fn waited_enough(s: State) -> bool {
+    play_runs(s) && (!s.play_from.is_empty() || s.waits.own) && !s.waits.last && !s.waits.slow.contains(s.play_from) && std.perf.now_ns() > s.waits.until
+}
+
+/// The sources that are not asked for a song of `platform` now: the ones this play has asked or left, and the ones that rest.
+pub fn passed_over(s: State, platform: str) -> Vec<str> {
+    let out = s.play_tries.clone()
+    if s.saving || s.waits.last { return out }
+    for p in s.waits.left { out.push(p.clone()) }
+    let now = std.perf.now_ns()
+    for f in s.waits.faults {
+        if f.points >= TIRED && now < f.until && (f.platform.is_empty() || f.platform == platform) { out.push(f.path.clone()) }
+    }
+    out
+}
+
+/// A song came to play, from play_from or from the platform's own site (""). The source that gave it is trusted again. The others this play asked
+/// were at fault, as the song was to be had; while nothing else has a song, its sources are not blamed.
+pub fn song_came(mut s: State) {
+    if !play_runs(s) { return }
+    let (from, platform) = (s.play_from.clone(), if s.play_hit is .Some(song) { song.platform.clone() } else { "" })
+    let faults: Vec<Fault> = Vec.new()
+    for f in s.waits.faults { if f.path != from || !(f.platform.is_empty() || f.platform == platform) { faults.push(f.clone()) } }
+    s.waits.faults = faults
+    if s.waits.last && s.waits.left.contains(from) && !s.waits.loads.contains(from) { s.waits.slow.push(from.clone()) }
+    for p in s.play_tries.clone() { if p != from && !s.waits.left.contains(p) { blame(mut s, p, platform, 1) } }
+    // A script goes on loading without the play, and may well be there for the next song.
+    for p in s.waits.left.clone() { if p != from { blame(mut s, p, "", if s.waits.loads.contains(p) { 1 } else { TIRED }) } }
+}
+
+priv fn blame(mut s: State, path: str, platform: str, points: u64) {
+    let until = std.perf.now_ns() + RESTS
+    for i in 0..s.waits.faults.len() {
+        let f = s.waits.faults[i].clone()
+        if f.path == path && f.platform == platform {
+            s.waits.faults[i] = Fault { points: f.points + points, until, ..f }
+            return
+        }
+    }
+    s.waits.faults.push(Fault { path: path.clone(), platform: platform.clone(), points, until })
+}
+
+/// The sources that are loaded when the app starts: the one each platform's songs ask first.
+pub fn first_sources(s: State) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for platform in COPY_PLATFORMS {
+        if source_offering(s.sources, platform, s.play_qualitys) is .Some(k) && !out.contains(s.sources[k].path) { out.push(s.sources[k].path.clone()) }
+    }
+    out
+}
+
+/// A play that ends forgets what it waited for; which sources rest and which are slow stays.
+pub fn end_waits(mut s: State) { s.waits = Waits { faults: s.waits.faults.clone(), slow: s.waits.slow.clone() } }

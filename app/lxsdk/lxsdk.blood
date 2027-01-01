@@ -117,11 +117,14 @@ priv fn host_call(request: str) -> str needs { Native } fails { Error } {
     }
 }
 
-/// Starts a request on the host's thread. False when another request is still running.
-priv fn host_start(request: str) -> bool needs { Native } {
+/// The line of requests for the words and the cover of a song: one runs on it beside the one on the first line (0), and neither waits for the other.
+pub const EXTRAS: i32 = 1
+
+/// Starts a request on a thread of the host. False when another one still runs on that line.
+priv fn host_start(request: str, line: i32 = 0) -> bool needs { Native } {
     provide { std.mem.Arena } {
         match try std.ffi.CStr.from_str(request) {
-            .Ok(c) => Native.sdk_start(c) == 0
+            .Ok(c) => Native.sdk_start(c, line) == 0
             .Err(_) => false
         }
     }
@@ -211,10 +214,10 @@ priv fn answered<T>(move read: std.Result<T, Error>) -> Answer<T> {
 
 /// What the background request has come to, its answer read by `read`.
 priv fn polled<T>(read: str -> Answer<T>) -> Answer<T> needs { Native } {
-    if Native.sdk_poll() != 1 {
+    if Native.sdk_poll(0) != 1 {
         return Answer.Pending
     }
-    read(Native.sdk_take().to_str() ?? "")
+    read(Native.sdk_take(0).to_str() ?? "")
 }
 
 /// The qualities of a song, from its types field, joined with spaces.
@@ -317,8 +320,8 @@ pub fn lyric(song: Song) -> Lyric needs { Native } fails { Error } {
 }
 
 /// Starts a search in the background. False when another request is still running, or the request cannot be made.
-pub fn begin_search(platform: str, keyword: str) -> bool needs { Native } {
-    begin_search_page(platform, keyword, 1)
+pub fn begin_search(platform: str, keyword: str, line: i32 = 0) -> bool needs { Native } {
+    host_start(search_request(platform, keyword, 1), line)
 }
 
 /// Starts one page of a search, the first is 1; `poll` gives its songs, none after the last page. Kugou and Migu give more than the 30 songs
@@ -328,17 +331,17 @@ pub fn begin_search_page(platform: str, keyword: str, page: u64) -> bool needs {
 }
 
 /// Starts a song's lyric in the background. False when another request is still running, or the song has no lyric.
-pub fn begin_lyric(song: Song) -> bool needs { Native } {
+pub fn begin_lyric(song: Song, line: i32 = 0) -> bool needs { Native } {
     match try lyric_request(song) {
-        .Ok(request) => host_start(request)
+        .Ok(request) => host_start(request, line)
         .Err(_) => false
     }
 }
 
 /// Starts a song's picture address in the background: the pic method of its platform, which poll_text gives. False when another
 /// request is still running, or the request cannot be made.
-pub fn begin_picture(song: Song) -> bool needs { Native } {
-    host_start(picture_request(song))
+pub fn begin_picture(song: Song, line: i32 = 0) -> bool needs { Native } {
+    host_start(picture_request(song), line)
 }
 
 /// Starts the bytes of the picture at `url` in the background, which poll_text gives as hex (see hex_bytes). False when another
@@ -364,11 +367,11 @@ priv fn text_reply(answer: str) -> TextReply {
 }
 
 /// What the background request for text has come to: an address or hex text, as begin_picture and begin_image give it.
-pub fn poll_text() -> TextReply needs { Native } {
-    if Native.sdk_poll() != 1 {
+pub fn poll_text(line: i32 = 0) -> TextReply needs { Native } {
+    if Native.sdk_poll(line) != 1 {
         return TextReply.Pending
     }
-    text_reply(Native.sdk_take().to_str() ?? "")
+    text_reply(Native.sdk_take(line).to_str() ?? "")
 }
 
 /// The bytes of hex text, two digits a byte, as begin_image answers them; the bytes stop at the first pair that is not hex.
@@ -392,11 +395,11 @@ priv fn hex_digit(b: u8) -> u8 {
 }
 
 /// What the background request has come to. `platform` is the platform the search was started on.
-pub fn poll(platform: str) -> Reply needs { Native } {
-    if Native.sdk_poll() != 1 {
+pub fn poll(platform: str, line: i32 = 0) -> Reply needs { Native } {
+    if Native.sdk_poll(line) != 1 {
         return Reply.Pending
     }
-    match try value_of(Native.sdk_take().to_str() ?? "") {
+    match try value_of(Native.sdk_take(line).to_str() ?? "") {
         .Ok(value) => match value.get_view("list") {
             .Some(list) => Reply.Songs { list: songs_from(platform, list) }
             .None => Reply.Lyrics { lyric: lyric_of(value) }
@@ -459,10 +462,10 @@ pub fn boards_of(answer: str) -> BoardsReply {
 
 /// What the background request for the board list has come to.
 pub fn poll_boards() -> BoardsReply needs { Native } {
-    if Native.sdk_poll() != 1 {
+    if Native.sdk_poll(0) != 1 {
         return BoardsReply.Pending
     }
-    boards_of(Native.sdk_take().to_str() ?? "")
+    boards_of(Native.sdk_take(0).to_str() ?? "")
 }
 
 priv fn read_board(v: std.json.Value) -> Board {
@@ -493,10 +496,10 @@ priv fn usable_songs(move songs: Vec<Song>) -> Vec<Song> {
 
 /// What the background request for a board's songs, or a song list's, has come to.
 pub fn poll_board_songs() -> Reply needs { Native } {
-    if Native.sdk_poll() != 1 {
+    if Native.sdk_poll(0) != 1 {
         return Reply.Pending
     }
-    board_songs_of(Native.sdk_take().to_str() ?? "")
+    board_songs_of(Native.sdk_take(0).to_str() ?? "")
 }
 
 /// What the page of one thing shows: its info, and the songs on it.
@@ -571,10 +574,10 @@ pub fn lists_of(answer: str) -> ListsReply {
 
 /// What the background request for song lists has come to.
 pub fn poll_lists() -> ListsReply needs { Native } {
-    if Native.sdk_poll() != 1 {
+    if Native.sdk_poll(0) != 1 {
         return ListsReply.Pending
     }
-    lists_of(Native.sdk_take().to_str() ?? "")
+    lists_of(Native.sdk_take(0).to_str() ?? "")
 }
 
 /// The info and the songs of a song list's answer, or the reason it failed.
@@ -819,11 +822,11 @@ priv fn count_of(v: std.json.Value, key: str) -> str {
 
 /// Starts a job on the host's thread: 1 reads a source's handshake, 2 asks it for a song's link, 3 downloads a link. False when another
 /// job is still running.
-priv fn start_job(op: i32, a: str, b: str) -> bool needs { Native } {
+priv fn start_job(op: i32, a: str, b: str, line: i32 = 0) -> bool needs { Native } {
     provide { std.mem.Arena } {
         match try std.ffi.CStr.from_str(a) {
             .Ok(ca) => match try std.ffi.CStr.from_str(b) {
-                .Ok(cb) => Native.job_start(op, ca, cb) == 0
+                .Ok(cb) => Native.job_start(op, ca, cb, line) == 0
                 .Err(_) => false
             }
             .Err(_) => false
@@ -864,16 +867,35 @@ pub fn begin_resolve(path: str, song: Song, quality: str) -> bool needs { Native
 
 /// Downloads a link into a new temporary file in the background; poll_text gives the file's path. False when another request is still
 /// running.
-pub fn begin_fetch(url: str) -> bool needs { Native } {
-    start_job(3, url, "")
+pub fn begin_fetch(url: str, line: i32 = 0) -> bool needs { Native } {
+    start_job(3, url, "", line)
 }
 
 /// How many bytes of the download running now have come, and how many it is in all; 0 for what is not known yet. The numbers stay when it ends,
 /// until the next request starts.
 pub fn fetched() -> (u64, u64) needs { Native } { (Native.fetched(0).to_u64(), Native.fetched(1).to_u64()) }
 
-/// Ends the background request running now, if any. Its answer is still polled for: it is Failed, and comes at once.
-pub fn stop() needs { Native } { Native.job_stop() }
+/// Loads a source script beside the requests, so that the first song does not wait for it. Nothing happens when it is there already, or when as many
+/// scripts are there as are kept.
+pub fn load_ahead(path: str) needs { Native } {
+    provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(path)) is .Ok(c) { Native.script_load(c) } }
+}
+
+/// The script file `from` has taken the place of the one at `to`, which answers no more: the one loaded from `from` does.
+pub fn script_moved(from: str, to: str) needs { Native } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(from)) is .Ok(a) && (try std.ffi.CStr.from_str(to)) is .Ok(b) { Native.script_moved(a, b) }
+    }
+}
+
+/// Ends the loading of source scripts. True while one of them still runs.
+pub fn end_loading() -> bool needs { Native } { Native.scripts_end() != 0 }
+
+/// Whether the request running now still waits for its source script to load. Stopping the request does not end that.
+pub fn loading() -> bool needs { Native } { Native.loading() != 0 }
+
+/// Ends the background request running now on that line, if any. Its answer is still polled for: it is Failed, and comes at once.
+pub fn stop(line: i32 = 0) needs { Native } { Native.job_stop(line) }
 
 /// Lists a WebDAV folder in the background: `url` (the login in it) is asked by PROPFIND at Depth 1, and poll_text gives the server's XML.
 /// False when another request is still running.
@@ -936,8 +958,8 @@ priv fn offers_from(value: std.json.Value) -> OffersReply {
 
 /// The platforms a source offers, once its handshake has come back. Pending until then.
 pub fn poll_offers() -> OffersReply needs { Native } {
-    if Native.sdk_poll() != 1 {
+    if Native.sdk_poll(0) != 1 {
         return OffersReply.Pending
     }
-    offers_of(Native.sdk_take().to_str() ?? "")
+    offers_of(Native.sdk_take(0).to_str() ?? "")
 }

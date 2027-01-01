@@ -45,15 +45,15 @@ test "words and a cover belong to the song they were looked for, whatever plays 
         // Nobody can be asked for the words of this one, so nothing goes out to the net.
         let hit = lxsdk.Song { img: "https://h/1.jpg", singer: "周杰伦", ..dav_song("晴天") }
         // Another list was played before the answers came.
-        let s = State { queue: Queue { tracks: [Track { id: "local:b", name: "b", path: "music/b.mp3" }], at: .Some(0) }, recent: [song.clone()], extras_for: song.clone(), job: 3, job_platform: "kw" }
+        let s = State { queue: Queue { tracks: [Track { id: "local:b", name: "b", path: "music/b.mp3" }], at: .Some(0) }, recent: [song.clone()], extras_for: song.clone(), extras_job: 3, job_platform: "kw" }
         assert words_came(mut s, .Songs { list: [hit.clone()] }) && s.online.lookup(key) is .Some(o) && o.note == "在线歌词没有开始取。"
-        s.job = 5
-        assert covers_came(mut s, .Songs { list: [hit] }) && s.recent[0].img == "https://h/1.jpg" && s.job == 0
+        s.extras_job = 5
+        assert covers_came(mut s, .Songs { list: [hit] }) && s.recent[0].img == "https://h/1.jpg" && s.extras_job == 0
 
-        s = State { queue: Queue { tracks: [song.clone()], at: .Some(0) }, extras_for: song, job: 4, job_platform: "kw" }
+        s = State { queue: Queue { tracks: [song.clone()], at: .Some(0) }, extras_for: song, extras_job: 4, job_platform: "kw" }
         let away: lxsdk.Reply = .Failed { message: "curl exit 7" }
         assert words_came(mut s, away.clone()) && s.online.lookup(key) is .Some(o) && o.note == "在线歌词失败：连不上服务器，请检查网络"
-        s.job = 5
+        s.extras_job = 5
         // Not while it plays on: that would be one request after the other.
         assert cover_comes(s) && covers_came(mut s, away.clone()) && !cover_comes(s)
         update(mut s, .PlayAt(0))
@@ -66,6 +66,61 @@ test "words and a cover belong to the song they were looked for, whatever plays 
         update(mut s, .PlayAt(0))
         assert !cover_comes(s) && s.online.contains(key)
     }
+}
+
+test "the words of a song are asked for while its link is still on its way" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        // The link (9), a copy of the song (28), its download (10), and whatever else holds the other requests up.
+        for job in [9u64, 28, 10, 12] {
+            let s = State { job, queue: Queue { tracks: [track_of_song(dav_song("a"))], at: .Some(0) } }
+            s.lrc_key = song_key(s.queue.tracks[0])
+            begin_next(mut s)
+            // Of a song on the user's server nobody is asked, which is the answer.
+            assert s.job == job && s.online.lookup(s.lrc_key) is .Some(o) && o.note == "网盘里的歌不在网上查找歌词。"
+        }
+    }
+}
+
+@tag("sdk-engine")
+test "words come while a source says nothing, and the song after them does not wait for the ones of a song that was left" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+        let (a, b) = (Track { id: "qs:1", name: "a", singer: "x", source: "qs" }, track_of_song(dav_song("b")))
+        let s = State { job: 9, queue: Queue { tracks: [a.clone(), b.clone()], at: .Some(0) }, lrc_key: song_key(a) }
+        assert lxsdk.begin_fetch("$at/link")
+        let link = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move link)
+        s.extras_job = 7
+        s.extras_for = a.clone()
+        assert lxsdk.begin_fetch("$at/words", lxsdk.EXTRAS)
+        serve(door, "HTTP/1.0 200 OK\r\n\r\n", std.bytes.of_str("{\"lyric\":{\"content\":\"[1000,500]<0,500,0>la\"}}"))?
+        assert said_online(mut s) && s.lrc.len() == 1 && s.lrc[0].text == "la" && s.job == 9 && lxsdk.poll_text() is .Pending
+
+        s.extras_job = 7
+        assert lxsdk.begin_fetch("$at/never", lxsdk.EXTRAS)
+        let never = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move never)
+        s.queue.at = .Some(1)
+        s.lrc_key = song_key(b)
+        let left = std.perf.now_ns()
+        assert !begin_online(mut s) && said_online(mut s) && std.perf.now_ns() - left < 2_000_000_000
+        // Nothing is said of it, and the song that plays has its turn. The link goes on.
+        assert s.extras_failed.is_empty() && !begin_online(mut s) && s.online.contains(song_key(b)) && lxsdk.poll_text() is .Pending
+        lxsdk.stop()
+        while lxsdk.poll_text() is .Pending { playback.sleep_ms(10) }
+    }
+}
+
+/// Polls as the window loop does until no words and no cover are on their way. False when they are after 5 seconds.
+priv fn said_online(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs } {
+    for _ in 0..500 {
+        poll_online(mut s)
+        if s.extras_job == 0 { return true }
+        playback.sleep_ms(10)
+    }
+    false
 }
 
 test "the cover found online stays with its song, in every list that has it" {

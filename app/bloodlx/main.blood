@@ -243,6 +243,8 @@ pub struct State {
     pub length_ms: u64 = 0
     /// The quality of the loaded song's file, read from it.
     pub quality: playback.Quality = playback.Quality {}
+    /// What was asked and found about where the songs' files came from.
+    pub origins: Origins = Origins {}
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
     /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
@@ -300,13 +302,11 @@ pub struct State {
     pub platform_id: str = "kw"
     pub find_tab: FindTab = .All
     pub searches: Vec<str> = Vec.new()
-    /// What the background request is for: 0 none, 3 the search for a song's online lyric, 4 that lyric, 5 the search for a song's picture,
-    /// 6 the address of that picture, 7 the picture's bytes, 8 a source's handshake on import, 9 the link of a song to play, 10 its download,
+    /// What the background request is for: 0 none, 8 a source's handshake on import, 9 the link of a song to play, 10 its download,
     /// 11 a source's script by its link, 12 what a page asks for (wants.blood), 18, 20, 22 and 23 the platforms' own links (musicdl.blood),
     /// 24 to 26 a download's lyric and picture, 27 a NetEase, Kugou or QQ Music play address, 28 the search for the song on another platform
     /// (copies.blood); and the platform it was started on.
     pub job: u64 = 0
-    pub job_platform: str = "kw"
     /// Whether a Poll is on its way, so there is one at a time.
     pub polling: bool = false
     /// The lyric of the song that plays: its .lrc file beside it, or else its online lyric; empty when there is neither.
@@ -315,8 +315,13 @@ pub struct State {
     pub lrc_key: str = ""
     /// Whether the song that plays has a readable .lrc file beside it; that lyric wins over the online one.
     pub lrc_local: bool = false
-    /// The song whose words (jobs 3 and 4) or cover (jobs 5 and 6) the background request is for.
+    /// What the request beside that one (lxsdk.EXTRAS) is for: 0 none, 3 the search for a song's online lyric, 4 that lyric, 5 the search for a song's
+    /// picture, 6 the address of that picture, 7 the lyric of a Soda song; the platform it was started on, and the song it is for.
+    pub extras_job: u64 = 0
+    pub job_platform: str = "kw"
     pub extras_for: Track = Track { id: "", name: "" }
+    /// That request was stopped, as its song was left: its answer is dropped.
+    pub extras_left: bool = false
     /// The songs for which such a request failed, by song_key: it is made again the next time the song starts (ask_again).
     pub extras_failed: Set<str> = Set.new()
     /// The online lyric of each song played with no .lrc beside it, by song_key, for the session.
@@ -372,6 +377,8 @@ pub struct State {
     pub play_tries: Vec<str> = Vec.new()
     /// The failures of the sources this play asked so far, each "name (step: why)", in order; the play's message lists them when none is left.
     pub play_fails: Vec<str> = Vec.new()
+    /// How long the play waits for a source, and which sources are asked last for a while (waits.blood).
+    pub waits: Waits = Waits {}
     /// Whether the play on its way is the self-test of the source just installed: its result goes to the sources page, and its file is not queued.
     pub checking: bool = false
     /// Whether the play on its way is a download: its file is saved into the download folder, not queued.
@@ -380,6 +387,8 @@ pub struct State {
     pub downloads: Vec<Task> = Vec.new()
     pub download_note: str = ""
     pub fetch: Option<Fetch> = .None
+    /// The next song, which is fetched while this one plays (ahead.blood).
+    pub ahead: Ahead = Ahead {}
     /// The download folder set in Settings; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
     /// How many MB the songs and the covers from the net may take in their folders, one of CACHE_MBS; 0 when no song is kept.
@@ -1474,10 +1483,12 @@ priv fn tell_time(mut s: State) needs { std.sys.Clock } {
     }
 }
 
-/// Starts the next request once none runs: a song to play first, then what an import and the page wait for, then the words and the cover of the song
-/// that plays, then the downloads, then the updates of the sources.
+/// Starts the next request once none runs: a song to play first, then what an import and the page wait for, then the song after the one that plays,
+/// then the downloads, then the updates of the sources. The words and the cover of the song that plays wait for none of them.
 priv fn begin_next(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_want(mut s) || begin_online(mut s) || begin_online_cover(mut s) || next_download(mut s) || begin_update(mut s)
+    tend_ahead(mut s)
+    let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_want(mut s) || begin_ahead(mut s) || next_download(mut s) || begin_update(mut s)
+    let _ = begin_online(mut s) || begin_online_cover(mut s)
 }
 
 /// What the window does with a message: `update`, and what needs the window, the network or the clock.
@@ -1559,6 +1570,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         .Prefs(.Letter(ch)) => st.prefs.list.type_in(ch, std.sys.Clock.now())
         .Poll => {
             st.polling = false
+            poll_online(mut st)
             let _ = poll_reply(mut st)
             look_task(mut st)
         }
@@ -1588,7 +1600,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     tend_stream(mut st)
     touch_song(mut st)
     begin_next(mut st)
-    if (st.job != 0 || st.fetch is .Some(_) || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
+    if (st.job != 0 || st.extras_job != 0 || st.fetch is .Some(_) || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
         st.polling = true
         c.after(std.time.millis(50), .Poll)
     }
@@ -1844,10 +1856,15 @@ pub fn main() -> u8 {
             let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
             defer got.release()
             read_again(mut s)
+            for path in first_sources(s) { lxsdk.load_ahead(path) }
             let files: std.sync.Channel<Vec<str>> = std.sync.Channel.unbounded()
             defer files.release()
             let said: std.sync.Channel<Vec<(str, Option<Tags>)>> = std.sync.Channel.unbounded()
             defer said.release()
+            let suspects: std.sync.Channel<(str, str)> = std.sync.Channel.unbounded()
+            defer suspects.release()
+            let found: std.sync.Channel<(str, str, Option<playback.Origin>)> = std.sync.Channel.unbounded()
+            defer found.release()
             provide { std.tasks.PoolTasks } {
                 scope {
                     let thread = fork { provide { std.sys.Host, tray.Native } { pics_work(covers, songs, most, asks, got) } }
@@ -1856,6 +1873,9 @@ pub fn main() -> u8 {
                     let reader = fork { provide { std.sys.Host, tray.Native } { tags_work(files, said) } }
                     defer reader.join_ok()
                     defer files.close()
+                    let judge = fork { origin_work(suspects, found) }
+                    defer judge.join_ok()
+                    defer suspects.close()
                     // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are
                     // (learn), gets the covers the window shows, and leaves some events out. Without anything to do it comes round 60 times a second.
                     let wanted: Vec<Wanted> = Vec.new()
@@ -1941,7 +1961,8 @@ pub fn main() -> u8 {
                         if cloud_tick(mut s, config_dir()) { scene.invalidate() }
                         if sync_tick(mut s, config_dir(), ui.WindowHost.now_ns()) { scene.invalidate() }
                         let named = tags_tick(mut s, files, said)
-                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
+                        let judged = origin_tick(mut s, suspects, found)
+                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named || judged
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
                         if read || came { scene.invalidate() }
                         // What is noted here, as the end of a scan, is done with the next message.
