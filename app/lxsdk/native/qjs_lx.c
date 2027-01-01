@@ -962,6 +962,13 @@ static void drop_script(void) {
     kept_path = NULL;
 }
 
+/* Whether the job running now loads its script, which takes longer than a request to it. */
+static _Atomic int loading;
+
+int32_t lx_loading(void) {
+    return loading;
+}
+
 /* The context with the script at path loaded: the kept one when reuse is set and it holds this path, else a new one.
  * Returns -1 with g_err set when the script does not load; the context is still set, so the caller can write the error into it. */
 static int script_at(const char *path, int reuse, JSContext **ctx) {
@@ -974,7 +981,10 @@ static int script_at(const char *path, int reuse, JSContext **ctx) {
     kept_ctx = new_host(&kept_rt);
     kept_path = strdup(path);
     *ctx = kept_ctx;
-    if (load_script(kept_rt, kept_ctx, path) == 0) return 0;
+    loading = 1;
+    int rc = load_script(kept_rt, kept_ctx, path);
+    loading = 0;
+    if (rc == 0) return 0;
     free(kept_path);
     kept_path = NULL;
     return -1;

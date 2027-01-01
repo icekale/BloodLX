@@ -1,0 +1,159 @@
+namespace bloodlx
+
+/// A script that gives songs of `platform`: its answer to a request for a link is the value of `answer`.
+priv fn answering(dir: str, name: str, platform: str, answer: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "$name.js")
+    std.sys.write_text(path.clone(), "lx.on(lx.EVENT_NAMES.request, function () { return $answer; });\nlx.send(lx.EVENT_NAMES.inited, { sources: { $platform: { name: 'x', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } });\n")?
+    Source { path, name: name.clone(), offers: [lxsdk.Offer { platform: platform.clone(), qualitys: ["320k"] }] }
+}
+
+/// It says nothing for a minute, which is longer than a request is waited for.
+priv const NOTHING: str = "new Promise(function (done) { setTimeout(done, 60000); })"
+
+/// A player with two songs of `platform` in the queue, the first of which is to play. Without a known singer they are looked for nowhere else.
+priv fn waiting(dir: str, platform: str, sources: [Source]) -> State needs { std.sys.Fs, playback.Native } fails { playback.Error } {
+    let (a, b) = (lxsdk.Song { platform: platform.clone(), songmid: "a", ..dav_song("a") }, lxsdk.Song { platform: platform.clone(), songmid: "b", ..dav_song("b") })
+    let s = State { songs_dir: open_songs(dir), sources: sources.to_vec(), play_qualitys: ["320k"], next_on_error: false, queue: Queue { tracks: [track_of_song(a), track_of_song(b)], at: .Some(0) }, replay_wait: .Some(0) }
+    s.out = .Some(playback.Engine.offline(44100)?)
+    s
+}
+
+/// Plays on to `done`; the source asked now has had its time each time the play waits for one that `hangs` names.
+priv fn plays_on(mut s: State, hangs: [str], done: |State| -> bool) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    for _ in 0..1000 {
+        for name in hangs { if !lxsdk.loading() && s.play_from.ends_with("/$name.js") { s.waits.until = 0 } }
+        if s.job != 0 { let _ = poll_sources(mut s) }
+        if done(s) { return true }
+        playback.sleep_ms(10)
+    }
+    false
+}
+
+priv fn wav_body() -> (str, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wav = six_seconds()?
+    ("HTTP/1.0 200 OK\r\nContent-Length: ${wav.len()}\r\n\r\n", wav)
+}
+
+@tag("sdk-engine")
+test "a source that says nothing is left for the next one, and is asked last for the songs after it" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-waits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let url = "'http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'"
+        let s = waiting(std.path.join(t.path(), "songs"), "mg", [answering(t.path(), "hangs", "mg", NOTHING)?, answering(t.path(), "gives", "mg", url)?])?
+        assert begin_replay(mut s) && s.play_from.ends_with("hangs.js")
+        // Five seconds are its time.
+        assert s.waits.until > std.perf.now_ns() + 4_000_000_000 && s.waits.until <= std.perf.now_ns() + 5_000_000_000
+        let began = std.perf.now_ns()
+        assert plays_on(mut s, ["hangs"], |x| x.job == 10)
+        assert std.perf.now_ns() - began < 5_000_000_000 && s.play_from.ends_with("gives.js")
+        assert s.sources[0].last_error == "播放失败（取地址）：5 秒没有回答"
+        let (head, wav) = wav_body()?
+        serve(door, head, wav)?
+        assert plays_on(mut s, [], |x| x.job == 0) && s.playing
+        // The next song does not wait for it again.
+        s.replay_wait = .Some(1)
+        s.queue.at = .Some(1)
+        assert begin_replay(mut s) && s.play_from.ends_with("gives.js")
+        // Once it has rested it is the first again.
+        leave_play(mut s)
+        assert !begin_replay(mut s) && plays_on(mut s, [], |x| x.job == 0)
+        for i in 0..s.waits.faults.len() { s.waits.faults[i].until = 0 }
+        s.replay_wait = .Some(1)
+        assert begin_replay(mut s) && s.play_from.ends_with("hangs.js")
+        finish(mut s)
+        tidy_up(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a source whose address sends nothing is left too" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-waits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Nobody takes the call at this door.
+        let mute = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mute)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (dead, good) = ("'http://127.0.0.1:${std.sys.Net.local_port(mute)?}/a'", "'http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'")
+        let s = waiting(std.path.join(t.path(), "songs"), "mg", [answering(t.path(), "dead", "mg", dead)?, answering(t.path(), "gives", "mg", good)?])?
+        assert begin_replay(mut s) && plays_on(mut s, [], |x| x.job == 10) && s.play_from.ends_with("dead.js")
+        assert plays_on(mut s, ["dead"], |x| x.job == 10 && x.play_from.ends_with("gives.js"))
+        assert s.sources[0].last_error == "播放失败（下载）：5 秒没有回答"
+        let (head, wav) = wav_body()?
+        serve(door, head, wav)?
+        assert plays_on(mut s, [], |x| x.job == 0) && s.playing
+        finish(mut s)
+        tidy_up(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a slow source that is the only way to a song is asked once more with all its time, and keeps that for the songs after it" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-waits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        // It takes 400 ms, and its time is up at once.
+        let late = "new Promise(function (done) { setTimeout(function () { done('http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'); }, 400); })"
+        let s = waiting(std.path.join(t.path(), "songs"), "mg", [answering(t.path(), "slow", "mg", late)?])?
+        assert begin_replay(mut s) && plays_on(mut s, ["slow"], |x| x.waits.last) && s.job == 9 && s.play_from.ends_with("slow.js")
+        assert plays_on(mut s, ["slow"], |x| x.job == 10)
+        let (head, wav) = wav_body()?
+        serve(door, head, wav)?
+        assert plays_on(mut s, [], |x| x.job == 0) && s.playing && !s.waits.last
+        s.replay_wait = .Some(1)
+        s.queue.at = .Some(1)
+        assert begin_replay(mut s) && plays_on(mut s, ["slow"], |x| x.job == 10) && !s.waits.last
+        finish(mut s)
+        tidy_up(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a song nothing gives says what each source said, and no source is blamed for it" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-waits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = waiting("", "mg", [answering(t.path(), "hangs", "mg", NOTHING)?, answering(t.path(), "no", "mg", "Promise.reject(new Error('没有'))")?])?
+        assert begin_replay(mut s) && plays_on(mut s, ["hangs"], |x| x.waits.last) && s.play_from.ends_with("hangs.js")
+        // Only the source that was left is asked once more.
+        lxsdk.stop()
+        assert plays_on(mut s, [], |x| x.job == 0)
+        assert s.problem.starts_with("播放失败：hangs（取地址：5 秒没有回答）；no（取地址：") && s.waits.faults.is_empty() && !s.waits.last
+    }
+}
+
+test "a source that failed at two songs its platform gives rests there for ten minutes, and one song from it ends that" {
+    let song = lxsdk.Song { platform: "wy", ..dav_song("a") }
+    // The platform's own site gave the song after the source had said no.
+    let s = State { job: 10, play_hit: .Some(song.clone()), play_tries: ["a.js"] }
+    song_came(mut s)
+    s.play_tries = Vec.new()
+    assert passed_over(s, "wy").is_empty()
+    s.play_tries = ["a.js"]
+    song_came(mut s)
+    s.play_tries = Vec.new()
+    assert passed_over(s, "wy") == ["a.js"] && passed_over(s, "kw").is_empty()
+    assert s.waits.faults[0].until > std.perf.now_ns() + 590_000_000_000
+    // A download to the folder asks as ever, and so does a play that has nothing else left.
+    s.saving = true
+    assert passed_over(s, "wy").is_empty()
+    s.saving = false
+    s.play_from = "a.js"
+    song_came(mut s)
+    assert passed_over(s, "wy").is_empty()
+}
+
+test "a self-test, a download to the folder and the ways built in are not cut short" {
+    let s = State { job: 9, play_from: "a.js", play_hit: .Some(dav_song("a")) }
+    assert waited_enough(s)
+    assert !waited_enough(State { checking: true, ..s.clone() }) && !waited_enough(State { saving: true, ..s.clone() })
+    assert !waited_enough(State { play_from: "", ..s.clone() })
+    wait_from_now(mut s)
+    assert !waited_enough(s)
+}
