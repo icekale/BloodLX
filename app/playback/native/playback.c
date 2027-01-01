@@ -240,8 +240,10 @@ static int bl_pb_src_ready(bl_pb_source *s) {
     return 0;
 }
 
-/* Makes input frames [lo, hi] available, dropping those before lo, and reads on until hi is in or the file ends. 0 when the song has to wait for them. */
+/* Makes input frames [lo, hi] available: reads on until hi is in or the file ends, which drops those before lo. 0 when the song has to wait for them. */
 static int bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
+    /* It is called for every output frame, and the move below is slow on Windows: done each time, it took a tenth of a core while a song played. */
+    if (s->eof || s->buf_start + s->buf_len > hi) return 1;
     if (lo > s->buf_start) {
         uint64_t drop = lo - s->buf_start;
         if (drop > s->buf_len) drop = s->buf_len;
