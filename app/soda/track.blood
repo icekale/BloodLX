@@ -1,0 +1,349 @@
+/// Track detail and playback streams: `video_model` (including JSON-string payloads),
+/// `url_player_info` PlayInfoList and SEO `seo_track` fallback.
+namespace soda
+
+pub struct TrackPage {
+    pub song: Song = Song {}
+    pub full_ms: u64 = 0
+    pub is_vip_track: bool = false
+    pub video_model: std.json.Value = std.json.Value.Null
+    pub player_info_url: str = ""
+    pub lyric: str = ""
+}
+
+priv fn first_int(v: std.json.Value, keys: [str]) -> i64 {
+    for k in keys {
+        let x = field(v, k)
+        if x.is_number() || x.is_str() { return integer(v, k) }
+    }
+    0
+}
+
+priv fn first_float(v: std.json.Value, keys: [str]) -> f64 {
+    for k in keys {
+        let x = field(v, k)
+        if x.is_number() || x.is_str() { return float_num(v, k) }
+    }
+    0.0
+}
+
+pub fn cover_url(image: std.json.Value) -> str {
+    if image.is_str() {
+        let s = image.as_str() ?? ""
+        return if s.starts_with("https://") || s.starts_with("http://") { s } else { "" }
+    }
+    let uri = text(image, "uri")
+    let prefix = text(image, "template_prefix")
+    let servers = array(image, "urls")
+    if servers.is_empty() { return "" }
+    let host = servers[0].as_str() ?? ""
+    if !host.starts_with("https://") || uri.is_empty() { return "" }
+    if !prefix.is_empty() {
+        let candidate = "${prefix}${uri}"
+        if candidate.starts_with("https://") || candidate.starts_with("http://") { return candidate }
+    }
+    "${host}${uri}~c5_400x400.jpg"
+}
+
+pub fn label_is_vip(li: std.json.Value) -> bool {
+    if boolean(li, "only_vip_download", false) || boolean(li, "only_vip_playable", false) { return true }
+    if !array(li, "quality_only_vip_can_download").is_empty() || !array(li, "quality_only_vip_can_play").is_empty() { return true }
+    for (k, policy_raw) in object_pairs(field(li, "quality_map")) {
+        let policy: Option<std.json.Value> = try std.json.Value.parse(policy_raw)
+        if policy is .Some(p) {
+            if boolean(field(p, "play_detail"), "need_vip", false) || boolean(field(p, "download_detail"), "need_vip", false) { return true }
+        }
+    }
+    false
+}
+
+pub fn song_from_track(tr: std.json.Value) -> Song {
+    let artists: Vec<str> = Vec.new()
+    for a in array(tr, "artists") {
+        let n = text(a, "name")
+        if !n.is_empty() { artists.push(n) }
+    }
+    let singer = std.text.join(artists, " / ")
+    let album_obj = field(tr, "album")
+    let cover = cover_url(field(album_obj, "url_cover"))
+    if cover.is_empty() { cover = cover_url(field(tr, "cover")) }
+    let album = if !album_obj.is_object() { text(tr, "album_name") } else { text(album_obj, "name") }
+    let dur = integer(tr, "duration").to_u64()
+    if dur < 1000 && dur > 0 { dur = dur * 1000 }
+    let tiers: Vec<str> = Vec.new()
+    for r in array(tr, "bit_rates") {
+        let br = normalize_bitrate(integer(r, "br"))
+        if br > 0 { tiers.push("${br}k") }
+    }
+    Song {
+        id: text(tr, "id"), name: text(tr, "name"), artist: singer, album, duration_ms: dur,
+        cover, is_vip: label_is_vip(field(tr, "label_info")) || boolean(tr, "is_vip", false),
+        tiers: std.text.join(tiers, " "),
+    }
+}
+
+pub fn web_track_v2_url(track_id: str) -> str {
+    "https://api.qishui.com/luna/pc/track_v2?track_id=${pct_encode(track_id)}&media_type=track&aid=386088&device_platform=web&channel=pc_web"
+}
+
+pub fn seo_track_url(track_id: str) -> str {
+    "${SEO_BASE}?track_id=${pct_encode(track_id)}&device_platform=web"
+}
+
+pub fn track_page_of(doc: std.json.Value) -> TrackPage fails { Error } {
+    let code = integer(doc, "status_code")
+    if code != 0 {
+        let msg = status_message(doc)
+        if msg.is_empty() { msg = "soda track response status $code" }
+        fail Error.Api { code, message: msg }
+    }
+    let tr = field(doc, "track")
+    if text(tr, "id").is_empty() { tr = field(doc, "track_info") }
+    let player = field(doc, "track_player")
+    let lyric = text(field(doc, "lyric"), "content")
+    let seo = field(doc, "seo_track")
+    if seo.is_object() {
+        let st = field(seo, "track")
+        if !text(st, "id").is_empty() { tr = st }
+        if player.is_null() { player = field(seo, "track_player") }
+        let sl = text(field(seo, "lyric"), "content")
+        if !sl.is_empty() { lyric = sl }
+    }
+    let song = song_from_track(tr)
+    if song.id.is_empty() { fail Error.Http { message: "汽水回答里没有歌曲 ID。" } }
+    TrackPage {
+        song: song.clone(), full_ms: song.duration_ms, is_vip_track: song.is_vip,
+        video_model: field(player, "video_model"), player_info_url: text(player, "url_player_info"), lyric,
+    }
+}
+
+fn first_url_from_list(v: std.json.Value, keys: [str]) -> str {
+    for k in keys {
+        let a = field(v, k)
+        if a.is_array() && a.len() > 0 {
+            let first = a.at(0) ?? std.json.Value.Null
+            let s = first.as_str() ?? ""
+            if !s.is_empty() { return s }
+        }
+    }
+    ""
+}
+
+priv fn model_auth(v: std.json.Value) -> str {
+    for k in ["encrypt_info", "EncryptInfo", "encryptInfo"] {
+        let ei = field(v, k)
+        if ei.is_object() {
+            let a = first_str(ei, ["spade_a", "SpadeA", "spadeA", "play_auth", "PlayAuth"])
+            if !a.is_empty() { return a }
+        }
+    }
+    first_str(v, ["play_auth", "PlayAuth"])
+}
+
+fn collect_stream_entries(v: std.json.Value, key_hint: str, inherited_auth: str, inherited_duration: f64, depth: u64, mut out: Vec<StreamInfo>) {
+    if depth > 32 { return }
+    if v.is_array() {
+        for i in 0..v.len() {
+            match try v.at(i) {
+                .Ok(item) => collect_stream_entries(item, key_hint, inherited_auth, inherited_duration, depth + 1, mut out)
+                .Err(_) => {}
+            }
+        }
+        return
+    }
+    if !v.is_object() { return }
+    let auth = inherited_auth.trim()
+    let own_auth = model_auth(v)
+    if !own_auth.is_empty() { auth = own_auth }
+    let dur = inherited_duration
+    let own_d = first_float(v, ["video_duration", "duration", "Duration"])
+    if own_d > 0.0 { dur = normalize_duration(own_d) }
+
+    let main_url = first_str(v, ["main_play_url", "MainPlayUrl", "main_url", "MainUrl", "url", "URL", "play_url", "PlayURL"])
+    let backup_url = first_str(v, ["backup_play_url", "BackupPlayUrl", "backup_url", "BackupUrl", "backup_url_1", "backup_url_2", "backup_url_3"])
+    if backup_url.is_empty() { backup_url = first_url_from_list(v, ["backup_urls", "backupUrls", "url_list", "UrlList"]) }
+    let size = first_int(v, ["size", "Size", "file_size", "FileSize", "data_size", "DataSize"])
+    let format = first_str(v, ["format", "Format", "vtype", "VType", "file_format", "FileFormat"])
+    let bitrate = first_int(v, ["bitrate", "Bitrate", "br", "BR", "bit_rate", "BitRate"])
+    let quality = first_str(v, ["quality", "Quality", "definition", "Definition", "quality_type", "QualityType"])
+    let item_d = first_float(v, ["duration", "Duration"])
+    let meta = field(v, "video_meta")
+    if meta.is_object() {
+        if size == 0 { size = first_int(meta, ["size", "Size", "file_size", "FileSize"]) }
+        if format.is_empty() { format = first_str(meta, ["format", "Format", "vtype", "VType", "codec_type", "CodecType"]) }
+        if bitrate == 0 { bitrate = first_int(meta, ["bitrate", "Bitrate", "real_bitrate", "RealBitrate", "bit_rate", "BitRate"]) }
+        if quality.is_empty() { quality = first_str(meta, ["quality", "Quality", "definition", "Definition", "quality_type", "QualityType"]) }
+        if item_d == 0.0 { item_d = first_float(meta, ["duration", "Duration"]) }
+    }
+    if quality.is_empty() { quality = quality_hint(first_str(v, ["gear_des_key", "GearDesKey"])) }
+    if quality.is_empty() { quality = quality_hint(key_hint) }
+    if item_d <= 0.0 { item_d = dur }
+    item_d = normalize_duration(item_d)
+    if item_d <= 0.0 && size > 0 && normalize_bitrate(bitrate) > 0 { item_d = size.to_f64() * 8.0 / (normalize_bitrate(bitrate) * 1000).to_f64() }
+    if main_url.is_empty() { main_url = backup_url }
+    if main_url.starts_with("https://") || main_url.starts_with("http://") {
+        out.push(StreamInfo { url: main_url, play_auth: auth.clone(), format, quality, bitrate, size, duration: item_d, is_preview: false, note: "" })
+    }
+
+    let it: u64 = 0
+    if v.is_object() {
+        for (k, child_value) in object_values(v) {
+            collect_stream_entries(child_value, k, auth, dur, depth + 1, mut out)
+        }
+    }
+}
+
+fn object_values(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    let raw = v.encode()
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return out }
+    let root = doc.root()
+    let it: std.json.DocFields = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if !k.is_empty() { out.push((k, f.value.to_value())) }
+    }
+    out
+}
+
+/// Picks best stream respecting quality preference; if the candidates within that cap
+/// are only preview clips while another candidate has a full track, prefers the full track.
+pub fn pick_stream(candidates: Vec<StreamInfo>, preference: str, full_ms: u64) -> Option<StreamInfo> {
+    if candidates.is_empty() { return .None }
+    let cap = preference_rank(preference)
+    let preferred: Vec<StreamInfo> = Vec.new()
+    for c in candidates {
+        match cap {
+            .Some(limit) => if quality_rank(c.quality, c.format, c.bitrate) <= limit { preferred.push(c.clone()) }
+            .None => preferred.push(c.clone())
+        }
+    }
+    let full_sec = if full_ms > 1000 { (full_ms / 1000).to_i64() } else { full_ms.to_i64() }
+    let pool: Vec<StreamInfo> = Vec.new()
+    if full_sec > 0 {
+        let preferred_full: Vec<StreamInfo> = Vec.new()
+        for c in preferred {
+            if !is_preview_stream(c, full_sec) { preferred_full.push(c.clone()) }
+        }
+        if !preferred_full.is_empty() {
+            pool = preferred_full.clone()
+        } else {
+            let any_full: Vec<StreamInfo> = Vec.new()
+            for c in candidates {
+                if !is_preview_stream(c, full_sec) { any_full.push(c.clone()) }
+            }
+            if !any_full.is_empty() {
+                pool = any_full.clone()
+            } else if !preferred.is_empty() { pool = preferred.clone() } else { pool = candidates.clone() }
+        }
+    } else if !preferred.is_empty() { pool = preferred.clone() } else { pool = candidates.clone() }
+
+    let best: Option<StreamInfo> = .None
+    for item in pool.clone() {
+        let replace = match best.clone() {
+            .None => true
+            .Some(cur) => better_stream_candidate(item.duration, item.quality, item.format, item.bitrate, item.size, cur.duration, cur.quality, cur.format, cur.bitrate, cur.size)
+        }
+        if replace { best = .Some(item.clone()) }
+    }
+    match best {
+        .Some(info) => {
+            let out = info
+            out.is_preview = is_preview_stream(out, full_sec)
+            if out.is_preview { out.note = "试听片段" }
+            .Some(out)
+        }
+        .None => .None
+    }
+}
+
+fn decoded_video_model(raw: std.json.Value) -> std.json.Value {
+    let value = raw.clone()
+    for _ in 0..3 {
+        if value.is_str() {
+            let text = value.as_str() ?? ""
+            match try std.json.Value.parse(text) {
+                .Ok(v) => value = v
+                .Err(_) => { break }
+            }
+        } else { break }
+    }
+    value
+}
+
+/// Like `best_from_video_model_with_preference`, but passes track `full_ms` into stream
+/// selection so full non-preview candidates are chosen over preview clips.
+pub fn best_from_video_model_for(raw: std.json.Value, preference: str, full_ms: u64) -> Option<StreamInfo> {
+    let value = decoded_video_model(raw)
+    if value.is_null() { return .None }
+    let entries: Vec<StreamInfo> = Vec.new()
+    collect_stream_entries(value, "", "", 0.0, 0, mut entries)
+    pick_stream(entries, preference, full_ms)
+}
+
+pub fn best_from_video_model_with_preference(raw: std.json.Value, preference: str) -> Option<StreamInfo> {
+    best_from_video_model_for(raw, preference, 0)
+}
+
+pub fn best_from_video_model(raw: std.json.Value) -> Option<StreamInfo> {
+    best_from_video_model_with_preference(raw, "")
+}
+
+/// Reads PlayInfoList (`url_player_info`) and picks the best usable stream, including encrypted streams (with PlayAuth).
+pub fn best_from_player_info(body: str, full_ms: u64, preference: str) -> Option<StreamInfo> {
+    let .Ok(doc) = try std.json.Value.parse(body) else { return .None }
+    let plist = array(dig(doc, ["Result", "Data"]), "PlayInfoList")
+    let list = if plist.is_empty() { array(dig(doc, ["result", "data"]), "play_info_list") } else { plist }
+    let candidates: Vec<StreamInfo> = Vec.new()
+    for p in list {
+        let url = first_str(p, ["MainPlayUrl", "main_play_url"])
+        if url.is_empty() { url = first_str(p, ["BackupPlayUrl", "backup_play_url"]) }
+        if !url.starts_with("https://") && !url.starts_with("http://") { continue }
+        let bitrate = first_int(p, ["Bitrate", "bitrate", "br"])
+        let size = first_int(p, ["Size", "size"])
+        let d = normalize_duration(first_float(p, ["Duration", "duration", "video_duration"]))
+        if d <= 0.0 && size > 0 && normalize_bitrate(bitrate) > 0 { d = size.to_f64() * 8.0 / (normalize_bitrate(bitrate) * 1000).to_f64() }
+        candidates.push(StreamInfo {
+            url, play_auth: first_str(p, ["PlayAuth", "play_auth"]), format: first_str(p, ["Format", "format"]),
+            quality: first_str(p, ["Quality", "quality", "Definition"]), bitrate, size, duration: d, is_preview: false, note: "",
+        })
+    }
+    let info = pick_stream(candidates, preference, full_ms)
+    if info is .Some(i) { return .Some(StreamInfo { duration: if i.duration > 0.0 { i.duration } else { full_ms.to_f64() / 1000.0 }, ..i }) }
+    .None
+}
+
+pub fn fetch_seo_page(c: Client, track_id: str) -> TrackPage needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let body = web_get_body(c, seo_track_url(track_id), USER_AGENT)?
+    track_page_of(parse_json(body)?)?
+}
+
+pub fn fetch_web_page(c: Client, track_id: str) -> TrackPage needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    match try web_get_body(c, web_track_v2_url(track_id), USER_AGENT) {
+        .Ok(body) => {
+            match try track_page_of(parse_json(body)?) {
+                .Ok(p) => return p
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    fetch_seo_page(c, track_id)?
+}
+
+pub fn fetch_player_info_stream(c: Client, url: str, full_ms: u64, preference: str) -> Option<StreamInfo> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Ok(body) = try web_get_body(c, url, USER_AGENT) else { return .None }
+    best_from_player_info(body, full_ms, preference)
+}
+
+pub fn pc_track_request(c: Client, track_id: str) -> Prepared needs { std.sys.Clock } {
+    let body = "{\"track_id\":${q(track_id)},\"media_type\":\"track\",\"queue_type\":\"favorite_track_playlist\",\"scene_name\":\"library\"}"
+    prepare_pc_post(c, "/luna/pc/track_v2", body)
+}
+
+pub fn fetch_pc_track(c: Client, track_id: str) -> TrackPage needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !can_try_pc_track(c) { fail Error.Invalid { message: "soda pc track_v2 requires cookie or live signer" } }
+    let prep = pc_track_request(c, track_id)
+    let r = send_prepared(c, prep, 30000)?
+    track_page_of(body_json(r, "POST", "/luna/pc/track_v2", has_any_signer(c))?)?
+}

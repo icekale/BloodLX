@@ -1,0 +1,183 @@
+/// Pure Blood worker/Channel bridge tests (no C, no network, no real audio output).
+namespace bloodlx
+
+priv fn s_reply_text(songs: [soda.Song]) -> str { soda.songs_to_json(songs) }
+
+test "soda bridge converts search replies and coordinates requests/cancellation through Channels" {
+    provide { lxsdk.Native, playback.Native, std.sys.Host } {
+        let p_asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
+        defer p_asks.release()
+        let p_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer p_cancel.release()
+        let p_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+        defer p_got.release()
+        let s_asks: std.sync.Channel<SodaSearchReq> = std.sync.Channel.unbounded()
+        defer s_asks.release()
+        let s_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer s_cancel.release()
+        let s_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+        defer s_got.release()
+        let misc: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+        defer misc.release()
+
+        let song = soda.Song { id: "12345", name: "晴天", artist: "测试歌手", album: "叶惠美", duration_ms: 185000u64, cover: "https://img/x.jpg", is_vip: true, tiers: "320k flac" }
+        assert soda_tracks_from_json(s_reply_text([song.clone()])).len() == 1
+        assert soda_tracks_from_json("not json").is_empty()
+        let converted = soda_tracks_from_json(s_reply_text([song.clone()]))[0]
+        assert converted.id == "qs:12345" && converted.source == "qs" && converted.interval_ms == 185000u64
+
+        let s = State {}
+        s.platform_id = "qs"
+        s.net.find.words = "晴天"
+        s.soda_live = true
+        assert soda_bridge_begin_search(mut s, "晴天", 1)
+        s.net.asking = .Some(.Songs("qs", "晴天", 1))
+        // It leaves the place of a song's request free, and a song can be asked for at once.
+        assert s.job == 0u64 && !poll_want(mut s)
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        let dispatched = match s_asks.try_recv() {
+            .Ok(r) => r
+            .Err(_) => return
+        }
+        assert dispatched.query == "晴天" && !dispatched.cfg.is_empty() && s.soda_search_req is .None
+        let search_id = s.soda_search_id
+        let _ = s_got.try_send(SodaReply { kind: "search", id: search_id, ok: true, text: s_reply_text([song]) })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert poll_want(mut s) && s.net.asking is .None && s.soda_search_id == 0u64
+        assert s.job == 0u64 && s.net.find.songs.ended && s.net.find.songs.list.len() == 1 && s.net.find.songs.list[0].id == "qs:12345"
+
+        // Another question stops a search that nobody waits for any more, by its worker.
+        assert soda_bridge_begin_search(mut s, "稻香", 1)
+        s.net.asking = .Some(.Songs("qs", "稻香", 1))
+        s.net.wants = [.Boards]
+        assert !begin_want(mut s) && s.net.halted && s.soda_search_cancel == s.soda_search_id
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s_cancel.try_recv() is .Ok(n) && n == s.soda_search_id
+        let _ = s_got.try_send(SodaReply { kind: "search", id: s.soda_search_id, cancelled: true })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert poll_want(mut s) && s.net.asking is .None && !s.net.halted && s.net.wants == [.Boards]
+        s.net.wants = []
+
+        // A left playback job sends a cancellation message and frees the job slot immediately.
+        assert soda_bridge_begin_play(mut s, converted_to_lxsdk())
+        assert s.job == SODA_PLAY_JOB
+        s.play_hit = .None
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.job == 0u64
+        let cancel_id = match p_cancel.try_recv() {
+            .Ok(n) => n
+            .Err(_) => 0u64
+        }
+        assert cancel_id != 0u64
+        // Discard the still-pending dispatched play request without running playback.
+        let _ = p_asks.try_recv()
+        s.soda_live = false
+    }
+}
+
+priv fn converted_to_lxsdk() -> lxsdk.Song {
+    lxsdk.Song { platform: "qs", songmid: "12345", name: "晴天", singer: "歌手", album: "专辑", interval: "3:05", tiers: "320k", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", album_id: "", img: "" }
+}
+
+test "soda std.tasks worker honours pre-queued cancellation without network and exits on channel close" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        scope {
+            let asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
+            defer asks.release()
+            let cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            defer cancel.release()
+            let got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+            defer got.release()
+            let _ = cancel.try_send(42u64)
+            let _ = asks.try_send(SodaPlayReq { id: 42u64, track_id: "no-network", dest: "", quality: "lossless", cfg: "" })
+            let worker = fork { provide { std.sys.Host } { soda_play_worker(asks, cancel, got) } }
+            let got_msg = got.recv_timeout(5_000_000_000u64)
+            asks.close()
+            worker.join_ok()
+            match got_msg {
+                .Ok(msg) => assert msg.id == 42u64 && msg.cancelled
+                .Err(_) => assert false
+            }
+        }
+    }
+}
+
+test "soda_stop_workers lets all three idle workers join cleanly inside a tasks scope" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        scope {
+            let p_asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
+            defer p_asks.release()
+            let p_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            defer p_cancel.release()
+            let p_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+            defer p_got.release()
+            let s_asks: std.sync.Channel<SodaSearchReq> = std.sync.Channel.unbounded()
+            defer s_asks.release()
+            let s_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            defer s_cancel.release()
+            let s_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+            defer s_got.release()
+            let misc: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+            defer misc.release()
+            let pw = fork { provide { std.sys.Host } { soda_play_worker(p_asks, p_cancel, p_got) } }
+            let sw = fork { provide { std.sys.Host } { soda_search_worker(s_asks, s_cancel, s_got) } }
+            let mw = fork { provide { std.sys.Host } { soda_misc_worker(misc) } }
+            let t0 = std.perf.now_ns()
+            soda_stop_workers(p_asks, p_cancel, s_asks, s_cancel, misc)
+            pw.join_ok()
+            sw.join_ok()
+            mw.join_ok()
+            assert std.perf.now_ns() - t0 < 3_000_000_000u64
+        }
+    }
+}
+
+test "soda worker bridge reports download progress through look_task, cleans stale temp files, and routes saving jobs" {
+    provide { lxsdk.Native, playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-ui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p_asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
+        defer p_asks.release()
+        let p_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer p_cancel.release()
+        let p_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+        defer p_got.release()
+        let s_asks: std.sync.Channel<SodaSearchReq> = std.sync.Channel.unbounded()
+        defer s_asks.release()
+        let s_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        defer s_cancel.release()
+        let s_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+        defer s_got.release()
+        let misc: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+        defer misc.release()
+
+        let song = lxsdk.Song { platform: "qs", songmid: "998877", name: "整曲", singer: "歌手", album: "专辑", interval: "3:20", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", album_id: "", img: "" }
+        // Download queue path (s.saving = true): job 31 must stay saving and keep s.local bytes.
+        let s = State { saving: true, soda_live: true, songs_dir: t.path() }
+        assert begin_soda(mut s, song)
+        assert s.job == SODA_PLAY_JOB && s.saving
+        let req = match s.soda_play_req {
+            .Some(r) => r
+            .None => return
+        }
+        assert req.dest.starts_with(t.path()) && !req.dest.ends_with(".song")
+        let _ = p_got.try_send(SodaReply { kind: "progress", id: req.id, bytes: 123456u64, total: 1000000u64 })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.local.got == 123456u64 && s.local.whole == 1000000u64
+        look_task(mut s)
+        assert s.local.got == 123456u64 && s.local.whole == 1000000u64
+
+        // A completed reply from an abandoned job writes a non-.song temp path: clean it up and leave current state untouched.
+        s.saving = false
+        s.soda_play_id = 999u64
+        s.job = SODA_PLAY_JOB
+        let orphan = std.path.join(t.path(), "orphan.m4a")
+        std.sys.Fs.write_atomic(orphan, [109u8, 112u8, 51u8, 97u8])?
+        let _ = p_got.try_send(SodaReply { kind: "play", id: 42u64, ok: true, path: orphan.clone() })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert !(std.sys.Fs.exists(orphan) ?? true) && s.soda_play_id == 999u64
+        let _ = p_asks.try_recv()
+        s.soda_play_id = 0u64
+        s.job = 0u64
+    }
+}

@@ -1,0 +1,113 @@
+/// Browser-session requests backed by `tools/qishui-signer/signer-server.mjs` (local Chromium
+/// running official `bdms.js`) or an equivalent stdin/stdout command requester.
+namespace soda
+
+pub struct BrowserRequest {
+    pub session_key: str = "default"
+    pub method: str = "GET"
+    pub url: str = ""
+    pub headers: Vec<Header> = Vec.new()
+    pub body: str = ""
+    pub ms_token: str = ""
+    pub cookies: str = ""
+}
+
+pub struct BrowserReply {
+    pub ok: bool = false
+    pub status: i64 = 0
+    pub body: str = ""
+    pub response_url: str = ""
+    pub headers: str = ""
+    pub cookies: Vec<str> = Vec.new()
+    pub error: str = ""
+}
+
+pub fn browser_cookies_json(jar: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for p in cookie_pairs(jar) {
+        let eq = p.find("=") ?? p.len()
+        if eq > 0 {
+            let name = p[0..eq].clone()
+            let val = p[eq + 1..p.len()].clone()
+            parts.push("{\"name\":${q(name)},\"value\":${q(val)},\"domain\":\".qishui.com\",\"path\":\"/\"}")
+        }
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn browser_request_json(r: BrowserRequest) -> str {
+    "{\"sessionKey\":${q(if r.session_key.trim().is_empty() { "default" } else { r.session_key.trim() })},\"method\":${q(r.method)},\"url\":${q(r.url)},\"headers\":${headers_json(r.headers)},\"body\":${q(r.body)},\"msToken\":${q(r.ms_token)},\"cookies\":${browser_cookies_json(r.cookies)}}"
+}
+
+fn browser_reply_cookies(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in array(v, "cookies") {
+        if item.is_str() {
+            let s = item.as_str() ?? ""
+            let semi = s.find(";") ?? s.len()
+            let pair = s[0..semi].trim()
+            if pair.contains("=") { out.push(pair) }
+        } else {
+            let name = text(item, "name")
+            let value = text(item, "value")
+            if !name.is_empty() && !value.is_empty() { out.push("${name}=${value}") }
+        }
+    }
+    out
+}
+
+pub fn browser_reply_from_value(v: std.json.Value) -> BrowserReply {
+    BrowserReply {
+        ok: boolean(v, "ok", false), status: integer(v, "status"), body: text(v, "body"),
+        response_url: first_str(v, ["responseURL", "response_url"]), headers: text(v, "headers"),
+        cookies: browser_reply_cookies(v), error: first_str(v, ["error", "message"]),
+    }
+}
+
+pub fn browser_reply_from_text(raw: str) -> BrowserReply {
+    let .Ok(v) = try std.json.Value.parse(raw) else { return BrowserReply { ok: false, error: "browser signer reply is not JSON" } }
+    browser_reply_from_value(v)
+}
+
+pub fn browser_endpoint(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { "" }
+    else if s.ends_with("/request") { s }
+    else { let base = if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s }; "${base}/request" }
+}
+
+pub fn browser_request(c: Client, request: BrowserRequest) -> BrowserReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let endpoint = browser_endpoint(c.browser_url)
+    if endpoint.is_empty() { fail Error.Http { message: "browser signer url is not configured" } }
+    let hs: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+    if !c.signer_token.trim().is_empty() { hs = put_header(hs, "Authorization", "Bearer ${c.signer_token.trim()}") }
+    let r = http_call("POST", endpoint, hs, browser_request_json(request), 185000)?
+    if r.status < 200 || r.status >= 300 {
+        let v = parse_json(r.body) catch { _ => return BrowserReply { ok: false, status: r.status, error: "browser signer HTTP ${r.status}" } }
+        let out = browser_reply_from_value(v)
+        out.status = r.status
+        return out
+    }
+    browser_reply_from_text(r.body)
+}
+
+pub fn browser_close_session(c: Client, session_key: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let endpoint = browser_endpoint(c.browser_url)
+    if endpoint.is_empty() { return false }
+    let close_url = "${endpoint[0..endpoint.len() - 8].clone()}/close"
+    let body = "{\"sessionKey\":${q(if session_key.trim().is_empty() { "default" } else { session_key.trim() })}}"
+    let hs: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+    let r = try http_call("POST", close_url, hs, body, 15000)
+    match r {
+        .Ok(reply) => reply.status >= 200 && reply.status < 300,
+        .Err(_) => false,
+    }
+}
+
+/// CommandRequester contract: runs an external command with stdin JSON and reads one BrowserReply from stdout.
+pub fn command_browser_request(program: str, args: [str], request: BrowserRequest, timeout_ms: i64) -> BrowserReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let cmd = command_call_plain(program, args, browser_request_json(request), if timeout_ms > 0 { timeout_ms } else { 120000 })
+    if cmd.timed_out { fail Error.Http { message: "command browser requester timed out" } }
+    if cmd.exit_code != 0 { fail Error.Http { message: "command browser requester exited ${cmd.exit_code}: ${cmd.stderr.trim()}" } }
+    browser_reply_from_text(cmd.stdout)
+}

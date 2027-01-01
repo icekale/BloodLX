@@ -1,0 +1,498 @@
+/// Soda `play_auth` (spade) key extraction and CENC MP4 audio decryption — all pure Blood.
+/// Pure Blood AES-128 (tables generated at runtime), AES-128-CTR and ISO BMFF `senc`/`tenc`
+/// sample traversal; no custom C or FFI. Called from worker tasks so UI never blocks.
+namespace soda
+
+pub fn bitcount(n: u32) -> u32 {
+    let x = (n & 0xFFFFFFFFu32) - ((n >> 1) & 0x55555555u32)
+    let y = (x & 0x33333333u32) + ((x >> 2) & 0x33333333u32)
+    ((y + (y >> 4)) & 0x0F0F0F0Fu32) * 0x01010101u32 >> 24
+}
+
+pub fn decode_base36(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 122 { return b - 97 + 10 }
+    255
+}
+
+pub fn decrypt_spade_inner(key_bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(key_bytes.len())
+    let padded: Vec<u8> = Vec.new()
+    padded.push(0xFA); padded.push(0x55)
+    padded.push_bytes(key_bytes)
+    for i in 0..key_bytes.len() {
+        let v: i64 = (key_bytes[i] ^ padded[i]).to_i64() - bitcount(i.to_u32()).to_i64() - 21
+        let vv = if v < 0 { v + 255 } else { v }
+        out.push(vv.to_u8())
+    }
+    out
+}
+
+/// Restores the 32-character hex AES-128 key string from `play_auth`.
+pub fn extract_key(play_auth: str) -> str fails { Error } {
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(play_auth.trim()), .Standard) catch {
+        _ => fail Error.Crypto { message: "play_auth base64 decode failed" }
+    }
+    let bytes = decoded
+    if bytes.len() < 3 { fail Error.Crypto { message: "auth data too short" } }
+    let pad = (bytes[0] ^ bytes[1] ^ bytes[2]).to_i64() - 48
+    if pad < 0 || bytes.len().to_i64() < pad + 2 { fail Error.Crypto { message: "invalid padding length" } }
+    let end_inner = bytes.len() - pad.to_u64()
+    if end_inner <= 1 { fail Error.Crypto { message: "auth data too short" } }
+    let inner = bytes[1..end_inner]
+    let tmp = decrypt_spade_inner(inner)
+    if tmp.is_empty() { fail Error.Crypto { message: "decryption failed" } }
+    let skip = decode_base36(tmp[0]).to_u64()
+    let base_end = bytes.len() - pad.to_u64() - 2
+    if base_end < 1 || base_end < skip { fail Error.Crypto { message: "index out of bounds" } }
+    let end_index = 1 + base_end - skip
+    if end_index > tmp.len() || end_index <= 1 { fail Error.Crypto { message: "index out of bounds" } }
+    std.text.from_utf8_lossy(tmp[1..end_index].to_vec())
+}
+
+pub fn key_bytes_from_play_auth(play_auth: str) -> Vec<u8> fails { Error } {
+    let hex_key = extract_key(play_auth)?
+    let kb = std.enc.hex_decode_vec(hex_key) catch {
+        _ => fail Error.Crypto { message: "invalid hex key" }
+    }
+    if kb.len() != 16 { fail Error.Crypto { message: "invalid aes key length" } }
+    kb
+}
+
+pub fn key_hex_from_play_auth(play_auth: str) -> str fails { Error } {
+    std.enc.hex_str(key_bytes_from_play_auth(play_auth)?)
+}
+
+// ---------- Pure Blood AES-128 + CTR ----------
+
+struct AesTables { sbox: [u8; 256], mul2: [u8; 256], mul3: [u8; 256] }
+
+fn gf_mul(mut_a: u8, mut_b: u8) -> u8 {
+    let a = mut_a.to_u32()
+    let b = mut_b.to_u32()
+    let acc = 0u32
+    for _ in 0..8u64 {
+        if (b & 1u32) != 0u32 { acc = acc ^ a }
+        let hi = (a & 0x80u32) != 0u32
+        let shifted = a << 1u32
+        a = (shifted ^ if hi { 0x1bu32 } else { 0u32 }) & 0xFFu32
+        b = b >> 1u32
+    }
+    acc.to_u8()
+}
+
+fn build_aes_tables() -> AesTables {
+    let sbox = [0u8; 256]
+    let mul2 = [0u8; 256]
+    let mul3 = [0u8; 256]
+    for i in 0..256u64 {
+        let iv = i.to_u8()
+        let inv: u8 = 0u8
+        if iv != 0u8 {
+            for j in 1..256u64 {
+                if gf_mul(iv, j.to_u8()) == 1u8 { inv = j.to_u8(); break }
+            }
+        }
+        let s = inv ^ 0x63u8
+        let x = inv
+        for _ in 0..4u64 {
+            let xr = (x.to_u32() << 1u32) | (x.to_u32() >> 7u32)
+            x = (xr & 0xFFu32).to_u8()
+            s = s ^ x
+        }
+        sbox[i] = s
+        mul2[i] = gf_mul(iv, 2u8)
+        mul3[i] = gf_mul(iv, 3u8)
+    }
+    AesTables { sbox, mul2, mul3 }
+}
+
+fn aes_expand(key: [u8; 16], sbox: [u8; 256]) -> [u8; 176] {
+    let rk = [0u8; 176]
+    for i in 0..16u64 { rk[i] = key[i] }
+    let rcon = 1u8
+    for i in 4..44u64 {
+        let t = [rk[4 * (i - 1)], rk[4 * (i - 1) + 1], rk[4 * (i - 1) + 2], rk[4 * (i - 1) + 3]]
+        if i % 4 == 0 {
+            let f = t[0]
+            t[0] = sbox[t[1].to_u64()] ^ rcon
+            t[1] = sbox[t[2].to_u64()]
+            t[2] = sbox[t[3].to_u64()]
+            t[3] = sbox[f.to_u64()]
+            let hi = (rcon & 0x80u8) != 0u8
+            rcon = rcon << 1u8
+            if hi { rcon = rcon ^ 0x1bu8 }
+        }
+        for j in 0..4u64 { rk[4 * i + j] = rk[4 * (i - 4) + j] ^ t[j] }
+    }
+    rk
+}
+
+fn aes_block(tables: AesTables, rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
+    let s = input
+    for i in 0..16u64 { s[i] = s[i] ^ rk[i] }
+    for round in 1..11u64 {
+        for i in 0..16u64 { s[i] = tables.sbox[s[i].to_u64()] }
+        let t = [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]]
+        if round != 10 {
+            for c in 0..4u64 {
+                let i = c * 4
+                let a0 = t[i]; let a1 = t[i + 1]; let a2 = t[i + 2]; let a3 = t[i + 3]
+                t[i] = tables.mul2[a0.to_u64()] ^ tables.mul3[a1.to_u64()] ^ a2 ^ a3
+                t[i + 1] = a0 ^ tables.mul2[a1.to_u64()] ^ tables.mul3[a2.to_u64()] ^ a3
+                t[i + 2] = a0 ^ a1 ^ tables.mul2[a2.to_u64()] ^ tables.mul3[a3.to_u64()]
+                t[i + 3] = tables.mul3[a0.to_u64()] ^ a1 ^ a2 ^ tables.mul2[a3.to_u64()]
+            }
+        }
+        for i in 0..16u64 { s[i] = t[i] }
+        for i in 0..16u64 { s[i] = s[i] ^ rk[16 * round + i] }
+    }
+    s
+}
+
+struct CtrState { counter: [u8; 16], stream: [u8; 16], used: u64 }
+
+fn ctr_xor(tables: AesTables, rk: [u8; 176], mut state: CtrState, mut data: Vec<u8>, start: u64, len: u64) {
+    for i in 0..len {
+        if state.used == 16 {
+            state.stream = aes_block(tables, rk, state.counter)
+            state.used = 0
+            let k = 15i64
+            while k >= 0 {
+                let idx = k.to_u64()
+                let v = std.u8.wrapping_add(state.counter[idx], 1u8)
+                state.counter[idx] = v
+                if v != 0u8 { break }
+                k -= 1
+            }
+        }
+        let at = start + i
+        data[at] = data[at] ^ state.stream[state.used]
+        state.used += 1
+    }
+}
+
+// ---------- ISO BMFF parsing ----------
+
+struct Box { off: u64, size: u64, hdr: u64, payload: u64, end: u64 }
+struct SencRec { iv: [u8; 16], iv_len: u64, subs_count: u64, subs_off: u64 }
+struct Mdat { start: u64, len: u64 }
+struct TrakOut { saw_enca: bool, saw_senc: bool, processed: u64 }
+
+fn fits(pos: u64, len: u64, limit: u64) -> bool { pos <= limit && len <= limit - pos }
+
+fn be16(d: [u8], p: u64) -> u16 {
+    ((d[p].to_u64() << 8) | d[p + 1].to_u64()).to_u16()
+}
+fn be32(d: [u8], p: u64) -> u32 {
+    ((d[p].to_u64() << 24) | (d[p + 1].to_u64() << 16) | (d[p + 2].to_u64() << 8) | d[p + 3].to_u64()).to_u32()
+}
+fn be64(d: [u8], p: u64) -> u64 {
+    (be32(d, p).to_u64() << 32) | be32(d, p + 4).to_u64()
+}
+
+fn tag_eq(d: [u8], p: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
+    p + 4 <= d.len() && d[p] == t0 && d[p + 1] == t1 && d[p + 2] == t2 && d[p + 3] == t3
+}
+
+fn box_at(d: [u8], pos: u64, limit: u64) -> Option<Box> {
+    if limit > d.len() || !fits(pos, 8, limit) { return .None }
+    let s32 = be32(d, pos).to_u64()
+    let hdr: u64 = 8
+    let mut_size = s32
+    if s32 == 1 {
+        if !fits(pos, 16, limit) { return .None }
+        mut_size = be64(d, pos + 8)
+        hdr = 16
+    } else if s32 == 0 { mut_size = limit - pos }
+    if mut_size < hdr || mut_size > limit - pos { return .None }
+    .Some(Box { off: pos, size: mut_size, hdr, payload: pos + hdr, end: pos + mut_size })
+}
+
+fn child_box(d: [u8], start: u64, end: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> Option<Box> {
+    let p = start
+    while p + 8 <= end {
+        let b = match box_at(d, p, end) { .Some(x) => x, .None => return .None }
+        if tag_eq(d, p + 4, t0, t1, t2, t3) { return .Some(b) }
+        p = b.end
+    }
+    .None
+}
+
+fn scan_box(d: [u8], start: u64, end: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> Option<Box> {
+    let p = start
+    while p + 4 <= end {
+        if tag_eq(d, p, t0, t1, t2, t3) && p >= 4 {
+            match box_at(d, p - 4, end) {
+                .Some(b) => if b.payload == p + 4 { return .Some(b) },
+                .None => {}
+            }
+        }
+        p += 1
+    }
+    .None
+}
+
+fn in_mdats(mdats: [Mdat], off: u64, size: u64) -> bool {
+    for m in mdats { if off >= m.start && fits(off, size, m.start + m.len) { return true } }
+    false
+}
+
+fn decrypt_sample(tables: AesTables, rk: [u8; 176], mut data: Vec<u8>, off: u64, size: u64, rec: SencRec, senc_end: u64) -> Result<(), str> {
+    if rec.iv_len != 8u64 && rec.iv_len != 16u64 { return .Err("invalid tenc IV size") }
+    let counter = [0u8; 16]
+    for i in 0..rec.iv_len { counter[i] = rec.iv[i] }
+    let state = CtrState { counter, stream: [0u8; 16], used: 16u64 }
+    if rec.subs_count == 0u64 {
+        ctr_xor(tables, rk, mut state, mut data, off, size)
+        return .Ok(())
+    }
+    let pos = off
+    let end = off + size
+    for j in 0..rec.subs_count {
+        if !fits(rec.subs_off, j * 6 + 6, senc_end) { return .Err("senc subsample out of bounds") }
+        let sp = rec.subs_off + j * 6
+        let clear = be16(data, sp).to_u64()
+        let enc = be32(data, sp + 2).to_u64()
+        let c = if clear > end - pos { end - pos } else { clear }
+        pos += c
+        if pos >= end { break }
+        let e = if enc > end - pos { end - pos } else { enc }
+        if e > 0u64 { ctr_xor(tables, rk, mut state, mut data, pos, e) }
+        pos += e
+    }
+    .Ok(())
+}
+
+/// Decrypts one `trak`'s CENC samples in place and restores its `enca` sample entry format.
+fn decrypt_track(tables: AesTables, rk: [u8; 176], mut data: Vec<u8>, trak: Box, mdats: [Mdat], cancel: std.sync.Channel<u64>, watch_id: u64, base_progress: u64, on_progress: |u64| -> () from { on_progress }) -> Result<TrakOut, str> {
+    let mdia = match child_box(data, trak.payload, trak.end, 109, 100, 105, 97) {
+        .Some(b) => b
+        .None => return .Ok(TrakOut { saw_enca: false, saw_senc: false, processed: 0 })
+    } // mdia
+    let minf = match child_box(data, mdia.payload, mdia.end, 109, 105, 110, 102) {
+        .Some(b) => b
+        .None => return .Ok(TrakOut { saw_enca: false, saw_senc: false, processed: 0 })
+    } // minf
+    let stbl = match child_box(data, minf.payload, minf.end, 115, 116, 98, 108) {
+        .Some(b) => b
+        .None => return .Ok(TrakOut { saw_enca: false, saw_senc: false, processed: 0 })
+    } // stbl
+    let stsz = child_box(data, stbl.payload, stbl.end, 115, 116, 115, 122) // stsz
+    let stsc = child_box(data, stbl.payload, stbl.end, 115, 116, 115, 99) // stsc
+    let mut_stco = child_box(data, stbl.payload, stbl.end, 115, 116, 99, 111) // stco
+    let mut_co64 = false
+    if mut_stco is .None { mut_stco = child_box(data, stbl.payload, stbl.end, 99, 111, 54, 52); mut_co64 = mut_stco is .Some(_) } // co64
+    let mut_senc = child_box(data, stbl.payload, stbl.end, 115, 101, 110, 99) // senc
+    if mut_senc is .None { mut_senc = scan_box(data, stbl.payload, stbl.end, 115, 101, 110, 99) }
+    let stsd = child_box(data, stbl.payload, stbl.end, 115, 116, 115, 100) // stsd
+    let mut_saw_enca = false
+    if stsd is .Some(sd) {
+        let p = sd.payload
+        while p + 4 <= sd.end {
+            if tag_eq(data, p, 101, 110, 99, 97) { mut_saw_enca = true; break } // enca
+            p += 1
+        }
+    }
+    let senc = match mut_senc {
+        .Some(s) => s
+        .None => return .Ok(TrakOut { saw_enca: mut_saw_enca, saw_senc: false, processed: 0 })
+    }
+    let szop = match stsz { .Some(s) => s, .None => return .Err("stsz box missing") }
+    if szop.size - szop.hdr < 12u64 { return .Err("stsz box truncated") }
+    let fixed = be32(data, szop.payload + 4).to_u64()
+    let mut_count = be32(data, szop.payload + 8).to_u64()
+    if mut_count > 4194304u64 { return .Err("sample count too large") }
+    if fixed == 0u64 && mut_count * 4u64 > szop.size - szop.hdr - 12u64 {
+        mut_count = (szop.size - szop.hdr - 12u64) / 4u64
+    }
+    let sizes_at = szop.payload + 12
+    let iv_size: u64 = match scan_box(data, stbl.payload, stbl.end, 116, 101, 110, 99) { // tenc
+        .Some(tb) => if tb.size - tb.hdr >= 8u64 && tb.payload + 7u64 < data.len() {
+            let v = data[tb.payload + 7].to_u64()
+            if v == 8u64 || v == 16u64 { v } else { 8u64 }
+        } else { 8u64 }
+        .None => 8u64
+    }
+    let slen = senc.size - senc.hdr
+    if slen < 8u64 { return .Err("senc box truncated") }
+    let flags = be32(data, senc.payload) & 0x00FFFFFFu32
+    let mut_scount = be32(data, senc.payload + 4).to_u64()
+    let min_rec = iv_size + if (flags & 2u32) != 0u32 { 8u64 } else { 0u64 }
+    let max_rec = if min_rec == 0 { 0 } else { (slen - 8u64) / min_rec + 1 }
+    if mut_scount > 4194304u64 { mut_scount = 4194304u64 }
+    let senc_end = senc.payload + slen
+    let recs: Vec<SencRec> = Vec.new()
+    let ptr = senc.payload + 8u64
+    let i_rec = 0u64
+    while i_rec < mut_scount && i_rec < 4194304u64 {
+        if !fits(ptr, iv_size, senc_end) { break }
+        let iv = [0u8; 16]
+        for k in 0..iv_size { iv[k] = data[ptr + k] }
+        ptr += iv_size
+        if (flags & 2u32) != 0u32 {
+            if !fits(ptr, 2u64, senc_end) { break }
+            let subs = be16(data, ptr).to_u64()
+            ptr += 2u64
+            if subs * 6u64 > senc_end - ptr { break }
+            recs.push(SencRec { iv, iv_len: iv_size, subs_count: subs, subs_off: ptr })
+            ptr += subs * 6u64
+        } else {
+            recs.push(SencRec { iv, iv_len: iv_size, subs_count: 0u64, subs_off: 0u64 })
+        }
+        i_rec += 1u64
+    }
+    let processed = 0u64
+    let idx = 0u64
+    if stsc is .Some(scb) && mut_stco is .Some(cob) {
+        if scb.size - scb.hdr < 8u64 { return .Err("stsc box truncated") }
+        if cob.size - cob.hdr < 8u64 { return .Err("chunk offset box truncated") }
+        let scn_max = be32(data, scb.payload + 4).to_u64()
+        let scn = if scn_max * 12u64 > scb.size - scb.hdr - 8u64 { (scb.size - scb.hdr - 8u64) / 12u64 } else { scn_max }
+        let chunk_max = be32(data, cob.payload + 4).to_u64()
+        let entry_sz = if mut_co64 { 8u64 } else { 4u64 }
+        let chunks = if chunk_max * entry_sz > cob.size - cob.hdr - 8u64 { (cob.size - cob.hdr - 8u64) / entry_sz } else { chunk_max }
+        let se_idx = 0u64
+        let c = 0u64
+        while c < chunks && idx < mut_count {
+            let chunk_no = c + 1u64
+            while se_idx + 1u64 < scn && be32(data, scb.payload + 8u64 + 12u64 * (se_idx + 1u64)).to_u64() <= chunk_no { se_idx += 1u64 }
+            if se_idx >= scn || be32(data, scb.payload + 8u64 + 12u64 * se_idx).to_u64() > chunk_no { return .Err("incomplete sample table") }
+            let per = be32(data, scb.payload + 8u64 + 12u64 * se_idx + 4u64).to_u64()
+            if per == 0u64 || per > 4194304u64 { return .Err("invalid samples per chunk") }
+            let mut_off = if mut_co64 { be64(data, cob.payload + 8u64 + 8u64 * c) } else { be32(data, cob.payload + 8u64 + 4u64 * c).to_u64() }
+            let j = 0u64
+            while j < per && idx < mut_count {
+                let n = if fixed != 0u64 { fixed } else { be32(data, sizes_at + 4u64 * idx).to_u64() }
+                if n > data.len() || mut_off > data.len() - n || !in_mdats(mdats, mut_off, n) { return .Err("sample outside mdat") }
+                if idx < recs.len() {
+                    match decrypt_sample(tables, rk, mut data, mut_off, n, recs[idx].clone(), senc_end) {
+                        .Ok(_) => {}
+                        .Err(m) => return .Err(m)
+                    }
+                }
+                mut_off += n
+                processed += n
+                idx += 1u64
+                j += 1u64
+                if (idx & 63u64) == 0u64 {
+                    on_progress(base_progress + processed)
+                    if watch_id != 0 && cancel_wanted(cancel, watch_id) { return .Err("__STOPPED__") }
+                }
+            }
+            c += 1u64
+        }
+        if idx != mut_count { return .Err("incomplete sample table") }
+    } else {
+        if mdats.is_empty() { return .Err("mdat box missing") }
+        let mut_off = mdats[0].start
+        while idx < mut_count {
+            let n = if fixed != 0u64 { fixed } else { be32(data, sizes_at + 4u64 * idx).to_u64() }
+            if n > data.len() || mut_off > data.len() - n || !in_mdats(mdats, mut_off, n) { return .Err("decrypted size mismatch") }
+            if idx < recs.len() {
+                match decrypt_sample(tables, rk, mut data, mut_off, n, recs[idx].clone(), senc_end) {
+                    .Ok(_) => {}
+                    .Err(m) => return .Err(m)
+                }
+            }
+            mut_off += n
+            processed += n
+            idx += 1u64
+            if (idx & 63u64) == 0u64 {
+                on_progress(base_progress + processed)
+                if watch_id != 0 && cancel_wanted(cancel, watch_id) { return .Err("__STOPPED__") }
+            }
+        }
+    }
+    on_progress(base_progress + processed)
+    if watch_id != 0 && cancel_wanted(cancel, watch_id) { return .Err("__STOPPED__") }
+    if stsd is .Some(sd) {
+        let format = [109u8, 112u8, 52u8, 97u8] // default mp4a
+        match scan_box(data, sd.payload, sd.end, 102, 114, 109, 97) { // frma
+            .Some(fb) => if fb.size - fb.hdr >= 4u64 && fits(fb.payload, 4u64, data.len()) {
+                for k in 0..4u64 { format[k] = data[fb.payload + k] }
+            }
+            .None => {}
+        }
+        let p = sd.payload
+        while p + 4 <= sd.end {
+            if tag_eq(data, p, 101, 110, 99, 97) {
+                for k in 0..4u64 { data[p + k] = format[k] }
+            }
+            p += 1u64
+        }
+    }
+    .Ok(TrakOut { saw_enca: mut_saw_enca, saw_senc: true, processed })
+}
+
+/// Pure Blood CENC decryption to `output` (atomic write on success only).
+pub fn decrypt_cenc_with_key_hex_watch(input: str, output: str, key_hex: str, cancel: std.sync.Channel<u64>, watch_id: u64, on_progress: |u64| -> () from { on_progress }) -> str needs { std.sys.Fs } fails { Error } {
+    let kb = std.enc.hex_decode_vec(key_hex) catch { _ => fail Error.Crypto { message: "invalid aes key hex" } }
+    if kb.len() != 16 { fail Error.Crypto { message: "invalid aes key length" } }
+    let key = [0u8; 16]
+    for i in 0..16u64 { key[i] = kb[i] }
+    let read = std.sys.Fs.read_regular_bounded(input, 512u64 * 1024u64 * 1024u64) catch {
+        _ => fail Error.Crypto { message: "cannot read encrypted audio" }
+    }
+    let data = read.into_vec()
+    let len = data.len()
+    if len == 0u64 { fail Error.Crypto { message: "audio file is empty" } }
+    let moov = match child_box(data, 0u64, len, 109, 111, 111, 118) { // moov
+        .Some(b) => b
+        .None => fail Error.Crypto { message: "moov box not found" }
+    }
+    let mdats: Vec<Mdat> = Vec.new()
+    let p = 0u64
+    while p + 8u64 <= len {
+        let b = match box_at(data, p, len) {
+            .Some(x) => x
+            .None => break
+        }
+        if tag_eq(data, p + 4u64, 109, 100, 97, 116) { mdats.push(Mdat { start: b.payload, len: b.size - b.hdr }) }
+        p = b.end
+    }
+    let tables = build_aes_tables()
+    let rk = aes_expand(key, tables.sbox)
+    let mut_saw_enca = false
+    let mut_saw_senc = false
+    let handled = 0u64
+    let tpos = moov.payload
+    while tpos + 8u64 <= moov.end {
+        let b = match box_at(data, tpos, moov.end) {
+            .Some(x) => x
+            .None => break
+        }
+        if tag_eq(data, tpos + 4u64, 116, 114, 97, 107) { // trak
+            match decrypt_track(tables, rk, mut data, b.clone(), mdats, cancel, watch_id, handled, on_progress) {
+                .Ok(out) => {
+                    if out.saw_senc { mut_saw_senc = true }
+                    if out.saw_enca { mut_saw_enca = true }
+                    handled += out.processed
+                }
+                .Err(msg) => {
+                    if msg == "__STOPPED__" { fail Error.Stopped { message: "已取消" } }
+                    fail Error.Crypto { message: msg }
+                }
+            }
+        }
+        tpos = b.end
+    }
+    if mut_saw_enca && !mut_saw_senc { fail Error.Crypto { message: "senc box not found" } }
+    std.sys.Fs.write_atomic(output, data) catch { _ => fail Error.Crypto { message: "cannot write decrypted audio" } }
+    on_progress(len)
+    output.clone()
+}
+
+pub fn decrypt_cenc_with_key_hex(input: str, output: str, key_hex: str) -> str needs { std.sys.Fs } fails { Error } {
+    let cancel: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer cancel.release()
+    decrypt_cenc_with_key_hex_watch(input, output, key_hex, cancel, 0, { _ => {} })?
+}
+
+pub fn decrypt_audio_file(input: str, output: str, play_auth: str) -> str needs { std.sys.Fs } fails { Error } {
+    decrypt_cenc_with_key_hex(input, output, key_hex_from_play_auth(play_auth)?)?
+}
+
+pub fn decrypt_audio_file_watch(input: str, output: str, play_auth: str, cancel: std.sync.Channel<u64>, watch_id: u64, on_progress: |u64| -> () from { on_progress }) -> str needs { std.sys.Fs } fails { Error } {
+    decrypt_cenc_with_key_hex_watch(input, output, key_hex_from_play_auth(play_auth)?, cancel, watch_id, on_progress)?
+}

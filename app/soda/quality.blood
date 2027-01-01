@@ -1,0 +1,94 @@
+/// Soda quality ranking and stream selection (ported from libresoda quality.rs and
+/// music-lib/soda/quality.go, including client quality gear preferences).
+namespace soda
+
+pub fn normalize_bitrate(bitrate: i64) -> i64 { if bitrate > 1000 { bitrate / 1000 } else { bitrate } }
+pub fn normalize_duration(duration: f64) -> f64 { if duration > 1000.0 { duration / 1000.0 } else { duration } }
+pub fn track_duration_seconds(ms: i64) -> i64 { if ms > 1000 { ms / 1000 } else { ms } }
+
+priv fn token(s: str) -> str {
+    std.text.ascii_lower_str(s).replace("_", "").replace("-", "").replace(" ", "")
+}
+
+pub fn quality_rank(quality: str, format: str, bitrate: i64) -> i64 {
+    let q = token(quality)
+    let f = std.text.ascii_lower_str(format.trim())
+    let br = normalize_bitrate(bitrate)
+    let lossless_fmt = f.contains("flac") || f.contains("alac") || f.contains("wav")
+    let lossless_label = q.contains("lossless") || q.contains("flac") || q.contains("sq") || q.contains("svip")
+    let hires_label = q.contains("hires") || q.contains("master")
+    if hires_label && (lossless_fmt || br >= 900) { return 110 }
+    if lossless_label || lossless_fmt || br >= 900 { return 100 }
+    if hires_label { return 90 }
+    if q.contains("atmos") || q.contains("dolby") || q.contains("spatial") { return 88 }
+    if q.contains("highest") || q.contains("excellent") || q.contains("superhigh") || q.contains("hq") { return 80 }
+    if q.contains("higher") || q == "high" || q.contains("320") { return 70 }
+    if q.contains("standard") || q.contains("medium") || q.contains("normal") || q.contains("128") { return 50 }
+    if q.contains("low") || q.contains("preview") { return 10 }
+    if br >= 900 { return 100 }
+    if br >= 320 { return 70 }
+    if br >= 256 { return 65 }
+    if br >= 192 { return 55 }
+    if br >= 128 { return 50 }
+    if br > 0 { return 20 }
+    0
+}
+
+pub fn better_stream_candidate(a_duration: f64, a_quality: str, a_format: str, a_bitrate: i64, a_size: i64,
+                              b_duration: f64, b_quality: str, b_format: str, b_bitrate: i64, b_size: i64) -> bool {
+    if a_duration > 0.0 || b_duration > 0.0 {
+        if a_duration > b_duration + 1.0 { return true }
+        if b_duration > a_duration + 1.0 { return false }
+    }
+    let ar = quality_rank(a_quality, a_format, a_bitrate)
+    let brank = quality_rank(b_quality, b_format, b_bitrate)
+    if ar != brank { return ar > brank }
+    let ab = normalize_bitrate(a_bitrate)
+    let bb = normalize_bitrate(b_bitrate)
+    if ab != bb { return ab > bb }
+    if a_size != b_size { return a_size > b_size }
+    return a_quality.trim() > b_quality.trim()
+}
+
+/// Client gear key (`best`/`hires`/`lossless`/`dolby`/`highest`/`medium`/`low`) or BloodLX quality id.
+pub fn preference_rank(preference: str) -> Option<i64> {
+    let p = std.text.ascii_lower_str(preference.trim())
+    if p == "" || p == "best" || p == "auto" { return .None }
+    if p == "hires" || p == "hi_res" || p == "hi-res" || p == "flac24bit" { return .Some(110) }
+    if p == "lossless" || p == "flac" { return .Some(100) }
+    if p == "dolby" || p == "dolby_atmos" { return .Some(88) }
+    if p == "highest" || p == "hq" || p == "high" { return .Some(80) }
+    if p == "medium" || p == "standard" || p == "320k" { return .Some(70) }
+    if p == "low" || p == "128k" || p == "saver" { return .Some(50) }
+    .None
+}
+
+pub fn within_preference(quality: str, format: str, bitrate: i64, preference: str) -> bool {
+    match preference_rank(preference) {
+        .Some(cap) => quality_rank(quality, format, bitrate) <= cap
+        .None => true
+    }
+}
+
+pub fn is_lossless_stream(info: StreamInfo) -> bool {
+    quality_rank(info.quality, info.format, info.bitrate) >= 100
+}
+
+pub fn is_preview_stream(info: StreamInfo, full_seconds: i64) -> bool {
+    if full_seconds <= 0 { return false }
+    let d = if info.duration > 0.0 {
+        info.duration
+    } else if info.size > 0 && normalize_bitrate(info.bitrate) > 0 {
+        info.size.to_f64() * 8.0 / (normalize_bitrate(info.bitrate) * 1000).to_f64()
+    } else { 0.0 }
+    if d <= 0.0 { return false }
+    d + 5.0 < full_seconds.to_f64()
+}
+
+pub fn quality_hint(key: str) -> str {
+    let k = token(key)
+    for token in ["hires", "lossless", "sq", "flac", "highest", "higher", "standard", "normal"] {
+        if k.contains(token) { return token.clone() }
+    }
+    ""
+}

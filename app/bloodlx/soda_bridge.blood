@@ -1,0 +1,341 @@
+/// Pure Blood async Soda integration for BloodLX. `std.tasks` worker threads run in `main`'s
+/// `scope` and communicate over `std.sync.Channel` handles owned by the main UI loop. Every
+/// worker uses the pure Blood `soda` package; there is no helper C bridge or custom FFI.
+namespace bloodlx
+
+const SODA_PLAY_JOB: u64 = 31
+
+pub struct SodaSearchReq {
+    pub id: u64 = 0
+    pub query: str = ""
+    pub page: u64 = 1
+    pub page_size: u64 = 20
+    pub cfg: str = ""
+}
+
+pub struct SodaPlayReq {
+    pub id: u64 = 0
+    pub track_id: str = ""
+    pub dest: str = ""
+    pub quality: str = ""
+    pub cfg: str = ""
+}
+
+pub struct SodaMiscReq {
+    pub op: str = ""
+    pub body: str = ""
+    pub cfg: str = ""
+    pub stop: bool = false
+}
+
+pub struct SodaReply {
+    pub kind: str = ""
+    pub id: u64 = 0
+    pub ok: bool = false
+    pub text: str = ""
+    pub path: str = ""
+    pub bytes: u64 = 0
+    pub total: u64 = 0
+    pub message: str = ""
+    pub cancelled: bool = false
+}
+
+fn sb_quality_for(qs: [str]) -> str {
+    let first = if qs.is_empty() { "" } else { qs[0].clone() }
+    if first == "flac24bit" { "hires" } else if first == "flac" { "lossless" } else if first == "320k" { "highest" } else if first == "128k" { "medium" } else { "best" }
+}
+
+fn sb_cfg_file() -> str needs { std.sys.Env } { std.path.join(config_dir(), "soda.json") }
+
+fn sb_str(v: std.json.Value, key: str) -> str {
+    let x = v.get(key) ?? std.json.Value.Null
+    if x.is_str() { return x.as_str() ?? "" }
+    if x.as_u64() is .Some(n) { return "$n" }
+    if x.as_i64() is .Some(n) { return "$n" }
+    ""
+}
+
+fn sb_u64(v: std.json.Value, key: str) -> u64 {
+    let x = v.get(key) ?? std.json.Value.Null
+    if x.as_u64() is .Some(n) { return n }
+    0u64
+}
+
+fn sb_array(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        match try v.at(i) {
+            .Ok(x) => out.push(x)
+            .Err(_) => {
+        } }
+    }
+    out
+}
+
+pub fn soda_tracks_from_json(raw: str) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    let v: Option<std.json.Value> = try std.json.Value.parse(raw)
+    if v is .None { return out }
+    let doc = v ?? std.json.Value.Null
+    for item in sb_array(doc) {
+        let id = sb_str(item, "id")
+        if id.is_empty() { continue }
+        let ms = sb_u64(item, "duration_ms")
+        let sec = ms / 1000
+        let s = sec % 60
+        let tail = if s < 10 { "0$s" } else { "$s" }
+        let interval = if ms == 0 { "" } else { "${sec / 60}:$tail" }
+        out.push(track_of_song(lxsdk.Song {
+            platform: "qs", songmid: id, name: sb_str(item, "name"), singer: sb_str(item, "artist"),
+            album: sb_str(item, "album"), interval, tiers: sb_str(item, "tiers"), hash: "",
+            song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", album_id: "", img: sb_str(item, "cover"),
+        }))
+    }
+    out
+}
+
+// ---------- worker functions (run on std.tasks PoolTasks threads) ----------
+
+pub fn soda_search_worker(asks: std.sync.Channel<SodaSearchReq>, cancel: std.sync.Channel<u64>, got: std.sync.Channel<SodaReply>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        if asks.is_closed() { return }
+        let req = asks.recv() catch { _ => return }
+        if asks.is_closed() { return }
+        let id = req.id
+        let res: Result<Vec<soda.Song>, soda.Error> = try {
+            let c = soda.client_load_file(req.cfg)
+            soda.search_songs_watch(c, req.query, req.page, req.page_size, cancel, id)?
+        }
+        match res {
+            .Ok(songs) => {
+                let reply = SodaReply { kind: "search", id, ok: true, text: soda.songs_to_json(songs) }
+                let _ = got.try_send(reply)
+            }
+            .Err(e) => {
+                let reply = SodaReply { kind: "search", id, ok: false, cancelled: soda.is_stopped_error(e), message: soda.err_text(e) }
+                let _ = got.try_send(reply)
+            }
+        }
+    }
+}
+
+pub fn soda_play_worker(asks: std.sync.Channel<SodaPlayReq>, cancel: std.sync.Channel<u64>, got: std.sync.Channel<SodaReply>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        if asks.is_closed() { return }
+        let req = asks.recv() catch { _ => return }
+        if asks.is_closed() { return }
+        let id = req.id
+        if soda.cancel_wanted(cancel, id) {
+            let _ = got.try_send(SodaReply { kind: "play", id, cancelled: true, message: "已取消" })
+            continue
+        }
+        let c0 = soda.client_load_file(req.cfg)
+        let mut_c = c0
+        mut_c.quality = req.quality
+        let resolved: Result<soda.StreamInfo, soda.Error> = try soda.get_full_stream(mut_c, req.track_id)
+        let info = match resolved {
+            .Err(e) => {
+                let _ = got.try_send(SodaReply { kind: "play", id, ok: false, cancelled: soda.is_stopped_error(e), message: soda.err_text(e) })
+                continue
+            }
+            .Ok(i) => i
+        }
+        let target: str = if req.dest.is_empty() { soda.temp_file_path("soda-media.m4a") } else { req.dest.clone() }
+        let total_size: u64 = if info.size > 0 { info.size.to_u64() } else { 0u64 }
+        let dl: Result<soda.DownloadReport, soda.Error> = try soda.download_stream_watch(mut_c, info, target, cancel, id, { bytes_done =>
+            let _ = got.try_send(SodaReply { kind: "progress", id, bytes: bytes_done, total: total_size })
+        })
+        match dl {
+            .Ok(rep) => { let _ = got.try_send(SodaReply { kind: "play", id, ok: true, path: rep.path, bytes: rep.bytes }) }
+            .Err(e) => { let _ = got.try_send(SodaReply { kind: "play", id, ok: false, cancelled: soda.is_stopped_error(e), message: soda.err_text(e) }) }
+        }
+    }
+}
+
+pub fn soda_misc_worker(asks: std.sync.Channel<SodaMiscReq>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let req = asks.recv() catch { _ => return }
+        if req.stop { return }
+        let c = soda.client_load_file(req.cfg)
+        let doc: Option<std.json.Value> = try std.json.Value.parse(req.body)
+        let media_id = match doc {
+            .Some(v) => sb_str(v, "track_id")
+            .None => req.body.clone()
+        }
+        if media_id.trim().is_empty() { continue }
+        let media: Vec<soda.MediaRef> = [soda.MediaRef.track(media_id)]
+        if req.op == "play_report" {
+            if !c.cookie.trim().is_empty() {
+                match try soda.append_recently_played_media(c, media) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            match try soda.report_play_action(c, soda.PlayAction.track(media_id)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        } else if req.op == "collect" && !c.cookie.trim().is_empty() {
+            match try soda.collect_media(c, media) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        } else if req.op == "uncollect" && !c.cookie.trim().is_empty() {
+            match try soda.uncollect_media(c, media) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+pub fn soda_bridge_begin_play(mut s: State, song: lxsdk.Song) -> bool {
+    s.soda_epoch += 1
+    let id = s.soda_epoch
+    let keep = if !s.saving { kept_file(s, track_of_song(song.clone())) } else { "" }
+    let name = "soda-${song.songmid}-${std.perf.now_ns()}.m4a"
+    let dest: str = if !keep.is_empty() { keep } else if !s.songs_dir.is_empty() { std.path.join(s.songs_dir, name) } else { "" }
+    let quality = sb_quality_for(s.play_qualitys)
+    s.soda_play_req = .Some(SodaPlayReq { id, track_id: song.songmid.clone(), dest: dest.clone(), quality })
+    s.soda_play_id = id
+    s.soda_play_dest = dest
+    s.job = SODA_PLAY_JOB
+    s.play_hit = .Some(song.clone())
+    s.play_from = ""
+    set_note(mut s, t(s.lang, "正在取汽水整曲…", "Getting Soda full track…"))
+    true
+}
+
+pub fn soda_bridge_begin_search(mut s: State, words: str, page: u64) -> bool {
+    s.soda_epoch += 1
+    let id = s.soda_epoch
+    let p = if page == 0 { 1 } else { page }
+    s.soda_search_req = .Some(SodaSearchReq { id, query: words.trim(), page: p, page_size: 20 })
+    s.soda_search_id = id
+    s.soda_search_cancel = 0u64
+    s.soda_found = .None
+    true
+}
+
+/// What came of the search a page waits for (poll_want).
+pub fn soda_bridge_poll_search(mut s: State) -> lxsdk.Answer<ShelfGot> {
+    let .Some(found) = s.soda_found.take() else { return .Pending }
+    s.soda_search_id = 0
+    if found.ok { .Ready { value: ShelfGot { songs: soda_tracks_from_json(found.text) } } } else { .Failed { message: found.message.clone() } }
+}
+
+fn sb_send_misc(misc: std.sync.Channel<SodaMiscReq>, op: str, body: str) needs { std.sys.Env } {
+    let _ = misc.try_send(SodaMiscReq { op: op.clone(), body: body.clone(), cfg: sb_cfg_file(), stop: false })
+}
+
+/// UI-loop pump, called inside main's lexical `provide` scopes. Channels are borrowed handles.
+pub fn soda_live_tick(mut s: State, p_asks: std.sync.Channel<SodaPlayReq>, p_cancel: std.sync.Channel<u64>, p_got: std.sync.Channel<SodaReply>, s_asks: std.sync.Channel<SodaSearchReq>, s_cancel: std.sync.Channel<u64>, s_got: std.sync.Channel<SodaReply>, misc: std.sync.Channel<SodaMiscReq>) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    let changed = false
+    match s.soda_search_req.take() {
+        .Some(r) => {
+            let sent = SodaSearchReq { cfg: sb_cfg_file(), ..r }
+            let _ = s_asks.try_send(sent)
+        }
+        .None => {}
+    }
+    if s.soda_play_req is .Some(_) {
+        match s.soda_play_req.take() {
+            .Some(r) => {
+                let sent = SodaPlayReq { cfg: sb_cfg_file(), ..r }
+                let _ = p_asks.try_send(sent)
+            }
+            .None => {}
+        }
+    }
+    if s.soda_search_cancel != 0u64 {
+        let cid = s.soda_search_cancel
+        s.soda_search_cancel = 0u64
+        let _ = s_cancel.try_send(cid)
+    }
+    if s.job == SODA_PLAY_JOB && s.play_hit.is_none() {
+        let cid = s.soda_play_id
+        if cid != 0u64 { let _ = p_cancel.try_send(cid) }
+        s.soda_play_id = 0u64
+        s.soda_play_req = .None
+        s.soda_play_dest = ""
+        s.local.got = 0u64
+        s.local.whole = 0u64
+        let _ = play_done(mut s, "")
+        changed = true
+    }
+
+    // The answer to the search a page waits for; poll_want takes it from there.
+    loop {
+        let msg = match s_got.try_recv() {
+            .Ok(m) => m
+            .Err(_) => break
+        }
+        if msg.id == s.soda_search_id { s.soda_found = .Some(msg) }
+    }
+
+    // Drain playback progress/results.
+    loop {
+        let msg = match p_got.try_recv() {
+            .Ok(m) => m
+            .Err(_) => break
+        }
+        if msg.kind == "progress" {
+            if msg.id == s.soda_play_id && s.job == SODA_PLAY_JOB {
+                s.local.got = msg.bytes
+                if msg.total > 0u64 { s.local.whole = msg.total }
+                let mb = msg.bytes / 1_000_000u64
+                progress(mut s, t(s.lang, "正在取汽水整曲（已下载 $mb MB）…", "Getting Soda full track ($mb MB)…"))
+                changed = true
+            }
+            continue
+        }
+        if msg.id != s.soda_play_id || s.job != SODA_PLAY_JOB {
+            // A result that arrived after the user left this job: discard any temporary file it wrote.
+            if msg.kind == "play" && msg.ok && !msg.path.is_empty() && !msg.path.ends_with(".song") {
+                let _ = try std.sys.Fs.remove(msg.path)
+            }
+            continue
+        }
+        s.soda_play_id = 0u64
+        s.soda_play_dest = ""
+        s.local.got = 0u64
+        s.local.whole = 0u64
+        if msg.cancelled {
+            let _ = play_done(mut s, "")
+            changed = true
+            continue
+        }
+        if msg.ok && !msg.path.is_empty() {
+            let track_id = match s.play_hit {
+                .Some(sg) => sg.songmid.clone()
+                .None => ""
+            }
+            let can_report = !s.saving && !s.ahead.runs && !s.checking
+            let done_ok = add_and_play(mut s, msg.path.clone())
+            if done_ok && can_report && !track_id.is_empty() { s.soda_reports.push(track_id) }
+            changed = true
+        } else {
+            let why = if msg.message.is_empty() { "没有拿到汽水整曲（检查 Cookie 和签名器配置）" } else { msg.message.clone() }
+            let _ = attempt_failed(mut s, t(s.lang, "汽水整曲", "Soda full track"), why)
+            changed = true
+        }
+    }
+
+    if !s.soda_reports.is_empty() {
+        let ids = s.soda_reports.clone()
+        s.soda_reports = Vec.new()
+        for tid in ids {
+            sb_send_misc(misc, "play_report", "{\"track_id\":${soda.q(tid)}}")
+        }
+    }
+    changed
+}
+
+pub fn soda_stop_workers(p_asks: std.sync.Channel<SodaPlayReq>, p_cancel: std.sync.Channel<u64>, s_asks: std.sync.Channel<SodaSearchReq>, s_cancel: std.sync.Channel<u64>, misc: std.sync.Channel<SodaMiscReq>) {
+    let _ = p_cancel.try_send(0u64)
+    let _ = s_cancel.try_send(0u64)
+    std.sync.Channel.close(p_asks)
+    std.sync.Channel.close(s_asks)
+    let _ = misc.try_send(SodaMiscReq { op: "stop", cfg: "", stop: true })
+}

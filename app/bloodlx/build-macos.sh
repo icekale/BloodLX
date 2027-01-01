@@ -10,6 +10,16 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build --release bloodlx.main -o "$app/Contents/MacOS/BloodLX"
 cp -R LICENSE NOTICE licenses "$app/Contents/Resources/"
+# Only our own .mjs scripts and README are copied. Official ByteDance security JS/HTML
+# and `security/` are deliberately never copied into the app bundle.
+mkdir -p "$app/Contents/Resources/qishui-signer"
+for f in tools/qishui-signer/*.mjs tools/qishui-signer/README.md; do
+  cp "$f" "$app/Contents/Resources/qishui-signer/"
+done
+if [ -d "$app/Contents/Resources/qishui-signer/security" ]; then
+  echo "refusing to package qishui-signer/security" >&2
+  exit 1
+fi
 
 icons=$(mktemp -d)/BloodLX.iconset
 mkdir "$icons"

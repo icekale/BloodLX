@@ -1,0 +1,237 @@
+/// Playlist writes: create, update, delete, append/delete/sort media, sensitive word check,
+/// legacy track_ids endpoints, and external playlist import/task query.
+namespace soda
+
+pub const CREATE_PLAYLIST_PATH: str = "/luna/pc/me/playlist"
+pub const UPDATE_PLAYLIST_PATH: str = "/luna/pc/me/playlist/update"
+pub const DELETE_PLAYLIST_PATH: str = "/luna/pc/me/playlist/delete"
+pub const APPEND_PLAYLIST_MEDIA_PATH: str = "/luna/pc/me/playlist/media/append"
+pub const DELETE_PLAYLIST_MEDIA_PATH: str = "/luna/pc/me/playlist/media/delete"
+pub const SORT_PLAYLIST_MEDIA_PATH: str = "/luna/me/playlist/media/sort"
+pub const WORD_CHECK_PATH: str = "/luna/me/playlist/wordcheck"
+pub const APPEND_PLAYLIST_TRACKS_PATH: str = "/luna/me/playlist/track/append"
+pub const DELETE_PLAYLIST_TRACKS_PATH: str = "/luna/me/playlist/track/delete"
+pub const SORT_PLAYLIST_TRACKS_PATH: str = "/luna/me/playlist/track/sort"
+pub const IMPORT_PLAYLIST_PATH: str = "/luna/me/playlist/import"
+pub const PLAYLIST_IMPORT_TASKS_PATH: str = "/luna/me/playlist/import_task_info"
+pub const PLAYLIST_NAME_MAX_CHARS: u64 = 30
+
+fn require_login(c: Client, what: str) fails { Error } {
+    if c.cookie.trim().is_empty() { fail Error.Invalid { message: "$what requires cookie" } }
+}
+
+pub fn name_len(name: str) -> u64 {
+    let n: u64 = 0
+    for ch in name.trim().chars() { n += 1 }
+    n
+}
+
+pub fn check_playlist_name(name: str, what: str) fails { Error } {
+    let t = name.trim()
+    if t.is_empty() { fail Error.Invalid { message: "$what requires name" } }
+    let n = name_len(t)
+    if n > PLAYLIST_NAME_MAX_CHARS { fail Error.Invalid { message: "$what name too long: $n > $PLAYLIST_NAME_MAX_CHARS chars" } }
+}
+
+fn add_field(base: str, key: str, json_value: str) -> str {
+    if base.ends_with("}") {
+        let head = base[0..base.len() - 1].clone()
+        if head.ends_with("{") { return "${head}\"${key}\":${json_value}}" }
+        "${head},\"${key}\":${json_value}}"
+    } else { base }
+}
+
+pub fn create_playlist_body(name: str, is_private: bool, track_ids: [str]) -> str {
+    let body = "{\"name\":${q(name.trim())},\"is_private\":${if is_private { "true" } else { "false" }}}"
+    let ids: Vec<str> = Vec.new()
+    for id in track_ids { if !id.trim().is_empty() { ids.push(q(id.trim())) } }
+    if !ids.is_empty() { body = add_field(body, "track_ids", "[${std.text.join(ids, ",")}]") }
+    body
+}
+
+pub fn create_playlist_media_body(name: str, is_private: bool, media: [MediaRef]) -> str {
+    "{\"name\":${q(name.trim())},\"is_private\":${if is_private { "true" } else { "false" }},\"media\":${media_array_json(media)}}"
+}
+
+fn scalar(v: std.json.Value) -> str {
+    if v.is_str() { return v.as_str() ?? "" }
+    if v.as_u64() is .Some(n) { return "$n" }
+    if v.as_i64() is .Some(n) { return "$n" }
+    ""
+}
+
+pub fn extract_playlist_id(v: std.json.Value) -> str {
+    for cand in [dig(v, ["data", "playlist_id"]), dig(v, ["data", "playlist", "id"]), dig(v, ["data", "id"]), dig(v, ["playlist", "id"]), field(v, "playlist_id")] {
+        let s = scalar(cand)
+        if !s.trim().is_empty() { return s.trim() }
+    }
+    ""
+}
+
+/// Successful create/update may omit `status_code`; only an explicit non-zero code is failure.
+pub fn response_is_ok(v: std.json.Value) -> bool { response_ok(v) }
+
+pub fn response_error_message(v: std.json.Value) -> str {
+    if response_ok(v) { "" } else { status_message(v) }
+}
+
+pub fn create_playlist_response(c: Client, name: str, is_private: bool, track_ids: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda create playlist")?
+    check_playlist_name(name, "soda create playlist")?
+    pc_post_json(c, CREATE_PLAYLIST_PATH, create_playlist_body(name, is_private, track_ids))?
+}
+
+pub fn create_playlist(c: Client, name: str, is_private: bool, track_ids: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let v = create_playlist_response(c, name, is_private, track_ids)?
+    check_api(v.clone(), "创建歌单")?
+    extract_playlist_id(v)
+}
+
+pub fn create_playlist_with_media_response(c: Client, name: str, is_private: bool, media: [MediaRef]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda create playlist")?
+    check_playlist_name(name, "soda create playlist")?
+    pc_post_json(c, CREATE_PLAYLIST_PATH, create_playlist_media_body(name, is_private, media))?
+}
+
+pub fn create_playlist_with_media(c: Client, name: str, is_private: bool, media: [MediaRef]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let v = create_playlist_with_media_response(c, name, is_private, media)?
+    check_api(v.clone(), "创建歌单")?
+    extract_playlist_id(v)
+}
+
+pub struct PlaylistUpdate {
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub is_private: Option<bool> = .None
+    pub cover_uri: Option<str> = .None
+}
+
+pub fn update_playlist_body(playlist_id: str, update: PlaylistUpdate) -> str fails { Error } {
+    if playlist_id.trim().is_empty() { fail Error.Invalid { message: "soda update playlist requires playlist_id" } }
+    let body = "{\"playlist_id\":${q(playlist_id.trim())}}"
+    match update.name {
+        .Some(name) => {
+            check_playlist_name(name, "soda update playlist")?
+            body = add_field(body, "name", q(name.trim()))
+        }
+        .None => {}
+    }
+    match update.description {
+        .Some(d) => body = add_field(body, "description", q(d.trim()))
+        .None => {}
+    }
+    match update.is_private {
+        .Some(p) => body = add_field(body, "is_private", if p { "true" } else { "false" })
+        .None => {}
+    }
+    match update.cover_uri {
+        .Some(c) => body = add_field(body, "cover_uri", q(c.trim()))
+        .None => {}
+    }
+    body
+}
+
+pub fn update_playlist_info(c: Client, playlist_id: str, update: PlaylistUpdate) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda update playlist")?
+    pc_post_json(c, UPDATE_PLAYLIST_PATH, update_playlist_body(playlist_id, update)?)?
+}
+
+pub fn delete_playlists(c: Client, ids: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda delete playlists")?
+    let parts: Vec<str> = Vec.new()
+    for id in ids { if !id.trim().is_empty() { parts.push(q(id.trim())) } }
+    if parts.is_empty() { fail Error.Invalid { message: "soda delete playlists requires playlist_ids" } }
+    pc_post_json(c, DELETE_PLAYLIST_PATH, "{\"playlist_ids\":[${std.text.join(parts, ",")}]}")?
+}
+
+pub fn playlist_media_body(playlist_id: str, media: [MediaRef]) -> str fails { Error } {
+    if playlist_id.trim().is_empty() { fail Error.Invalid { message: "soda playlist media requires playlist_id" } }
+    let arr = media_array_json(media)
+    if arr == "[]" { fail Error.Invalid { message: "soda playlist media requires media" } }
+    "{\"playlist_id\":${q(playlist_id.trim())},\"media\":${arr}}"
+}
+
+pub fn append_playlist_media(c: Client, playlist_id: str, media: [MediaRef]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda append playlist media")?
+    pc_post_json(c, APPEND_PLAYLIST_MEDIA_PATH, playlist_media_body(playlist_id, media)?)?
+}
+
+pub fn delete_playlist_media(c: Client, playlist_id: str, media: [MediaRef]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda delete playlist media")?
+    pc_post_json(c, DELETE_PLAYLIST_MEDIA_PATH, playlist_media_body(playlist_id, media)?)?
+}
+
+pub fn sort_playlist_media(c: Client, playlist_id: str, media: [MediaRef]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda sort playlist media")?
+    pc_post_json(c, SORT_PLAYLIST_MEDIA_PATH, playlist_media_body(playlist_id, media)?)?
+}
+
+/// `true` means the content hits a sensitive word. Missing `is_passed` is an error, not a pass.
+pub fn text_has_sensitive_word(c: Client, content: str, kind: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda word check")?
+    if content.trim().is_empty() { fail Error.Invalid { message: "soda word check requires content" } }
+    let type_name = if kind.trim().is_empty() { "name" } else { kind.trim() }
+    let v = pc_get_json(c, WORD_CHECK_PATH, [("content", content.trim().clone()), ("type", type_name.clone())])?
+    let code = integer(v, "status_code")
+    if code != 0 { fail Error.Http { message: "soda word check failed: ${status_message(v)} (status_code=$code)" } }
+    let passed = field(v, "is_passed")
+    if passed.is_null() { passed = dig(v, ["data", "is_passed"]) }
+    match passed.as_bool() {
+        .Some(p) => !p
+        .None => fail Error.Http { message: "soda word check response missing is_passed" }
+    }
+}
+
+pub fn playlist_name_has_sensitive_word(c: Client, name: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    text_has_sensitive_word(c, name, "name")?
+}
+pub fn playlist_description_has_sensitive_word(c: Client, desc: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    text_has_sensitive_word(c, desc, "desc")?
+}
+
+fn track_ids_body(playlist_id: str, field_name: str, track_ids: [str], what: str) -> str fails { Error } {
+    if playlist_id.trim().is_empty() { fail Error.Invalid { message: "$what requires playlist_id" } }
+    let ids: Vec<str> = Vec.new()
+    for id in track_ids { if !id.trim().is_empty() { ids.push(q(id.trim())) } }
+    if ids.is_empty() { fail Error.Invalid { message: "$what requires track_ids" } }
+    "{\"playlist_id\":${q(playlist_id.trim())},\"${field_name}\":[${std.text.join(ids, ",")}]}"
+}
+
+pub fn append_playlist_tracks_body(playlist_id: str, track_ids: [str]) -> str fails { Error } { track_ids_body(playlist_id, "track_ids", track_ids, "soda append playlist tracks")? }
+pub fn delete_playlist_tracks_body(playlist_id: str, track_ids: [str]) -> str fails { Error } { track_ids_body(playlist_id, "delete_track_ids", track_ids, "soda delete playlist tracks")? }
+pub fn sort_playlist_tracks_body(playlist_id: str, track_ids: [str]) -> str fails { Error } { track_ids_body(playlist_id, "track_ids", track_ids, "soda sort playlist tracks")? }
+
+pub fn append_playlist_tracks(c: Client, playlist_id: str, ids: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda append playlist tracks")?
+    pc_post_json(c, APPEND_PLAYLIST_TRACKS_PATH, append_playlist_tracks_body(playlist_id, ids)?)?
+}
+pub fn delete_playlist_tracks(c: Client, playlist_id: str, ids: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda delete playlist tracks")?
+    pc_post_json(c, DELETE_PLAYLIST_TRACKS_PATH, delete_playlist_tracks_body(playlist_id, ids)?)?
+}
+pub fn sort_playlist_tracks(c: Client, playlist_id: str, ids: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda sort playlist tracks")?
+    pc_post_json(c, SORT_PLAYLIST_TRACKS_PATH, sort_playlist_tracks_body(playlist_id, ids)?)?
+}
+
+pub fn import_playlist_body(url: str) -> str { "{\"url\":${q(url.trim())}}" }
+
+pub fn import_playlist_response(c: Client, url: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda import playlist")?
+    if url.trim().is_empty() { fail Error.Invalid { message: "soda import playlist requires url" } }
+    pc_post_json(c, IMPORT_PLAYLIST_PATH, import_playlist_body(url))?
+}
+
+pub fn import_playlist(c: Client, url: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let v = import_playlist_response(c, url)?
+    check_api(v.clone(), "导入歌单")?
+    extract_playlist_id(v)
+}
+
+pub fn playlist_import_tasks(c: Client, task_ids: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    require_login(c, "soda playlist import tasks")?
+    let ids: Vec<str> = Vec.new()
+    for id in task_ids { if !id.trim().is_empty() { ids.push(q(id.trim())) } }
+    if ids.is_empty() { fail Error.Invalid { message: "soda playlist import tasks requires task_ids" } }
+    pc_post_json(c, PLAYLIST_IMPORT_TASKS_PATH, "{\"task_ids\":[${std.text.join(ids, ",")}]}")?
+}

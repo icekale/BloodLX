@@ -1,0 +1,299 @@
+/// Pure Blood HTTP/download/subprocess transport built on `std.sys.spawn_io` (`IoChild`)
+/// and `std.sys.Fs`. No custom C or FFI. Secrets go in 0600 curl config files, never in argv.
+namespace soda
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn cleanup_http_files(a: str, b: str, c: str, d: str) needs { std.sys.Fs } {
+    remove_quiet(a); remove_quiet(b); remove_quiet(c); remove_quiet(d)
+}
+
+fn write_private_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let af = match try std.sys.AtomicFile.create(path, 384u32) { // 0600
+        .Err(_) => return false
+        .Ok(f) => f
+    }
+    let wrote: Result<(), std.sys.IoError> = try { af.write_all(bytes)? }
+    match wrote {
+        .Err(_) => { af.abort(); false }
+        .Ok(_) => match try af.commit() {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+}
+
+priv fn read_limited_text(path: str, max: u64) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, max) catch { _ => std.bytes.Bytes.new() }
+    let v = bytes.into_vec()
+    std.text.from_utf8_lossy(v)
+}
+
+priv fn cfg_quote(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+}
+
+priv fn curl_cfg_line(key: str, value: str) -> str { "${key} = \"${cfg_quote(value)}\"\n" }
+
+fn curl_executable() -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let p = "C:\\Windows\\System32\\curl.exe"
+        if (std.sys.Fs.exists(p) ?? false) { return p }
+    }
+    "curl"
+}
+
+fn exit_code_of(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+fn file_len_of(path: str) -> u64 needs { std.sys.Fs } {
+    if path.is_empty() { return 0 }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.len,
+        .Err(_) => 0,
+    }
+}
+
+fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+fn upper_method(m: str) -> str {
+    let low = std.text.ascii_lower_str(m.trim())
+    if low == "post" { "POST" } else if low == "put" { "PUT" } else if low == "patch" { "PATCH" }
+    else if low == "delete" { "DELETE" } else if low == "head" { "HEAD" } else if low == "options" { "OPTIONS" } else { "GET" }
+}
+
+pub fn valid_http_url(url: str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    for b in std.bytes.of_str(url) { if b <= 32 || b == 127 { return false } }
+    true
+}
+
+priv fn header_config_lines(headers: [Header]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for h in headers {
+        if h.name.contains("\r") || h.name.contains("\n") || h.value.contains("\r") || h.value.contains("\n") || h.name.is_empty() { continue }
+        parts.push(curl_cfg_line("header", "${h.name}: ${h.value}"))
+    }
+    std.text.join(parts, "")
+}
+
+fn is_set_cookie_header(line: str) -> Option<str> {
+    let colon = line.find(":") ?? line.len()
+    if colon == line.len() { return .None }
+    let key = std.text.ascii_lower_str(line[0..colon].trim())
+    if key != "set-cookie" { return .None }
+    let val = line[colon + 1..line.len()].trim()
+    let semi = val.find(";") ?? val.len()
+    let pair = val[0..semi].trim()
+    let eq = pair.find("=") ?? pair.len()
+    if eq == 0 || eq == pair.len() { .None } else { .Some(pair) }
+}
+
+pub fn cookies_from_raw_headers(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in raw.lines() {
+        if is_set_cookie_header(line) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+/// Core curl process driven through `IoChild` `wait_within` / `abort` / `close`.
+/// `watch_id == 0` disables cancellation. `dest != ""` downloads to `dest` (via `dest.part`).
+/// Progress callback receives the output file size so far.
+fn curl_exec(method: str, url: str, headers: [Header], body: str, timeout_ms: i64, max_bytes: i64, dest: str, cancel: std.sync.Channel<u64>, watch_id: u64, on_progress: |u64| -> () from { on_progress }) -> HttpReply needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    if !valid_http_url(url) { fail Error.Http { message: "invalid HTTP URL" } }
+    let cfg_path = temp_file_path("curl.cfg")
+    let body_path = temp_file_path("body.in")
+    let hdr_path = temp_file_path("curl.hdr")
+    let out_path = temp_file_path(if dest.is_empty() { "body.out" } else { "download.out" })
+    defer cleanup_http_files(cfg_path, body_path, hdr_path, out_path)
+    remove_quiet(out_path)
+
+    let mt = upper_method(method)
+    let has_body = !body.trim().is_empty() && mt != "GET" && mt != "HEAD"
+    if has_body && !write_private_file(body_path, std.bytes.of_str(body)) { fail Error.Http { message: "cannot write request body file" } }
+    let req_line = if mt == "HEAD" { "head\n" } else { curl_cfg_line("request", mt) }
+    let data_line = if has_body { curl_cfg_line("data-binary", "@${body_path}") } else { "" }
+    let max_sec = (max_i64(timeout_ms, 1000) + 999) / 1000
+    let text_cfg = "${curl_cfg_line("url", url)}${req_line}${header_config_lines(headers)}${data_line}${curl_cfg_line("output", out_path)}${curl_cfg_line("dump-header", hdr_path)}${curl_cfg_line("write-out", "%{http_code}")}silent\nshow-error\nlocation\nmax-redirs = \"5\"\nconnect-timeout = \"10\"\n${curl_cfg_line("max-time", "${max_sec}")}${curl_cfg_line("max-filesize", "${max_i64(max_bytes, 1024)}")}"
+    if !write_private_file(cfg_path, std.bytes.of_str(text_cfg)) { fail Error.Http { message: "cannot write curl config" } }
+
+    let cmd = std.sys.command(curl_executable())
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, cfg_path.clone())
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match spawned {
+        .Err(_) => fail Error.Http { message: "cannot start system curl" }
+        .Ok(c) => {
+            c.close_stdin()
+            let limit_ms = if timeout_ms > 0 { timeout_ms } else { 30000 }
+            let started = std.perf.now_ns()
+            let budget_ns = limit_ms.to_u64() * 1_000_000u64
+            loop {
+                let step: Result<Option<std.sys.Exit>, std.sys.IoError> = try { c.wait_within(50_000_000u64)? }
+                match step {
+                    .Err(_) => {
+                        c.abort()
+                        fail Error.Http { message: "curl wait failed" }
+                    }
+                    .Ok(done) => {
+                        on_progress(file_len_of(out_path))
+                        if done is .Some(_) { break }
+                        if watch_id != 0 && cancel_wanted(cancel, watch_id) {
+                            c.abort()
+                            fail Error.Stopped { message: "已取消" }
+                        }
+                        if std.perf.now_ns() - started > budget_ns {
+                            c.abort()
+                            fail Error.Http { message: "request timed out after ${limit_ms} ms" }
+                        }
+                    }
+                }
+            }
+            let closed: Result<std.sys.Output, std.sys.IoError> = try { c.close()? }
+            match closed {
+                .Err(_) => fail Error.Http { message: "curl close failed" }
+                .Ok(output) => {
+                    on_progress(file_len_of(out_path))
+                    let ec = exit_code_of(output.status)
+                    if ec != 0 {
+                        let err_txt = output.stderr.trim()
+                        let short = if err_txt.len() > 300 { err_txt[0..err_txt.floor_char_boundary(300)].clone() } else { err_txt }
+                        fail Error.Http { message: "curl failed (${ec}): $short" }
+                    }
+                    let status = std.num.parse_i64(output.stdout.trim()) ?? 0
+                    let raw_hdr = read_limited_text(hdr_path, 1048576)
+                    if !dest.is_empty() {
+                        if status >= 200 && status < 300 && file_len_of(out_path) > 0 {
+                            publish_download(out_path, dest)?
+                        }
+                        return HttpReply { status, headers: raw_hdr, body: "", cookies: cookies_from_raw_headers(raw_hdr) }
+                    }
+                    let body_bytes = std.sys.Fs.read_regular_bounded(out_path, 16 * 1024 * 1024) catch {
+                        _ => fail Error.Http { message: "HTTP response body missing or larger than 16 MiB" }
+                    }
+                    let body_str = std.text.from_utf8_lossy(body_bytes.view_of())
+                    HttpReply { status, headers: raw_hdr, body: body_str, cookies: cookies_from_raw_headers(raw_hdr) }
+                }
+            }
+        }
+    }
+}
+
+pub fn http_call(method: str, url: str, headers: [Header], body: str, timeout_ms: i64) -> HttpReply needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let cancel: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer cancel.release()
+    curl_exec(method, url, headers, body, timeout_ms, 16 * 1024 * 1024, "", cancel, 0, { _ => {} })?
+}
+
+pub fn http_call_watch(method: str, url: str, headers: [Header], body: str, timeout_ms: i64, cancel: std.sync.Channel<u64>, watch_id: u64) -> HttpReply needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    curl_exec(method, url, headers, body, timeout_ms, 16 * 1024 * 1024, "", cancel, watch_id, { _ => {} })?
+}
+
+fn publish_download(src: str, dest: str) needs { std.sys.Fs } fails { Error } {
+    let _ = try std.sys.Fs.remove(dest)
+    match try std.sys.Fs.rename(src, dest) {
+        .Ok(_) => {}
+        .Err(_) => {
+            let copied = std.sys.Fs.copy_file(src, dest) catch { _ => 0u64 }
+            if copied == 0 { fail Error.Http { message: "cannot save downloaded file to destination" } }
+        }
+    }
+}
+
+pub fn download_file(url: str, dest: str, headers: [Header], max_bytes: i64) -> HttpReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let cancel: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer cancel.release()
+    download_file_watch(url, dest, headers, max_bytes, cancel, 0, { _ => {} })?
+}
+
+pub fn download_file_watch(url: str, dest: str, headers: [Header], max_bytes: i64, cancel: std.sync.Channel<u64>, watch_id: u64, on_progress: |u64| -> () from { on_progress }) -> HttpReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    for attempt in 0..3u64 {
+        let r: Result<HttpReply, Error> = try curl_exec("GET", url, headers, "", 3600000, max_bytes, dest, cancel, watch_id, on_progress)
+        match r {
+            .Ok(reply) => {
+                if reply.status >= 200 && reply.status < 300 { return reply }
+                if (reply.status != 429 && reply.status < 500) || attempt >= 2u64 {
+                    fail Error.Http { message: "download HTTP ${reply.status}" }
+                }
+            }
+            .Err(e) => {
+                if is_stopped_error(e) || attempt >= 2u64 { fail e }
+            }
+        }
+        // Short backoff before retrying transient CDN EOF resets (curl 18) / 429 / 5xx.
+        std.time.sleep(std.time.millis(if attempt == 0u64 { 200 } else { 600 }))
+    }
+    fail Error.Http { message: "download failed after retries" }
+}
+
+/// Runs an external command with `IoChild`: writes all stdin (BrokenPipe-safe), closes stdin,
+/// drains/waits with timeout and cancellation, aborting the whole process group on failure.
+pub fn command_call(program: str, args: [str], input: str, timeout_ms: i64, cancel: std.sync.Channel<u64>, watch_id: u64) -> CommandReply needs { std.sys.Process } {
+    let timeout = if timeout_ms > 0 { timeout_ms } else { 5000 }
+    if program.trim().is_empty() { return CommandReply { error: "command program is empty", timeout_ms: timeout } }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match spawned {
+        .Err(e) => CommandReply { error: "cannot start command: $e", timeout_ms: timeout }
+        .Ok(c) => {
+            let input_bytes = std.bytes.of_str(input)
+            let wrote: Result<(), std.sys.IoError> = try { c.write_all(input_bytes)? }
+            match wrote {
+                .Err(err) => {
+                    let broken = match err { std.sys.IoError { kind, .. } => kind is .BrokenPipe }
+                    c.close_stdin()
+                    c.abort()
+                    CommandReply { ok: false, stdin_broken: broken, error: if broken { "signer exited without reading the request" } else { "signer stdin write failed" }, timeout_ms: timeout }
+                }
+                .Ok(_) => {
+                    c.close_stdin()
+                    let started = std.perf.now_ns()
+                    let budget_ns = timeout.to_u64() * 1_000_000u64
+                    loop {
+                        let step: Result<Option<std.sys.Exit>, std.sys.IoError> = try { c.wait_within(25_000_000u64)? }
+                        match step {
+                            .Err(_) => {
+                                c.abort()
+                                return CommandReply { error: "command wait failed", timeout_ms: timeout }
+                            }
+                            .Ok(done) => {
+                                if done is .Some(_) { break }
+                                if watch_id != 0 && cancel_wanted(cancel, watch_id) {
+                                    c.abort()
+                                    return CommandReply { stopped: true, error: "stopped", timeout_ms: timeout }
+                                }
+                                if std.perf.now_ns() - started > budget_ns {
+                                    c.abort()
+                                    return CommandReply { timed_out: true, timeout_ms: timeout, error: "command timed out" }
+                                }
+                            }
+                        }
+                    }
+                    match try c.close() {
+                        .Err(_) => CommandReply { error: "command close failed", timeout_ms: timeout }
+                        .Ok(out) => CommandReply {
+                            ok: true, exit_code: exit_code_of(out.status), stdout: out.stdout, stderr: out.stderr, timeout_ms: timeout,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn command_call_plain(program: str, args: [str], input: str, timeout_ms: i64) -> CommandReply needs { std.sys.Process } {
+    let cancel: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer cancel.release()
+    command_call(program, args, input, timeout_ms, cancel, 0)
+}
