@@ -632,9 +632,63 @@ priv fn drop_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     tasks_left(mut s)
 }
 
-/// Starts the next download when no other request runs: its link is asked and downloaded as a play's is, then save_download keeps the file. A song
-/// that cannot start has failed, which the user is told, and the next one is tried. True when a download started.
+/// The song file of a download, which comes beside the other requests, and what play_song knew of its song by then.
+pub struct Fetch {
+    get: lxsdk.SongFile
+    path: str
+    song: Option<lxsdk.Song>
+    of: Option<lxsdk.Song>
+    why: str
+    copy_next: u64
+    from: str
+    tries: Vec<str>
+    fails: Vec<str>
+}
+
+/// Starts the file of a download at `url` beside the other requests: the pages and a song to play do not wait for it. end_file goes on with it. False
+/// when it has to come as any other request does: without the folder of songs, or when nothing could start.
+pub fn begin_file(mut s: State, url: str) -> bool needs { lxsdk.Native } {
+    if !s.saving || s.songs_dir.is_empty() { return false }
+    // Like a song on its way to play (begin_stream), which the next start rids of what is left.
+    let name = "${std.perf.now_ns()}.part"
+    let .Some(get) = lxsdk.begin_song(s.songs_dir, url, name) else { return false }
+    let path = std.path.join(s.songs_dir, name)
+    s.fetch = .Some(Fetch { get, path, song: s.play_hit.clone(), of: s.play_for.clone(), why: s.play_why.clone(), copy_next: s.copy_next, from: s.play_from.clone(), tries: s.play_tries.clone(), fails: s.play_fails.clone() })
+    s.saving = false
+    play_done(mut s, "")
+}
+
+/// Goes on with the download whose file is there, or did not come, once no other request runs: it is saved, or had from elsewhere. One that was held
+/// back or given up ends at once. True when a request started.
+pub fn end_file(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    let .Some(f) = s.fetch.clone() else { return false }
+    let (state, left) = (f.get.state(), task_in(s, .Running) is .None)
+    if !left && (s.job != 0 || state is .Coming) { return false }
+    f.get.end()
+    s.fetch = .None
+    s.local.got = 0
+    s.local.whole = 0
+    if left {
+        if state is .Whole { remove_song(f.path) }
+        return false
+    }
+    s.job = 10
+    s.saving = true
+    s.play_hit = f.song
+    s.play_for = f.of
+    s.play_why = f.why
+    s.copy_next = f.copy_next
+    s.play_from = f.from
+    s.play_tries = f.tries
+    s.play_fails = f.fails
+    let _ = if state is .Failed { message } { attempt_failed(mut s, t(s.lang, "下载", "Download"), message) } else { save_download(mut s, f.path) }
+    s.job != 0
+}
+
+/// Starts the next download when no other request runs: its link is asked as a play's is, its file comes beside the other requests (begin_file), and
+/// then save_download keeps it. A song that cannot start has failed, which the user is told, and the next one is tried. True when a download started.
 pub fn next_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
+    if s.fetch is .Some(_) { return false }
     if s.job == 0 && task_in(s, .Waiting) is .Some(_) { drop_saved(mut s) }
     while s.job == 0 && task_in(s, .Waiting) is .Some(i) {
         s.downloads[i].state = .Running
@@ -728,7 +782,7 @@ priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, pla
     let ext = audio_ext(read ?? [])
     // "mp3" is also what audio_ext gives for bytes it does not know, so the decoder says whether the file is one.
     let is_song = ext != "mp3" || (try playback.file_info(path)).is_ok()
-    let _ = lxsdk.delete_file(path)
+    remove_song(path)
     let .Some(bytes) = read else { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "读不到下载的文件。", "The downloaded file cannot be read.")) }
     if !is_song { return attempt_failed(mut s, t(s.lang, "保存", "Save"), t(s.lang, "下载到的不是音乐文件，没有保存。", "The download is not a music file and was not saved.")) }
     let .Some(song) = asked_song(s) else { return play_done(mut s, "") }

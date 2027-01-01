@@ -44,6 +44,7 @@ priv fn runs(mut s: State, done: |State| -> bool) -> bool needs { lxsdk.Native, 
         tick(mut s)
         if s.job != 0 { let _ = poll_sources(mut s) }
         tend_stream(mut s)
+        let _ = end_file(mut s)
         if done(s) { return true }
         playback.sleep_ms(10)
     }
@@ -207,6 +208,75 @@ test "a song that is left takes its download with it, before it plays and after,
         assert runs(mut s, |s| s.streams)
         tidy_up(mut s)
         assert std.sys.Fs.list(t.path())?.is_empty()
+        finish(mut s)
+    }
+}
+
+/// A song that has no words or cover to ask for, to be downloaded.
+priv fn plain_song(name: str) -> lxsdk.Song { lxsdk.Song { platform: "fs", ..dav_song(name) } }
+
+/// The link of the first download in line was `url`.
+priv fn saves_from(mut s: State, url: str) needs { lxsdk.Native } {
+    s.downloads[0].state = .Running
+    s.saving = true
+    s.play_hit = .Some(song_of_track(s.downloads[0].track))
+    s.play_fails = ["甲（取地址：没有）"]
+    s.job = 20
+    assert fetch_link(mut s, url) && s.job == 0 && !s.saving && s.play_hit is .None && s.play_fails.is_empty() && s.fetch is .Some(_)
+}
+
+@tag("sdk-engine")
+test "the file of a download comes beside the other requests: a song plays meanwhile, and one that is held back or breaks off leaves nothing" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (at, song, songs, kept) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}", six_seconds()?, std.path.join(t.path(), "songs"), std.path.join(t.path(), "下载"))
+        let s = State { songs_dir: open_songs(songs), download_dir: kept.clone(), queue: Queue { tracks: [track_of_song(platform_song("a"))], at: .Some(0) } }
+        s.out = .Some(playback.Engine.offline(44100)?)
+        for name in ["one", "two"] { s.downloads.push(Task { track: track_of_song(plain_song(name)) }) }
+
+        saves_from(mut s, "$at/one.wav")
+        let first = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move first)
+        answers(first, song.len())?
+        std.sys.Net.send(first, song[0..300_000])?
+        come_from(mut s, "$at/a.wav")
+        serve(door, "HTTP/1.1 200 OK\r\nContent-Length: ${song.len()}\r\n\r\n", song)?
+        assert runs(mut s, |s| s.playing && s.stream is .None) && s.fetch is .Some(_) && !next_download(mut s)
+        look_task(mut s)
+        assert s.local.got > 250_000 && s.local.got <= 300_000 && s.local.whole == song.len()
+        std.sys.Net.send(first, song[300_000..song.len()])?
+        assert runs(mut s, |s| s.fetch is .None) && s.downloads.len() == 1 && toasts_said(s) == "下载完成" && s.playing
+        assert std.sys.Fs.read(std.path.join(kept, "one.wav"))? == song && s.local.got == 0
+
+        // Another request goes on when a download is held back.
+        saves_from(mut s, "$at/two.wav")
+        let second = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move second)
+        answers(second, song.len())?
+        std.sys.Net.send(second, song[0..300_000])?
+        s.play_hit = .Some(platform_song("b"))
+        take_task(mut s, .PauseAll)
+        assert s.play_hit is .Some(_)
+        s.play_hit = .None
+        assert !end_file(mut s) && s.fetch is .None && s.downloads[0].state is .Paused
+        for _ in 0..200 { if lxsdk.songs_run() { playback.sleep_ms(10) } }
+        assert std.sys.Fs.list(songs)?.len() == 1 && std.sys.Fs.list(kept)?.len() == 1
+
+        // What its sources said before is told with the reason at the end.
+        saves_from(mut s, "$at/two.wav")
+        serve(door, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", song[0..0])?
+        assert runs(mut s, |s| s.downloads[0].state is .Failed) && s.job == 0 && !s.saving
+        assert s.downloads[0].why == "下载失败：甲（取地址：没有）；内置5sing（下载：服务器没有给出这个文件）"
+
+        // The end of the app waits until no curl runs any more, of a song nothing of which has come as well.
+        unload(mut s)
+        saves_from(mut s, "$at/two.wav")
+        come_from(mut s, "$at/a.wav")
+        tidy_up(mut s)
+        assert !lxsdk.songs_run() && std.sys.Fs.list(songs)?.len() == 1
         finish(mut s)
     }
 }
