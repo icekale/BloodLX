@@ -117,6 +117,8 @@ pub enum Msg {
     LyricSize(u64)
     /// The settings switch for a lyric line's translation.
     ToggleTranslation
+    /// The settings switch for the library of word-timed lyrics.
+    ToggleWordLibrary
     /// Settings: equalizer band `u64` set to this gain in dB, and all ten back to 0.
     SetEq(u64, f32)
     ResetEq
@@ -283,6 +285,9 @@ pub struct State {
     pub skips: u64 = 0
     /// Whether a lyric line shows its translation under it, on the lyric tab and the stage.
     pub show_translation: bool = true
+    /// Whether the word-timed lyrics that people give away are looked up for NetEase's songs (begin_library), and the songs asked for in this run.
+    pub word_library: bool = true
+    pub library_asked: Set<str> = Set.new()
     /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set on the play page and in the settings.
     pub lyric_size: u64 = LYRIC_SIZE
     /// Whether the colours behind the play page move, and whether the progress is drawn as a wave; else it is a plain bar.
@@ -328,7 +333,8 @@ pub struct State {
     /// Whether the song that plays has a readable .lrc file beside it; that lyric wins over the online one.
     pub lrc_local: bool = false
     /// What the request beside that one (lxsdk.EXTRAS) is for: 0 none, 3 the search for a song's online lyric, 4 that lyric, 5 the search for a song's
-    /// picture, 6 the address of that picture, 7 the lyric of a Soda song; the platform it was started on, and the song it is for.
+    /// picture, 6 the address of that picture, 7 the own lyric of a Soda or NetEase song, 8 the word-timed one of the library, 9 songs whose words the user may choose; the platform it was
+    /// started on, and the song it is for.
     pub extras_job: u64 = 0
     pub job_platform: str = "kw"
     pub extras_for: Track = Track { id: "", name: "" }
@@ -339,10 +345,18 @@ pub struct State {
     /// The online lyric of each song played with no .lrc beside it, by song_key, for the session.
     /// shortcut: not kept across runs, so a song is searched again when the app starts; upgrade when a cache file exists.
     pub online: Map<str, OnlineLyric> = Map.new()
+    /// The songs of the platforms whose words the user chose for a song, by its key, and whether one was chosen just now or given up (new_words).
+    pub picks: Map<str, Track> = Map.new()
+    pub words_new: bool = false
+    /// The songs the menu offers the words of (show_hits).
+    pub word_hits: Vec<Track> = []
     /// The songs whose cover was looked for online in this run, by song_key.
     pub cover_looked: Set<str> = Set.new()
     /// The covers of rows, cards and the play page, by address (pics.blood).
     pub pics: Pics = Pics {}
+    /// What happens while songs are fetched and played (log.blood), and the output as the log last had it.
+    pub log: Log = Log {}
+    pub log_output: str = ""
     /// What shows of the page through the strip and the player bar (frost.blood).
     pub frost: Frost = Frost {}
     /// The play page lies over the window.
@@ -671,6 +685,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Stay => {}
         .LyricSize(n) => s.lyric_size = std.num.clamp(n, LYRIC_MIN, LYRIC_MAX)
         .ToggleTranslation => s.show_translation = !s.show_translation
+        .ToggleWordLibrary => s.word_library = !s.word_library
         .SetEq(b, db) => set_eq(mut s, b, db)
         .ResetEq => reset_eq(mut s)
         .OpenList(i) => if s.page == .Mine && s.mine_open == i && s.trail.is_empty() { uncover(mut s) } else { open_list(mut s, i) }
@@ -684,12 +699,14 @@ priv fn loaded(s: State) -> bool { s.song is .Some(_) }
 priv fn report(mut s: State, err: playback.Error) {
     s.playing = false
     s.problem = t(s.lang, "输出设备打不开，这首歌无法播放。", "The output device could not be opened, so this song cannot play.")
+    log_line(mut s, s.problem.clone())
 }
 
 /// Shows that the song's file could not be opened as audio: its format is not supported, or the file cannot be read.
 priv fn report_format(mut s: State) {
     s.playing = false
     s.problem = t(s.lang, "这首歌的格式暂不支持，或文件无法读取。", "This song's format is not supported, or the file could not be read.")
+    if s.queue.current() is .Some(now) { log_line(mut s, "${log_name(s, now)}：${s.problem}") }
 }
 
 /// A play button was pressed with no song to start: the status line says so.
@@ -767,6 +784,7 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
                     s.song = .Some(snd)
                     s.playing = true
                     s.problem = ""
+                    if s.queue.current() is .Some(now) { log_line(mut s, t(s.lang, "开始播放 ${log_name(s, now)}，${quality_words(s.quality, s.lang)}", "Playing ${log_name(s, now)}, ${quality_words(s.quality, s.lang)}")) }
                 }
                 .Err(err) => {
                     snd.close()
@@ -895,6 +913,7 @@ priv fn start_track(mut s: State) needs { playback.Native } {
                 // A saved online song keeps no file: the frame asks for its link (begin_replay), and it plays once downloaded.
                 s.playing = false
                 s.problem = t(s.lang, "正在取这首歌…", "Getting this song…")
+                log_line(mut s, t(s.lang, "要播放 ${log_name(s, track)}，先取地址", "To play ${log_name(s, track)}, its address comes first"))
                 if coming(s) == .Some(track.id) { s.replay = s.queue.at } else { s.replay_wait = s.queue.at }
                 return
             }
@@ -911,6 +930,10 @@ priv fn start_track(mut s: State) needs { playback.Native } {
             let out = s.out.take()
             match try output_for(out, s.exclusive, track.path) {
                 .Ok(engine) => {
+                    let way = if engine.is_exclusive() { t(s.lang, "独占", "exclusive") } else if engine.fell_back() { t(s.lang, "共享（独占打不开）", "shared (exclusive did not open)") } else { t(s.lang, "共享", "shared") }
+                    let output = t(s.lang, "输出设备 ${engine.rate()} Hz，$way", "Output ${engine.rate()} Hz, $way")
+                    if output != s.log_output { log_line(mut s, output) }
+                    s.log_output = output
                     load_and_play(mut s, move engine, track.path)
                     // Recorded once it plays, with the length it has now.
                     if loaded(s) {
@@ -1240,6 +1263,7 @@ priv fn look_output(mut s: State) needs { playback.Native } {
     s.still = if s.playing && s.song is .Some(_) && s.out is .Some(e) && e.stopped() { s.still + 1 } else { 0 }
     if s.still < 5 { return }
     s.still = 0
+    log_line(mut s, t(s.lang, "输出设备停了，重新打开", "The output stopped and is opened again"))
     let stood = s.position_ms
     unload(mut s)
     s.position_ms = stood
@@ -1517,7 +1541,7 @@ priv fn tell_time(mut s: State) needs { std.sys.Clock } {
 priv fn begin_next(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     tend_ahead(mut s)
     let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_want(mut s) || begin_ahead(mut s) || next_download(mut s) || begin_update(mut s)
-    let _ = begin_online(mut s) || begin_online_cover(mut s)
+    let _ = begin_hits(mut s) || begin_online(mut s) || begin_online_cover(mut s) || begin_library(mut s)
 }
 
 /// What the window does with a message: `update`, and what needs the window, the network or the clock.
@@ -1642,7 +1666,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     // A press, a key or the wheel takes the hint away until the pointer comes to a button again.
     match msg {
-        .Hint(_, _, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_)) | .Now(.Light(_, _)) | .Now(.Wall(.Over(_))) => {}
+        .Hint(_, _, _, _, _, _) | .HintShow(_) | .HintOff | .Tick(_) | .Poll | .Beat | .Pane(_, .Over(_)) | .Pane(_, .Rest(_)) | .Pane(_, .Out) | .Pane(_, .Fits(_)) | .Now(.Peek(_, _)) | .Now(.Light(_, _)) | .Now(.Wall(.Over(_))) => {}
         .Layer(.Hold(_)) | .Layer(.ToastOver(_)) | .Daily(.Over(_)) | .Daily(.Out) | .Prefs(.Over(_, _, _)) | .Find(.At(_)) | .Find(.Rest(_)) => {}
         _ => {
             st.hint.shown = false
@@ -1878,6 +1902,7 @@ pub fn main() -> u8 {
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
             let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+            log_line(mut s, "BloodLX $VERSION, ${match std.os.target() { .Windows => "Windows", .MacOs => "macOS", _ => "Linux" }}")
             s.songs_dir = open_songs(std.path.join(config_dir(), "songs"))
             let (covers, songs, most) = (std.path.join(config_dir(), "covers"), s.songs_dir.clone(), s.cache_mb)
             let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
@@ -2008,6 +2033,7 @@ pub fn main() -> u8 {
                             ui.Window.set_visible(mut sh, false)
                             break
                         }
+                        write_log(mut s.log, std.path.join(config_dir(), "logs"))
                         decode_on(mut s)
                         if cloud_tick(mut s, config_dir()) { scene.invalidate() }
                         if sync_tick(mut s, config_dir(), ui.WindowHost.now_ns()) { scene.invalidate() }
