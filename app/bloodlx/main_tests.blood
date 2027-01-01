@@ -32,6 +32,67 @@ test "play button starts the song, and presses after that pause and resume it" {
     }
 }
 
+/// The loudest sample of each of the next `blocks` blocks of 512 frames the offline output makes.
+priv fn loud(mut s: State, blocks: u64) -> Vec<f32> needs { playback.Native } fails { playback.Error } {
+    let most: Vec<f32> = Vec.new()
+    match s.out.take() {
+        .Some(e) => {
+            for _ in 0..blocks {
+                let buf: Vec<f32> = Vec.filled(1024, 0.0)
+                e.read(mut buf)?
+                let top: f32 = 0.0
+                for x in buf { top = std.num.max(top, x) }
+                most.push(top)
+            }
+            s.out = .Some(e)
+        }
+        .None => {}
+    }
+    most
+}
+
+test "a pause fades the music out and playing on fades it in; with that off both are at once" {
+    provide { playback.Native } {
+        for fades in [true, false] {
+            let s = with_two()?
+            s.fades = fades
+            update(mut s, .PlayAt(0))
+            // A song started at its beginning is there at once.
+            let full = loud(mut s, 2)?[0]
+            assert full > 0.1
+            update(mut s, .Toggle)
+            assert !s.playing
+            // 750 ms are 70 of these blocks, and half of the way is half as loud.
+            let down = loud(mut s, 72)?
+            if fades { assert down[0] > 0.95 * full && down[34] > 0.4 * full && down[34] < 0.6 * full && down[68] > 0.0 } else { assert down[0] == 0.0 }
+            assert down[71] == 0.0
+            update(mut s, .Toggle)
+            assert s.playing
+            // 500 ms are 46.
+            let up = loud(mut s, 12)?
+            if fades { assert up[0] < 0.05 * full && up[11] > 0.1 * full && up[11] < 0.3 * full } else { assert up[0] > 0.95 * full }
+            finish(mut s)
+        }
+    }
+}
+
+test "a song that starts where its bar was moved to fades in there" {
+    provide { playback.Native } {
+        for fades in [true, false] {
+            let s = with_two()?
+            s.fades = fades
+            s.queue.at = .Some(0)
+            s.position_ms = 500
+            update(mut s, .Toggle)
+            let up = loud(mut s, 12)?
+            if fades { assert up[0] < 0.05 && up[11] > up[0] && up[11] < 0.1 } else { assert up[0] > 0.1 }
+            update(mut s, .Tick(s.timer))
+            assert s.position_ms >= 620 && s.position_ms <= 630
+            finish(mut s)
+        }
+    }
+}
+
 test "play button does nothing without songs, and says so" {
     provide { playback.Native } {
         let s = State {}

@@ -64,6 +64,15 @@ typedef struct {
     uint64_t buf_start;
     uint64_t buf_len;
     int eof;
+    /* The song's level, on top of its volume: 1 while it plays, 0 while it is paused, and on its way there for as long as play or pause asked.
+     * They leave an order for the audio thread: bit 32 is the level to go to, the low 32 bits are the frames the way from one end to the other
+     * takes, and the bits above count the orders. */
+    _Atomic uint64_t order;
+    uint64_t taken;     /* the order followed now; this and the rest belong to the audio thread */
+    double level;
+    double from;        /* the level that order found */
+    uint32_t fade_at;
+    uint32_t fade_len;
 } bl_pb_source;
 
 /* Makes input frames [lo, hi] available, dropping those before lo, and reads on until hi is in or the file ends. */
@@ -84,9 +93,8 @@ static void bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
     }
 }
 
-static ma_result bl_pb_src_read(ma_data_source *ds, void *out, ma_uint64 count, ma_uint64 *read) {
-    bl_pb_source *s = (bl_pb_source *)ds;
-    float *o = (float *)out;
+/* The song's next frames as the file has them. Fewer than `count` only at its end. */
+static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma_uint64 *read) {
     uint64_t done = 0;
     while (done < count) {
         if (s->out_len != 0 && s->out_pos >= s->out_len) break;
@@ -138,6 +146,42 @@ static ma_result bl_pb_src_read(ma_data_source *ds, void *out, ma_uint64 count, 
     }
     *read = done;
     return done == 0 ? MA_AT_END : MA_SUCCESS;
+}
+
+/* The next frames at the song's level. Once a pause has made it silent the file is read no further, so the song waits there. */
+static ma_result bl_pb_src_read(ma_data_source *ds, void *out, ma_uint64 count, ma_uint64 *read) {
+    bl_pb_source *s = (bl_pb_source *)ds;
+    float *o = (float *)out;
+    uint64_t order = atomic_load(&s->order);
+    double to = (double)((order >> 32) & 1);
+    if (order != s->taken) {
+        s->taken = order;
+        s->from = s->level;
+        s->fade_at = 0;
+        /* Part of the way already: the rest of the time. */
+        s->fade_len = (uint32_t)((double)(uint32_t)order * fabs(to - s->from));
+        if (s->fade_len == 0) s->level = to;
+    }
+    ma_uint64 got = 0, k = 0;
+    ma_result r = MA_SUCCESS;
+    if (to != 0.0 || s->level != 0.0) r = bl_pb_src_frames(s, o, count, &got);
+    for (; k < got && s->level != to; k++) {
+        s->fade_at++;
+        s->level = s->fade_at == s->fade_len ? to : s->from + (to - s->from) * (0.5 - 0.5 * cos(BL_PB_PI * s->fade_at / s->fade_len));
+        o[2 * k] *= (float)s->level;
+        o[2 * k + 1] *= (float)s->level;
+    }
+    if (to == 0.0) {
+        /* A song that ends on its way to a pause is paused like any other: the end shows when it plays on. */
+        if (got < count) s->level = 0.0;
+        if (s->level == 0.0) {
+            memset(o + 2 * k, 0, (size_t)(count - k) * BL_PB_CHANNELS * sizeof(float));
+            got = count;
+            r = MA_SUCCESS;
+        }
+    }
+    *read = got;
+    return r;
 }
 
 static ma_result bl_pb_src_seek(ma_data_source *ds, ma_uint64 frame) {
@@ -668,9 +712,20 @@ void bl_pb_sound_close(uint64_t h) {
     free(s);
 }
 
-int32_t bl_pb_sound_play(uint64_t h) { return ma_sound_start(&bl_pb_sound_of(h)->sound); }
+/* Sends the song to the level `to`, 1 or 0, in `fade_ms` when that is the whole way, 0 for at once (bl_pb_src_read). */
+static void bl_pb_sound_order(bl_pb_sound *s, uint64_t to, uint32_t fade_ms) {
+    uint64_t count = (atomic_load(&s->source.order) >> 33) + 1;
+    atomic_store(&s->source.order, count << 33 | to << 32 | (uint32_t)((uint64_t)fade_ms * s->rate / 1000));
+}
 
-int32_t bl_pb_sound_pause(uint64_t h) { return ma_sound_stop(&bl_pb_sound_of(h)->sound); }
+int32_t bl_pb_sound_play(uint64_t h, uint32_t fade_ms) {
+    bl_pb_sound *s = bl_pb_sound_of(h);
+    bl_pb_sound_order(s, 1, fade_ms);
+    return ma_sound_start(&s->sound);
+}
+
+/* miniaudio's sound goes on and gets silence. Stopped here, it would leave out the way down. */
+void bl_pb_sound_pause(uint64_t h, uint32_t fade_ms) { bl_pb_sound_order(bl_pb_sound_of(h), 0, fade_ms); }
 
 int32_t bl_pb_sound_seek_ms(uint64_t h, uint64_t ms) {
     bl_pb_sound *s = bl_pb_sound_of(h);
@@ -692,7 +747,10 @@ uint64_t bl_pb_sound_len_ms(uint64_t h) {
     return (uint64_t)length * 1000 / s->rate;
 }
 
-int32_t bl_pb_sound_playing(uint64_t h) { return ma_sound_is_playing(&bl_pb_sound_of(h)->sound) ? 1 : 0; }
+int32_t bl_pb_sound_playing(uint64_t h) {
+    bl_pb_sound *s = bl_pb_sound_of(h);
+    return ((atomic_load(&s->source.order) >> 32) & 1) && ma_sound_is_playing(&s->sound) ? 1 : 0;
+}
 
 int32_t bl_pb_sound_at_end(uint64_t h) { return ma_sound_at_end(&bl_pb_sound_of(h)->sound) ? 1 : 0; }
 
