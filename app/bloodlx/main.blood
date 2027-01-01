@@ -82,6 +82,8 @@ pub enum Msg {
     ToggleExclusive
     /// Settings: the look picked. It shows at once.
     SetTheme(ThemeMode)
+    /// The system says that its own look has changed.
+    SystemLook
     /// Settings: the interface language picked. It shows at once.
     SetLang(Lang)
     /// Opens the settings page at its sources.
@@ -323,6 +325,8 @@ pub struct State {
     pub sources: Vec<Source> = Vec.new()
     /// Whether the sources changed since they were saved; the window loop saves them.
     pub sources_dirty: bool = false
+    /// As config_off, for the file of the sources.
+    pub sources_off: bool = false
     pub source_path: str = ""
     pub source_note: str = ""
     /// The source read and checked: its handshake is on its way (job 8), then it waits to be installed; None when none is.
@@ -574,6 +578,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Tick(_) => tick(mut s)
         .ToggleExclusive => toggle_exclusive(mut s)
         .SetTheme(m) => s.theme = m
+        .SystemLook => {}
         .SetLang(l) => {
             s.lang = l
             // The lines on the screen were written in the other language: they go, and the next action writes them again.
@@ -727,10 +732,10 @@ priv fn remember_length(mut s: State) {
     match s.queue.at {
         .Some(i) => {
             s.queue.tracks[i].interval_ms = s.length_ms
-            let (path, id) = (s.queue.tracks[i].path.clone(), s.queue.tracks[i].id.clone())
-            for k in 0..s.library.len() { if s.library[k].path == path { s.library[k].interval_ms = s.length_ms } }
-            for k in 0..s.local.saved.len() { if s.local.saved[k].path == path { s.local.saved[k].interval_ms = s.length_ms } }
-            for k in 0..s.local.opened.len() { if s.local.opened[k].path == path { s.local.opened[k].interval_ms = s.length_ms } }
+            let id = s.queue.tracks[i].id.clone()
+            for k in 0..s.library.len() { if s.library[k].id == id { s.library[k].interval_ms = s.length_ms } }
+            for k in 0..s.local.saved.len() { if s.local.saved[k].id == id { s.local.saved[k].interval_ms = s.length_ms } }
+            for k in 0..s.local.opened.len() { if s.local.opened[k].id == id { s.local.opened[k].interval_ms = s.length_ms } }
             for k in 0..s.remote.songs.len() { if s.remote.songs[k].id == id { s.remote.songs[k].interval_ms = s.length_ms } }
         }
         .None => {}
@@ -758,8 +763,9 @@ pub fn start_current(mut s: State) needs { playback.Native } {
 }
 
 /// Plays the song at the queue's place, from where its bar was moved to when it was not loaded yet (seek_to_ms). Any other song on its way or waiting
-/// is left, so it cannot play over this one.
+/// is left, and so is a playlist whose play button was pressed before (play_head), so neither can play over this one.
 priv fn start_from_bar(mut s: State) needs { playback.Native } {
+    s.net.play = .None
     // The song already on its way goes on when it is started again (start_track).
     if !(s.queue.current() is .Some(t) && needs_link(t) && coming(s) == .Some(t.id)) { leave_play(mut s) }
     s.skips = 0
@@ -909,6 +915,8 @@ pub const MEDIA_NEXT: u32 = 2
 pub const MEDIA_PREV: u32 = 3
 /// No key has this id: it is posted to wake the window's loop, once at start and when paths come in from outside.
 pub const WAKE: u32 = 4
+/// Nor this one: app/tray posts it when the system's look has changed.
+pub const LOOK: u32 = 5
 
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓, Page Up, Page Down, Home and
 /// End scroll the page, and on the play page ↑ and ↓ move the volume 5%. Ctrl+A ticks all songs of the page, and Escape ends the ticking.
@@ -1407,10 +1415,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     match msg.clone() {
         .SetLang(l) => tray.set_english(l is .En)
         .Prefs(.ToTray(on)) => tray.set_hides(on)
-        .SetTheme(m) => {
-            st.is_dark = resolve_dark(m)
-            let _ = ui.WindowHost.set_theme(host, if st.is_dark { 0u64 } else { 1u64 })
-        }
+        .SetTheme(_) | .SystemLook => st.is_dark = resolve_dark(st.theme)
         .Prefs(.Side(i)) => tray.set_acrylic(i == 1)
         .MoveWindow => tray.drag()
         .PickMusicDir => {
@@ -1674,7 +1679,6 @@ pub fn main() -> u8 {
     s.prefs.dialogs = has_dialogs()
     // A failure here shows later, when a save cannot be written.
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
-    s.sources = provide { std.sys.Host } { load_saved() }
     // Without a seed of its own, each run shuffles in the same order.
     let random = provide { std.sys.Host } { try std.sys.Random.bytes(8) }
     if random is .Ok(bytes) {
@@ -1684,6 +1688,7 @@ pub fn main() -> u8 {
         s.queue.seed = seed | 1
     }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
+    provide { std.sys.Host } { load_sources(sources_file(), mut s) }
     // A folder given on the command line is the library; the saved music folder and the files opened before only fill in when there is none.
     if dir.is_empty() {
         set_library(mut s, Vec.new())
@@ -1746,7 +1751,14 @@ pub fn main() -> u8 {
                     let wanted: Vec<Wanted> = Vec.new()
                     let moving = false
                     let lettered = ""
+                    let dark = s.is_dark
                     loop {
+                        // The window is dark under the play page too, for its buttons, and the material of the sidebar with it: it turns light before the
+                        // picture that lets the material through, and dark after the one that no longer does (see_through).
+                        if dark && !s.is_dark && !s.now.dark {
+                            dark = false
+                            let _ = ui.WindowHost.set_theme(host, 1u64)
+                        }
                         if s.lyric_font != lettered {
                             lettered = s.lyric_font.clone()
                             s.lettered = !lettered.is_empty() && set_lyric_font(mut sh, lettered)
@@ -1775,6 +1787,10 @@ pub fn main() -> u8 {
                             if frost_step(mut s, scene, host) { scene.invalidate() }
                         }
                         moving = more
+                        if !dark && (s.is_dark || s.now.dark) {
+                            dark = true
+                            let _ = ui.WindowHost.set_theme(host, 0u64)
+                        }
                         let _ = sh.set_cursor(pointer_on(scene))
                         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
                         let came_in = sh.poll_window(16u64, mut into, mut scene, ui.OutlineText {})

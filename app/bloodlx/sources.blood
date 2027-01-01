@@ -187,13 +187,11 @@ priv fn sources_file() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "sources.json")
 }
 
-/// The sources saved by the last run; none when there is no file yet.
-pub fn load_saved() -> Vec<Source> needs { std.sys.Fs, std.sys.Env } {
-    load_sources(sources_file())
-}
-
-/// Writes the sources to `path` as JSON, creating its folder. False when the file cannot be written.
-pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
+/// Writes the sources to `path` as JSON, creating its folder. False when the file cannot be written, or holds sources that could not be read
+/// (sources_off).
+pub fn save_sources(path: str, s: State) -> bool needs { std.sys.Fs } {
+    if s.sources_off { return false }
+    let sources = s.sources.clone()
     let items = ""
     for i in 0..sources.len() {
         let offers = ""
@@ -213,17 +211,20 @@ pub fn save_sources(path: str, sources: [Source]) -> bool needs { std.sys.Fs } {
     write_json(path, "[$items]")
 }
 
-/// The sources in `path`, as save_sources wrote them; none when the file is missing or is not a list of sources. A file that cannot be read
-/// is set aside.
-/// shortcut: nothing says that the list was damaged, upgrade when the settings page can.
-pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
-    let out: Vec<Source> = Vec.new()
-    if (try std.sys.Fs.exists(path)) == .Ok(false) { return out }
+/// Takes the sources in `path`, as save_sources wrote them; none when the file is missing or is not a list of sources. A file that cannot be read
+/// is set aside, and the settings and the player bar say so.
+pub fn load_sources(path: str, mut s: State) needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(path)) == .Ok(false) { return }
     let body: Option<str> = try std.sys.Fs.read_text(path)
     let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(body ?? ""), 64)
     let .Some(doc) = read else {
-        let _ = set_aside(path)
-        return out
+        let kept = set_aside(path)
+        s.sources_off = kept.is_empty()
+        let name = std.path.file_name(if s.sources_off { path } else { kept }) ?? ""
+        s.source_note = if s.sources_off { t(s.lang, "音源列表读不了，这次对音源的更改不会保存：$name", "$name cannot be read; changes to the sources are not saved this time.") }
+            else { t(s.lang, "音源列表损坏，请重新导入音源。原文件改名为 $name", "The list of sources was damaged; import them again. Old file: $name") }
+        if s.problem.is_empty() { s.problem = s.source_note.clone() }
+        return
     }
     let more = true
     let i: u64 = 0
@@ -231,7 +232,7 @@ pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
         match try doc.at(i) {
             .Ok(item) => {
                 match source_of(item) {
-                    .Some(src) => out.push(src)
+                    .Some(src) => s.sources.push(src)
                     .None => {}
                 }
                 i += 1
@@ -239,7 +240,6 @@ pub fn load_sources(path: str) -> Vec<Source> needs { std.sys.Fs } {
             .Err(_) => more = false
         }
     }
-    out
 }
 
 /// One saved source; none when it has no path.
@@ -276,7 +276,7 @@ priv fn offers_json(v: std.json.Value) -> Vec<lxsdk.Offer> {
 
 /// Saves the sources, so the next start has them without importing again. A failure is said on the sources page.
 pub fn persist(mut s: State) needs { std.sys.Fs, std.sys.Env } {
-    let saved = save_sources(sources_file(), s.sources)
+    let saved = save_sources(sources_file(), s)
     if !saved { s.source_note = t(s.lang, "音源没有保存下来，下次启动要重新导入。", "The sources were not saved; they must be imported again at the next start.") }
 }
 
