@@ -39,6 +39,7 @@
 
 static BOOL english = FALSE;
 static BOOL added = FALSE;
+static BOOL hides = TRUE;
 static BOOL quitting = FALSE;
 static BOOL acrylic = FALSE;
 static HWND main_hwnd = NULL;
@@ -197,8 +198,8 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         /* The shell restarted and took the icon with it. */
         (void)tray_icon_add();
     }
-    if (msg == WM_CLOSE && added && !quitting) {
-        /* The close button hides the window; the icon brings it back, and the music plays on.
+    if (msg == WM_CLOSE && added && hides && !quitting) {
+        /* The close button hides the window, unless the settings say that it ends the app; the icon brings it back, and the music plays on.
          * shortcut: "added" means the shell took the icon, not that the user keeps it visible; a hidden icon is still one click away in the overflow, upgrade with a check on its visibility. */
         ShowWindow(hwnd, SW_HIDE);
         return 0;
@@ -324,6 +325,10 @@ void bl_tray_set_english(uint32_t en) {
     english = en != 0u;
 }
 
+void bl_tray_set_hides(uint32_t on) {
+    hides = on != 0u;
+}
+
 uint64_t bl_tray_paths_len(void) {
     return paths_len;
 }
@@ -361,6 +366,10 @@ void bl_tray_remove(void) {}
 
 void bl_tray_set_english(uint32_t en) {
     (void)en;
+}
+
+void bl_tray_set_hides(uint32_t on) {
+    (void)on;
 }
 
 uint64_t bl_tray_paths_len(void) {
