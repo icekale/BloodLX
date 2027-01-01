@@ -11,8 +11,6 @@
 #define _DEFAULT_SOURCE /* pread, which plain C17 hides */
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_ENCODING
-/* On a computer without a sound output miniaudio would take its Null device, and the songs would play into nothing without a word. */
-#define MA_NO_NULL
 #include "miniaudio.h"
 
 #include <math.h>
@@ -725,6 +723,10 @@ int32_t bl_pb_exclusive_error(void) { return bl_pb_exclusive_last; }
 static int bl_pb_fail_device = 0;
 void bl_pb_test_fail_device(uint32_t on) { bl_pb_fail_device = on != 0; }
 
+/* On a computer without a sound output miniaudio takes its Null device, and plays into nothing without a word. Tests want that, a listener does not. */
+static int bl_pb_need_output = 0;
+void bl_pb_engine_need_output(void) { bl_pb_need_output = 1; }
+
 int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, uint32_t format, uint64_t *out, uint32_t *flags) {
     *flags = 0;
     if (device && bl_pb_fail_device) return MA_NO_DEVICE;
@@ -782,6 +784,10 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
     }
     if (!e->exclusive) {
         r = bl_pb_device_open(e, 0, ma_format_f32, 0);
+        if (r == MA_SUCCESS && bl_pb_need_output && e->device.pContext->backend == ma_backend_null) {
+            ma_device_uninit(&e->device);
+            r = MA_NO_DEVICE;
+        }
         if (r != MA_SUCCESS) {
             free(e->scratch);
             free(e);
