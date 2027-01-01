@@ -181,3 +181,22 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         s.job = 0u64
     }
 }
+
+test "a play is told to Soda only from a login, never from someone who has none" {
+    // The signing command stands for the request: it runs first, leaves a mark and fails, so nothing goes out.
+    if std.os.target() is .Windows { return }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-told")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (cfg, mark) = (std.path.join(t.path(), "soda.json"), std.path.join(t.path(), "asked"))
+        for cookie in ["", "sessionid=1"] {
+            assert soda.client_save(cfg, soda.Client { command: "/bin/sh", command_args: "-c\ntouch $mark; exit 1", cookie: cookie.clone() })
+            let asks: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+            defer asks.release()
+            let _ = asks.try_send(SodaMiscReq { op: "play_report", body: "{\"track_id\":\"12345\"}", cfg: cfg.clone() })
+            let _ = asks.try_send(SodaMiscReq { stop: true })
+            soda_misc_worker(asks)
+            assert (std.sys.Fs.exists(mark) ?? false) == !cookie.is_empty()
+        }
+    }
+}
