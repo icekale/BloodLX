@@ -331,10 +331,6 @@ pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) {
 
 /// Installs the source waiting for confirmation: it joins the list and is saved. Nothing joins the list without this. True when it joined.
 pub fn install_import(mut s: State) -> bool {
-    if s.job != 0 {
-        s.source_note = t(s.lang, "上一个请求还没有结束，请稍后再安装。", "Another request is still running. Install again when it ends.")
-        return false
-    }
     match s.importing.take() {
         .Some(cand) => {
             if cand.source.offers.is_empty() {
@@ -363,9 +359,11 @@ pub fn cancel_import(mut s: State) {
 
 /// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy;
 /// an LX backup (.lxmc) adds its loved songs and playlists at once.
-/// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why.
+/// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why; while another
+/// request runs, it waits for that (begin_waiting).
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
-    if s.job != 0 {
+    s.import_waits = false
+    if s.job == 8 || s.job == 11 {
         s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
         return false
     }
@@ -375,12 +373,19 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     }
     s.import_step = 1
     let path = s.source_path.trim().clone()
+    // Windows' Explorer copies a path in quotes.
+    if path.len() > 1 && path.starts_with("\"") && path.ends_with("\"") { path = path[1..path.len() - 1].clone() }
     if path.is_empty() {
         s.source_note = t(s.lang, "先输入音源文件、LX 备份的路径或 http(s) 地址。", "Enter the path of a source file or LX backup, or an http(s) address.")
         return false
     }
     if path.ends_with(".lxmc") {
         return import_backup(mut s, path)
+    }
+    if s.job != 0 {
+        s.import_waits = true
+        s.source_note = t(s.lang, "等上一个请求结束后导入…", "The import waits for the request before it…")
+        return false
     }
     // shortcut: the same URL downloads a new copy and imports twice (only paths are compared, and each copy has a new path); upgrade when sources keep their URL.
     if path.starts_with("http://") || path.starts_with("https://") {
@@ -483,14 +488,24 @@ priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native,
     true
 }
 
+/// Starts the import or the self-test that waited for another request, once none runs. True when a request started.
+pub fn begin_waiting(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    if s.job != 0 { return false }
+    if s.import_waits { return begin_import(mut s) }
+    let path = s.check_waits.clone()
+    s.check_waits = ""
+    for i in 0..s.sources.len() { if s.sources[i].path == path { return begin_check(mut s, i) } }
+    false
+}
+
 /// Starts the self-test of the source at `i`, just installed: its link for a fixed song on Kuwo is downloaded, and the file must decode.
-/// False when nothing started, and the note says why; a failure is kept as the source's last error.
+/// False when nothing started: it waits for another request to end (begin_waiting), or the note says why; a failure is kept as the source's last error.
 pub fn begin_check(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
+    let path = s.sources[i].path.clone()
     if s.job != 0 {
-        s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
+        s.check_waits = path
         return false
     }
-    let path = s.sources[i].path.clone()
     // shortcut: only Kuwo has a fixed song here, so a source without Kuwo is not self-tested; upgrade with a fixed song per platform.
     let quality = quality_on(s.sources[i].offers.clone(), "kw", s.play_qualitys.clone())
     if quality.is_empty() {
@@ -730,12 +745,11 @@ pub fn song_of_track(track: Track) -> lxsdk.Song {
 }
 
 /// Starts the online song that waits at the queue's place (start_track set replay_wait), once no request runs; its file is kept on its track
-/// (add_and_play). A play the user has left and a question of a page are stopped, so the wait is short. False when nothing started; the player bar
+/// (add_and_play). A play the user has left and whatever else runs are stopped, so the wait is short. False when nothing started; the player bar
 /// says why.
-/// shortcut: a lyric or cover look-up and a song being saved are not stopped, so the play waits for them; upgrade when one takes long.
 pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
     if s.job != 0 {
-        if play_left(s) { lxsdk.stop() } else if s.replay_wait is .Some(_) { halt_want(mut s) }
+        if play_left(s) { lxsdk.stop() } else if s.replay_wait is .Some(_) && !play_runs(s) { make_way(mut s) }
         return false
     }
     while s.replay_wait.take() is .Some(at) {
@@ -751,6 +765,40 @@ pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native 
         }
     }
     false
+}
+
+/// Stops the request on its way, for a song to play. What it was for is asked again after that: a question of a page (poll_want), the words and the
+/// cover by themselves, as nothing of them is kept (drop_stopped), a download by its place in the line, an import and a self-test by begin_waiting.
+/// shortcut: the words and the cover of a song that was downloaded would be lost, so the play waits for them; upgrade when one takes long.
+priv fn make_way(mut s: State) needs { lxsdk.Native } {
+    if s.saving {
+        if !leave_download(mut s) { return }
+        if task_in(s, .Running) is .Some(i) { s.downloads[i].state = .Waiting }
+    } else if s.checking {
+        // Its answer is dropped as that of a play the user has left.
+        s.check_waits = s.play_from.clone()
+        s.checking = false
+    } else {
+        s.net.halted = true
+        if s.job == 8 || s.job == 11 {
+            s.importing = .None
+            s.import_waits = true
+        }
+    }
+    lxsdk.stop()
+}
+
+/// Drops the answer to a request that made way for a song to play, unless it is a page's question. False while it is on its way.
+pub fn drop_stopped(mut s: State) -> bool needs { lxsdk.Native } {
+    match lxsdk.poll_text() {
+        .Pending => return false
+        // It came just before the stop.
+        .Text { text } => if s.job == 11 { let _ = lxsdk.delete_file(text) }
+        .Failed { message } => {}
+    }
+    s.job = 0
+    s.net.halted = false
+    true
 }
 
 /// An online song could not be fetched: the player bar says why, and the song after it waits for begin_replay when the user set the move on.
@@ -789,7 +837,7 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
             return attempt_failed(mut s, t(s.lang, "解码", "Decode"), t(s.lang, "下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。", "The downloaded file did not decode (HE-AAC, Ogg and some other formats are not supported)."))
         }
     }
-    if !path.ends_with(".song") { s.fetched.push(path.clone()) }
+    if !path.ends_with(".song") { hold_file(mut s, path) }
     let song = asked_song(s)
     // It is no longer on its way: the same song further down the queue is asked for anew when this one does not play.
     s.play_hit = .None

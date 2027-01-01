@@ -270,18 +270,52 @@ test "a self-test's file must decode: one that does not fails at decode, and the
 }
 
 @tag("sdk-engine")
-test "while another request is on its way, an install or a self-test starts nothing and changes nothing, and a play waits" {
-    provide { lxsdk.Native, playback.Native } {
+test "an import and a self-test wait for the request before them, and an install waits for none" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
         let cand = Candidate { source: Source { path: "/x/latest.js", name: "测试", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }, author: "", version: "", homepage: "" }
-        let song = lxsdk.Song { platform: "kw", songmid: "228908", name: "晴天", singer: "周杰伦", album: "", interval: "", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
-        let s = State { job: 9, importing: .Some(cand), sources: [Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }], queue: Queue { tracks: [track_of_song(song)] } }
-        assert !install_import(mut s)
-        assert s.importing.is_some() && s.sources.len() == 1
-        assert !begin_check(mut s, 0)
-        assert s.job == 9 && !s.checking && s.source_note == "上一个请求还没有结束，请稍候。"
-        update(mut s, .PlayAt(0))
-        assert !begin_replay(mut s)
-        assert s.job == 9 && s.replay_wait == .Some(0) && s.play_from.is_empty()
+        let s = State { job: 4, importing: .Some(cand), play_qualitys: ["128k"] }
+        assert install_import(mut s) && s.sources.len() == 1 && !begin_check(mut s, 0)
+        assert s.job == 4 && !s.checking && s.source_note == "已导入 测试，提供 1 个平台。"
+        // As Windows' Explorer copies it.
+        s.source_path = " \"http://127.0.0.1:9/none.js\" "
+        assert !begin_import(mut s) && s.job == 4 && s.source_note == "等上一个请求结束后导入…"
+        assert !begin_waiting(mut s)
+
+        s.job = 0
+        assert begin_waiting(mut s) && s.job == 11 && !s.import_waits
+        // Only one import runs at a time.
+        assert !begin_import(mut s) && !s.import_waits
+        settle(mut s)
+        assert s.source_note == "下载失败：连不上服务器，请检查网络"
+        assert begin_waiting(mut s) && s.checking && s.job == 9
+        settle(mut s)
+        assert s.source_note.starts_with("自检失败（取地址）：") && !begin_waiting(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "whatever a server lets wait makes way for a song to play, and is asked for again after it" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (at, song) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}", dav_song("a"))
+        // The words, a cover, the handshake and the download of a source, a self-test, and the search for a download's copy.
+        for job in [4u64, 6, 8, 11, 9, 28] {
+            let s = State { job, queue: Queue { tracks: [track_of_song(song)] }, webdav: Webdav { url: at.clone() }, source_path: "$at/source.js" }
+            if job == 8 { s.importing = .Some(Candidate { source: Source { path: "a.js", name: "甲" }, author: "", version: "", homepage: "" }) }
+            if job == 9 { s.checking = true; s.play_from = "a.js" }
+            if job == 28 { s.saving = true; s.play_hit = .Some(song.clone()); s.downloads = [Task { track: track_of_song(song), state: .Running }] }
+            assert lxsdk.begin_fetch("$at/never")
+            assert !begin_replay(mut s) && s.job == job && !s.net.halted
+            update(mut s, .PlayAt(0))
+            assert !begin_replay(mut s) && starts_next(mut s) && s.job == 10 && !s.saving && !s.checking && !s.net.halted
+            assert s.online.is_empty() && s.cover_looked.is_empty() && s.source_note.is_empty() && s.importing is .None
+            assert s.import_waits == (job == 8 || job == 11) && s.check_waits == if job == 9 { "a.js" } else { "" }
+            assert job != 28 || s.downloads[0].state is .Waiting
+            leave_play(mut s)
+            assert !begin_replay(mut s)
+            settle(mut s)
+        }
     }
 }
 
