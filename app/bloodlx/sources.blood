@@ -491,7 +491,7 @@ pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } 
     if s.job != 0 { return false }
     if song.platform == "webdav" { return begin_webdav_song(mut s, song) }
     if begin_link(mut s, song) { return true }
-    let why = if s.saving { s.download_note.clone() } else { s.problem.clone() }
+    let why = if s.saving { s.download_note.clone() } else if s.ahead.runs { s.ahead.note.clone() } else { s.problem.clone() }
     s.play_hit = .Some(song.clone())
     if find_copy(mut s, why) || ask_last(mut s) { return true }
     s.play_hit = .None
@@ -656,7 +656,9 @@ priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
     if !valid_link(url.clone()) { return attempt_failed(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "没有返回可用的播放地址。", "No usable play address was returned.")) }
     progress(mut s, t(s.lang, "正在下载…", "Downloading…"))
     if begin_file(mut s, url) { return true }
-    if !begin_stream(mut s, url) && !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
+    let began = begin_stream(mut s, url)
+    if s.ahead.runs { return fetch_aside(mut s) }
+    if !began && !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
     wait_from_now(mut s)
     s.job = 10
     false
@@ -694,6 +696,11 @@ pub fn song_of_track(track: Track) -> lxsdk.Song {
 /// says why.
 pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native } {
     if s.job != 0 {
+        if s.ahead.runs && ahead_waits(s) {
+            // It is fetched ahead by now, and goes on as the play.
+            s.ahead.runs = false
+            s.replay = s.replay_wait.take()
+        }
         if play_left(s) { lxsdk.stop() } else if s.replay_wait is .Some(_) && !play_runs(s) { make_way(mut s) }
         return false
     }
@@ -701,7 +708,7 @@ pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native 
         let .Some(track) = s.queue.tracks.get_cloned(at) else { return false }
         if !needs_link(track) {
             start_or_skip(mut s)
-        } else if play_song(mut s, song_of_track(track)) {
+        } else if take_ahead(mut s, track) || play_song(mut s, song_of_track(track)) {
             s.replay = .Some(at)
             return true
         } else {
@@ -820,6 +827,7 @@ pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs }
         if st.get.state() is .Whole { let _ = finish_stream(mut s, st) } else { drop_stream(mut s) }
     }
     if s.fetch.take() is .Some(f) { f.get.end() }
+    if s.ahead.file.take() is .Some(f) { f.stream.get.end() }
     for _ in 0..100 { if lxsdk.songs_run() { playback.sleep_ms(10) } }
     if s.job != 0 {
         lxsdk.stop()
@@ -844,9 +852,9 @@ priv fn remove_song(path: str) needs { lxsdk.Native, std.sys.Fs } {
     if !lxsdk.delete_file(path) { let _ = try std.sys.Fs.remove(path) }
 }
 
-/// Says a step of what is under way: a download's on its own line, a play's in the player bar.
+/// Says a step of what is under way: a download's on its own line, a play's in the player bar, and nowhere that of a song fetched ahead.
 priv fn set_note(mut s: State, text: str) {
-    if s.saving { s.download_note = text.clone() } else { s.problem = text.clone() }
+    if s.saving { s.download_note = text.clone() } else if s.ahead.runs { s.ahead.note = text.clone() } else { s.problem = text.clone() }
 }
 
 /// Shows a step of a play, a download or a self-test: the sources' line for a self-test, else set_note's.
@@ -872,6 +880,7 @@ priv fn play_done(mut s: State, note: str) -> bool {
     s.play_from = ""
     s.saving = false
     s.checking = false
+    s.ahead.runs = false
     s.replay = .None
     s.play_tries = Vec.new()
     s.play_fails = Vec.new()
@@ -919,21 +928,22 @@ pub fn silent(mut s: State) -> bool needs { lxsdk.Native } {
     attempt_failed(mut s, if s.job == 9 { t(s.lang, "取地址", "Get address") } else { t(s.lang, "下载", "Download") }, t(s.lang, "5 秒没有回答", "no answer for 5 seconds"))
 }
 
-/// Whether the request running now is for a song to play, not for a self-test or a download to the folder.
+/// Whether the request running now is for a song to play, now or next (ahead.blood), not for a self-test or a download to the folder.
 priv fn play_runs(s: State) -> bool {
     !s.checking && !s.saving && (s.job == 9 || s.job == 10 || s.job == 18 || s.job == 20 || s.job == 22 || s.job == 23 || s.job == 27 || s.job == 28)
 }
 
 /// The id of the song on its way to play, if any.
 pub fn coming(s: State) -> Option<str> {
-    if !play_runs(s) || s.play_hit is .None { return .None }
+    if !play_runs(s) || s.ahead.runs || s.play_hit is .None { return .None }
     let .Some(song) = asked_song(s) else { return .None }
     .Some("${song.platform}:${song.songmid}")
 }
 
-/// Leaves the play on its way, if any, since the user chose another song: begin_replay stops its request, and its answer is dropped.
+/// Leaves the play on its way, if any, since the user chose another song: begin_replay stops its request, and its answer is dropped. The song fetched
+/// ahead may be the one that was chosen (tend_ahead).
 pub fn leave_play(mut s: State) {
-    if play_runs(s) { s.play_hit = .None }
+    if play_runs(s) && !s.ahead.runs { s.play_hit = .None }
 }
 
 /// Whether the request running now is for a play the user has left.
@@ -969,7 +979,7 @@ priv fn ask_source(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native 
 /// they need. False when there is none.
 pub fn ask_last(mut s: State) -> bool needs { lxsdk.Native } {
     let .Some(song) = s.play_for.clone() else { return false }
-    if s.saving { return false }
+    if s.saving || s.ahead.runs { return false }
     let begins = !s.waits.last
     if begins {
         s.waits.last = true

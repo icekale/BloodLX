@@ -681,9 +681,10 @@ priv fn drop_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// The song file of a download, which comes beside the other requests, and what play_song knew of its song by then.
-pub struct Fetch {
-    get: lxsdk.SongFile
-    path: str
+pub struct Fetch { get: lxsdk.SongFile, path: str, asked: Asked }
+
+/// What a play or a download knows of its song, for when its file has come or did not.
+pub struct Asked {
     song: Option<lxsdk.Song>
     of: Option<lxsdk.Song>
     why: str
@@ -691,6 +692,25 @@ pub struct Fetch {
     from: str
     tries: Vec<str>
     fails: Vec<str>
+    waits: Waits
+}
+
+pub fn asked_now(s: State) -> Asked {
+    Asked { song: s.play_hit.clone(), of: s.play_for.clone(), why: s.play_why.clone(), copy_next: s.copy_next, from: s.play_from.clone(), tries: s.play_tries.clone(), fails: s.play_fails.clone(), waits: s.waits.clone() }
+}
+
+/// The request that runs now is the file of the song of `a` (job 10).
+pub fn ask_on(mut s: State, a: Asked) {
+    s.job = 10
+    s.play_hit = a.song.clone()
+    s.play_for = a.of.clone()
+    s.play_why = a.why.clone()
+    s.copy_next = a.copy_next
+    s.play_from = a.from.clone()
+    s.play_tries = a.tries.clone()
+    s.play_fails = a.fails.clone()
+    // Which sources rest may have changed since.
+    s.waits = Waits { faults: s.waits.faults.clone(), slow: s.waits.slow.clone(), ..a.waits.clone() }
 }
 
 /// Starts the file of a download at `url` beside the other requests: the pages and a song to play do not wait for it. end_file goes on with it. False
@@ -701,7 +721,7 @@ pub fn begin_file(mut s: State, url: str) -> bool needs { lxsdk.Native } {
     let name = "${std.perf.now_ns()}.part"
     let .Some(get) = lxsdk.begin_song(s.songs_dir, url, name) else { return false }
     let path = std.path.join(s.songs_dir, name)
-    s.fetch = .Some(Fetch { get, path, song: s.play_hit.clone(), of: s.play_for.clone(), why: s.play_why.clone(), copy_next: s.copy_next, from: s.play_from.clone(), tries: s.play_tries.clone(), fails: s.play_fails.clone() })
+    s.fetch = .Some(Fetch { get, path, asked: asked_now(s) })
     s.saving = false
     play_done(mut s, "")
 }
@@ -720,15 +740,8 @@ pub fn end_file(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std
         if state is .Whole { remove_song(f.path) }
         return false
     }
-    s.job = 10
+    ask_on(mut s, f.asked)
     s.saving = true
-    s.play_hit = f.song
-    s.play_for = f.of
-    s.play_why = f.why
-    s.copy_next = f.copy_next
-    s.play_from = f.from
-    s.play_tries = f.tries
-    s.play_fails = f.fails
     let _ = if state is .Failed { message } { attempt_failed(mut s, t(s.lang, "下载", "Download"), message) } else { save_download(mut s, f.path) }
     s.job != 0
 }
