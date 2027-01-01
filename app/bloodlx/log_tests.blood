@@ -1,0 +1,49 @@
+namespace bloodlx
+
+test "the log keeps what went wrong, without addresses, paths and keys" {
+    for (words, kept) in [
+        ("某音源：播放失败（取地址）：curl exit 7", "某音源：播放失败（取地址）：curl exit 7")
+        ("HTTP 403 https://user:pw@a.example.com:8443/song/1.flac?sig=abc&t=1。", "HTTP 403 https://a.example.com:8443/…。")
+        ("从 http://a.example.com 下载", "从 http://a.example.com 下载")
+        ("写不进 C:\\Users\\Kale\\Music\\周杰伦 - 晴天.mp3。", "写不进 …")
+        ("open /home/kale/a b.mp3 failed", "open …")
+        ("bad sign=abc&url=https://a.example.com/x", "bad sign=…")
+        ("{\"token\":\"abc\",\"code\":1}", "{\"token\":\"…\",\"code\":1}")
+        ("Authorization: Bearer abc, next", "Authorization: … …, next")
+        ("token = abc", "token = …")
+        ("apikey:abc 9", "apikey:… 9")
+        ("id 0123456789abcdef01234567 / b", "id … / b")
+        ("two\nlines", "two lines")
+    ] { assert log_safe(words) == kept }
+    assert log_safe(std.text.repeat("歌", 400)).len() == 600
+}
+
+test "a song is named by its number, and a file of the user's own only by its kind" {
+    let s = State {}
+    assert log_name(s, Track { id: "wy:1", name: "晴天", source: "wy", path: "/tmp/a.song" }) == "wy:1"
+    assert log_name(s, Track { id: "", name: "晴天", path: "/home/kale/晴天.flac" }) == "本地歌曲.flac"
+    assert log_name(s, Track { id: "webdav:/晴天.mp3", name: "晴天", source: "webdav" }) == "网盘歌曲.mp3"
+    assert log_name(s, Track { id: "webdav:/1. 晴天", name: "1. 晴天", source: "webdav" }) == "网盘歌曲"
+}
+
+test "each start has a log of its own, and those of more than a week ago go" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-log")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "logs")
+        std.sys.Fs.make_dir_all(dir)?
+        for name in ["BloodLX-2020-01-02-030405.log", "BloodLX-9999-01-01-000000.log", "notes.txt"] { std.sys.write_text(std.path.join(dir, name), "x")? }
+        let s = State {}
+        write_log(mut s.log, dir)
+        assert s.log.file.is_empty()
+        log_line(mut s, "一")
+        write_log(mut s.log, dir)
+        log_line(mut s, "二")
+        log_line(mut s, "三")
+        write_log(mut s.log, dir)
+        let lines: Vec<str> = []
+        for line in std.sys.Fs.read_text(s.log.file)?.lines() { lines.push(line.clone()) }
+        assert lines.len() == 3 && lines[0].ends_with(" 一") && lines[2].ends_with(" 三") && lines[0].byte(2) == ':'
+        assert std.sys.Fs.list(dir)?.len() == 3 && !std.sys.Fs.exists(std.path.join(dir, "BloodLX-2020-01-02-030405.log"))?
+    }
+}

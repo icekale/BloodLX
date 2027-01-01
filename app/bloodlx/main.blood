@@ -337,6 +337,9 @@ pub struct State {
     pub cover_looked: Set<str> = Set.new()
     /// The covers of rows, cards and the play page, by address (pics.blood).
     pub pics: Pics = Pics {}
+    /// What happens while songs are fetched and played (log.blood), and the output as the log last had it.
+    pub log: Log = Log {}
+    pub log_output: str = ""
     /// What shows of the page through the strip and the player bar (frost.blood).
     pub frost: Frost = Frost {}
     /// The play page lies over the window.
@@ -676,12 +679,14 @@ priv fn loaded(s: State) -> bool { s.song is .Some(_) }
 priv fn report(mut s: State, err: playback.Error) {
     s.playing = false
     s.problem = t(s.lang, "输出设备打不开，这首歌无法播放。", "The output device could not be opened, so this song cannot play.")
+    log_line(mut s, s.problem.clone())
 }
 
 /// Shows that the song's file could not be opened as audio: its format is not supported, or the file cannot be read.
 priv fn report_format(mut s: State) {
     s.playing = false
     s.problem = t(s.lang, "这首歌的格式暂不支持，或文件无法读取。", "This song's format is not supported, or the file could not be read.")
+    if s.queue.current() is .Some(now) { log_line(mut s, "${log_name(s, now)}：${s.problem}") }
 }
 
 /// A play button was pressed with no song to start: the status line says so.
@@ -759,6 +764,7 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
                     s.song = .Some(snd)
                     s.playing = true
                     s.problem = ""
+                    if s.queue.current() is .Some(now) { log_line(mut s, t(s.lang, "开始播放 ${log_name(s, now)}，${s.quality.kind} ${s.quality.rate} Hz", "Playing ${log_name(s, now)}, ${s.quality.kind} ${s.quality.rate} Hz")) }
                 }
                 .Err(err) => {
                     snd.close()
@@ -887,6 +893,7 @@ priv fn start_track(mut s: State) needs { playback.Native } {
                 // A saved online song keeps no file: the frame asks for its link (begin_replay), and it plays once downloaded.
                 s.playing = false
                 s.problem = t(s.lang, "正在取这首歌…", "Getting this song…")
+                log_line(mut s, t(s.lang, "要播放 ${log_name(s, track)}，先取地址", "To play ${log_name(s, track)}, its address comes first"))
                 if coming(s) == .Some(track.id) { s.replay = s.queue.at } else { s.replay_wait = s.queue.at }
                 return
             }
@@ -903,6 +910,10 @@ priv fn start_track(mut s: State) needs { playback.Native } {
             let out = s.out.take()
             match try output_for(out, s.exclusive, track.path) {
                 .Ok(engine) => {
+                    let way = if engine.is_exclusive() { t(s.lang, "独占", "exclusive") } else if engine.fell_back() { t(s.lang, "共享（独占打不开）", "shared (exclusive did not open)") } else { t(s.lang, "共享", "shared") }
+                    let output = t(s.lang, "输出设备 ${engine.rate()} Hz，$way", "Output ${engine.rate()} Hz, $way")
+                    if output != s.log_output { log_line(mut s, output) }
+                    s.log_output = output
                     load_and_play(mut s, move engine, track.path)
                     // Recorded once it plays, with the length it has now.
                     if loaded(s) {
@@ -1232,6 +1243,7 @@ priv fn look_output(mut s: State) needs { playback.Native } {
     s.still = if s.playing && s.song is .Some(_) && s.out is .Some(e) && e.stopped() { s.still + 1 } else { 0 }
     if s.still < 5 { return }
     s.still = 0
+    log_line(mut s, t(s.lang, "输出设备停了，重新打开", "The output stopped and is opened again"))
     let stood = s.position_ms
     unload(mut s)
     s.position_ms = stood
@@ -1870,6 +1882,7 @@ pub fn main() -> u8 {
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
             let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+            log_line(mut s, "BloodLX $VERSION, ${match std.os.target() { .Windows => "Windows", .MacOs => "macOS", _ => "Linux" }}")
             s.songs_dir = open_songs(std.path.join(config_dir(), "songs"))
             let (covers, songs, most) = (std.path.join(config_dir(), "covers"), s.songs_dir.clone(), s.cache_mb)
             let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
@@ -1978,6 +1991,7 @@ pub fn main() -> u8 {
                             ui.Window.set_visible(mut sh, false)
                             break
                         }
+                        write_log(mut s.log, std.path.join(config_dir(), "logs"))
                         decode_on(mut s)
                         if cloud_tick(mut s, config_dir()) { scene.invalidate() }
                         if sync_tick(mut s, config_dir(), ui.WindowHost.now_ns()) { scene.invalidate() }
