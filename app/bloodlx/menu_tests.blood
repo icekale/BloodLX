@@ -90,6 +90,47 @@ test "a song's menu holds what can be done with it: a platform's, a file's, one 
     assert menu_line(with_menu(State {}, [Track { id: "jx:1", name: "J", source: "jx" }], .Love)) == "Play next x, $bare, -, $judge"
 }
 
+priv fn words_offered(s: State, song: Track) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in words_entry(s, song) { for m in e.more { out.push(m.words.clone()) } }
+    out
+}
+
+test "the words of the song that plays can be taken from another platform's song, and be given up again" {
+    provide { playback.Native } {
+        let song = Track { id: "wy:1", name: "晴天", singer: "周杰伦", source: "wy" }
+        let s = State { lrc_key: "wy:1", lrc: parse_lrc("[00:01.00]old"), word_hits: [] }
+        s.online.insert("wy:1", OnlineLyric { lines: s.lrc.clone(), note: "" })
+        assert words_offered(s, song) == ["在酷我找", "在QQ音乐找", "在酷狗找", "在咪咕找"]
+        // Not for a song that does not play, nor for one with words of its own or from the user's server.
+        assert words_offered(s, Track { id: "wy:2", name: "b", source: "wy" }).is_empty() && words_offered(State { lrc_key: "wy:1", lrc_local: true }, song).is_empty()
+        assert words_offered(State { lrc_key: "webdav:a" }, Track { id: "webdav:a", name: "a", source: "webdav" }).is_empty()
+
+        open_song_menu(mut s, [song.clone()], .Net, 30.0, 40.0)
+        take_menu(mut s, .Do(.SeekWords(1)))
+        let .Some(waits) = s.layers.menu else { assert false; return }
+        assert waits.seeks == "tx" && waits.at.x == 30.0 && waits.entries.len() == 1 && !waits.entries[0].on
+        // Hits of a platform the menu does not wait for are not shown.
+        s.extras_job = 9
+        s.job_platform = "kw"
+        let hit = lxsdk.Song { platform: "tx", songmid: "2", singer: "周杰伦", interval: "04:29", ..dav_song("晴天 (Live)") }
+        assert hits_came(mut s, .Songs { list: [hit.clone()] }) && s.extras_job == 0 && s.layers.menu is .Some(same) && same.seeks == "tx"
+        s.job_platform = "tx"
+        assert hits_came(mut s, .Songs { list: [hit] }) && s.layers.menu is .Some(found) && found.seeks.is_empty() && found.entries.len() == 1 && found.entries[0].words == "晴天 (Live) · 周杰伦 · 4:29"
+        take_menu(mut s, .Do(.WordsOf(0)))
+        assert s.layers.menu is .None && s.picks.lookup("wy:1") is .Some(pick) && pick.id == "tx:2" && s.lrc.is_empty() && !s.online.contains("wy:1") && s.words_new && s.config_dirty
+        assert words_offered(s, song).len() == 6 && words_offered(s, song)[5] == "恢复自动匹配"
+        s.words_new = false
+        do_act(mut s, .OwnWords)
+        assert s.picks.is_empty() && s.words_new
+
+        open_song_menu(mut s, [song], .Net, 0.0, 0.0)
+        take_menu(mut s, .Do(.SeekWords(0)))
+        s.job_platform = "kw"
+        assert hits_came(mut s, .Failed { message: "curl exit 7" }) && s.layers.menu is .Some(sorry) && !sorry.entries[0].on && sorry.entries[0].words.starts_with("搜索失败：")
+    }
+}
+
 test "the menu of several songs holds what can be done with them all, and a playlist's its name and its end" {
     let songs: Vec<Track> = [net_song(1), net_song(2)]
     let (play, add) = ("Play selected now, Play next, ", "-, Add to playlist [New playlist…], ")
