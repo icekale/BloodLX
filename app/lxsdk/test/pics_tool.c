@@ -21,9 +21,9 @@
 int32_t lx_pics_start(const char *dir, const uint8_t *list, size_t len);
 int32_t lx_pics_poll(void);
 void lx_pics_stop(void);
-int32_t lx_job_start(int32_t op, const char *a, const char *b);
-int32_t lx_sdk_poll(void);
-const char *lx_sdk_take(void);
+int32_t lx_job_start(int32_t op, const char *a, const char *b, int32_t line);
+int32_t lx_sdk_poll(int32_t line);
+const char *lx_sdk_take(int32_t line);
 int lx_remove(const char *path);
 
 static long ms(void) {
@@ -69,12 +69,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < atoi(argv[5]); i++) {
             char *pair[] = {argv[3], "slow"};
             long t0 = ms();
-            if (lx_job_start(3, argv[4], NULL) != 0 || start(argv[2], pair, 2) != 0) return 1;
-            while (!lx_sdk_poll()) nap();
+            if (lx_job_start(3, argv[4], NULL, 0) != 0 || start(argv[2], pair, 2) != 0) return 1;
+            while (!lx_sdk_poll(0)) nap();
             if (ms() - t0 > slowest) slowest = ms() - t0;
             /* {"ok":true,"value":"PATH"} */
             char path[512] = "";
-            if (sscanf(lx_sdk_take(), "{\"ok\":true,\"value\":\"%511[^\"]", path) != 1) return 1;
+            if (sscanf(lx_sdk_take(0), "{\"ok\":true,\"value\":\"%511[^\"]", path) != 1) return 1;
             lx_remove(path);
             lx_pics_stop();
             while (lx_pics_poll()) nap();
