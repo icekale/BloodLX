@@ -429,6 +429,11 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
     } else {
         r = ma_decoder_init_file(path, &cfg, &s->decoder);
     }
+    /* A damaged FLAC file can say 0 Hz, and the lengths below are divided by the rate. */
+    if (r == MA_SUCCESS && s->decoder.outputSampleRate == 0) {
+        ma_decoder_uninit(&s->decoder);
+        r = MA_INVALID_FILE;
+    }
     if (r != MA_SUCCESS) {
         bl_pb_source_drop(s);
         return r;
