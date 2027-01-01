@@ -90,7 +90,7 @@ pub fn read_tags(path: str, want: TagWant) -> Option<Tags> needs { std.sys.Fs, t
     match name_at(head, 0, 4) {
         "fLaC" => flac(mut s, fd, at + 4, mut f)
         "OggS" => ogg(mut s, fd, at, mut f)
-        "RIFF" => chunks(mut s, fd, inside, .Wav, mut f)
+        "RIFF" | "RF64" => chunks(mut s, fd, inside, .Wav, mut f)
         "FORM" => chunks(mut s, fd, inside, .Aiff, mut f)
         _ => if name_at(head, 4, 4) == "ftyp" { mp4(mut s, fd, mut f) } else { frames_of_sound(mut s, fd, at, mut f) }
     }
@@ -115,15 +115,24 @@ pub fn split_singers(values: [str]) -> Vec<str> {
     out
 }
 
-/// Text that does not say how it is written: by its mark, as UTF-8, as GBK, which old Chinese files are in, or as Windows-1252.
+/// Text that does not say how it is written: by its mark, as UTF-8, as Windows-1252, or as GBK, which old Chinese files are in.
 pub fn text_of(b: [u8]) -> str needs { tray.Native } {
-    if b.len() >= 2 && (b[0] == 0xFFu8 && b[1] == 0xFEu8 || b[0] == 0xFEu8 && b[1] == 0xFFu8) { return utf16_text(b) }
+    if b.len() >= 2 && (b[0] == 0xFFu8 && b[1] == 0xFEu8 || b[0] == 0xFEu8 && b[1] == 0xFFu8) { return utf16_text(b, false) }
     let b = if b.len() >= 3 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 { b[3..] } else { b }
-    match try std.text.from_utf8_slice(b) {
-        .Ok(text) => text
-        // A name that was cut to fit its place may end in half a character.
-        .Err(_) => if western(b) { std.text.from_windows_1252(b) } else { tray.from_gbk(b) ?? tray.from_gbk(b[..b.len() - 1]) ?? std.text.from_utf8_lossy(b) }
+    if (try std.text.from_utf8_slice(b)) is .Ok(text) { return text }
+    if western(b) { return std.text.from_windows_1252(b) }
+    // A name that was cut to fit its place may end in half a character.
+    for part in [b, b[..b.len() - 1]] { if tray.from_gbk(part) is .Some(text) { return text } }
+    if b.find_byte(0, b.len(), '\n') == b.len() { return std.text.from_windows_1252(b) }
+    // One damaged line does not spoil the others.
+    let (out, at) = ("", 0u64)
+    while at < b.len() {
+        let end = b.find_byte(at, b.len(), '\n')
+        out.push(text_of(b[at..end]))
+        if end < b.len() { out.push("\n") }
+        at = end + 1
     }
+    out
 }
 
 /// Text from a place that says nothing, or a wrong thing, on how it is written.
@@ -146,25 +155,66 @@ priv fn by_chance(b: [u8]) -> bool {
     pairs > 0 && !(beside && most <= 0xC6u8) && !(pairs > 2 && most - least <= 3u8)
 }
 
-/// Whether the bytes above 127 can be the accents of a western text: a letter, a blank or nothing comes behind each. Behind the first byte of a
-/// Chinese character mostly another one above 127 comes.
-/// shortcut: two accents in a row, as in "Größe", are taken for a Chinese character, as Lilt takes every accent; upgrade when such a name turns up.
-priv fn western(b: [u8]) -> bool {
-    for i in 1..b.len() {
-        if b[i - 1] >= 128u8 && b[i] >= 64u8 && !std.text.is_ascii_alpha(b[i]) { return false }
-    }
-    true
+@derive(Copy, Eq)
+priv enum LetterCase { No, Small, Capital }
+
+/// What a byte is in Windows-1252.
+priv fn letter(x: u8) -> LetterCase {
+    if std.text.is_ascii_lower(x) || x >= 0xDFu8 && x != 0xF7u8 { return .Small }
+    if std.text.is_ascii_upper(x) || x >= 0xC0u8 && x < 0xDFu8 && x != 0xD7u8 { .Capital } else { .No }
 }
 
-/// UTF-16: the low byte first when its mark says so, else the high byte first.
-priv fn utf16_text(b: [u8]) -> str {
-    let low_first = b.len() >= 2 && b[0] == 0xFFu8 && b[1] == 0xFEu8
+/// Whether the bytes above 127 are the accents of a western text, and not Chinese characters of two bytes each: most of them have to stand as
+/// accents do, alone or two in a word, and with no capital behind a small letter.
+priv fn western(b: [u8]) -> bool {
+    let (accents, others, at) = (0u64, 0u64, 0u64)
+    while at < b.len() {
+        let end = at
+        while end < b.len() && b[end] >= 128u8 { end += 1 }
+        if end > at {
+            let (before, behind) = (if at > 0 { b[at - 1] } else { 0u8 }, if end < b.len() { b[end] } else { 0u8 })
+            let (front, first, last, back) = (letter(before), letter(b[at]), letter(b[end - 1]), letter(behind))
+            let mixed = front == .Small && first == .Capital || first == .Small && last == .Capital || last == .Small && back == .Capital
+            let fits = match end - at {
+                // The second byte of a Chinese character is 64 or more.
+                1 => front != .No || back != .No || behind < 64u8
+                2 if last == .Small => first == .Small && front != .No || back == .Small && (first != .No || b[at] < 0xA1u8)
+                2 => first == .Capital && last == .Capital && front == .Capital && back == .Capital
+                _ => false
+            }
+            if fits && !mixed { accents += 1 } else { others += (end - at + 1) / 2 }
+        }
+        at = end + 1
+    }
+    accents > others
+}
+
+/// UTF-16: which byte of a letter comes first is said by its mark, else by `low_first`.
+priv fn utf16_text(b: [u8], low_first: bool) -> str {
+    let low_first = match be(b[..std.num.min(b.len(), 2)]) {
+        0xFFFE => true
+        0xFEFF => false
+        _ => low_first
+    }
     let units: Vec<u16> = []
     for i in 0..b.len() / 2 {
         units.push(if low_first { std.bytes.load_u16_le(b, i * 2) } else { std.bytes.load_u16_be(b, i * 2) })
     }
     std.utf16.utf16_to_utf8_lossy(units)
 }
+
+/// Whether the second bytes of UTF-16 are the high ones, as some programs write it without a mark.
+priv fn low_first(b: [u8]) -> bool {
+    let (first, second) = (0u64, 0u64)
+    for i in 0..b.len() / 2 {
+        first += as_high(b[i * 2])
+        second += as_high(b[i * 2 + 1])
+    }
+    second > first
+}
+
+/// How well `x` does as the high byte of a letter: it is 0 in western ones, 30 in Japanese ones, and 4E to 9F in Chinese ones.
+priv fn as_high(x: u8) -> u64 { if x == 0u8 { 3 } else if x == 0x30u8 { 2 } else if x >= 0x4Eu8 && x < 0xA0u8 { 1 } else { 0 } }
 
 /// A name as one line: without the marks and control characters some files hold, and not endless.
 priv fn name_line(text: str) -> str {
@@ -347,10 +397,12 @@ priv fn id3_values(b: [u8]) -> Vec<str> needs { tray.Native } {
     out
 }
 
-/// The text of a frame, whose first byte says how it is written: 1 and 2 are UTF-16, 3 is UTF-8, and 0 is Latin-1, which many files say of GBK.
+/// The text of a frame, whose first byte says how it is written: 1 is UTF-16 with a mark, which some programs forget, 2 is UTF-16 without one,
+/// 3 is UTF-8, and 0 is Latin-1, which many files say of GBK.
 priv fn id3_text(kind: u8, b: [u8]) -> str needs { tray.Native } {
     match kind {
-        1 | 2 => utf16_text(b)
+        1 => utf16_text(b, low_first(b))
+        2 => utf16_text(b, false)
         3 => text_of(b)
         _ => bare_text(b)
     }
@@ -604,8 +656,9 @@ priv fn mp4_ms(mut s: Pieces, fd: std.os.Fd, moov: Span) -> u64 needs { std.sys.
         if b.len() < 32 { return 0 }
         let len = if b[0] == 1u8 { be(b[24..32]) } else { be(b[16..20]) }
         rate = if b[0] == 1u8 { be(b[20..24]) } else { be(b[12..16]) }
-        // All ones stand for a length nobody knew.
-        if len > 0 && len != 0xFFFFFFFF { return ms_of(len, rate) }
+        // All ones stand for a length nobody knew; in 8 bytes that is one no song has.
+        let ms = if len == 0xFFFFFFFF { 0 } else { ms_of(len, rate) }
+        if ms > 0 { return ms }
     }
     let (rest, count) = (Span { at: 0, len: s.end }, 0u64)
     for _ in 0..PARTS_MAX {
@@ -641,7 +694,7 @@ priv fn mp4(mut s: Pieces, fd: std.os.Fd, mut f: Found) needs { std.sys.Fs, tray
                 f.see(false, b[8..])
                 continue
             }
-            let text = if b[3] == 2u8 { utf16_text(b[8..]) } else { text_of(b[8..]) }
+            let text = if b[3] == 2u8 { utf16_text(b[8..], false) } else { text_of(b[8..]) }
             match item.name {
                 "©nam" => if f.tags.title.is_empty() { f.tags.title = name_line(text) }
                 "©alb" => if f.tags.album.is_empty() { f.tags.album = name_line(text) }
