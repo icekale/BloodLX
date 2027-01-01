@@ -95,7 +95,7 @@ BloodLX 采用 AGPL-3.0。
 
 QuickJS 验证（2026-12-28，探针在 `tools/lx-probe/`；正式实现已在 `app/lxsdk/`）：
 
-- QuickJS-ng 0.19.0 静态编进探针（`libqjs.a`，不需要运行时共享库）。宿主提供 `lx`、`setTimeout`（由循环真正触发）和 `lx.request`（经系统 curl 发真实 HTTP，返回状态码、响应头和响应体）。
+- QuickJS-ng 0.19.0 静态编进探针（`libqjs.a`，不需要运行时共享库）。宿主提供 `lx`、`setTimeout`（由循环真正触发）和 `lx.request`（经系统 curl 发真实 HTTP，返回状态码、响应头和响应体）。一次请求最多 60 秒（脚本没给时间或给的不是正数时 20 秒）、64 MB，一段脚本最多用 512 MB 内存，超出时这次请求失败，后面的照常。
 - 脚本初始化成功，收到 `inited`：平台 `wy`/`tx`/`kw`/`kg`/`mg`，音质 `128k`/`320k`/`flac`（`mg` 只有 `128k`/`320k`），并注册了 request handler。
 - 取链（Linux，真实网络）：`kw` 320k 经酷我手机接口得到 320 kbps mp3，脚本自己的 HEAD 校验通过，下载后由 playback 播放，超过 265 秒仍在播放。`kw` 128k 被脚本拒绝，因为酷我给的是约 5 秒的试听片段（码率远低于 128k），这是脚本的校验在正常工作。
 - 歌曲必须带平台 ID（酷我的 `songmid` 或 `rid`）。脚本本身没有搜索能力，所以只靠歌名取不到链接。
