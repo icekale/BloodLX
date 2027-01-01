@@ -57,14 +57,14 @@ pub fn kuwo_link_of(body: str, rid: str, quality: str) -> str {
     lxsdk.text_of(data, "url")
 }
 
-/// Starts Kuwo's own link for `song`, for a play with no source that offers Kuwo. Each quality checked in the settings is asked in their
+/// Starts Kuwo's own link for `song`, for a play with no source that offers Kuwo. The qualities of asked_qualitys are asked in their
 /// order (job 18, poll_kuwo) until Kuwo has one. False when nothing started; the page's line says why.
 pub fn begin_kuwo(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
     if !is_digits(song.songmid) {
         set_note(mut s, t(s.lang, "这首歌没有酷我的歌曲 ID。", "This song has no Kuwo song id."))
         return false
     }
-    let first = s.play_qualitys.get_cloned(0) ?? "320k"
+    let first = asked_qualitys(s).get_cloned(0) ?? "320k"
     if !lxsdk.begin_fetch(kuwo_link_request(song.songmid, first)) {
         set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
         return false
@@ -90,10 +90,11 @@ priv fn poll_kuwo(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
                 .Some(h) => h.songmid.clone()
                 .None => ""
             }
-            let link = kuwo_link_of(body ?? "", rid.clone(), s.play_qualitys.get_cloned(s.kuwo_try) ?? "")
+            let asked = asked_qualitys(s)
+            let link = kuwo_link_of(body ?? "", rid.clone(), asked.get_cloned(s.kuwo_try) ?? "")
             if !link.is_empty() { return fetch_link(mut s, link) }
             s.kuwo_try += 1
-            match s.play_qualitys.get_cloned(s.kuwo_try) {
+            match asked.get_cloned(s.kuwo_try) {
                 .Some(next) => {
                     if lxsdk.begin_fetch(kuwo_link_request(rid, next)) { return false }
                     play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly."))
@@ -547,7 +548,7 @@ pub fn qq_link_of(body: str) -> str {
 }
 
 /// The address that asks NetEase, Kugou or QQ Music for `song`'s play address, from the id, hash or mid the song has; "" when the song has none
-/// that the address can take. `quality` is the first quality checked in the settings.
+/// that the address can take. `quality` is the first of asked_qualitys.
 pub fn builtin_request(song: lxsdk.Song, quality: str) -> str {
     if song.platform == "wy" && is_digits(song.songmid) { return netease_link_request(song.songmid, quality) }
     if song.platform == "kg" && is_alnum(song.hash) { return kugou_link_request(song.hash) }
@@ -563,7 +564,7 @@ pub fn builtin_link_of(platform: str, body: str) -> str {
 /// Starts the play address of `song` on its own site (NetEase, Kugou or QQ Music), for a play with no source that offers its platform. Its
 /// answer is read by poll_builtin (job 27) and downloaded as a source's link is. False when nothing started; the page's line says why.
 pub fn begin_builtin(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
-    let first = s.play_qualitys.get_cloned(0) ?? "320k"
+    let first = asked_qualitys(s).get_cloned(0) ?? "320k"
     let url = builtin_request(song, first)
     if url.is_empty() {
         set_note(mut s, t(s.lang, "这首歌没有可用的歌曲 ID。", "This song has no usable song id."))
@@ -606,11 +607,12 @@ pub fn can_download(platform: str) -> bool { is_platform(platform) && platform !
 /// Whether the song waits for its download, or that is under way.
 pub fn downloading(s: State, tr: Track) -> bool { task_of(s, tr.id) is .Some(i) && (s.downloads[i].state is .Waiting | .Running) }
 
-/// Puts `tr` at the end of the downloads; one that was held back or failed goes on at its place. False when its platform cannot be downloaded or
-/// the song waits already.
+/// Puts `tr` at the end of the downloads, at the quality chosen for them now; one that was held back or failed goes on at its place. False when its
+/// platform cannot be downloaded or the song waits already.
 pub fn queue_download(mut s: State, tr: Track) -> bool {
     if !can_download(tr.source) || downloading(s, tr) { return false }
-    if task_of(s, tr.id) is .Some(i) { resume_task(mut s, i) } else { s.downloads.push(Task { track: tr.clone() }) }
+    let task = Task { track: tr.clone(), quality: s.download_quality.clone() }
+    if task_of(s, tr.id) is .Some(i) { s.downloads[i] = task } else { s.downloads.push(task) }
     true
 }
 
