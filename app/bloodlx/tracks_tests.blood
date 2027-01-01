@@ -144,6 +144,8 @@ test "a click on a row plays its song, one on the song playing pauses it, and in
         click_id(mut w, mut s, row_id(1))
         assert s.queue.at == .Some(1) && s.queue.tracks.len() == 2 && s.playing
         settle_page(mut w, mut sh, mut s)
+        // Half a second later, as sooner it is a double click.
+        send(mut w, mut s, ui.Input.Tick { now_ns: w.now_ns + 500_000_000 })
         click_id(mut w, mut s, row_id(1))
         assert !s.playing && s.queue.at == .Some(1)
         update(mut s, .Mark(.Begin))
@@ -151,6 +153,62 @@ test "a click on a row plays its song, one on the song playing pauses it, and in
         click_id(mut w, mut s, row_id(0))
         assert s.marks.ids.contains(s.library[0].id) && s.queue.at == .Some(1)
         finish(mut s)
+    }
+}
+
+test "a double click plays the song of a row, and does not pause it again; on its heart and in batch selection both presses count" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = with_two()?
+        s.page = .Local
+        settle_page(mut w, mut sh, mut s)
+        // The song plays on at the second one too, whose first press pauses it.
+        for _ in 0u64..2 {
+            click_twice(mut w, mut sh, mut s, row_id(1), 150)
+            assert s.playing && s.queue.at == .Some(1)
+        }
+        // The heart is there as the pointer rests on the row.
+        s.panes[0].rested = true
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, row_heart(1))
+        assert s.loved.len() == 1
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, row_heart(1))
+        assert s.loved.is_empty() && s.playing
+        update(mut s, .Mark(.Begin))
+        settle_page(mut w, mut sh, mut s)
+        click_twice(mut w, mut sh, mut s, row_id(1), 150)
+        assert s.marks.ids.len() == 0 && s.playing
+        finish(mut s)
+    }
+}
+
+test "a double click plays a song of the queue as well, in its popover and on the play page, and a slower second press pauses it" {
+    provide { playback.Native, ui.WindowHost } {
+        for page in [false, true] {
+            let s = with_two()?
+            if page { s.now_open = true; s.now.pane = .Queue } else { update(mut s, .Pop(.Queue)) }
+            let (w, sh) = fresh_page(mut s)
+            settle_page(mut w, mut sh, mut s)
+            let body = if page { Area.Now.id().child("list").child("body").child("songs-in").child("songs-list").child("song") } else { Area.Queue.id().child("list").child("body").child("queue-rows").child("queue-list").child("queue-row") }
+            click_twice(mut w, mut sh, mut s, body.index(1), 150)
+            assert s.playing && s.queue.at == .Some(1)
+            click_twice(mut w, mut sh, mut s, body.index(0), 500)
+            assert !s.playing && s.queue.at == .Some(0)
+            // The part the row lies in still learns where the pointer is, and scrolls, and a right press opens the row's menu.
+            let a: Area = if page { .Now } else { .Queue }
+            let (x, y) = middle(w, body.index(1))
+            send(mut w, mut s, ui.Input.Move { x, y })
+            assert s.panes[a.ix()].hot && s.panes[a.ix()].row == 1
+            s.panes[a.ix()].most = 500.0
+            send(mut w, mut s, ui.Input.Wheel { x, y, dy: 100.0 })
+            assert near(s.panes[a.ix()].y, 99.0, 0.01)
+            press_with(mut w, mut sh, mut s, x, y, 1u32, ui.Mods {})
+            assert s.layers.menu is .Some(_) && s.layers.from is .Queue(1)
+            finish(mut s)
+        }
     }
 }
 
