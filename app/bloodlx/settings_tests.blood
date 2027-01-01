@@ -334,33 +334,33 @@ test "a select's list lies under it, or over it where there is more room, stays 
     let id = node_at("a")
     // 3 rows are 104 high.
     let down = choices(id, ui.Rect { x: 500.0, y: 300.0, w: 100.0, h: 32.0 }, 580.0, 120.0, few, picks.clone(), 1)
-    assert down.at.x == 480.0 && down.at.y == 336.0 && down.at.h == 104.0 && down.most() == 0.0 && down.y == 0.0
+    assert down.at.x == 480.0 && down.at.y == 336.0 && down.at.h == 104.0 && down.pane.most == 0.0 && down.pane.y == 0.0
     let up = choices(id, ui.Rect { x: 500.0, y: 500.0, w: 100.0, h: 32.0 }, 580.0, 120.0, few, picks.clone(), 1)
     assert up.at.y + up.at.h == 496.0 && up.at.h == 104.0
     // 20 rows are 648 high: they take the room there is over the select, and scroll.
     let long = choices(id, ui.Rect { x: 500.0, y: 500.0, w: 100.0, h: 32.0 }, 580.0, 120.0, names, picks, 10)
-    assert long.at.y == STRIP_H + 4.0 && long.at.y + long.at.h == 496.0 && long.most() == 648.0 - long.at.h
+    assert long.at.y == STRIP_H + 4.0 && long.at.y + long.at.h == 496.0 && long.pane.most == 648.0 - long.at.h
     // The chosen one stands in the middle.
     assert long.under(500.0, long.at.y + long.at.h / 2.0) == .Some(10)
     assert long.under(479.0, long.at.y + 9.0) is .None && long.under(500.0, long.at.y - 1.0) is .None
     // A key that goes past the edge brings the row into the list, and nothing further.
     long.light(19, true)
-    assert long.hot == 19 && long.y == long.most() && long.under(500.0, long.at.y + long.at.h - 10.0) == .Some(19)
+    assert long.hot == 19 && long.pane.y == long.pane.most && long.under(500.0, long.at.y + long.at.h - 10.0) == .Some(19)
     long.light(0, true)
-    assert long.y == 0.0
-    let top = long.y
+    assert long.pane.y == 0.0
+    let top = long.pane.y
     long.light(3, true)
-    assert long.y == top
+    assert long.pane.y == top
     // The pointer lights a row that is cut off without moving the list.
     long.light(19, false)
-    assert long.hot == 19 && long.y == top
+    assert long.hot == 19 && long.pane.y == top
 }
 
 test "the pointer lights the choice it is on, the wheel turns a list that is longer than its room, and a thumb shows how far" {
     provide { playback.Native } {
         let id = node_at("sources/card/platform/pick")
         let shade = ui.Id.root().child("window").child("select-pop").child("select-at").child("select-shade")
-        let bar = shade.child("bar").child("fill")
+        let bar = shade.child("bar").child("bar-track").child("bar-thumb")
         for (h, scrolls) in [(WIN_MIN_H, true), (WINDOW_H, false)] {
             let s = all_settings()
             let w = settings_window(mut s, WIN_MIN_W, h)
@@ -371,13 +371,13 @@ test "the pointer lights the choice it is on, the wheel turns a list that is lon
             press_at(mut w, mut s, id, 20.0, 16.0)
             send(mut w, mut s, ui.Input.Move { x: 20.0, y: 300.0 })
             redraw(mut w, mut s)
-            assert s.prefs.list.open && (s.prefs.list.most() > 0.0) == scrolls && w.rect_of(bar) is .None
+            assert s.prefs.list.open && (s.prefs.list.pane.most > 0.0) == scrolls && w.rect_of(bar) is .None
             let .Some(l) = w.rect_of(shade) else { assert false; return }
             // At its top and at its end: the thumb has 2 points of room above and below it, and 3 to its right.
             for (dy, i) in [(-900.0f32, 1u64), (900.0, 5)] {
                 send(mut w, mut s, ui.Input.Wheel { x: l.x + 30.0, y: l.y + 60.0, dy, precise: true })
                 redraw(mut w, mut s)
-                assert s.prefs.list.y == if dy < 0.0 { 0.0f32 } else { s.prefs.list.most() }
+                assert s.prefs.list.pane.y == if dy < 0.0 { 0.0f32 } else { s.prefs.list.pane.most }
                 send(mut w, mut s, ui.Input.Move { x: l.x + 30.0, y: l.y + 5.0 + (i.to_f32() + 0.5) * CHOICE_PITCH })
                 redraw(mut w, mut s)
                 assert s.prefs.list.hot == i
@@ -388,6 +388,42 @@ test "the pointer lights the choice it is on, the wheel turns a list that is lon
                 assert std.f32.abs(if dy < 0.0 { b.y - l.y - 2.0 } else { l.y + l.h - 2.0 - b.y - b.h }) < 0.1
             }
         }
+    }
+}
+
+test "of a list with hundreds of names only those in its place are drawn, and its thumb is dragged through it" {
+    provide { playback.Native } {
+        let s = all_settings()
+        let fonts: Vec<str> = []
+        for i in 0..300 { fonts.push("Font ${1000 + i}") }
+        s.prefs.fonts = .Some(fonts)
+        let w = settings_window(mut s, WINDOW_W, WINDOW_H)
+        let pick = node_at("lyric/card/font/pick")
+        let .Some(at) = w.rect_of(pick) else { assert false; return }
+        s.panes[Area.Page.ix()].take(.By(at.y - 300.0))
+        redraw(mut w, mut s)
+        press_at(mut w, mut s, pick, 20.0, 16.0)
+        let shade = ui.Id.root().child("window").child("select-pop").child("select-at").child("select-shade")
+        let names = shade.child("select-box").child("list").child("rows").child("names")
+        let .Some(l) = w.rect_of(shade) else { assert false; return }
+        // As wide as Lilt's, which measures no name of a long list, and with room for all 301.
+        assert s.prefs.list.open && l.w == 220.0 && s.prefs.list.pane.most == 301.0 * CHOICE_PITCH + 8.0 - l.h
+        assert w.rect_of(names.child("choice-0")) is .Some(_) && w.rect_of(names.child("choice-40")) is .None
+        send(mut w, mut s, ui.Input.Move { x: l.x + 30.0, y: l.y + 20.0 })
+        redraw(mut w, mut s)
+        let .Some(b) = w.rect_of(shade.child("bar").child("bar-track").child("bar-thumb")) else { assert false; return }
+        assert b.w == 4.0 && b.h == 24.0
+        let (x, y) = (b.x + 2.0, b.y + 12.0)
+        for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Move { x, y: y + l.h }] { send(mut w, mut s, ev) }
+        redraw(mut w, mut s)
+        let p = s.prefs.list.pane
+        assert p.grip is .Some(_) && p.y == p.most && w.rect_of(names.child("choice-300")) is .Some(_) && w.rect_of(names.child("choice-0")) is .None
+        send(mut w, mut s, ui.Input.Up { x, y: y + l.h })
+        redraw(mut w, mut s)
+        assert s.prefs.list.pane.grip is .None && s.prefs.list.open && s.lyric_font == ""
+        // The last row lies where it stands in the whole list, and a press takes it.
+        press_at(mut w, mut s, shade, 30.0, l.h - 20.0)
+        assert !s.prefs.list.open && s.lyric_font == "Font 1299"
     }
 }
 
@@ -835,6 +871,39 @@ test "the fade of pausing and playing on has a switch below the download quality
     }
 }
 
+test "the lyrics have a font to choose among the computer's, the app's own first, and one that is gone stays the choice" {
+    provide { playback.Native } {
+        let s = all_settings()
+        let fonts: Vec<str> = ["Arial", "Georgia", "Microsoft YaHei"]
+        s.prefs.fonts = .Some(fonts)
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        let pick = node_at("lyric/card/font/pick")
+        let (Option.Some(font), Option.Some(size)) = (w.rect_of(node_at("lyric/card/font")), w.rect_of(node_at("lyric/card/translation"))) else { assert false; return }
+        assert font.y < size.y && w.a11y.speak(pick).contains("Lyric font Default")
+        focus_on(mut w, mut s, pick)
+        for k in [ui.KeyIn.Enter, .Down, .Down, .Enter] { key(mut w, mut s, k) }
+        assert s.lyric_font == "Georgia" && w.a11y.speak(pick).contains("Lyric font Georgia")
+        let fewer: Vec<str> = ["Arial"]
+        s.prefs.fonts = .Some(fewer)
+        redraw(mut w, mut s)
+        assert w.a11y.speak(pick).contains("Lyric font Georgia (not available)")
+        focus_on(mut w, mut s, pick)
+        for k in [ui.KeyIn.Enter, .Up, .Down, .Enter] { key(mut w, mut s, k) }
+        assert s.lyric_font == "Georgia"
+        focus_on(mut w, mut s, pick)
+        for k in [ui.KeyIn.Enter, .Home, .Enter] { key(mut w, mut s, k) }
+        assert s.lyric_font == "" && w.a11y.speak(pick).contains("Lyric font Default")
+    }
+}
+
+test "the system's fonts come each once and in order" {
+    provide { tray.Native } {
+        let fonts = tray.fonts()
+        for i in 1..std.num.max(fonts.len(), 1) { assert std.text.lower(fonts[i - 1]) < std.text.lower(fonts[i]) }
+        assert fonts.is_empty() == !(std.os.target() is .Windows | .MacOs) && !fonts.contains("")
+    }
+}
+
 test "closing the window to the tray is a choice where there is an icon to come back by" {
     provide { playback.Native } {
         let s = all_settings()
@@ -884,11 +953,11 @@ test "what the cache takes is counted anew each time the settings open" {
 test "the settings only this page has are set and saved" {
     provide { playback.Native } {
         let s = State { flow: true, wave: false, ..all_settings() }
-        for msg in [Msg.Prefs(.ToggleFlow), .Prefs(.Wave(true)), .Prefs(.Side(2)), .Prefs(.DownloadQuality("flac")), .Prefs(.Fades(false)), .Prefs(.CacheLimit(1024)), .Prefs(.DropMusicDir)] {
+        for msg in [Msg.Prefs(.ToggleFlow), .Prefs(.Wave(true)), .Prefs(.Side(2)), .Prefs(.DownloadQuality("flac")), .Prefs(.Fades(false)), .Prefs(.LyricFont("Georgia")), .Prefs(.CacheLimit(1024)), .Prefs(.DropMusicDir)] {
             assert saves_config(msg)
             update(mut s, msg.clone())
         }
-        assert !s.flow && s.wave && s.solid && s.download_quality == "flac" && !s.fades && s.cache_mb == 1024 && s.music_dir == ""
+        assert !s.flow && s.wave && s.solid && s.download_quality == "flac" && !s.fades && s.lyric_font == "Georgia" && s.cache_mb == 1024 && s.music_dir == ""
         assert !saves_config(.Prefs(.ClearCovers))
         // Moving over a control or opening a list is nothing to save.
         assert !saves_config(.Prefs(.Shut(true))) && !saves_config(.Prefs(.Over(ui.Id.none(), 0, false)))

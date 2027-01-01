@@ -23,6 +23,7 @@ priv struct StageLook {
     pos: u64
     fade: f32
     sparks: bool
+    face: u8
 }
 
 /// The same for what stands at x, y of the stage, over the ground that shows there.
@@ -85,7 +86,8 @@ pub fn stage_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
             return
         }
         let accent = song_tint(s).mix_srgb(c.text, 0.45)
-        let look = StageLook { w: z.w, h: z.h, high, size: stage_size(z.w), ground: c.bg, accent, pos: s.position_ms, fade: 1.0, sparks: s.now.sparks }
+        let face = lyric_face(s, ui.FACE_BOLD)
+        let look = StageLook { w: z.w, h: z.h, high, size: stage_size(z.w), ground: c.bg, accent, pos: s.position_ms, fade: 1.0, sparks: s.now.sparks, face }
         let over = Over { glows: Vec.new(), bursts: Vec.new() }
         if at.gone is .Some((i, left)) { stage_line(s, mut v, StageLook { fade: left, ..look }, i, mut over) }
         if at.pause is .Some((from, to)) {
@@ -149,7 +151,7 @@ priv fn letters_of(mut v: ui.View<Msg>, text: str, size: f32, face: u8) -> Vec<L
 
 /// The room each word takes at the size of the line: its letters alone, for the room after a word (WordShape.margin) is also that of its space.
 priv fn word_widths(mut v: ui.View<Msg>, l: StageLook, words: [StageWord]) -> Vec<f32> {
-    let (big, k) = (font(paint_size(l.size), ui.FACE_BOLD), l.size / paint_size(l.size))
+    let (big, k) = (font(paint_size(l.size), l.face), l.size / paint_size(l.size))
     let out: Vec<f32> = Vec.new()
     for w in words { out.push(k * v.measure_text(w.text, big)) }
     out
@@ -185,7 +187,7 @@ priv fn paint_blurred(mut v: ui.View<Msg>, l: StageLook, text: str, letters: [Le
             let (dx, dy) = (r * blur * std.f32.cos(angle), r * blur * std.f32.sin(angle))
             for t in letters {
                 let far = (t.x - wide / 2.0) * p.scale
-                paint_letter(mut v, text[t.from..t.to], l.size, ui.FACE_BOLD, t.w, p.x + dx + far * cos, p.y + dy + far * sin, p.scale, one)
+                paint_letter(mut v, text[t.from..t.to], l.size, l.face, t.w, p.x + dx + far * cos, p.y + dy + far * sin, p.scale, one)
             }
         }
         if left == 1.0 { return }
@@ -196,7 +198,7 @@ priv fn paint_blurred(mut v: ui.View<Msg>, l: StageLook, text: str, letters: [Le
 priv fn paint_word(mut v: ui.View<Msg>, l: StageLook, w: StageWord, wide: f32, p: Pose, look: WordLook, last: bool, mut over: Over) {
     let a = look.opacity * l.fade
     if a <= 0.0 { return }
-    let letters = letters_of(mut v, w.text, l.size, ui.FACE_BOLD)
+    let letters = letters_of(mut v, w.text, l.size, l.face)
     paint_blurred(mut v, l, w.text, letters, wide, p, look.blur * p.scale, rgb(WHITE), look.ink * a)
     if look.glow > 0.01 { over.glows.push(WordGlow { text: w.text.clone(), letters, wide, at: p, ground: l.ground, a: 0.85 * look.glow * a }) }
     burst(l, w, Burst { at: p, w: wide, h: 1.33 * l.size, seed: 0.0, last, t: 0.0, a }, mut over)
@@ -351,7 +353,8 @@ priv fn tilt_ease(t: f32) -> f32 { 1.0 - (1.0 - clamp01(t)) * (1.0 - clamp01(t))
 priv fn tilt_line(s: State, mut v: ui.View<Msg>, l: StageLook, words: [StageWord], start: u64, mut over: Over) {
     let (first, room) = (std.num.min(0.06875 * l.w, 90.0), 0.85 * l.w)
     let (upright, light): (Vec<f32>, Vec<f32>) = (Vec.new(), Vec.new())
-    let (reg, thin, k) = (font(paint_size(first), ui.FACE_REGULAR), font(paint_size(first), ui.FACE_LIGHT), first / paint_size(first))
+    let (upright_face, light_face) = (lyric_face(s, ui.FACE_REGULAR), lyric_face(s, ui.FACE_LIGHT))
+    let (reg, thin, k) = (font(paint_size(first), upright_face), font(paint_size(first), light_face), first / paint_size(first))
     for w in words {
         upright.push(k * v.measure_text(w.text, reg))
         light.push(k * v.measure_text(w.text, thin))
@@ -363,7 +366,7 @@ priv fn tilt_line(s: State, mut v: ui.View<Msg>, l: StageLook, words: [StageWord
     for p in parts { y -= tilt_high(size, p) / 2.0 }
     for n in 0..parts.len() {
         let p = parts[n]
-        let (high, big, face) = (tilt_high(size, p), if p.tail { 1.18 * size } else { size }, if p.lean { ui.FACE_LIGHT } else { ui.FACE_REGULAR })
+        let (high, big, face) = (tilt_high(size, p), if p.tail { 1.18 * size } else { size }, if p.lean { light_face } else { upright_face })
         let mid = y + high / 2.0
         y += high + 14.0
         let since = (l.pos.to_f32() + TILT_LEAD_MS.to_f32() - words[p.from].start.to_f32()) / 1000.0
@@ -427,13 +430,13 @@ priv fn stage_dots(mut v: ui.View<Msg>, l: StageLook, from: u64, to: u64) {
 priv fn stage_under(s: State, mut v: ui.View<Msg>, c: Palette, at: StageAt, w: f32) {
     v.col("under", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: .End, pad: sides(0.0, 0.0, 0.0, 24.0) }) { mut v =>
         if s.show_translation && at.line is .Some(i) && !s.lrc[i].translation.is_empty() {
-            let face = font(18.0, ui.FACE_SEMIBOLD)
-            let rows = lines(mut v, s.lrc[i].translation, face, w, MOST_ROWS)
+            let face = lyric_face(s, ui.FACE_SEMIBOLD)
+            let rows = lines(mut v, s.lrc[i].translation, font(18.0, face), w, MOST_ROWS)
             v.col("translation", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                for n in 0..rows.len() { middle_line(mut v, "row-$n", rows[n], 18.0, ui.FACE_SEMIBOLD, pale(c, 0.72)) }
+                for n in 0..rows.len() { middle_line(mut v, "row-$n", rows[n], 18.0, face, pale(c, 0.72)) }
             }
         }
-        if at.next is .Some(i) { middle_line(mut v, "next", s.lrc[i].text, 14.0, ui.FACE_REGULAR, pale(c, 0.32)) }
+        if at.next is .Some(i) { middle_line(mut v, "next", s.lrc[i].text, 14.0, lyric_face(s, ui.FACE_REGULAR), pale(c, 0.32)) }
     }
 }
 

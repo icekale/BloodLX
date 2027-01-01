@@ -280,21 +280,18 @@ pub struct Choices {
     pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     pub names: Vec<str> = []
     pub picks: Vec<Msg> = []
-    /// The one chosen, the one the pointer or the keys are on, and how far the list is scrolled.
+    /// The one chosen, the one the pointer or the keys are on, and where the list stands.
     pub on: u64 = 0
     pub hot: u64 = 0
-    pub y: f32 = 0.0
+    pub pane: Pane = Pane {}
     /// The letters typed in it without a pause of a second, and when the last one came.
     pub typed: str = ""
     pub typed_at: u64 = 0
 }
 
-/// How far the list scrolls.
-pub fn Choices.most(l: Choices) -> f32 { std.num.max(list_h(l.names.len()) - l.at.h, 0.0) }
-
 /// The choice at a place in the window.
 pub fn Choices.under(l: Choices, x: f32, y: f32) -> Option<u64> {
-    let down = y - l.at.y - 5.0 + l.y
+    let down = y - l.at.y - 5.0 + l.pane.y
     let i = (std.num.max(down, 0.0) / CHOICE_PITCH).to_u64()
     if x < l.at.x || x >= l.at.x + l.at.w || y < l.at.y || y >= l.at.y + l.at.h || i >= l.names.len() { .None } else { .Some(i) }
 }
@@ -304,7 +301,7 @@ pub fn Choices.light(mut l: Choices, i: u64, show: bool) {
     l.hot = i
     if !show { return }
     let top = i.to_f32() * CHOICE_PITCH
-    l.y = std.num.clamp(l.y, std.num.max(top + 40.0 - l.at.h, 0.0), std.num.max(std.num.min(top, l.most()), 0.0))
+    l.pane.y = std.num.clamp(l.pane.y, std.num.max(top + 40.0 - l.at.h, 0.0), std.num.min(top, l.pane.most))
 }
 
 /// A letter was typed at `now`, in nanoseconds: the light goes on to the next name that starts with it, and with others typed right after it to the
@@ -342,9 +339,10 @@ pub fn select(s: State, mut v: ui.View<Msg>, c: Palette, key: str, label: str, n
         }
         own_ring(s, mut v, 0.0, 0.0, w, 32.0, 8.0, rgb(RING))
     }
-    // The list is as wide as its longest name.
-    let wide = std.num.max(w, 108.0)
-    for n in names { wide = std.num.max(wide, std.f32.ceil(v.measure_text(n, font(13.0, ui.FACE_MEDIUM))) + 56.0) }
+    // The list is as wide as its longest name; of more than a few names none is measured.
+    let few = names.len() <= 12
+    let wide = std.num.max(w, if few { 108.0 } else { 220.0 })
+    if few { for n in names { wide = std.num.max(wide, std.f32.ceil(v.measure_text(n, font(13.0, ui.FACE_MEDIUM))) + 56.0) } }
     let foot = v.vp().h
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
         let by_key = match e.kind {
@@ -374,7 +372,7 @@ priv fn choices(id: ui.Id, at: ui.Rect, foot: f32, wide: f32, names: Vec<str>, m
     let l = Choices { of: id, open: true, at: ui.Rect { w: wide, ..at }, names: names.clone(), picks, on, hot: on }
     l.hang(at, foot)
     // The chosen one stands in the middle, where the list is longer than its room.
-    l.y = std.num.clamp(on.to_f32() * CHOICE_PITCH + 20.0 - l.at.h / 2.0, 0.0, l.most())
+    l.pane.take(.To(on.to_f32() * CHOICE_PITCH + 20.0 - l.at.h / 2.0))
     l
 }
 
@@ -385,7 +383,7 @@ priv fn Choices.hang(mut l: Choices, at: ui.Rect, foot: f32) {
     let up = full > below && above > below
     let high = std.num.min(full, if up { above } else { below })
     l.at = ui.Rect { x: std.num.max(at.x + at.w - l.at.w, 8.0), y: if up { at.y - 4.0 - high } else { at.y + at.h + 4.0 }, w: l.at.w, h: high }
-    l.y = std.num.min(l.y, l.most())
+    l.pane.take(.Fits(full - high))
 }
 
 /// An open list stays by its select as the page glides on or the window changes its size, and goes when its select is out of sight. True when it moved.
@@ -451,13 +449,15 @@ pub fn select_list(s: State, mut v: ui.View<Msg>, c: Palette) {
                 if c.is_dark { cast(mut v, "far", 10.0, 28.0, 0.0, 10.0, 0.45) } else { cast(mut v, "far", 8.0, 24.0, 0.0, 10.0, 0.1) }
                 if c.is_dark { cast(mut v, "near", 2.0, 6.0, 0.0, 10.0, 0.32) } else { cast(mut v, "near", 1.0, 3.0, 0.0, 10.0, 0.06) }
                 v.col("select-box", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0), style: v.style(look) }) { mut v =>
-                    let place = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - l.y, sticky: Option<ui.Sticky>.None, count: 1 }
+                    let place = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - l.pane.y, sticky: Option<ui.Sticky>.None, count: 1 }
                     v.list("list", ui.Box { w: .Fill, h: .Fill }, place) { mut v =>
                         v.stack("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                             let light = c.sage(if c.is_dark { 5 } else { 3 })
                             glide_pill(mut v, "light", true, l.hot.to_f32() * CHOICE_PITCH, CHOICE_PITCH - 2.0, 6.0, light, 0.06, 0.1656)
-                            v.col("names", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                for i in 0u64..n { choice(mut v, c, l, i) }
+                            let (first, end) = rows_shown(n, CHOICE_PITCH, l.pane.y, l.at.h)
+                            let place = at_point(0.0, first.to_f32() * CHOICE_PITCH)
+                            v.col("names", ui.Box { w: .Fill, h: .Fixed { pt: n.to_f32() * CHOICE_PITCH - 2.0 }, gap: 2.0, pad: place }) { mut v =>
+                                for i in first..end { choice(mut v, c, l, i) }
                             }
                         }
                     }
@@ -468,17 +468,12 @@ pub fn select_list(s: State, mut v: ui.View<Msg>, c: Palette) {
                             .Some(i) => if i == l.hot { .Pass } else { .Send(.Prefs(.At(i, false))) }
                             .None => .Pass
                         }
-                        .Wheel { dx: _, dy, precise } => .Send(.Prefs(.Turn(if precise { dy } else { dy * NOTCH })))
+                        .Wheel { dx: _, dy, precise } => .Send(.Prefs(.List(turned_by(dy, precise))))
                         _ => .Pass
                     }
                 })
-                // shortcut: the thumb only shows the place, upgrade when a select has more choices than the smallest window shows with a turn of the wheel.
-                if l.most() > 0.0 && v.hover_within(v.scope_id()) {
-                    let way = l.at.h - 4.0
-                    let long = std.num.max(way * l.at.h / (l.at.h + l.most()), 24.0)
-                    let look = ui.Style { bg: .Some(raised(c).over_srgb(c.sage(11), 0.24)), radius: 2.0, transition: .Snap }
-                    box_at(mut v, "bar", l.at.w - 7.0, 2.0 + (way - long) * l.y / l.most(), 4.0, long, look)
-                }
+                let here = v.hover_within(v.scope_id())
+                scrollbar(s, mut v, c, .None, l.pane, l.at.h, l.pane.y, here, |msg: PaneMsg| -> Msg { .Prefs(.List(msg)) })
             }
         }
     }

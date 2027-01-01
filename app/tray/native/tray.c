@@ -1,6 +1,7 @@
 /*
  * The native half of `tray`: the notification-area icon, the window's close button, moving a window that has no title bar, dragging its
- * edges, files dropped on it and one running copy at a time, on Windows. And, on every system, text in GBK.
+ * edges, files dropped on it and one running copy at a time, on Windows. The names of the fonts, on Windows and macOS. And, on every system,
+ * text in GBK.
  *
  * The icon's clicks and menu come back to the window as messages, which this file's window procedure takes before the
  * toolkit's. A menu command that plays, pauses or skips posts the media key's hotkey id to the window, so it takes the
@@ -386,9 +387,80 @@ void bl_tray_paths_take(uint8_t *out, size_t cap) {
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFStringEncodingExt.h>
+#include <CoreText/CoreText.h>
+#include <string.h>
 #elif !defined(_WIN32)
 #include <iconv.h>
 #endif
+
+#if defined(_WIN32)
+
+/* DirectWrite's header is C++ only, so its objects are seen here as what they are: a pointer to a table of calls, each at its fixed place. */
+typedef struct Com {
+    void **calls;
+} Com;
+
+__declspec(dllimport) HRESULT WINAPI DWriteCreateFactory(int type, const GUID *iid, Com **factory);
+
+static void com_release(Com *o) {
+    ((ULONG(STDMETHODCALLTYPE *)(Com *))o->calls[2])(o);
+}
+
+/* Writes the English name of a font family, or its first one where it has none, with a 0 byte after it. The bytes written, 0 when it does not fit. */
+static size_t family_name(Com *family, uint8_t *out, size_t room) {
+    Com *names = NULL; /* IDWriteLocalizedStrings */
+    if (FAILED(((HRESULT(STDMETHODCALLTYPE *)(Com *, Com **))family->calls[6])(family, &names))) return 0u;
+    UINT32 at = 0u;
+    BOOL there = FALSE;
+    HRESULT hr = ((HRESULT(STDMETHODCALLTYPE *)(Com *, const wchar_t *, UINT32 *, BOOL *))names->calls[4])(names, L"en-us", &at, &there);
+    if (FAILED(hr) || !there) at = 0u;
+    wchar_t wide[256];
+    hr = ((HRESULT(STDMETHODCALLTYPE *)(Com *, UINT32, wchar_t *, UINT32))names->calls[8])(names, at, wide, 256u);
+    com_release(names);
+    /* Without room the call would say how much it needs, and write nothing. */
+    int n = FAILED(hr) || room == 0u ? 0 : WideCharToMultiByte(CP_UTF8, 0u, wide, -1, (char *)out, (int)room, NULL, NULL);
+    return n > 0 ? (size_t)n : 0u;
+}
+
+#endif
+
+/* Writes the names of the system's font families as UTF-8, each with a 0 byte after it, and returns the bytes written. Names for which `cap`, which
+ * is less than 2^31, has no room are left out. */
+uint64_t bl_tray_fonts(uint8_t *out, size_t cap) {
+    size_t used = 0;
+#if defined(_WIN32)
+    static const GUID factory_iid = {0xb859ee5au, 0xd838u, 0x4b5bu, {0xa2u, 0xe8u, 0x1au, 0xdcu, 0x7du, 0x93u, 0xdbu, 0x48u}};
+    Com *factory = NULL; /* IDWriteFactory */
+    Com *fonts = NULL;   /* IDWriteFontCollection */
+    if (FAILED(DWriteCreateFactory(0 /* shared */, &factory_iid, &factory))) return 0u;
+    if (SUCCEEDED(((HRESULT(STDMETHODCALLTYPE *)(Com *, Com **, BOOL))factory->calls[3])(factory, &fonts, FALSE))) {
+        UINT32 n = ((UINT32(STDMETHODCALLTYPE *)(Com *))fonts->calls[3])(fonts);
+        for (UINT32 i = 0u; i < n; i++) {
+            Com *family = NULL;
+            if (FAILED(((HRESULT(STDMETHODCALLTYPE *)(Com *, UINT32, Com **))fonts->calls[4])(fonts, i, &family))) continue;
+            used += family_name(family, out + used, cap - used);
+            com_release(family);
+        }
+        com_release(fonts);
+    }
+    com_release(factory);
+#elif defined(__APPLE__)
+    CFArrayRef names = CTFontManagerCopyAvailableFontFamilyNames();
+    if (names == NULL) return 0u;
+    for (CFIndex i = 0; i < CFArrayGetCount(names); i++) {
+        CFStringRef name = (CFStringRef)CFArrayGetValueAtIndex(names, i);
+        /* The system's hidden fonts begin with a dot. */
+        if (CFStringHasPrefix(name, CFSTR("."))) continue;
+        char *to = (char *)out + used;
+        if (CFStringGetCString(name, to, (CFIndex)(cap - used), kCFStringEncodingUTF8)) used += strlen(to) + 1u;
+    }
+    CFRelease(names);
+#else
+    (void)out;
+    (void)cap;
+#endif
+    return used;
+}
 
 /* Reads text in GB 18030, which holds all of GBK, by the system's own table, and writes it as UTF-8. The bytes written, or 0 when the text is
  * not GB 18030. tray.blood sees to it that `len` is 1 to 2^24 and `cap` twice as much, which is enough: 2 bytes become 4 at the most. */
