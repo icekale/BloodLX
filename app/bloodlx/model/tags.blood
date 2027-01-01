@@ -30,6 +30,8 @@ const PIC_MAX: u64 = 33554432
 const PIC_HEAD: u64 = 1024
 /// The most frames, blocks, boxes or pages a walk goes over; real files have some dozens, and a large picture in an Ogg file some hundreds.
 const PARTS_MAX: u64 = 4096
+/// The most singers taken from one place: each is compared with those before it, and a file made to do harm names them by the million.
+const SINGERS_MAX: u64 = 100
 /// One read brings at least this much, as small parts stand close together.
 const CHUNK: u64 = 16384
 
@@ -99,7 +101,7 @@ pub fn read_tags(path: str, want: TagWant) -> Option<Tags> needs { std.sys.Fs, t
     if tags.album.is_empty() { tags.album = spare.album.clone() }
     if singers.is_empty() { singers.push(spare.singer.clone()) }
     let own = split_singers(singers)
-    tags.singer = std.text.join(if own.is_empty() { split_singers(hosts) } else { own }, "、")
+    tags.singer = name_line(std.text.join(if own.is_empty() { split_singers(hosts) } else { own }, "、"))
     .Some(tags)
 }
 
@@ -109,6 +111,7 @@ pub fn split_singers(values: [str]) -> Vec<str> {
     for v in values {
         let row = if std.text.eq_ignore_ascii_case(v.trim(), "AC/DC") { v.clone() } else { v.replace("/", "、").replace(";", "、").replace("；", "、") }
         for one in std.text.split(row, "、") {
+            if out.len() == SINGERS_MAX { return out }
             if !one.trim().is_empty() && !out.contains(one.trim()) { out.push(one.trim()) }
         }
     }
@@ -357,7 +360,7 @@ priv fn id3_frame(mut s: Pieces, fd: std.os.Fd, p: Named, version: u8, flags: u8
         "APIC" | "PIC" if p.body.len <= PIC_MAX => if f.want == .Picture { PIC_MAX } else { PIC_HEAD }
         _ => return
     }
-    let b = id3_body(s.cut(fd, p.body.at, std.num.min(p.body.len, most)), version, flags)
+    let b = id3_body(s.cut(fd, p.body.at, std.num.min(p.body.len, most)), version, flags, most)
     match p.name {
         "TIT2" | "TT2" => if f.tags.title.is_empty() { f.tags.title = id3_values(b).get_cloned(0) ?? "" }
         "TALB" | "TAL" => if f.tags.album.is_empty() { f.tags.album = id3_values(b).get_cloned(0) ?? "" }
@@ -375,15 +378,15 @@ priv fn id3_frame(mut s: Pieces, fd: std.os.Fd, p: Named, version: u8, flags: u8
     }
 }
 
-/// What a frame holds, without what its flags put in front of it and in between; nothing when it is encrypted or damaged.
-priv fn id3_body(b: Vec<u8>, version: u8, flags: u8) -> Vec<u8> {
+/// What a frame holds, without what its flags put in front of it and in between; nothing when it is encrypted or damaged, or packed and more than `most`.
+priv fn id3_body(b: Vec<u8>, version: u8, flags: u8, most: u64) -> Vec<u8> {
     // Encrypted, a group in 1 byte, a length in 4 bytes, a zero behind each FF, packed.
     let (locked, group, long, zeros, packed): (u8, u8, u8, u8, u8) = if version == 4u8 { (4, 64, 1, 2, 8) } else { (64, 32, 128, 0, 128) }
     let front: u64 = (if flags & group != 0u8 { 1 } else { 0 }) + (if flags & long != 0u8 { 4 } else { 0 })
     if flags & locked != 0u8 || front > b.len() { return [] }
     let body = if flags & zeros != 0u8 { without_zeros(b[front..]) } else { b[front..].to_vec() }
     if flags & packed == 0u8 { return body }
-    std.compress.deflate.inflate_zlib(body, .{ max_out: PIC_MAX }) ?? []
+    std.compress.deflate.inflate_zlib(body, .{ max_out: most }) ?? []
 }
 
 /// The values of a text frame: there is a zero between several.
@@ -392,7 +395,7 @@ priv fn id3_values(b: [u8]) -> Vec<str> needs { tray.Native } {
     if b.len() < 2 { return out }
     for v in std.text.split(id3_text(b[0], b[1..]), "\0") {
         let name = name_line(v)
-        if !name.is_empty() { out.push(name) }
+        if !name.is_empty() && out.len() < SINGERS_MAX { out.push(name) }
     }
     out
 }
