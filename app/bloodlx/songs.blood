@@ -1,0 +1,162 @@
+/// An online song plays while it is still being downloaded, and its file is kept, so that it plays at once the next time. The folder it is kept in
+/// stays under the limit of the settings (pics_work).
+namespace bloodlx
+
+/// How many bytes of a song are there before it starts. One with a large picture before its sound needs more, and then twice as many are waited for.
+priv const STREAM_START: u64 = 256 * 1024
+
+/// A song on its way into the folder of songs.
+pub struct Stream {
+    get: lxsdk.SongFile
+    /// Its file while it comes.
+    path: str
+    /// The file it is kept in once it is whole; "" for one that goes when the app closes.
+    keep: str
+    /// How many bytes it will have, once that is known, and how many have to be there for the next try to start it.
+    whole: u64 = 0
+    enough: u64 = STREAM_START
+}
+
+/// Makes the folder the songs are kept in, without what the last run did not finish. "" when there can be none: each song is then downloaded whole
+/// into the temporary folder before it plays.
+pub fn open_songs(dir: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return "" }
+    let .Ok(files) = try std.sys.Fs.list(dir) else { return "" }
+    for f in files { if f.name.ends_with(".part") { let _ = try std.sys.Fs.remove(std.path.join(dir, f.name)) } }
+    dir.clone()
+}
+
+/// The file the platform song `tr` is kept in; "" when it is not kept. A song heard at other qualities is another file, so a change of them in the
+/// settings is heard. A song of the WebDAV server is not kept, as its file there may change.
+/// shortcut: a song that came at a lower quality than asked, as its best source failed, stays so until its file goes; upgrade when the file says its quality.
+pub fn kept_file(s: State, tr: Track) -> str {
+    if s.songs_dir.is_empty() || s.cache_mb == 0 || !is_platform(tr.source) { return "" }
+    let key = "${tr.id} ${std.text.join(s.play_qualitys.clone(), ",")}"
+    std.path.join(s.songs_dir, "${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(key)))}.song")
+}
+
+/// Whether the file at `path` is on its way, and has to be played as one that grows.
+pub fn grows(s: State, path: str) -> bool { s.stream is .Some(st) && st.path == path }
+
+/// The file the online song `tr` can play from: the one it has, when that is still there, else the one it is kept in. "" when its link has to be asked.
+pub fn song_file(s: State, tr: Track) -> str needs { playback.Native } {
+    if grows(s, tr.path) { return tr.path.clone() }
+    // A part of a song that was left may be there for a moment yet, and would end too soon.
+    let left = tr.path.ends_with(".part") && !s.fetched.contains(tr.path)
+    if !tr.path.is_empty() && !left && (try playback.file_info(tr.path)).is_ok() { return tr.path.clone() }
+    let kept = kept_file(s, tr)
+    if !kept.is_empty() && (try playback.file_info(kept)).is_ok() { kept } else { "" }
+}
+
+/// Starts the download of the play on its way beside the other requests, to play it before it is whole (poll_stream). False when it has to come as
+/// any other request does: without the folder, or when nothing could start.
+pub fn begin_stream(mut s: State, url: str) -> bool needs { lxsdk.Native } {
+    if s.songs_dir.is_empty() || s.saving || s.checking || s.streams { return false }
+    drop_stream(mut s)
+    let .Some(song) = asked_song(s) else { return false }
+    // No other download has this name, not even one that was left and still ends.
+    let name = "${std.perf.now_ns()}.part"
+    let .Some(get) = lxsdk.begin_song(s.songs_dir, url, name) else { return false }
+    s.stream = .Some(Stream { get, path: std.path.join(s.songs_dir, name), keep: kept_file(s, track_of_song(song)) })
+    true
+}
+
+/// The download of the song to play (job 10): it starts once enough is there, and then the other requests go on. One that cannot start so early, an
+/// AAC song for example, starts when it is whole. False while it is on its way.
+pub fn poll_stream(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    let .Some(st) = s.stream.clone() else { return true }
+    if play_left(s) {
+        drop_stream(mut s)
+        return play_done(mut s, "")
+    }
+    match st.get.state() {
+        .Whole => {
+            let path = finish_stream(mut s, st)
+            add_and_play(mut s, path)
+        }
+        .Failed { message } => {
+            drop_stream(mut s)
+            attempt_failed(mut s, t(s.lang, "下载", "Download"), message)
+        }
+        .Coming => {
+            let (here, whole) = (playback.file_len(st.path), st.get.whole())
+            let .Some(at) = s.replay else { return false }
+            // It may be for another place of the queue than the one that plays now.
+            let its_turn = s.queue.at == .Some(at) && s.queue.current() is .Some(now) && coming(s) == .Some(now.id.clone())
+            if here < st.enough || whole == 0 || !its_turn { return false }
+            s.stream = .Some(Stream { whole, ..st.clone() })
+            s.queue.tracks[at].path = st.path.clone()
+            start_or_skip(mut s)
+            if s.song is .None {
+                s.queue.tracks[at].path = ""
+                s.stream = .Some(Stream { enough: here * 2, ..st.clone() })
+                return false
+            }
+            s.replay = .None
+            set_source_error(mut s, "")
+            play_done(mut s, "")
+        }
+    }
+}
+
+/// Looks after the download of the song that plays already: its file is kept when it is whole. When it breaks off for good, the song plays to where its
+/// file ends, and its link is asked for once more, to go on there. Nobody waits for the download of a song that was left.
+pub fn tend_stream(mut s: State) needs { lxsdk.Native, playback.Native, std.sys.Fs } {
+    let .Some(st) = s.stream.clone() else { return }
+    if !s.streams {
+        if s.job != 10 || play_left(s) || s.saving || s.checking { drop_stream(mut s) }
+        return
+    }
+    match st.get.state() {
+        .Coming => {}
+        .Whole => {
+            let _ = finish_stream(mut s, st)
+            s.broke = ""
+        }
+        .Failed { message } => {
+            let .Some(at) = s.queue.at else { return }
+            if !s.starves || s.queue.tracks[at].path != st.path { return }
+            let (from, id) = (s.position_ms, s.queue.tracks[at].id.clone())
+            unload(mut s)
+            drop_stream(mut s)
+            s.playing = false
+            s.queue.tracks[at].path = ""
+            if s.broke == id {
+                let why = net_words(message, s.lang)
+                replay_failed(mut s, t(s.lang, "播放中断：$why", "The song broke off: $why"))
+            } else {
+                s.broke = id
+                s.position_ms = from
+                start_or_skip(mut s)
+            }
+        }
+    }
+}
+
+/// The download `st` is whole. Returns its file, which has the name it is kept by now; one that is not kept goes when the app closes.
+priv fn finish_stream(mut s: State, st: Stream) -> str needs { lxsdk.Native, std.sys.Fs } {
+    st.get.end()
+    s.stream = .None
+    if st.keep.is_empty() || (try std.sys.Fs.rename(st.path, st.keep)).is_err() {
+        s.fetched.push(st.path.clone())
+        return st.path.clone()
+    }
+    for i in 0..s.queue.tracks.len() { if s.queue.tracks[i].path == st.path { s.queue.tracks[i].path = st.keep.clone() } }
+    // The folder is counted again, and its oldest songs go when it is over its limit.
+    s.pics.tidy = .Some(s.cache_mb)
+    st.keep.clone()
+}
+
+/// Ends the download under way, if any. Its file goes soon after.
+pub fn drop_stream(mut s: State) needs { lxsdk.Native } {
+    if s.stream.take() is .Some(st) { st.get.end() }
+}
+
+/// A song that plays from the file it is kept in is the newest again, as the oldest go first.
+pub fn touch_song(mut s: State) needs { std.sys.Fs } {
+    let .Some(now) = s.queue.current() else { return }
+    if s.song is .None || now.path == s.touched || !now.path.ends_with(".song") { return }
+    s.touched = now.path.clone()
+    // shortcut: where the time cannot be set the songs go in the order they came, upgrade when a system refuses it.
+    let _ = try std.sys.Fs.set_times(now.path, .Now, .Now)
+}

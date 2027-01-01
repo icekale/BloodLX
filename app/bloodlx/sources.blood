@@ -589,8 +589,10 @@ priv fn begin_link(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native 
     true
 }
 
-/// The reply to the background request of an import (job 8), or of a play (jobs 9, 10 and 18). True when there is nothing left to wait for.
+/// The reply to the background request of an import (job 8), or of a play (jobs 9, 10 and 18), whose download can play before it is whole
+/// (poll_stream). True when there is nothing left to wait for.
 pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    if s.job == 10 && !s.streams && s.stream is .Some(_) { return poll_stream(mut s) }
     if play_left(s) { return drop_answer(mut s, lxsdk.poll_text()) }
     if s.job == 8 { return poll_import(mut s) }
     if s.job == 11 { return poll_download(mut s) }
@@ -693,7 +695,7 @@ priv fn poll_play(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
 /// Downloads the link of the song to play. False while the download is on its way.
 priv fn fetch_link(mut s: State, url: str) -> bool needs { lxsdk.Native } {
     if !valid_link(url.clone()) { return attempt_failed(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "没有返回可用的播放地址。", "No usable play address was returned.")) }
-    if !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
+    if !begin_stream(mut s, url) && !lxsdk.begin_fetch(url) { return play_done(mut s, t(s.lang, "下载没有开始，请稍后再试。", "The download did not start. Try again shortly.")) }
     s.job = 10
     progress(mut s, t(s.lang, "正在下载…", "Downloading…"))
     false
@@ -761,7 +763,7 @@ priv fn replay_failed(mut s: State, why: str) {
 pub fn keep_replay(mut s: State, at: u64, song: lxsdk.Song, path: str) needs { playback.Native, lxsdk.Native } {
     if at >= s.queue.tracks.len() || s.queue.tracks[at].id != "${song.platform}:${song.songmid}" {
         // shortcut: a file of a song that left the queue during its download is deleted without a note; upgrade when the note can say it.
-        let _ = lxsdk.delete_file(path.clone())
+        if !path.ends_with(".song") { let _ = lxsdk.delete_file(path.clone()) }
         return
     }
     s.queue.tracks[at].path = path.clone()
@@ -782,11 +784,11 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
     match try playback.file_info(path.clone()) {
         .Ok(_) => {}
         .Err(_) => {
-            let _ = lxsdk.delete_file(path)
+            remove_song(path)
             return attempt_failed(mut s, t(s.lang, "解码", "Decode"), t(s.lang, "下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。", "The downloaded file did not decode (HE-AAC, Ogg and some other formats are not supported)."))
         }
     }
-    s.fetched.push(path.clone())
+    if !path.ends_with(".song") { s.fetched.push(path.clone()) }
     let song = asked_song(s)
     // It is no longer on its way: the same song further down the queue is asked for anew when this one does not play.
     s.play_hit = .None
@@ -795,7 +797,7 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
             match s.replay.take() {
                 .Some(at) => keep_replay(mut s, at, song, path.clone())
                 // The song left the queue: nothing plays the file.
-                .None => { let _ = lxsdk.delete_file(path.clone()) }
+                .None => if !path.ends_with(".song") { let _ = lxsdk.delete_file(path.clone()) }
             }
         }
         .None => {}
@@ -806,13 +808,24 @@ priv fn add_and_play(mut s: State, path: str) -> bool needs { playback.Native, l
 
 /// Deletes the online songs fetched in this run, once the window has closed: a later run asks for its own again (tracks_json keeps no path).
 /// The song playing is closed first, since Windows does not delete an open file, and a download still running is stopped.
-/// shortcut: a crash or a shutdown of the computer leaves the files in the temporary folder, upgrade to a folder of our own that each start empties.
-pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native } {
+/// shortcut: a crash or a shutdown of the computer leaves the files in the temporary folder, upgrade when they come into the folder of songs too, which
+/// each start rids of such files.
+pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs } {
     if s.playing && s.fades {
         toggle_playing(mut s)
         playback.sleep_ms(FADE_OUT_MS.to_u64())
     }
     unload(mut s)
+    if s.stream.clone() is .Some(st) {
+        if s.job == 10 { s.job = 0 }
+        if st.get.state() is .Whole {
+            let _ = finish_stream(mut s, st)
+        } else {
+            drop_stream(mut s)
+            // Its curl would go on after the app.
+            for _ in 0..100 { if playback.file_len(st.path) > 0 { playback.sleep_ms(10) } }
+        }
+    }
     if s.job != 0 {
         lxsdk.stop()
         for _ in 0..100 {
@@ -827,7 +840,12 @@ pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native } {
             }
         }
     }
-    for path in s.fetched { let _ = lxsdk.delete_file(path) }
+    for path in s.fetched { remove_song(path) }
+}
+
+/// Deletes the file of a song, in the temporary folder or in the folder of songs, which lxsdk does not find when its path is not plain ASCII.
+priv fn remove_song(path: str) needs { lxsdk.Native, std.sys.Fs } {
+    if !lxsdk.delete_file(path) { let _ = try std.sys.Fs.remove(path) }
 }
 
 /// Says a step of what is under way: a download's on its own line, a play's in the player bar.

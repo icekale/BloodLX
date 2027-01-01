@@ -58,25 +58,28 @@ pub struct Pics {
     priv pass: u64 = 0
     /// Whether a batch was running when the pass began.
     priv batch: bool = false
-    /// How many MB the folder may take from now on, or 0 to empty it, for the next pass to tell the thread. It counts the folder then.
+    /// How many MB the folders of covers and songs may take from now on, one of CACHE_MBS, for the next pass to tell the thread, which counts them
+    /// then; and whether it is to empty them.
     pub tidy: Option<u64> = .None
-    /// How many bytes the folder took when it was counted last.
+    pub wipe: bool = false
+    /// How many bytes the folders took when they were counted last.
     pub used: Option<u64> = .None
     /// A tile of the grain (backdrop.blood), which is no cover but lives as long as they do, and the pixels it is across.
     pub grain: Option<ui.ImageId> = .None
     priv grain_px: u32 = 0
 }
 
-/// A question for the thread: the picture in this file of the folder, or of the song after `file:`. Without a file it is about the folder, which may
-/// take `keep` MB from now on, or is emptied for 0.
+/// A question for the thread: the picture in this file of the folder, or of the song after `file:`. Without a file it is about the folders of covers
+/// and songs, which may take `keep` MB from now on, or are emptied.
 pub struct PicAsk {
     key: Wanted
     file: str
     keep: u64 = 0
+    wipe: bool = false
 }
 
 /// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file; its colours, for `.Tones`; and its few pixels
-/// for the frosted edges. For a question about the folder, the bytes it takes now.
+/// for the frosted edges. For a question about the folders, the bytes they take now.
 pub struct PicGot {
     key: Wanted
     pic: Option<image.Image>
@@ -85,8 +88,9 @@ pub struct PicGot {
     used: Option<u64> = .None
 }
 
-/// The limits there are for the folder, in MB.
-pub const CACHE_MBS: [u64; 4] = [256, 512, 1024, 2048]
+/// The limits there are for the covers and the songs together, in MB, as in Lilt; with 0 no song is kept. The covers alone take COVER_MB at most.
+pub const CACHE_MBS: [u64; 5] = [1024, 2048, 5120, 10240, 0]
+priv const COVER_MB: u64 = 256
 
 /// The window holds at most 256 pictures for all of the app, and can bring back 64 MB of them when the graphics card is reset. A large window shows
 /// some 190 covers of the wall at once.
@@ -163,9 +167,9 @@ pub fn pic_address(img: str, size: PicSize) -> str {
 /// The name of the file the cover at `url` is kept in.
 priv fn pic_file(url: str) -> str { "${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(url)))}.pic" }
 
-/// Whether a file of the folder is one of ours, by its name.
-priv fn is_pic_file(name: str) -> bool {
-    name.len() == 68 && name.ends_with(".pic") && std.enc.is_lower_hex(name[0..64])
+/// Whether a file of the folders of covers and songs is one of ours, by its name (pic_file, kept_file).
+priv fn is_kept_file(name: str) -> bool {
+    (name.len() == 68 && name.ends_with(".pic") || name.len() == 69 && name.ends_with(".song")) && std.enc.is_lower_hex(name[0..64])
 }
 
 /// What a song's cover is asked for by: its address, else the file of a song on this computer; "" when it has neither.
@@ -459,13 +463,15 @@ pub fn pics_tick(mut p: Pics, dir: str, wanted: [Wanted], asks: std.sync.Channel
     came || grained
 }
 
-/// Tells the thread what the folder may take from now on, once.
+/// Tells the thread what the folders may take from now on, and to empty them, once.
 priv fn pics_tell(mut p: Pics, asks: std.sync.Channel<PicAsk>) {
-    if p.tidy is .Some(mb) { let _ = asks.try_send(about_folder(mb)) }
+    if p.wipe { let _ = asks.try_send(PicAsk { wipe: true, ..about_folders(0) }) }
+    if p.tidy is .Some(mb) { let _ = asks.try_send(about_folders(mb)) }
+    p.wipe = false
     p.tidy = .None
 }
 
-priv fn about_folder(mb: u64) -> PicAsk { PicAsk { key: Wanted { img: "", size: .Row }, file: "", keep: mb } }
+priv fn about_folders(mb: u64) -> PicAsk { PicAsk { key: Wanted { img: "", size: .Row }, file: "", keep: mb } }
 
 /// Holds a tile of the grain whose pixels are as large as the screen's; the window may have been moved to another screen. True when it is a new one.
 /// A window without a screen is drawn into a picture `bare` times its size.
@@ -554,27 +560,27 @@ priv fn few_of(pic: Option<image.Image>, size: PicSize) -> Option<image.Image> {
     }
 }
 
-/// A file of the folder: its name, its bytes, and when it was written.
-priv struct PicFile {
+/// A file of a folder: its name, its bytes, and when it was written.
+priv struct KeptFile {
     name: str
     bytes: u64
     at: i64
 }
 
-/// Deletes the oldest covers of the folder `dir` when they take more than `most` bytes, down to three quarters of that, so that it is not done again at
-/// once. A file whose name is not one of ours is left alone. Returns the bytes that the covers take then.
-priv fn tidy_pics(dir: str, most: u64) -> u64 needs { std.sys.Fs } {
+/// Deletes the oldest covers or songs of the folder `dir` when they take more than `most` bytes, until they take no more than `down_to`. A file whose
+/// name is not one of ours is left alone. Returns the bytes that they take then.
+priv fn tidy_files(dir: str, most: u64, down_to: u64) -> u64 needs { std.sys.Fs } {
     let entries = match try std.sys.Fs.list(dir) {
         .Ok(list) => list
         .Err(_) => return 0
     }
-    let files: Vec<PicFile> = Vec.new()
+    let files: Vec<KeptFile> = Vec.new()
     let total: u64 = 0
     for e in entries {
-        if !(e.kind is .File) || !is_pic_file(e.name) { continue }
+        if !(e.kind is .File) || !is_kept_file(e.name) { continue }
         match try std.sys.Fs.stat(std.path.join(dir, e.name)) {
             .Ok(st) => {
-                files.push(PicFile { name: e.name.clone(), bytes: st.len, at: st.modified.ns })
+                files.push(KeptFile { name: e.name.clone(), bytes: st.len, at: st.modified.ns })
                 total += st.len
             }
             .Err(_) => {}
@@ -583,17 +589,24 @@ priv fn tidy_pics(dir: str, most: u64) -> u64 needs { std.sys.Fs } {
     if total <= most { return total }
     files.sort_by_key(|f| f.at)
     for f in files {
-        if total <= most / 4 * 3 { break }
+        if total <= down_to { break }
         if (try std.sys.Fs.remove(std.path.join(dir, f.name))).is_ok() { total -= f.bytes }
     }
     total
 }
 
-/// The thread beside the window: makes the folder `dir`, which may take `most` MB, and answers questions until `asks` is closed. It tidies the folder
-/// when it is told a new limit, and when nothing was asked for two seconds, once after the start and once after each 250 covers: those add less than
-/// 64 MB, so the folder stays under its limit.
-/// shortcut: covers wait while the folder is counted, upgrade when that is seen with a folder of 2 GB.
-pub fn pics_work(dir: str, most: u64, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs, tray.Native } {
+/// Brings the folder of covers `dir` and the one of `songs` under `most` MB together, and returns the bytes they take then. The covers stay 64 MB below
+/// their own limit and are brought down to three quarters of that, so that it is not done again at once; songs go one by one.
+priv fn tidy_folders(dir: str, songs: str, most: u64) -> u64 needs { std.sys.Fs } {
+    let (covers, rest) = ((COVER_MB - 64) * 1024 * 1024, (std.num.max(most, COVER_MB) - COVER_MB) * 1024 * 1024)
+    tidy_files(dir, covers, covers / 4 * 3) + tidy_files(songs, rest, rest)
+}
+
+/// The thread beside the window: makes the folder of covers `dir`, which may take `most` MB together with the folder of `songs`, and answers questions
+/// until `asks` is closed. It tidies them when it is told a limit, as after each song that is kept, and when nothing was asked for two seconds, once
+/// after the start and once after each 250 covers: those add less than 64 MB, so the folders stay under their limit.
+/// shortcut: covers wait while the folders are counted, upgrade when that is seen with thousands of songs.
+pub fn pics_work(dir: str, songs: str, most: u64, asks: std.sync.Channel<PicAsk>, got: std.sync.Channel<PicGot>) needs { std.sys.Fs, tray.Native } {
     // A failure here shows as covers that do not come.
     let _ = try std.sys.Fs.make_dir_all(dir)
     let limit = most
@@ -605,13 +618,13 @@ pub fn pics_work(dir: str, most: u64, asks: std.sync.Channel<PicAsk>, got: std.s
                 if end is .Closed { return }
                 if read < 250 { continue }
                 read = 0
-                about_folder(limit)
+                about_folders(limit)
             }
         }
         if asks.is_closed() { return }
         if ask.file.is_empty() {
-            if ask.keep > 0 { limit = ask.keep }
-            let used = tidy_pics(dir, if ask.keep > 0 { (limit - 64) * 1024 * 1024 } else { 0 })
+            if !ask.wipe { limit = ask.keep }
+            let used = if ask.wipe { tidy_files(dir, 0, 0) + tidy_files(songs, 0, 0) } else { tidy_folders(dir, songs, limit) }
             let _ = got.try_send(PicGot { key: ask.key, pic: .None, used: .Some(used) })
             continue
         }
