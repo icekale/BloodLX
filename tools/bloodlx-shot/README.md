@@ -58,8 +58,8 @@ tools/bloodlx-shot/shot.sh 某个目录         # 输出到指定目录
 | `/tmp/bloodlx-shots/shot/settings-remote.png` | 设置页的「存储」：上面是存储与缓存组，下面是网盘组的地址、账号和密码三个输入框，密码只显示为圆点（示例地址和假账号，不是真实的） |
 | `/tmp/bloodlx-shots/shot/settings-keys.png` | 设置页的「快捷键」：每行是说明和按键，十五行中看得到前十行 |
 | `/tmp/bloodlx-shots/shot/sources.png` | 设置页的「音源」：三个示例音源（示例名字），每行有版本、平台、文件、上次失败的原因、上移下移、删除和开关；下面是默认搜索平台 |
-| `/tmp/bloodlx-shots/shot/sources-import.png` | 同上，导入中：六步停在第 3 步「确认」，示例音源 D 等待安装 |
-| `/tmp/bloodlx-shots/shot/sources-result.png` | 同上，导入结束：六步停在第 6 步「结果」 |
+| `/tmp/bloodlx-shots/shot/sources-import.png` | 同上，导入中：五步停在第 2 步「读取」 |
+| `/tmp/bloodlx-shots/shot/sources-result.png` | 同上，导入结束：五步停在第 5 步「结果」 |
 | `/tmp/bloodlx-shots/shot/library-en.png` | 同 `library.png`，界面语言为 English（`lang` En） |
 | `/tmp/bloodlx-shots/shot/play-lyric-en.png` | 同 `play-lyric.png`，界面语言为 English |
 | `/tmp/bloodlx-shots/shot/charts-en.png` | 同 `charts.png`，界面语言为 English |

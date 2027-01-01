@@ -15,14 +15,6 @@ pub struct Source {
     pub last_error: str = ""
 }
 
-/// A source script read and checked, waiting for the user to install it: the source, and the header fields shown before install.
-pub struct Candidate {
-    pub source: Source
-    pub author: str
-    pub version: str
-    pub homepage: str
-}
-
 /// The value of a header field of a script, as `name` for `* @name 星海音乐源 v3.2.23`; "" when it has none. Only the comment block at the
 /// top is read, where LX's header is.
 pub fn script_header(text: str, key: str) -> str {
@@ -266,64 +258,29 @@ pub fn delete_source(mut s: State, i: u64) {
     s.source_note = t(s.lang, "已删除音源，脚本文件没有动。", "Source removed. Its script file is untouched.")
 }
 
-/// The platforms of a source's handshake came back: it becomes a candidate that waits for install. None is listed until then.
-pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) {
-    match s.importing.take() {
-        .Some(cand) => {
-            if list.is_empty() {
-                s.import_step = 6
-                s.source_note = t(s.lang, "${cand.source.name} 没有声明支持的平台。", "${cand.source.name} declares no platforms.")
-            } else {
-                s.import_step = 3
-                s.source_note = t(s.lang, "${cand.source.name} 提供 ${list.len()} 个平台，确认后才安装。", "${cand.source.name} offers ${list.len()} platforms. It is installed after you confirm.")
-                let source = Source { path: cand.source.path, name: cand.source.name, version: cand.version.clone(), offers: list }
-                s.importing = .Some(Candidate { source: source, author: cand.author, version: cand.version, homepage: cand.homepage })
-            }
-        }
-        .None => {}
+/// The platforms of the handshake of the source being imported came back: it joins the list, and is saved. False when it offers none.
+pub fn offers_arrived(mut s: State, move list: Vec<lxsdk.Offer>) -> bool {
+    let .Some(source) = s.importing.take() else { return false }
+    if list.is_empty() {
+        s.import_step = 5
+        s.source_note = t(s.lang, "${source.name} 没有声明支持的平台，没有导入。", "${source.name} declares no platforms and was not imported.")
+        return false
     }
-}
-
-/// Installs the source waiting for confirmation: it joins the list and is saved. Nothing joins the list without this. True when it joined.
-pub fn install_import(mut s: State) -> bool {
-    match s.importing.take() {
-        .Some(cand) => {
-            if cand.source.offers.is_empty() {
-                s.source_note = t(s.lang, "${cand.source.name} 没有取到平台，不能安装。", "${cand.source.name} returned no platforms and cannot be installed.")
-                false
-            } else {
-                s.source_note = t(s.lang, "已导入 ${cand.source.name}，提供 ${cand.source.offers.len()} 个平台。", "Imported ${cand.source.name}, offering ${cand.source.offers.len()} platforms.")
-                s.sources.push(cand.source)
-                s.sources_dirty = true
-                s.import_step = 4
-                true
-            }
-        }
-        .None => false
-    }
-}
-
-/// Drops the source waiting for confirmation; nothing is installed.
-pub fn cancel_import(mut s: State) {
-    if s.importing.is_some() {
-        s.importing = .None
-        s.import_step = 0
-        s.source_note = t(s.lang, "已取消导入。", "Import cancelled.")
-    }
+    s.import_step = 3
+    s.source_note = t(s.lang, "已导入 ${source.name}，提供 ${list.len()} 个平台。", "Imported ${source.name}, offering ${list.len()} platforms.")
+    s.sources.push(Source { offers: list, ..source })
+    s.sources_dirty = true
+    true
 }
 
 /// Starts the import of the source script at the path typed, or at an http(s) address, which is downloaded first (job 11) and then imported as a copy;
 /// an LX backup (.lxmc) adds its loved songs and playlists at once.
-/// Its name is read from the file, and its handshake runs in the background; poll_sources keeps it as a candidate once the platforms it offers have come back, and install_import adds it. False when nothing started, and the note says why; while another
-/// request runs, it waits for that (begin_waiting).
+/// Its name is read from the file, and its handshake runs in the background; it joins the list once the platforms it offers have come back
+/// (poll_import). False when nothing started, and the note says why; while another request runs, it waits for that (begin_waiting).
 pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     s.import_waits = false
     if s.job == 8 || s.job == 11 {
         s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
-        return false
-    }
-    if s.importing.is_some() {
-        s.source_note = t(s.lang, "请先安装或取消待确认的音源。", "Install or cancel the source waiting for confirmation first.")
         return false
     }
     s.import_step = 1
@@ -360,7 +317,7 @@ pub fn begin_import(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
 /// list when one of its name has the same songs. False when the file is not a backup.
 /// shortcut: each song checks the whole loved list, so a backup of thousands of songs stalls the window; upgrade with an id set when that happens.
 priv fn import_backup(mut s: State, path: str) -> bool needs { std.sys.Fs } {
-    s.import_step = 6
+    s.import_step = 5
     let loved = lxmc_loved(path.clone())
     let lists = lxmc_lists(path, s.lang)
     if loved.is_none() && lists.is_none() {
@@ -435,8 +392,7 @@ priv fn start_import(mut s: State, move path: str) -> bool needs { lxsdk.Native,
         s.source_note = t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly.")
         return false
     }
-    let source = Source { path: path, name: name, offers: [] }
-    s.importing = .Some(Candidate { source: source, author: script_header(head.clone(), "author"), version: script_header(head.clone(), "version"), homepage: script_header(head, "homepage") })
+    s.importing = .Some(Source { path: path, name: name, version: script_header(head, "version") })
     s.job = 8
     s.import_step = 2
     s.source_note = t(s.lang, "正在校验…", "Checking…")
@@ -465,7 +421,7 @@ pub fn begin_check(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
     let quality = quality_on(s.sources[i].offers.clone(), "kw", s.play_qualitys.clone())
     if quality.is_empty() {
         // Nothing is wrong with the source, so it keeps no error, which would count it as not ready.
-        s.import_step = 6
+        s.import_step = 5
         s.source_note = if offers_platform(s.sources[i].offers.clone(), "kw") { t(s.lang, "已安装，没有自检：这个音源的酷我没有所选音质。", "Installed without a self-test: this source's Kuwo has none of the chosen qualities.") } else { t(s.lang, "已安装，没有自检：这个音源没有酷我平台。", "Installed without a self-test: this source has no Kuwo platform.") }
         return false
     }
@@ -476,7 +432,7 @@ pub fn begin_check(mut s: State, i: u64) -> bool needs { lxsdk.Native } {
     s.job = 9
     s.checking = true
     s.play_from = path
-    s.import_step = 5
+    s.import_step = 4
     s.source_note = t(s.lang, "正在自检…", "Self-testing…")
     true
 }
@@ -582,13 +538,13 @@ priv fn poll_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, st
         .Pending => return false
         .Failed { message } => {
             s.job = 0
-            s.import_step = 6
+            s.import_step = 5
             let why = net_words(message, s.lang)
             s.source_note = t(s.lang, "下载失败：$why", "Download failed: $why")
         }
         .Text { text } => {
             s.job = 0
-            s.import_step = 6
+            s.import_step = 5
             let body: Option<str> = try std.sys.Fs.read_text(text.clone())
             // shortcut: a temporary download that cannot be deleted stays in the temp folder, as a self-test's does; upgrade with a note.
             let _ = lxsdk.delete_file(text)
@@ -613,7 +569,7 @@ priv fn poll_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, st
 
 /// A file name in the sources folder that no file has yet and no saved source uses, even when that source's file is gone.
 /// Empty when none is free, or the folder cannot be read.
-/// shortcut: a copy that is never installed (no @name, a failed handshake, a cancel) keeps its name, so names run out after 999; upgrade with a cleanup of uninstalled copies.
+/// shortcut: a copy that is not imported (no @name, a failed handshake) keeps its name, so names run out after 999; upgrade with a cleanup of such copies.
 priv fn free_script_path(sources: [Source]) -> str needs { std.sys.Env, std.sys.Fs } {
     let dir = std.path.join(config_dir(), "sources")
     for k in 1..1000 {
@@ -636,20 +592,22 @@ priv fn free_script_path(sources: [Source]) -> str needs { std.sys.Env, std.sys.
     ""
 }
 
-/// The handshake of the source being imported: its platforms make it a candidate, which waits for install.
-/// shortcut: a search or play started in the 50 ms after the handshake ends can take its answer; then the card shows no platforms and install refuses; upgrade when the job keeps its answer until it is taken.
+/// The handshake of the source being imported: with its platforms it joins the list, and its self-test begins. True when there is nothing left to
+/// wait for.
 priv fn poll_import(mut s: State) -> bool needs { lxsdk.Native } {
+    let joined = false
     match lxsdk.poll_offers() {
         .Pending => return false
-        .Offers { list } => offers_arrived(mut s, move list)
+        .Offers { list } => joined = offers_arrived(mut s, move list)
         .Failed { message } => {
             s.importing = .None
-            s.import_step = 6
+            s.import_step = 5
             s.source_note = t(s.lang, "导入失败：${message}", "Import failed: ${message}")
         }
     }
     s.job = 0
-    true
+    let last = s.sources.len()
+    !joined || !begin_check(mut s, last - 1)
 }
 
 /// The link of the song to play (job 9), then the file it is downloaded to (job 10), which joins the queue and plays, or is saved.
@@ -863,7 +821,7 @@ priv fn play_done(mut s: State, note: str) -> bool {
     if s.replay.is_some() && s.replay == s.queue.at && !note.is_empty() { replay_failed(mut s, note) }
     if s.checking {
         s.source_note = note.clone()
-        s.import_step = 6
+        s.import_step = 5
     } else if s.saving {
         if note.is_empty() { task_done(mut s, t(s.lang, "下载完成", "Downloaded")) } else { task_failed(mut s, note) }
     }
