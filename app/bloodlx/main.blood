@@ -425,6 +425,9 @@ pub struct State {
     /// Whether the next Beat is on its way, and whether nobody sees the window, so that none is needed (tray.away).
     pub beating: bool = false
     pub unseen: bool = false
+    /// Whether the system held the last picture back, and until when the pictures come slowly because of that (note_wait).
+    pub held: bool = false
+    pub slow_until: u64 = 0
     /// The control held down now (learn): it shrinks a little under the press.
     pub pressed: ui.Id = ui.Id.none()
     /// The control the keyboard is on (learn), none after a click, and the ring round it: the control's place in the window, that of the part it scrolls
@@ -1597,7 +1600,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     // toolkit draws them for a window nobody sees as well, hour after hour while the music plays from the tray.
     if (st.playing || now_busy(st) || st.popped.at != 0 || st.finder.lit_at != 0 || st.daily.moves() || page_waits(st)) && !st.beating && !st.unseen {
         st.beating = true
-        c.after(std.time.millis(16), .Beat)
+        c.after(std.time.millis(if ui.WindowHost.now_ns() < st.slow_until { 250 } else { 16 }), .Beat)
     }
     if st.playing && !was {
         st.timer += 1
@@ -1609,6 +1612,15 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         c.after(std.time.millis(800), .Tick(st.timer))
     }
     c
+}
+
+/// A picture handed over at `asked` was taken at `now`. Windows takes 30 and more a second while the screen shows, and far fewer once it does not, as with
+/// the remote desktop put away. The window answers nobody while it waits for that, so what moves then slows down, and tries again after two seconds.
+/// One late picture alone says nothing: a page full of new covers takes long to draw as well.
+pub fn note_wait(mut s: State, asked: u64, now: u64) {
+    let held = now - asked > 60_000_000
+    if held && s.held { s.slow_until = now + 2_000_000_000 }
+    s.held = held
 }
 
 /// Whether the control `at` is a part of `whole`, and not of what lies over it.
@@ -1868,7 +1880,9 @@ pub fn main() -> u8 {
                         }
                         let more = scene.wants_frame()
                         if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) {
+                            let asked = ui.WindowHost.now_ns()
                             let _ = sh.present(mut scene, kind, more)
+                            note_wait(mut s, asked, ui.WindowHost.now_ns())
                             wanted = covers_shown(s, scene.vp())
                             if now_shown(mut s, scene.vp()) { scene.invalidate() }
                             if wall_step(mut s, host, scene.vp()) { scene.invalidate() }
