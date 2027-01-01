@@ -8,8 +8,15 @@
  * same path as the key. Dropped paths are kept here until the app takes them, and a posted hotkey id wakes it. Elsewhere nothing is
  * shown and all of these calls do nothing.
  */
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* tray.Place: the window while it is neither maximized nor minimized, counted as the system does in a WINDOWPLACEMENT. */
+struct Place {
+    int32_t x, y, w, h;
+    bool zoomed;
+};
 
 #ifdef _WIN32
 
@@ -322,6 +329,41 @@ void bl_tray_drag(void) {
     else PostMessageW(main_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(at.x, at.y));
 }
 
+/* 1 with the window's place, 0 without a window. */
+uint32_t bl_tray_place(struct Place *out) {
+    WINDOWPLACEMENT p = { .length = sizeof p };
+    if (!main_hwnd || !GetWindowPlacement(main_hwnd, &p)) return 0u;
+    const RECT *r = &p.rcNormalPosition;
+    bool zoomed = IsZoomed(main_hwnd) || (IsIconic(main_hwnd) && (p.flags & WPF_RESTORETOMAXIMIZED) != 0u);
+    *out = (struct Place){ r->left, r->top, r->right - r->left, r->bottom - r->top, zoomed };
+    return 1u;
+}
+
+/* Puts the window where it stood, no larger than the screen; in the middle of one when none shows 100 by 50 pixels of it. */
+void bl_tray_set_place(const struct Place *at) {
+    RECT r = { at->x, at->y, at->x + at->w, at->y + at->h }, seen;
+    MONITORINFO on = { .cbSize = sizeof on };
+    if (!main_hwnd || !GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTOPRIMARY), &on)) return;
+    /* A placement counts from the corner that the taskbar leaves free, not from that of the screen. */
+    RECT free_part = on.rcWork;
+    OffsetRect(&free_part, on.rcMonitor.left - on.rcWork.left, on.rcMonitor.top - on.rcWork.top);
+    LONG most_w = free_part.right - free_part.left, most_h = free_part.bottom - free_part.top;
+    LONG w = min(at->w, most_w), h = min(at->h, most_h);
+    if (IntersectRect(&seen, &r, &free_part) && seen.right - seen.left >= min(100, w) && seen.bottom - seen.top >= min(50, h)) {
+        if (w < at->w) r.left = free_part.left;
+        r.top = h < at->h ? free_part.top : max(r.top, free_part.top);
+    } else {
+        r.left = free_part.left + (most_w - w) / 2;
+        r.top = free_part.top + (most_h - h) / 2;
+    }
+    r.right = r.left + w;
+    r.bottom = r.top + h;
+    /* On a screen of another scale the toolkit gives the window another size as it arrives there, so it goes there first. */
+    SetWindowPos(main_hwnd, NULL, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    WINDOWPLACEMENT p = { .length = sizeof p, .showCmd = at->zoomed ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL, .rcNormalPosition = r };
+    SetWindowPlacement(main_hwnd, &p);
+}
+
 void bl_tray_remove(void) {
     if (added) {
         (void)Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -373,6 +415,15 @@ void bl_tray_set_acrylic(uint32_t on) {
 }
 
 void bl_tray_drag(void) {}
+
+uint32_t bl_tray_place(struct Place *out) {
+    (void)out;
+    return 0u;
+}
+
+void bl_tray_set_place(const struct Place *at) {
+    (void)at;
+}
 
 void bl_tray_remove(void) {}
 
