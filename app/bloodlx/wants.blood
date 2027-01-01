@@ -495,6 +495,14 @@ priv fn start_want(s: State, w: Want) -> bool needs { lxsdk.Native } {
 }
 
 priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native } {
+    if is_soda_shelf_id(id) {
+        let raw = id[3..id.len()]
+        return match kind {
+            .List => lxsdk.begin_fetch(soda_playlist_request(raw))
+            .Album => lxsdk.begin_fetch(soda_album_request(raw))
+            _ => false
+        }
+    }
     match kind {
         .List => lxsdk.begin_list_songs(id.clone())
         .Board => lxsdk.begin_board(id.clone())
@@ -510,14 +518,17 @@ priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native
 priv fn begin_songs(platform: str, words: str, page: u64) -> bool needs { lxsdk.Native } {
     if platform == "qs" {
         let id = soda_track_id(words)
-        return lxsdk.begin_fetch(if id.is_empty() { soda_search_request(words) } else { soda_seo_request(id) })
+        if !id.is_empty() { return lxsdk.begin_fetch(soda_seo_request(id)) }
+        let short = soda_short_url(words)
+        if !short.is_empty() { return lxsdk.begin_fetch(short) }
+        return lxsdk.begin_fetch(soda_search_request(words))
     }
     if is_site_platform(platform) { return lxsdk.begin_fetch(site_search_request(platform, words)) }
     lxsdk.begin_search_page(platform.clone(), words.clone(), page)
 }
 
 /// The songs a search answered with.
-priv fn poll_songs(platform: str, words: str) -> lxsdk.Answer<Vec<Track>> needs { lxsdk.Native, std.sys.Fs } {
+priv fn poll_songs(platform: str, words: str, lang: Lang) -> lxsdk.Answer<Vec<Track>> needs { lxsdk.Native, std.sys.Fs } {
     if platform != "qs" && !is_site_platform(platform) {
         return match lxsdk.poll(platform.clone()) {
             .Pending => .Pending
@@ -532,10 +543,19 @@ priv fn poll_songs(platform: str, words: str) -> lxsdk.Answer<Vec<Track>> needs 
         .Text { text } => {
             let body: Option<str> = try std.sys.Fs.read_text(text)
             let _ = lxsdk.delete_file(text)
-            if platform == "qs" && !soda_track_id(words).is_empty() {
-                let one: Vec<Track> = Vec.new()
-                if soda_song_of(body ?? "") is .Some(song) { one.push(track_of_song(song)) }
-                return .Ready { value: one }
+            if platform == "qs" {
+                if soda_song_of(body ?? "") is .Some(song) {
+                    let one: Vec<Track> = Vec.new()
+                    one.push(track_of_song(song))
+                    return .Ready { value: one }
+                }
+                // A short link's page answered first: its first track_id names the shared song, whose seo_track is asked for next.
+                if !soda_short_url(words).is_empty() && !(body ?? "").contains("\"seo_track\"") {
+                    let tid = soda_track_id_in_page(body ?? "")
+                    if tid.is_empty() { return .Failed { message: t(lang, "链接里没有找到歌曲。", "No song was found in this link.") } }
+                    if lxsdk.begin_fetch(soda_seo_request(tid)) { return .Pending }
+                    return .Failed { message: t(lang, "取歌曲失败，请重试。", "Could not fetch the song. Try again.") }
+                }
             }
             .Ready { value: tracks_of_songs(site_songs(platform, body ?? "")) }
         }
@@ -548,7 +568,25 @@ priv struct ShelfGot {
     songs: Vec<Track> = Vec.new()
 }
 
-priv fn poll_shelf(kind: Kind) -> lxsdk.Answer<ShelfGot> needs { lxsdk.Native } {
+priv fn poll_shelf(kind: Kind, id: str, lang: Lang) -> lxsdk.Answer<ShelfGot> needs { lxsdk.Native, std.sys.Fs } {
+    if is_soda_shelf_id(id) {
+        return match lxsdk.poll_text() {
+            .Pending => .Pending
+            .Failed { message } => .Failed { message }
+            .Text { text } => {
+                let body: Option<str> = try std.sys.Fs.read_text(text)
+                let _ = lxsdk.delete_file(text)
+                let b = body ?? ""
+                let raw = id[3..id.len()]
+                let pair = if kind == .List { (soda_playlist_head(raw, b), soda_playlist_songs(b)) } else { (soda_album_head(raw, b), soda_album_songs(b)) }
+                if pair.1.is_empty() {
+                    .Failed { message: t(lang, "歌单或专辑里没有读到歌曲。", "No songs were found on this page.") }
+                } else {
+                    .Ready { value: ShelfGot { head: .Some(pair.0), songs: tracks_of_songs(pair.1) } }
+                }
+            }
+        }
+    }
     match kind {
         .Board | .Radio => match lxsdk.poll_board_songs() {
             .Pending => .Pending
@@ -640,7 +678,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             }
             .Failed { message } => why = .Some(message)
         }
-        .Shelf(kind, _, page) => match poll_shelf(kind) {
+        .Shelf(kind, id, page) => match poll_shelf(kind, id, s.lang) {
             .Pending => return false
             .Ready { value } => if keep {
                 if value.head is .Some(h) { s.shelf.head.fill(h) }
@@ -650,12 +688,12 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             }
             .Failed { message } => why = .Some(message)
         }
-        .Newest(_, page) => match poll_shelf(.Artist) {
+        .Newest(_, page) => match poll_shelf(.Artist, "", s.lang) {
             .Pending => return false
             .Ready { value } => if keep { take_songs(mut s.shelf.newest, value.songs.clone(), page) }
             .Failed { message } => why = .Some(message)
         }
-        .Play(kind, id) => match poll_shelf(kind) {
+        .Play(kind, id) => match poll_shelf(kind, id, s.lang) {
             .Pending => return false
             .Ready { value } => if keep {
                 let name = play_name(mut s)
@@ -706,7 +744,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             }
             .Failed { message } => why = .Some(message)
         }
-        .Songs(p, words, page) => match poll_songs(p, words) {
+        .Songs(p, words, page) => match poll_songs(p, words, s.lang) {
             .Pending => return false
             .Ready { value } => if keep {
                 take_songs(mut s.net.find.songs, value.clone(), page)

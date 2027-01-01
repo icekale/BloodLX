@@ -24,6 +24,17 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
         show_online_lyric(mut s, key, OnlineLyric { lines: Vec.new(), note: t(s.lang, "网盘里的歌不在网上查找歌词。", "The words of a song on your server are not looked up online.") })
         return false
     }
+    // Soda's unsigned seo_track page gives its own words, with word times, for free and member songs alike (job 7). When it has none,
+    // or the fetch fails, Kuwo's search by name is asked as for any other song without extras of its own.
+    if track.source == "qs" {
+        let id = song_of_track(track).songmid
+        if !is_digits(id) { return false }
+        if !lxsdk.begin_fetch(soda_seo_request(id)) { return false }
+        s.job = 7
+        s.job_platform = "kw"
+        s.extras_for = track
+        return true
+    }
     let own = has_extras(track.source)
     let platform = if own { track.source.clone() } else { lookup_platform(s) }
     let began = if own { lxsdk.begin_lyric(song_of_track(track)) } else { lxsdk.begin_search(platform, song_query(track)) }
@@ -76,10 +87,38 @@ pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
     if s.job == 0 { return true }
     if s.job == 12 { return poll_want(mut s) }
     if s.net.halted { return drop_stopped(mut s) }
+    if s.job == 7 { return poll_soda_words(mut s) }
     if s.job >= 8 { return poll_sources(mut s) }
     if s.job == 6 { return poll_cover(mut s) }
     let reply = lxsdk.poll(s.job_platform)
     if s.job == 5 { covers_came(mut s, reply) } else { words_came(mut s, reply) }
+}
+
+/// The answer to a Soda song's own lyric (job 7). False while it is on its way, and also when it falls back to Kuwo's search (job 3).
+priv fn poll_soda_words(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    let failed = ""
+    match lxsdk.poll_text() {
+        .Pending => return false
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            if soda_lyric_of(body ?? "") is .Some(lyric) {
+                let lines = online_lines(lyric.text, "", lyric.words)
+                if !lines.is_empty() {
+                    show_online_lyric(mut s, song_key(s.extras_for), OnlineLyric { lines: lines, note: "" })
+                    s.job = 0
+                    return true
+                }
+            }
+        }
+        .Failed { message } => { failed = message }
+    }
+    if lxsdk.begin_search("kw", song_query(s.extras_for)) {
+        s.job = 3
+        s.job_platform = "kw"
+        return false
+    }
+    words_came(mut s, .Failed { message: failed })
 }
 
 /// The reply to the background request for a song's online lyric. The first hit that matches the song has its lyric asked for
