@@ -76,6 +76,15 @@ fn s16_at(b: Vec<u8>, at: u64) -> i64 {
     if u >= 32768 { u.to_i64() - 65536 } else { u.to_i64() }
 }
 
+/// The whole song in `data` as a WAV file.
+fn wav_of(data: Vec<u8>) -> Vec<u8> fails { Error } {
+    let song = Song.open(data.clone())?
+    let out = song.wav_head()
+    while song.next(mut out) {}
+    if song.broken() { fail .Missing { what: "sound" } }
+    out
+}
+
 /// The worst difference, in 16-bit steps, between the samples of the WAV file `wav` (after its 44-byte header) and the
 /// little-endian s16 bytes `gold`. Both writers clip past full scale.
 fn worst_step(wav: Vec<u8>, gold: Vec<u8>) -> i64 {
@@ -164,29 +173,47 @@ test "a 7.1 ADTS stream decodes to its lavc golden, with the side pair after the
 test "an HE-AAC M4A track is refused, not decoded as its half-rate core" {
     provide { std.sys.Host } {
         let bytes = std.sys.Fs.read(testdata("he48.m4a"))?
-        match try wav_of(bytes.clone()) {
-            .Ok(_) => { assert false }
-            .Err(_) => { assert true }
-        }
-        match try info_of(bytes) {
+        match try wav_of(bytes) {
             .Ok(_) => { assert false }
             .Err(_) => { assert true }
         }
     }
 }
 
-test "info_of reads a song's rate and channels from its headers, and wav_of writes them in the WAV header" {
+test "a song tells its rate and channels before it is decoded, and its WAV header says them" {
     provide { std.sys.Host } {
         let m4a = std.sys.Fs.read(testdata("sine441.m4a"))?
-        let info = info_of(m4a.clone())?
-        assert info.rate == 44100 && info.channels == 1
+        let song = Song.open(m4a.clone())?
+        assert song.rate() == 44100 && song.channels() == 1 && song.size() == 11025 * 2
         let wav = wav_of(m4a)?
         assert wav[0] == 82 && wav[8] == 87 && wav[36] == 100
         assert s16_at(wav, 22) == 1 && s16_at(wav, 34) == 16
         assert wav[24].to_u64() + wav[25].to_u64() * 256 + wav[26].to_u64() * 65536 == 44100
         assert wav[40].to_u64() + wav[41].to_u64() * 256 + wav[42].to_u64() * 65536 + 44 == wav.len()
-        let six = info_of(std.sys.Fs.read(testdata("mc51.adts"))?)?
-        assert six.channels == 6
+        assert Song.open(std.sys.Fs.read(testdata("mc51.adts"))?)?.channels() == 6
+    }
+}
+
+/// An ADTS stream with nothing but ones in its frame `i`, behind the header.
+fn hurt(bytes: Vec<u8>, i: u64) -> Vec<u8> fails { Error } {
+    let f = adts_frames(bytes)?[i]
+    patched(bytes, f.at + f.head, f.len - f.head, 255)
+}
+
+test "a block that does not decode is silent, and the song goes on behind it; with most of them so it is broken" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read(testdata("enc48.adts"))?
+        let whole = wav_of(bytes)?
+        let wav = wav_of(hurt(bytes, 10)?)?
+        // A block is 1024 frames of four bytes, and half of it is heard in the one behind it.
+        let at = 44 + 10 * 4096
+        assert wav.len() == whole.len() && wav[0..at] == whole[0..at]
+        assert wav[at..at + 4096] == Vec.filled(4096, 0u8)[0..4096] && wav[at + 2 * 4096..wav.len()] == whole[at + 2 * 4096..whole.len()]
+        let song = Song.open(hurt(hurt(bytes, 1)?, 2)?)?
+        for broken in [false, false, true, false] {
+            let _ = song.next(mut Vec.new())
+            assert song.broken() == broken
+        }
     }
 }
 
@@ -258,8 +285,8 @@ test "a fragmented M4A keeps its AAC setup, its samples, and the priming its edi
         for i in 0..t.sizes.len() {
             assert t.sizes[i] == plain.sizes[i] && t.offsets[i] + t.sizes[i] <= bytes.len()
         }
-        let info = info_of(bytes)?
-        assert info.rate == 48000 && info.channels == 2
+        let song = Song.open(bytes)?
+        assert song.rate() == 48000 && song.channels() == 2
     }
 }
 
@@ -378,7 +405,7 @@ test "an AAC file with any byte of its boxes or first frames changed is decoded 
                 for at in from..to {
                     let was = bytes[at]
                     bytes[at] = v
-                    let _ = try info_of(bytes)
+                    if (try Song.open(bytes.clone())) is .Ok(song) { let _ = song.next(mut Vec.new()) }
                     bytes[at] = was
                 }
             }

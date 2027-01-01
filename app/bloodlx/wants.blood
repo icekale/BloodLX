@@ -111,7 +111,7 @@ pub struct Seen { pub tag: str, pub square: Paged<Head> = Paged {}, pub y: f32 =
 pub struct Net {
     pub wants: Vec<Want> = Vec.new()
     pub asking: Option<Want> = .None
-    /// Whether the question on its way was stopped, for a song to play or because nobody looks at its page any more.
+    /// Whether the request on its way was stopped, for a song to play (make_way), or the question because nobody looks at its page any more.
     pub halted: bool = false
     /// The question that failed once and is asked again, and how many polls that waits: QQ Music refuses questions that come too fast.
     pub tried: Option<Want> = .None
@@ -397,10 +397,11 @@ pub fn need_more(mut s: State) {
     }
 }
 
-/// Whether the page is scrolled so far that less than a window's height of it is left. Not while its length is not known.
+/// Whether the page is scrolled so far that less than a window's height of it is left. Not while its length is not known, nor under the play page, where
+/// it is not drawn and so does not get longer by what comes.
 pub fn near_end(s: State) -> bool {
     let p = s.panes[Area.Page.ix()]
-    s.net.grown == 0 && p.most >= 0.0 && p.most - p.y < 900.0
+    !s.now_open && s.net.grown == 0 && p.most >= 0.0 && p.most - p.y < 900.0
 }
 
 /// Whether the page numbered `page` is the one that comes next: not when the list was begun anew since it was asked for.
@@ -427,11 +428,16 @@ priv fn useful(s: State, w: Want) -> bool {
     }
 }
 
+/// Whether a question may be stopped for another: nobody waits for it, or not now. A server of the user's own may take long to say nothing.
+priv fn stands_aside(s: State, w: Want) -> bool { !useful(s, w) || (w is .Folder(_) && !(s.page is .Remote)) }
+
 /// Starts the next question that somebody still waits for, when the SDK is free. True when one started.
 pub fn begin_want(mut s: State) -> bool needs { lxsdk.Native } {
     if s.job == 12 {
-        // Nobody waits for the answer on its way any more, but somebody for another.
-        if s.net.asking is .Some(w) && !useful(s, w) && !s.net.wants.is_empty() { halt_want(mut s) }
+        if s.net.asking is .Some(w) && (s.net.halted || stands_aside(s, w)) && !s.net.wants.is_empty() {
+            s.net.halted = true
+            lxsdk.stop()
+        }
         return false
     }
     if s.job != 0 || s.net.rest > 0 { return false }
@@ -449,12 +455,6 @@ pub fn begin_want(mut s: State) -> bool needs { lxsdk.Native } {
     false
 }
 
-/// Stops the question on its way, for a song to play. It is asked again after that, if somebody still waits for it.
-pub fn halt_want(mut s: State) needs { lxsdk.Native } {
-    if s.job != 12 || s.net.halted { return }
-    s.net.halted = true
-    lxsdk.stop()
-}
 
 priv fn start_want(s: State, w: Want) -> bool needs { lxsdk.Native } {
     match w {
@@ -723,7 +723,7 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
     if s.net.halted {
         // It made way for something more urgent, and is asked again after that.
         s.net.halted = false
-        if useful(s, w) && !waits(s, w) { let _ = try s.net.wants.insert(0, w) }
+        if useful(s, w) && !waits(s, w) { let _ = try s.net.wants.insert(if stands_aside(s, w) { s.net.wants.len() } else { 0 }, w) }
         return true
     }
     let .Some(message) = why else {
@@ -742,12 +742,18 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
     true
 }
 
-/// Why something did not come, in words: of a request that failed lxsdk gives only curl's number (qjs_lx.c). 22 is an answer that is an error, 63 a
-/// file that is too large.
+/// Why something did not come, in words: of a request that failed lxsdk gives only curl's number (qjs_lx.c). 22 is an answer that is an error, 23 a
+/// file that could not be written, 63 one that is too large. Of a source's script that is not there any more it gives the path.
 pub fn net_words(why: str, lang: Lang) -> str {
+    let gone = "cannot read "
+    if why.starts_with(gone) {
+        let path = why[gone.len()..why.len()]
+        return t(lang, "读不到音源的脚本文件，请放回原处或重新导入：$path", "The source's script cannot be read. Put it back or import it again: $path")
+    }
     let .Ok(at) = try why.find("curl exit ") else { return why.clone() }
     match why[at + 10..why.len()] {
         "22" => t(lang, "服务器没有给出这个文件", "The server did not give the file")
+        "23" => t(lang, "写不进磁盘，请检查剩余空间", "Can't write to the disk. Check its free space")
         "63" => t(lang, "文件超过 200 MB", "The file is over 200 MB")
         _ => t(lang, "连不上服务器，请检查网络", "Can't reach the server. Check your network")
     }
@@ -825,13 +831,12 @@ pub fn daily_of(pool: [Track], day: u64, n: u64) -> Vec<Track> {
 }
 
 /// The artists or albums found for a name: the page is now for the one of that name, and by the first of the singers `by` (a song names guests whom its
-/// album does not), else for the first one.
+/// album does not). There is none when the platform has only others, whose songs are not what was asked for.
 priv fn named_arrived(mut s: State, heads: [Head], name: str, by: str) {
     let best: Option<Head> = .None
     for h in heads {
-        if best is .None && h.name == name && (by.is_empty() || h.by.contains(by.split("、")[0])) { best = .Some(h.clone()) }
+        if best is .None && match_key(h.name) == match_key(name) && match_key(h.by).contains(match_key(by.split("、")[0])) { best = .Some(h.clone()) }
     }
-    if best is .None && !heads.is_empty() { best = .Some(heads[0].clone()) }
     match best {
         .Some(h) => {
             s.shelf.head = h

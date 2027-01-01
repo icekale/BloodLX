@@ -196,6 +196,22 @@ test "a missing file is an error, not a crash" {
     }
 }
 
+test "a file that says it plays at 0 Hz is an error, not a crash" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (path, song) = (std.path.join(t.path(), "a.flac"), std.sys.Fs.read(fixture("tone.flac"))?)
+        // The 20 bits of the rate, in the first block of a FLAC file.
+        song[18] = 0
+        song[19] = 0
+        song[20] &= 15
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(44100)?
+        assert (try Sound.open(e, path)).is_err() && (try Sound.open_growing(e, path, song.len())).is_err()
+        e.close()
+    }
+}
+
 test "a song at another rate keeps its length" {
     provide { playback.Native } {
         let e = Engine.offline(48000)?
@@ -369,6 +385,44 @@ test "a place the file has not come to yet is waited for, and a file with too li
     }
 }
 
+test "an AAC song plays from its start at once, waits where it is not decoded yet, and goes on sample for sample as more of it is" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (path, one) = (std.path.join(t.path(), "a.aac"), std.sys.Fs.read("app/aac/testdata/enc48.adts")?)
+        let song: Vec<u8> = Vec.new()
+        for _ in 0..10 { song.push_bytes(one) }
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(48000)?
+        let whole = Sound.open(e, path)?
+        while whole.rest is .Some(_) { whole.decode_on(20) }
+        whole.play()?
+        let plain = heard(e, 601)?
+        assert whole.at_end()
+        whole.close()
+
+        let s = Sound.open(e, path)?
+        assert s.rest is .Some(_) && s.length_ms() == 6400
+        s.play()?
+        assert follows(heard(e, 100)?, plain, 0, |_| 1.0) && !s.waiting()
+        let _ = heard(e, 200)?
+        let at = s.position_ms()
+        assert s.waiting() && s.playing() && !s.at_end() && at > 1500 && at < 3000
+        for x in heard(e, 10)? { assert x == 0.0 }
+        assert s.position_ms() == at
+        // A place further on than that is waited for too.
+        s.seek_ms(5000)?
+        for x in heard(e, 10)? { assert x == 0.0 }
+        assert s.waiting() && s.position_ms() == 5000
+        while s.rest is .Some(_) { s.decode_on(1) }
+        assert follows(heard(e, 100)?, plain, 240_000, |_| 1.0) && !s.waiting()
+        s.seek_ms(at)?
+        assert follows(heard(e, 100)?, plain, at * 48, |_| 1.0)
+        s.close()
+        e.close()
+    }
+}
+
 test "file_info reads the rate and the format of a file" {
     provide { playback.Native } {
         let w = file_info(fixture("tone.wav"))?
@@ -476,6 +530,33 @@ test "a band at or above half the engine rate is left out, so a low-rate song st
             rounds += 1
         }
         s.close()
+        e.close()
+    }
+}
+
+test "a file whose samples are no number, or far too large, does not silence the songs after it while the equalizer is on" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // The tone with its samples said to be floats of 32 bits: no number, without end, and 1e38, in turn.
+        let (path, song) = (std.path.join(t.path(), "a.wav"), std.sys.Fs.read(fixture("tone.wav"))?)
+        for (i, b) in [(20u64, 3u8), (28, 0x20), (29, 0x62), (30, 5), (32, 8), (34, 32)] { song[i] = b }
+        let bad: Vec<u8> = [0, 0, 0xC0, 0x7F, 0, 0, 0x80, 0x7F, 0x99, 0x76, 0x96, 0x7E]
+        for i in 44..song.len() { song[i] = bad[(i - 44) % 12] }
+        std.sys.Fs.write(path, song)?
+        let e = Engine.offline(44100)?
+        for band in 0u64..10 { e.set_eq(band, 12.0)? }
+        for file in [path.clone(), fixture("sine62.wav")] {
+            let s = Sound.open(e, file)?
+            s.play()?
+            let most: f32 = 0.0
+            for x in heard(e, 20)? {
+                assert x > -1000.0 && x < 1000.0
+                if x > most { most = x }
+            }
+            assert (most > 0.1) == (file != path)
+            s.close()
+        }
         e.close()
     }
 }

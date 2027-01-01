@@ -103,12 +103,12 @@ test "the page of a card asks for its songs, and one known by its name alone loo
     b.net.wants = Vec.new()
     need(mut b)
     assert b.net.wants == [Want.Shelf(.Album, "y", 1)]
-    // With no such name the first one found is shown, and with none found the page says so.
+    // With none of that name the page says so, and shows nobody else's. Platforms write a name in Traditional characters, or with other spaces.
     let c = State {}
     named_arrived(mut c, [Head { kind: .Artist, id: "z", name: "Z" }], "周杰伦", "")
-    assert c.shelf.head.id == "z"
-    named_arrived(mut c, [], "周杰伦", "")
-    assert c.shelf.songs.load == .Failed("没有找到「周杰伦」")
+    assert c.shelf.head.id == "" && c.shelf.songs.load == .Failed("没有找到「周杰伦」")
+    named_arrived(mut c, [Head { kind: .Album, id: "l", name: "葉惠美", by: "別人" }, Head { kind: .Album, id: "j", name: "葉惠美 ", by: "周杰倫" }], "叶惠美", "周杰伦")
+    assert c.shelf.head.id == "j"
 }
 
 test "the album of one singer is not shown for another's of the same name that is opened after it" {
@@ -192,6 +192,10 @@ test "the end of a page asks for the next one, once, and not while its length is
     assert near_end(s)
     s.net.grown = 2
     assert !near_end(s)
+    s.net.grown = 0
+    // Under the play page nobody comes near it, and what comes is not drawn, so its end would stay as near.
+    s.now_open = true
+    assert !near_end(s)
     for _ in 0..3 { need_more(mut s) }
     assert s.net.wants == [Want.Square("", 2)]
     s.net.square.take(Vec.new(), 2)
@@ -230,6 +234,8 @@ test "what did not come is told in words, not as curl's number" {
         ("download failed: curl exit 28", far),
         ("download failed: curl exit 22", "The server did not give the file"),
         ("download failed: curl exit 63", "The file is over 200 MB"),
+        ("download failed: curl exit 23", "Can't write to the disk. Check its free space"),
+        ("cannot read C:\\音源\\a.js", "The source's script cannot be read. Put it back or import it again: C:\\音源\\a.js"),
         ("no net", "no net"),
     ] {
         failed(mut s, .Boards, why)
@@ -309,6 +315,16 @@ test "a question makes way for a song to play and is asked again after it, and o
                     playback.sleep_ms(10)
                 }
                 assert s.net.wants == [Want.Folder("/m/c/")]
+                // The address is put right: what the wrong one was asked is not waited for.
+                assert begin_want(mut s) && s.net.asking == .Some(.Folder("/m/c/"))
+                update(mut s, .WebdavUrl("http://127.0.0.1:${std.sys.Net.local_port(door)?}/n/"))
+                need(mut s)
+                assert s.net.wants == [Want.Folder("/n/")] && !begin_want(mut s)
+                for _ in 0..500 {
+                    if poll_reply(mut s) { break }
+                    playback.sleep_ms(10)
+                }
+                assert s.job == 0 && begin_want(mut s) && s.net.asking == .Some(.Folder("/n/"))
                 tidy_up(mut s)
             }
         }
@@ -344,4 +360,43 @@ test "grey shapes stand for a list only while nothing of it is here" {
     s.net.square.take([Head { kind: .List, id: "1", name: "one" }], 1)
     s.net.square.load = .Coming
     assert !page_waits(s)
+}
+
+@tag("sdk-engine")
+@timeout(ms: 60000)
+test "a server that does not answer keeps no other page waiting, and its folder is asked for again behind them" {
+    provide { std.sys.Host } {
+        provide { lxsdk.Native } {
+            provide { playback.Native } {
+                let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move door)
+                let s = State { page: .Remote, webdav: Webdav { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}/m/" } }
+                need(mut s)
+                assert begin_want(mut s) && s.net.asking == .Some(.Folder("/m/"))
+                // Nothing else is wanted yet: it goes on.
+                s.page = .Square
+                assert !begin_want(mut s) && !s.net.halted
+                need(mut s)
+                assert !begin_want(mut s) && s.net.halted
+                for _ in 0..500 {
+                    if poll_reply(mut s) { break }
+                    playback.sleep_ms(10)
+                }
+                assert s.job == 0 && s.remote.load == .Coming
+                let n = s.net.wants.len()
+                assert n > 1 && s.net.wants[n - 1] == .Folder("/m/")
+                tidy_up(mut s)
+            }
+        }
+    }
+}
+
+test "the end of a tab or a page that was filled before is looked at again when it shows" {
+    // In a window as large as the screen the first 30 do not reach its end, and nothing else is on its way that would ask.
+    let s = State { page: .Search, platform_id: "kw" }
+    pick_tab(mut s, .Artists)
+    assert s.net.grown > 0
+    s.net.grown = 0
+    turn_to(mut s, .Shelf)
+    assert s.net.grown > 0
 }

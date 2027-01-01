@@ -67,7 +67,7 @@ pub fn removal_of(from: MenuFrom, n: u64, l: Lang) -> Option<Removal> {
         )
         .Saved => (
             t(l, "删除下载", "Delete downloads"),
-            t(l, "会从磁盘删除 $n 首已下载的音频文件，删除后无法恢复。", "The files of $songs are deleted from the disk. You can't get them back."),
+            t(l, "会从磁盘删除 $n 首已下载的音频文件，连同它们的歌词和封面，删除后无法恢复。", "The files of $songs are deleted from the disk, with their words and covers. You can't get them back."),
             t(l, "删除", "Delete"),
         )
         .Local => (
@@ -155,16 +155,33 @@ priv fn all_but(list: Vec<Track>, ids: Set<str>) -> Vec<Track> {
     kept
 }
 
-/// Deletes the files of downloaded songs, with the words and the cover saved beside each. A file that is gone already counts as deleted, as in Lilt.
-/// The songs leave the queue too, but for the one it is at.
-pub fn erase_files(mut s: State) needs { std.sys.Fs } {
+/// Deletes the file of a download. One that is gone already counts as deleted, as in Lilt.
+priv fn erase(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() || (try std.sys.Fs.exists(path)) == .Ok(false) }
+
+/// Deletes the files of downloaded songs, with the words and the cover BloodLX saved beside each. The songs leave the queue too, but for the one it is
+/// at, which plays on. Where that cannot be, the one after it plays.
+pub fn erase_files(mut s: State) needs { playback.Native, std.sys.Fs } {
     let l = s.lang
     let ids: Set<str> = Set.new()
-    for track in s.layers.songs {
-        if !(try std.sys.Fs.remove(track.path)).is_ok() && (try std.sys.Fs.exists(track.path)) != .Ok(false) { continue }
+    let closed = false
+    let songs = s.layers.songs.clone()
+    for track in songs {
+        let gone = erase(track.path)
+        if !gone && s.song is .Some(_) && s.queue.current() is .Some(now) && path_key(now.path) == path_key(track.path) {
+            // Windows does not delete a file that is open, and the player has this one.
+            unload(mut s)
+            closed = true
+            gone = erase(track.path)
+        }
+        if !gone { continue }
         let _ = ids.insert(track.id.clone())
         let lrc = lrc_path(track.path)
-        for ext in ["lrc", "jpg", "png"] { let _ = (try std.sys.Fs.remove("${lrc[0..lrc.len() - 3]}$ext")).is_ok() }
+        let stem = lrc[0..lrc.len() - 3].clone()
+        // Only what is named as a download is can be BloodLX's: holiday.jpg beside holiday.mp3 is the user's own. And the same song may lie there
+        // once more as another kind of file, which shows them too.
+        let keep = !(std.path.file_name(track.path) ?? "").contains(" - ")
+        for ext in audio_exts() { if !keep && (try std.sys.Fs.exists("$stem$ext")) != .Ok(false) { keep = true } }
+        for ext in ["lrc", "jpg", "png"] { if !keep { let _ = (try std.sys.Fs.remove("$stem$ext")).is_ok() } }
     }
     forget_files(mut s, ids)
     s.local.saved = all_but(s.local.saved, ids)
@@ -175,8 +192,10 @@ pub fn erase_files(mut s: State) needs { std.sys.Fs } {
         if ids.contains(s.queue.tracks[i].id) && s.queue.at != .Some(i) { s.queue.remove(i) }
     }
     follow(mut s, was)
-    let (n, left) = (ids.len(), s.layers.songs.len() - ids.len())
+    if closed && s.queue.at is .Some(at) { drop_queued(mut s, at) }
+    let (n, left) = (ids.len(), songs.len() - ids.len())
     if n == 0 { return say(mut s, t(l, "删除失败", "Can't be deleted")) }
+    s.config_dirty = true
     let done = if s.layers.many { t(l, "已删除 $n 首下载", "Deleted ${songs_of(n, l)}") } else { t(l, "已删除下载", "Download deleted") }
     say(mut s, if left == 0 { done } else { t(l, "$done，$left 首删除失败", "$done; can't delete $left") })
 }

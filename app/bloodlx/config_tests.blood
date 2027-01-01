@@ -344,6 +344,26 @@ test "the equalizer gains come back from the file, clamped, and a list of the wr
     }
 }
 
+test "the settings are written once, when nothing has changed them for a moment, or as the window closes" {
+    let s = State {}
+    let ms: u64 = 1_000_000
+    assert !config_due(mut s, 0, false)
+    // A slider on its way: one change after the other.
+    for k in 0u64..50 {
+        s.config_dirty = true
+        assert !config_due(mut s, k * 30 * ms, false)
+    }
+    let last = 49 * 30 * ms
+    assert !config_due(mut s, last + 399 * ms, false) && config_due(mut s, last + 400 * ms, false)
+    assert !config_due(mut s, last + 900 * ms, false)
+    s.config_dirty = true
+    assert config_due(mut s, last + 1000 * ms, true) && !config_due(mut s, last + 1001 * ms, true)
+    // Settings that could not be written are written once more as the window closes.
+    s.config_off = true
+    provide { std.sys.Host } { persist_config(mut s) }
+    assert !config_due(mut s, last + 9000 * ms, false) && config_due(mut s, last + 9001 * ms, true)
+}
+
 test "the changes the settings file keeps save it, and a playback tick does not" {
     assert saves_config(.SetEq(0, 1.0))
     assert saves_config(.ResetEq)
@@ -353,10 +373,23 @@ test "the changes the settings file keeps save it, and a playback tick does not"
     assert saves_config(.ToggleNextOnError)
     assert saves_config(.QualityUp(1))
     assert saves_config(.QualityDown(0))
-    assert saves_config(.Go(.Charts))
-    assert saves_config(.OpenList(0))
     assert saves_config(.DownloadDir("x"))
     assert !saves_config(.Poll)
+}
+
+test "the page that was opened last and the volume are saved, whatever changed them" {
+    provide { playback.Native } {
+        let changes: Vec<Msg> = [.Go(.Charts), .OpenList(0), .FocusSearch, .OpenSources, .Now(.Mute), .SetVolume(0.5), .VolumeBy(-0.1)]
+        for msg in changes {
+            let s = State { start_page: 2, mine: [UserList { name: "L" }] }
+            update(mut s, msg.clone())
+            assert s.config_dirty
+        }
+        // With another start page nothing keeps the page.
+        let s = State {}
+        update(mut s, .Go(.Charts))
+        assert !s.config_dirty
+    }
 }
 
 test "a settings file that cannot be read is kept under another name, and the next save does not write over it" {
@@ -379,7 +412,7 @@ test "a settings file that cannot be read is kept under another name, and the ne
         assert std.sys.Fs.read_text("$file.broken-1")?.contains("\"id\":\"a\"")
         // The sources' list is kept the same way.
         std.sys.write_text(file.clone(), "[{\"name\":\"x\",")?
-        assert load_sources(file.clone()).is_empty() && std.sys.Fs.exists("$file.broken-3")? && !std.sys.Fs.exists(file)?
+        assert sources_in(file.clone()).is_empty() && std.sys.Fs.exists("$file.broken-3")? && !std.sys.Fs.exists(file)?
     }
 }
 
@@ -394,7 +427,11 @@ test "settings that can be neither read nor moved are not written over in that r
         let s = start_state("")
         load_config(file.clone(), mut s)
         assert s.config_off && s.problem.contains("config.json")
-        assert !save_config(file.clone(), s) && std.sys.Fs.read_text(file)? == "{"
+        assert !save_config(file.clone(), s)
+        // Nor is the list of the sources, which its page tells.
+        load_sources(file.clone(), mut s)
+        assert s.sources_off && s.source_note.contains("config.json") && !save_sources(file.clone(), s)
+        assert std.sys.Fs.read_text(file)? == "{"
     }
 }
 
@@ -414,5 +451,29 @@ test "the four play modes of older files become shuffle and repeat, and their so
             assert s.queue.current() is .Some(tr) && tr.id == "3"
             assert s.queue.at == .Some(if mixed { 0u64 } else { 3u64 }) && s.queue.home.len() == (if mixed { 5u64 } else { 0u64 })
         }
+    }
+}
+
+test "the start reads the settings in about the time their songs take, and does not copy them for each setting" {
+    provide { std.sys.Host, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "settings.json")
+        assert save_config(path, State { loved: many_songs(5000) })
+        let doc = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text(path)?), 64)?
+        // The quickest of some tries: the computer may be busy.
+        let (songs, all) = (1_000_000_000_000u64, 1_000_000_000_000u64)
+        for _ in 0..4 {
+            let a = std.perf.now_ns()
+            let _ = tracks_of(doc, "loved")
+            let b = std.perf.now_ns()
+            let s = State {}
+            load_config(path, mut s)
+            let c = std.perf.now_ns()
+            assert s.loved.len() == 5000
+            if b - a < songs { songs = b - a }
+            if c - b < all { all = c - b }
+        }
+        assert all < songs * 3
     }
 }

@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,7 @@
 extern char **environ;
 #endif
 
-/* shortcut: lx.request runs curl on the job thread with the script's timeout (20 s by default) as --max-time; the host keeps
+/* shortcut: lx.request runs curl on the job thread with the script's timeout (20 s by default, 60 s at most) as --max-time; the host keeps
  * no cookie jar and sets no proxy of its own. upgrade to libcurl or WinHTTP before a platform needs cookies or a proxy setting. */
 /* shortcut: utils.crypto has MD5, AES, random bytes and RSA with no padding only; PKCS1 padding throws, upgrade when a source needs it.
  * lx.utils.zlib.deflate writes stored blocks: a valid zlib stream that inflate reads, but not compressed, so its bytes differ
@@ -423,6 +424,12 @@ static int run_curl(char **argv, char *out, size_t cap, const char *dir, _Atomic
     wchar_t wide[MAX_PATH];
     char cwd[2 * MAX_PATH];
     if (dir && !(MultiByteToWideChar(CP_UTF8, 0, dir, -1, wide, MAX_PATH) && WideCharToMultiByte(CP_ACP, 0, wide, -1, cwd, sizeof cwd, NULL, NULL))) return -1;
+    /* Windows' own curl, by its full path. Found by its name alone, one that lies in the folder of the song this app was opened with would
+     * run in its place. A Windows that has none of its own still finds the user's. */
+    char own[MAX_PATH + 16];
+    UINT sys = GetSystemDirectoryA(own, MAX_PATH);
+    strcpy(own + (sys < MAX_PATH ? sys : 0), "\\curl.exe");
+    BOOL has_own = sys > 0 && sys < MAX_PATH && GetFileAttributesA(own) != INVALID_FILE_ATTRIBUTES;
     size_t len = 0;
     for (char **p = argv; *p; p++) len += quote_arg(NULL, *p) + 1;
     char *cmd = malloc(len + 1);
@@ -455,7 +462,8 @@ static int run_curl(char **argv, char *out, size_t cap, const char *dir, _Atomic
     BOOL ok = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
     if (ok) {
         ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &wr, sizeof wr, NULL, NULL) &&
-             CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, dir ? cwd : NULL, &si.StartupInfo, &pi);
+             CreateProcessA(has_own ? own : NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, dir ? cwd : NULL,
+                            &si.StartupInfo, &pi);
         DeleteProcThreadAttributeList(si.lpAttributeList);
     }
     free(si.lpAttributeList);
@@ -782,10 +790,11 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     const char *method = JS_ToCString(ctx, argv[1]);
     const char *headers = JS_ToCString(ctx, argv[2]);
     const char *body = JS_ToCString(ctx, argv[3]);
-    int64_t ms = 20000;
-    JS_ToInt64(ctx, &ms, argv[4]);
+    /* Nothing else is asked while this runs, so a script gets a minute at most, as in LX. To curl a time of 0 would be no limit at all. */
+    double ms = 0;
+    JS_ToFloat64(ctx, &ms, argv[4]);
     char secs[32];
-    snprintf(secs, sizeof secs, "%lld", (long long)((ms + 999) / 1000));
+    snprintf(secs, sizeof secs, "%d", !(ms > 0) ? 20 : ms > 60000 ? 60 : (int)ceil(ms / 1000));
 
     char tmpl[512], hdr[512];
     int made_body = make_temp(tmpl, sizeof tmpl) == 0;
@@ -802,6 +811,10 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     argvc[n++] = "-L";
     argvc[n++] = "--max-time";
     argvc[n++] = secs;
+    argvc[n++] = "--connect-timeout"; /* on a network that lets nothing through, the song is given up in time */
+    argvc[n++] = "10";
+    argvc[n++] = "--max-filesize"; /* 64 MB: the whole answer is read into memory */
+    argvc[n++] = "67108864";
     /* HEAD must be sent with -I: with -X HEAD curl keeps waiting for a body that never comes. */
     if (method && strcmp(method, "HEAD") == 0) {
         argvc[n++] = "-I";
@@ -896,6 +909,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
 
 static JSContext *new_host(JSRuntime **rt_out) {
     JSRuntime *rt = JS_NewRuntime();
+    JS_SetMemoryLimit(rt, 512u << 20); /* a script that takes ever more would else take the memory of the whole computer */
     JS_SetInterruptHandler(rt, js_interrupted, NULL);
     JSContext *ctx = JS_NewContext(rt);
     JSValue g = JS_GetGlobalObject(ctx);
@@ -1089,7 +1103,7 @@ static const char *lx_fetch(const char *url) {
     snprintf(fetch_file, sizeof fetch_file, "%s", path);
     snprintf(fetch_head, sizeof fetch_head, "%s", head);
     JOB_UNLOCK();
-    char *argv[] = {"curl", "-gfsSL", "--max-time", "120", "--max-filesize", "209715200", "-D", head, "-o", path, "-K", cfg, NULL};
+    char *argv[] = {"curl", "-gfsSL", "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "209715200", "-D", head, "-o", path, "-K", cfg, NULL};
     char sink[256];
     int rc = run_curl(argv, sink, sizeof sink, NULL, &job_stop);
     /* From here on lx_fetched opens neither file: Windows does not delete one that is open. */
@@ -1357,9 +1371,10 @@ void lx_pics_stop(void) {
     pics_stop = 1;
 }
 
-/* ---- the song that plays, beside both -----------------------------------------
- * It is played while it comes, so it must not wait for the words or the covers, nor they for it. Each download is an object of its own: a new
+/* ---- songs, beside both ------------------------------------------------------
+ * A song is played while it comes, so it must not wait for the words or the covers, nor they for it. Each download is an object of its own: a new
  * song starts at once, while the curl of the one before still ends. */
+static _Atomic int songs_on; /* how many of them have a thread, those that were let go of too */
 struct song {
     _Atomic int stop;   /* nobody wants it any more */
     _Atomic int result; /* -1 while it runs, then curl's exit code, 0 when the file is whole */
@@ -1422,6 +1437,7 @@ static void song_run(struct job *j) {
     }
     s->result = rc;
     song_release(s);
+    songs_on--;
 }
 
 /* Starts downloading a song; `what` is `address NUL file name NUL`, the name in ASCII, and the file goes into the folder dir, as in
@@ -1445,7 +1461,9 @@ uint64_t lx_song_start(const char *dir, const uint8_t *what, size_t len) {
     }
     memcpy(j->b, what, len);
     j->b[len] = j->b[len + 1] = 0;
+    songs_on++;
     if (job_thread(j) != 0) {
+        songs_on--;
         lx_remove(s->head);
         job_free(j);
         free(s);
@@ -1473,3 +1491,7 @@ void lx_song_end(uint64_t song) {
     s->stop = 1;
     song_release(s);
 }
+
+/* How many downloads have not ended yet. A program that closes before they have leaves their curl running, and the file it reads its address from,
+ * with the login of the user's server in it. */
+int32_t lx_songs_on(void) { return songs_on; }

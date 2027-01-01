@@ -56,10 +56,12 @@ priv fn press_at(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, x: f32, y: f32) 
     redraw(mut w, mut s)
 }
 
-/// Puts the focus on `id` as Tab does, so that it shows.
+/// Puts the focus on `id` as Tab does, so that it shows: it comes from elsewhere, also where a press had left it there.
 priv fn focus_on(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) needs { playback.Native } {
-    send(mut w, mut s, ui.Input.Focus { id })
-    redraw(mut w, mut s)
+    for to in [ui.Id.none(), id] {
+        send(mut w, mut s, ui.Input.Focus { id: to })
+        redraw(mut w, mut s)
+    }
 }
 
 /// The last message that `evs` make the window send. Nothing answers it, so the page stays as it is.
@@ -321,7 +323,7 @@ test "while a list is open the window's keys rest, but for those that come from 
         ]
         for (k, mods) in rest { assert sends(mut w, s, [ui.Input.Key { key: k, mods }]) == .Stay }
         assert sends(mut w, s, [ui.Input.Key { key: .Tab, mods: ui.Mods { shift: true } }]) == .Prefs(.Leave(true))
-        let outside: [(u32, Msg)] = [(MEDIA_PLAY, .Toggle), (MEDIA_NEXT, .Next), (MEDIA_PREV, .Prev), (WAKE, .OpenGiven)]
+        let outside: [(u32, Msg)] = [(MEDIA_PLAY, .Toggle), (MEDIA_NEXT, .Next), (MEDIA_PREV, .Prev), (WAKE, .OpenGiven), (LOOK, .SystemLook)]
         for (id, msg) in outside { assert sends(mut w, s, [ui.Input.Key { key: ui.KeyIn.Hotkey { id }, mods: plain }]) == msg }
     }
 }
@@ -656,6 +658,41 @@ test "in the smallest window the settings scroll to their end by the wheel, by P
     }
 }
 
+test "keys on a control that the pointer pressed near the page's edge leave the page where it is" {
+    provide { playback.Native } {
+        let (s, slider) = (all_settings(), node_at("eq/card/bands/sliders/band-5/slider"))
+        let w = settings_window(mut s, WIN_MIN_W, WIN_MIN_H)
+        for _ in 0..200 {
+            if in_view(w, slider) { break }
+            send(mut w, mut s, ui.Input.Wheel { x: 600.0, y: 300.0, dy: 10.0, precise: true })
+            redraw(mut w, mut s)
+        }
+        let y = s.panes[Area.Page.ix()].y
+        press_at(mut w, mut s, slider, 12.0, EQ_LONG / 2.0)
+        assert y > 0.0 && w.focused() == slider && s.ring.is_none() && s.eq[5] == 0.0
+        key(mut w, mut s, .Up)
+        assert s.ring.is_none() && s.eq[5] == 0.5 && s.panes[Area.Page.ix()].y == y
+        // Tab goes on to the next one, and there the page follows.
+        key(mut w, mut s, .Tab)
+        assert s.ring == node_at("eq/card/bands/sliders/band-6/slider") && s.panes[Area.Page.ix()].y > y
+    }
+}
+
+test "a press into a field near the page's edge leaves the page where it is" {
+    provide { playback.Native } {
+        let (s, field) = (all_settings(), node_at("sources/card/importing/path/field/text"))
+        let w = settings_window(mut s, WIN_MIN_W, WIN_MIN_H)
+        for _ in 0..200 {
+            if in_view(w, field) { break }
+            send(mut w, mut s, ui.Input.Wheel { x: 600.0, y: 300.0, dy: 10.0, precise: true })
+            redraw(mut w, mut s)
+        }
+        let y = s.panes[Area.Page.ix()].y
+        press_at(mut w, mut s, field, 12.0, 12.0)
+        assert y > 0.0 && s.ring == field && s.panes[Area.Page.ix()].y == y
+    }
+}
+
 test "the wheel scrolls the settings with the pointer on any control" {
     provide { playback.Native } {
         let paths = [
@@ -743,7 +780,7 @@ test "the controls of the settings say their names and how they are set" {
     }
 }
 
-test "a select shows that it has the focus when a key shut its list, and after a press only from the next key on" {
+test "a select shows that it has the focus when a key shut its list, and after a press only once a key comes back to it" {
     provide { playback.Native } {
         for by_key in [true, false] {
             let s = all_settings()
@@ -818,6 +855,21 @@ test "a source that does not say who made it or its version leaves the words out
     }
 }
 
+test "the lines between the settings are as thick as each other at every scale of the display" {
+    for (side, scale) in [(400u32, 1.0f32), (500, 1.25), (600, 1.5), (700, 1.75), (800, 2.0), (1000, 2.5)] {
+        let s = all_settings()
+        s.pics.grain_px = side
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        for path in ["look/card/rule-flow", "look/card/rule-wave", "look/card/rule-lang", "look/card/rule-start", "play/card/rule-download", "play/card/rule-fade", "storage/card/rule-limit", "storage/card/rule-cache", "keys/card/rule-1", "keys/card/rule-2"] {
+            let .Some(r) = w.rect_of(node_at(path).child("line")) else { assert false; return }
+            // It has the pixels whose middles it covers. An edge on a middle would leave one of them to chance.
+            let (top, foot) = (r.y * scale - 0.5, (r.y + r.h) * scale - 0.5)
+            assert foot.floor() - top.floor() == scale.floor()
+            assert std.f32.abs(top - top.round()) > 0.01 && std.f32.abs(foot - foot.round()) > 0.01
+        }
+    }
+}
+
 test "the sidebar's material is a choice where the system has one, and the plain ground covers it" {
     let c = palette(true)
     let s = State { ..all_settings() }
@@ -837,6 +889,16 @@ test "the sidebar's material is a choice where the system has one, and the plain
         assert w.a11y.speak(node_at("look/card/side/pick")).contains("Solid, checked") && !s.acrylic
     }
     assert !see_through(s) && side_ground(s, c) == c.gray(3)
+    // The open play page turns the window dark for its buttons, and the material with it: under a light sidebar that would show black.
+    for (dark, through) in [(false, false), (true, true)] {
+        let s = State { glass: true, is_dark: dark, now_open: true, queue: Queue { tracks: [Track { id: "a", name: "a" }], at: .Some(0) } }
+        assert see_through(s)
+        provide { ui.WindowHost } { now_tick(mut s, 0, 1_000) }
+        assert see_through(s) == through
+        s.now_open = false
+        provide { ui.WindowHost } { now_tick(mut s, 0, 2_000) }
+        assert see_through(s)
+    }
 }
 
 test "the quality of downloads goes with the preferred ones until one is chosen" {

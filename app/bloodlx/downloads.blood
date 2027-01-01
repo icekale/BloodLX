@@ -64,9 +64,10 @@ pub fn task_failed(mut s: State, why: str) {
     say_failed(mut s, why)
 }
 
-/// Reads how much of the song on its way has come. Only job 10 fetches the song, the others ask for its link, its words or its cover.
-pub fn look_task(mut s: State) needs { lxsdk.Native } {
-    let (got, whole) = if s.saving && s.job == 10 { lxsdk.fetched() } else { (0u64, 0u64) }
+/// Reads how much of the song on its way has come: of its file, which comes beside the other requests, or as job 10 without the folder of songs. The
+/// other jobs ask for its link, its words or its cover.
+pub fn look_task(mut s: State) needs { lxsdk.Native, playback.Native } {
+    let (got, whole) = if s.fetch is .Some(f) { (playback.file_len(f.path), f.get.whole()) } else if s.saving && s.job == 10 { lxsdk.fetched() } else { (0u64, 0u64) }
     s.local.got = got
     s.local.whole = whole
 }
@@ -77,7 +78,7 @@ priv fn is_saved(s: State) -> bool { s.saving && s.job >= 24 && s.job <= 26 }
 /// How far the song on its way is: in words, and as a part of its bar. No number stands there that is not known.
 priv fn way_of(s: State) -> (str, f32) {
     let (got, whole) = (s.local.got, s.local.whole)
-    if s.job != 10 || got == 0 {
+    if got == 0 || is_saved(s) {
         let step = if s.download_note.is_empty() { t(s.lang, "正在下载…", "Downloading…") } else { s.download_note.clone() }
         return (step, if is_saved(s) { 1.0 } else { 0.0 })
     }
@@ -86,12 +87,15 @@ priv fn way_of(s: State) -> (str, f32) {
     ("${(part * 100.0 + 0.5).to_u64()}% · ${size_text(got)} / ${size_text(whole)}", part)
 }
 
-/// Lets go of the song on its way: its request is stopped and what it brings is dropped, as with a play that was left (begin_replay). False once
-/// the song is saved, while its words and its cover still come.
+/// Lets go of the song on its way: its request is stopped and what it brings is dropped, as with a play that was left (begin_replay), and so is its
+/// file (end_file). False once the song is saved, while its words and its cover still come.
 priv fn leave_download(mut s: State) -> bool {
     if is_saved(s) { return false }
-    s.saving = false
-    s.play_hit = .None
+    // While its file comes, the request on its way is another one's.
+    if s.saving {
+        s.saving = false
+        s.play_hit = .None
+    }
     true
 }
 
@@ -264,6 +268,8 @@ priv fn task_row(s: State, mut v: ui.View<Msg>, c: Palette, k: Task, i: u64) {
                 let said = std.f32.ceil(v.measure_text(how, font(11.5, ui.FACE_REGULAR))) + 11.0
                 let by = line_of(mut v, "singer", singers_line(k.track, l), 12.0, ui.FACE_REGULAR, c.muted, std.num.max(room - said, room * 0.4))
                 let _ = line_of(mut v, "state", how, 11.5, ui.FACE_REGULAR, if k.state is .Failed { c.red(10) } else { c.faint }, room - by - 10.0)
+                // The whole of it, where the line is too short.
+                if said > room - by { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, how) }) }
             }
             let bar = v.style(ui.Style { bg: .Some(if k.state is .Failed { c.red(9) } else { c.hover }), radius: 999.0 })
             v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: bar }) { mut v =>

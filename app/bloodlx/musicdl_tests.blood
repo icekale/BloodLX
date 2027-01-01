@@ -86,13 +86,13 @@ test "songs the download folder has already, whatever their format, leave the li
         // One that failed stays until the user tries it again.
         s.downloads[2].state = .Failed
         drop_saved(mut s)
-        assert s.downloads.len() == 2 && s.downloads[0].track.name == "New" && toasts_said(s) == "已经下载过"
+        assert s.downloads.len() == 2 && s.downloads[0].track.name == "New" && toasts_said(s) == "下载文件夹里已有同名的歌"
         drop_saved(mut s)
         assert s.layers.toasts.len() == 1
         s.downloads[1].state = .Waiting
         std.sys.write_text(std.path.join(t.path(), "Vk - New.m4a"), "1")?
         drop_saved(mut s)
-        assert s.downloads.is_empty() && s.local.tab is .Saved && toasts_said(s) == "已经下载过 | 2 首已经下载过"
+        assert s.downloads.is_empty() && s.local.tab is .Saved && toasts_said(s) == "下载文件夹里已有同名的歌 | 下载文件夹里已有同名的歌 2 首"
     }
 }
 
@@ -152,10 +152,13 @@ test "a downloaded song is saved into Music/BloodLX as singer - name, its tempor
                     for round in 0..2 {
                         let tmp = std.path.join(t.path(), "dl-$round")
                         std.sys.write_text(tmp, "fLaC audio")?
+                        let file = std.sys.Fs.stat(tmp)?.file_id()
                         let s = State { play_hit: .Some(song.clone()), saving: true, job: 10 }
                         assert add_and_play(mut s, tmp.clone())
+                        // It is the same file, which has moved: the window would wait for its bytes.
+                        assert (std.sys.Fs.stat(dest)?.file_id() == file) == (round == 0)
                         assert s.job == 0 && !s.saving && s.queue.tracks.is_empty() && !std.sys.Fs.exists(tmp)?
-                        assert s.layers.toasts[0].words == if round == 0 { "下载完成" } else { "已经下载过" }
+                        assert s.layers.toasts[0].words == if round == 0 { "下载完成" } else { "下载文件夹里已有同名的歌" }
                     }
                     assert std.sys.Fs.read_text(dest)? == "fLaC audio"
                     // A lyric or picture already beside the song is kept, and nothing is written for no bytes.
@@ -171,7 +174,7 @@ test "a downloaded song is saved into Music/BloodLX as singer - name, its tempor
 }
 
 @tag("sdk-engine")
-test "a downloaded web page is not saved as a song, and an MP3 is" {
+test "a downloaded web page and a clip are not saved as a song, and an MP3 is" {
     provide { lxsdk.Native } {
         provide { playback.Native } {
             provide { std.sys.Host } {
@@ -187,6 +190,11 @@ test "a downloaded web page is not saved as a song, and an MP3 is" {
                 // The page may be left by now, so a toast says it.
                 assert s.problem.is_empty() && s.layers.toasts[0].words.starts_with("下载失败（保存）：下载到的不是音乐文件")
                 let mp3 = std.path.join(t.path(), "dl-mp3")
+                std.sys.Fs.write(mp3, std.sys.Fs.read("app/playback/testdata/tone.mp3")?)?
+                // The file has one second.
+                let cut = State { play_hit: .Some(lxsdk.Song { interval: "0:30", ..song.clone() }), saving: true, job: 10, download_dir: dir.clone() }
+                assert add_and_play(mut cut, mp3.clone()) && !std.sys.Fs.exists(mp3)? && !std.sys.Fs.exists(dir)?
+                assert cut.layers.toasts[0].words.starts_with("下载失败（保存）：只取到这首歌的一段")
                 std.sys.Fs.write(mp3, std.sys.Fs.read("app/playback/testdata/tone.mp3")?)?
                 let ok = State { play_hit: .Some(song), saving: true, job: 10, download_dir: dir.clone() }
                 assert add_and_play(mut ok, mp3)
@@ -544,5 +552,16 @@ test "NetEase, Kugou and QQ Music songs download through their own links with no
                 }
             }
         }
+    }
+}
+
+test "a length or a size that no song has counts as not said in an answer of 5sing, JOOX and Soda" {
+    for n in ["4000000000000000000", "9000000000000000000", "18446744073709551615", "99999999999999999999999"] {
+        let sing = site_songs("fs", "{\"list\":[{\"songId\":1,\"songName\":\"x\",\"singer\":\"y\",\"songSize\":\"$n\",\"typeEname\":\"fc\"}]}")
+        assert sing.len() == 1 && interval_ms_of(sing[0].interval) == 0
+        let joox = site_songs("jx", "{\"section_list\":[{\"item_list\":[{\"song\":[{\"song_info\":{\"id\":\"2\",\"name\":\"x\",\"play_duration\":\"$n\"}}]}]}]}")
+        assert joox.len() == 1 && interval_ms_of(joox[0].interval) == 0
+        let soda = "{\"Result\":{\"Data\":{\"PlayInfoList\":[{\"Bitrate\":1,\"Size\":\"$n\",\"EncryptionMethod\":\"\",\"PlayAuth\":\"\",\"MainPlayUrl\":\"https://a.example/m.m4a\"}]}}}"
+        assert soda_plain_link(soda, 133594).is_empty()
     }
 }

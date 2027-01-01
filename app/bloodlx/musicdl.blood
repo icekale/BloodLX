@@ -52,8 +52,7 @@ pub fn kuwo_link_of(body: str, rid: str, quality: str) -> str {
         .Ok(d) => d
         .Err(_) => return ""
     }
-    let bitrate: Option<u64> = try std.num.parse_u64(lxsdk.text_of(data, "bitrate"))
-    if lxsdk.text_of(data, "rid") != rid || !kuwo_gives(quality, bitrate ?? 0u64, lxsdk.text_of(data, "format")) { return "" }
+    if lxsdk.text_of(data, "rid") != rid || !kuwo_gives(quality, number_in(data, "bitrate"), lxsdk.text_of(data, "format")) { return "" }
     lxsdk.text_of(data, "url")
 }
 
@@ -146,6 +145,12 @@ priv fn site_text(s: str) -> str {
     xml_text(s.replace("<em class=\"keyword\">", "").replace("</em>", "")).trim()
 }
 
+/// A whole number in an answer of the net; 0 when it is none, or one that no song has: counting on with that would end the program.
+priv fn number_in(v: std.json.Value, key: str) -> u64 {
+    let n: Option<u64> = try std.num.parse_u64(lxsdk.text_of(v, key))
+    if (n ?? 0) > 1_000_000_000_000 { 0 } else { n ?? 0 }
+}
+
 /// The songs of a search answer `body` from 5sing or JOOX, as search hits of that platform. A 5sing hit's songmid is "songid|kind",
 /// which its link needs; a JOOX hit's is its id. A song with no id is left out.
 /// shortcut: 5sing's length is its size over 320 kbps, as music-lib has it, upgrade when its answer has one. That answer has no cover either.
@@ -160,8 +165,7 @@ pub fn site_songs(platform: str, body: str) -> Vec<lxsdk.Song> {
             let id = lxsdk.text_of(item, "songId")
             let kind = lxsdk.text_of(item, "typeEname")
             if !is_digits(id) || kind.is_empty() { continue }
-            let size: Option<u64> = try std.num.parse_u64(lxsdk.text_of(item, "songSize"))
-            let secs = (size ?? 0u64) * 8u64 / 320000u64
+            let secs = number_in(item, "songSize") * 8u64 / 320000u64
             out.push(lxsdk.Song { platform: "fs", songmid: "$id|$kind", name: site_text(lxsdk.text_of(item, "songName")), singer: site_text(lxsdk.text_of(item, "singer")), album: "", interval: format_interval(secs * 1000u64), tiers: "", hash: "", song_id: id, copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
         }
     } else if platform == "jx" {
@@ -176,9 +180,8 @@ pub fn site_songs(platform: str, body: str) -> Vec<lxsdk.Song> {
                         let name = site_text(lxsdk.text_of(a, "name"))
                         singer = if singer.is_empty() { name } else { "$singer / $name" }
                     }
-                    let secs: Option<u64> = try std.num.parse_u64(lxsdk.text_of(info, "play_duration"))
                     let pics = items(info, "images")
-                    out.push(lxsdk.Song { platform: "jx", songmid: id, name: site_text(lxsdk.text_of(info, "name")), singer: singer, album: site_text(lxsdk.text_of(info, "album_name")), interval: format_interval((secs ?? 0u64) * 1000u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", img: if pics.is_empty() { "" } else { lxsdk.text_of(pics[0], "url") } })
+                    out.push(lxsdk.Song { platform: "jx", songmid: id, name: site_text(lxsdk.text_of(info, "name")), singer: singer, album: site_text(lxsdk.text_of(info, "album_name")), interval: format_interval(number_in(info, "play_duration") * 1000u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", img: if pics.is_empty() { "" } else { lxsdk.text_of(pics[0], "url") } })
                 }
             }
         }
@@ -292,8 +295,7 @@ fn soda_track_song(tr: std.json.Value) -> Option<lxsdk.Song> {
         .Ok(a) => lxsdk.text_of(a, "name")
         .Err(_) => ""
     }
-    let ms: Option<u64> = try std.num.parse_u64(lxsdk.text_of(tr, "duration"))
-    .Some(lxsdk.Song { platform: "qs", songmid: id, name: lxsdk.text_of(tr, "name"), singer: singer, album: album, interval: format_interval(ms ?? 0u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+    .Some(lxsdk.Song { platform: "qs", songmid: id, name: lxsdk.text_of(tr, "name"), singer: singer, album: album, interval: format_interval(number_in(tr, "duration")), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
 }
 
 /// The song of Soda's page answer `body`, as a hit. None when the answer has no track.
@@ -381,11 +383,9 @@ pub fn soda_plain_link(body: str, full_ms: u64) -> str {
     let best = ""
     for p in items(data, "PlayInfoList") {
         let url = lxsdk.text_of(p, "MainPlayUrl")
-        let rate: Option<u64> = try std.num.parse_u64(lxsdk.text_of(p, "Bitrate"))
-        let size: Option<u64> = try std.num.parse_u64(lxsdk.text_of(p, "Size"))
-        let bps = rate ?? 0u64
+        let bps = number_in(p, "Bitrate")
         if url.is_empty() || bps == 0 || !lxsdk.text_of(p, "EncryptionMethod").is_empty() || !lxsdk.text_of(p, "PlayAuth").is_empty() { continue }
-        let secs = (size ?? 0u64) * 8u64 / bps
+        let secs = number_in(p, "Size") * 8u64 / bps
         if (secs + 5u64) * 1000u64 < full_ms { continue }
         if bps > best_rate {
             best_rate = bps
@@ -616,7 +616,11 @@ pub fn queue_download(mut s: State, tr: Track) -> bool {
     true
 }
 
-/// Takes the songs out of the line that the download folder has already, whatever their format, and says so: they would be fetched whole only to be
+/// Said of a song that is not downloaded as its name is there. It may be another song of that name, or the same one at another quality.
+/// shortcut: such a song can only be downloaded once the file there is renamed or moved, upgrade to a free name when someone keeps both.
+priv fn name_taken(l: Lang) -> str { t(l, "下载文件夹里已有同名的歌", "The download folder already has a song of this name") }
+
+/// Takes the songs out of the line whose name the download folder has already, whatever the format, and says so: they would be fetched whole only to be
 /// dropped (save_download).
 priv fn drop_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     let there: Set<str> = Set.new()
@@ -628,13 +632,67 @@ priv fn drop_saved(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     let n = s.downloads.len() - left.len()
     if n == 0 { return }
     s.downloads = left
-    say(mut s, if n == 1 { t(s.lang, "已经下载过", "Already downloaded") } else { t(s.lang, "$n 首已经下载过", "$n songs already downloaded") })
+    say(mut s, if n == 1 { name_taken(s.lang) } else { t(s.lang, "下载文件夹里已有同名的歌 $n 首", "The download folder already has songs of $n of these names") })
     tasks_left(mut s)
 }
 
-/// Starts the next download when no other request runs: its link is asked and downloaded as a play's is, then save_download keeps the file. A song
-/// that cannot start has failed, which the user is told, and the next one is tried. True when a download started.
+/// The song file of a download, which comes beside the other requests, and what play_song knew of its song by then.
+pub struct Fetch {
+    get: lxsdk.SongFile
+    path: str
+    song: Option<lxsdk.Song>
+    of: Option<lxsdk.Song>
+    why: str
+    copy_next: u64
+    from: str
+    tries: Vec<str>
+    fails: Vec<str>
+}
+
+/// Starts the file of a download at `url` beside the other requests: the pages and a song to play do not wait for it. end_file goes on with it. False
+/// when it has to come as any other request does: without the folder of songs, or when nothing could start.
+pub fn begin_file(mut s: State, url: str) -> bool needs { lxsdk.Native } {
+    if !s.saving || s.songs_dir.is_empty() { return false }
+    // Like a song on its way to play (begin_stream), which the next start rids of what is left.
+    let name = "${std.perf.now_ns()}.part"
+    let .Some(get) = lxsdk.begin_song(s.songs_dir, url, name) else { return false }
+    let path = std.path.join(s.songs_dir, name)
+    s.fetch = .Some(Fetch { get, path, song: s.play_hit.clone(), of: s.play_for.clone(), why: s.play_why.clone(), copy_next: s.copy_next, from: s.play_from.clone(), tries: s.play_tries.clone(), fails: s.play_fails.clone() })
+    s.saving = false
+    play_done(mut s, "")
+}
+
+/// Goes on with the download whose file is there, or did not come, once no other request runs: it is saved, or had from elsewhere. One that was held
+/// back or given up ends at once. True when a request started.
+pub fn end_file(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    let .Some(f) = s.fetch.clone() else { return false }
+    let (state, left) = (f.get.state(), task_in(s, .Running) is .None)
+    if !left && (s.job != 0 || state is .Coming) { return false }
+    f.get.end()
+    s.fetch = .None
+    s.local.got = 0
+    s.local.whole = 0
+    if left {
+        if state is .Whole { remove_song(f.path) }
+        return false
+    }
+    s.job = 10
+    s.saving = true
+    s.play_hit = f.song
+    s.play_for = f.of
+    s.play_why = f.why
+    s.copy_next = f.copy_next
+    s.play_from = f.from
+    s.play_tries = f.tries
+    s.play_fails = f.fails
+    let _ = if state is .Failed { message } { attempt_failed(mut s, t(s.lang, "下载", "Download"), message) } else { save_download(mut s, f.path) }
+    s.job != 0
+}
+
+/// Starts the next download when no other request runs: its link is asked as a play's is, its file comes beside the other requests (begin_file), and
+/// then save_download keeps it. A song that cannot start has failed, which the user is told, and the next one is tried. True when a download started.
 pub fn next_download(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Env } {
+    if s.fetch is .Some(_) { return false }
     if s.job == 0 && task_in(s, .Waiting) is .Some(_) { drop_saved(mut s) }
     while s.job == 0 && task_in(s, .Waiting) is .Some(i) {
         s.downloads[i].state = .Running
@@ -719,30 +777,39 @@ priv fn has_at(bytes: [u8], at: u64, tag: str) -> bool {
     true
 }
 
+/// The first bytes of the file at `path`, which tell its kind, and none when it has fewer. None when it cannot be read.
+priv fn head_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    .Some(std.sys.Fs.read_exact_at(fd, 0, 8) ?? [])
+}
+
 /// Saves the song just downloaded to `path`, a temporary file deleted here, into the download folder under download_name, then asks its
 /// lyric and picture (begin_extras). A file of that name already there is kept, the song is not written again, and nothing more is asked.
-/// A web page or another file that is no song is not saved, and the next source is asked for the song.
-/// shortcut: the whole file is read into memory to be written out (the download caps it at 200 MB), upgrade to a copy when std has a move across folders.
+/// A web page or another file that is no song, and a clip of the song, are not saved, and the next source is asked for it.
+/// shortcut: into a folder on another disk the song is read whole (200 MB at most) and written on the window's thread, upgrade when that is seen.
 priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
-    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
-    let ext = audio_ext(read ?? [])
+    defer remove_song(path)
+    let .Some(head) = head_bytes(path) else { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "读不到下载的文件。", "The downloaded file cannot be read.")) }
+    let ext = audio_ext(head)
     // "mp3" is also what audio_ext gives for bytes it does not know, so the decoder says whether the file is one.
     let is_song = ext != "mp3" || (try playback.file_info(path)).is_ok()
-    let _ = lxsdk.delete_file(path)
-    let .Some(bytes) = read else { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "读不到下载的文件。", "The downloaded file cannot be read.")) }
+    let short = asked_song(s) is .Some(song) && cut_short(path, interval_ms_of(song.interval))
     if !is_song { return attempt_failed(mut s, t(s.lang, "保存", "Save"), t(s.lang, "下载到的不是音乐文件，没有保存。", "The download is not a music file and was not saved.")) }
+    if short { return attempt_failed(mut s, t(s.lang, "保存", "Save"), t(s.lang, "只取到这首歌的一段，没有保存。", "Only a part of the song came, and it was not saved.")) }
     let .Some(song) = asked_song(s) else { return play_done(mut s, "") }
     let dir = download_folder(s.download_dir)
     let dest = std.path.join(dir, download_name(song.singer, song.name, ext))
     match try std.sys.Fs.exists(dest) {
         .Ok(there) => if there {
-            task_done(mut s, t(s.lang, "已经下载过", "Already downloaded"))
+            task_done(mut s, name_taken(s.lang))
             return play_done(mut s, "")
         }
         .Err(_) => {}
     }
     let saved = match try std.sys.Fs.make_dir_all(dir) {
-        .Ok(_) => (try std.sys.Fs.write_atomic(dest, bytes)).is_ok()
+        // On the same disk it only moves there.
+        .Ok(_) => (try std.sys.Fs.rename(path, dest)).is_ok() || (try std.sys.Fs.read(path)) is .Ok(bytes) && (try std.sys.Fs.write_atomic(dest, bytes)).is_ok()
         .Err(_) => false
     }
     if !saved { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "写不进 ${dest}。", "Could not write ${dest}.")) }

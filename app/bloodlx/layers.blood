@@ -24,7 +24,7 @@ pub struct Layers {
     /// Who had the keyboard before a menu or a question opened, and whether it had come there by keys.
     pub focus: ui.Id = ui.Id.none()
     pub keyed: bool = false
-    /// The control the app gave the keyboard to after a press, and whether it has arrived there: no ring shows until a key moves it.
+    /// The control a press left the keyboard at, or the app gave it to after one, and whether it has arrived there: no ring shows until a key moves it.
     pub quiet: ui.Id = ui.Id.none()
     pub quiet_met: bool = false
     /// The control that has the keyboard.
@@ -112,7 +112,7 @@ pub enum Errand {
 }
 
 pub fn run_errands(mut s: State, mut c: ui.Cmds<Msg>, host: u64)
-needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process }
+needs { ui.WindowHost, playback.Native, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
     if s.layers.toasts.is_empty() && s.layers.errands.is_empty() { return }
     time_toasts(mut s, std.sys.Clock.now())
@@ -149,7 +149,7 @@ pub fn show_command(path: str, os: std.os.Os) -> std.sys.Command {
     let cmd = std.sys.command(match os { .Windows => "explorer.exe", .MacOs => "open", _ => "xdg-open" })
     match os {
         // Explorer finds the file only with its own slashes and with the quotes round the path alone; a path here can hold both kinds of slash.
-        .Windows => cmd.raw_win_args = .Some("/select,\"${std.text.replace_ascii_byte(path, '/', '\\')}\"")
+        .Windows => cmd.raw_win_args = .Some("/select,\"${std.text.replace_ascii_byte(path_key(path), '/', '\\')}\"")
         .MacOs => cmd.args = ["-R", path.clone()]
         _ => cmd.args = [folder_of(path)]
     }
@@ -542,6 +542,8 @@ pub fn shut_pop(mut s: State) {
 /// Who has the keyboard in the last picture, and whether keys brought it there: who gets it back when a menu or a question closes, and which
 /// control shows the ring (`State.ring`). True when that changes the picture. The open menu knows by itself whether it is walked through by keys.
 pub fn learn_focus(mut s: State, at: ui.Id, by_keys: bool) -> bool {
+    // Any key makes the toolkit say that keys brought it there, and so does the hotkey the app wakes its window by.
+    if !by_keys && !at.is_none() { s.layers.quiet = at }
     let quiet = at == s.layers.quiet && !at.is_none()
     if quiet {
         s.layers.quiet_met = true
@@ -549,8 +551,8 @@ pub fn learn_focus(mut s: State, at: ui.Id, by_keys: bool) -> bool {
         // It has moved on, or never came there: from now on it shows, there as well.
         if s.layers.quiet_met || !at.is_none() { s.layers.quiet = ui.Id.none() }
         s.layers.quiet_met = false
-        if s.layers.menu is .None { s.layers.keyed = by_keys }
     }
+    if !(quiet && by_keys) && s.layers.menu is .None { s.layers.keyed = by_keys }
     if s.layers.menu is .None && !s.layers.dialog.open { s.layers.focus = at }
     // A surface has nothing to press: it shows no ring, and where Tab brought the keyboard, one more goes on. So it does from a select whose list it shut,
     // but not from the list of a popover that has just opened.

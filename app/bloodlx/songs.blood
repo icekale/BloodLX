@@ -10,8 +10,10 @@ pub struct Stream {
     get: lxsdk.SongFile
     /// Its file while it comes.
     path: str
-    /// The file it is kept in once it is whole; "" for one that goes when the app closes.
+    /// The file it is kept in once it is whole; "" for one that is not kept (hold_file).
     keep: str
+    /// How long its platform says it is, in ms; 0 when it does not.
+    ms: u64
     /// How many bytes it will have, once that is known, and how many have to be there for the next try to start it.
     whole: u64 = 0
     enough: u64 = STREAM_START
@@ -40,12 +42,25 @@ pub fn grows(s: State, path: str) -> bool { s.stream is .Some(st) && st.path == 
 
 /// The file the online song `tr` can play from: the one it has, when that is still there, else the one it is kept in. "" when its link has to be asked.
 pub fn song_file(s: State, tr: Track) -> str needs { playback.Native } {
-    if grows(s, tr.path) { return tr.path.clone() }
-    // A part of a song that was left may be there for a moment yet, and would end too soon.
-    let left = tr.path.ends_with(".part") && !s.fetched.contains(tr.path)
-    if !tr.path.is_empty() && !left && (try playback.file_info(tr.path)).is_ok() { return tr.path.clone() }
+    // A download that broke off for good has no file any more, though the song may still play from it.
+    if grows(s, tr.path) && playback.file_len(tr.path) > 0 { return tr.path.clone() }
     let kept = kept_file(s, tr)
+    // A part of a song that was left may be there for a moment yet, and would end too soon. A kept file by another name came at the qualities that
+    // were asked for before.
+    let past = tr.path.ends_with(".part") && !s.fetched.contains(tr.path) || tr.path.ends_with(".song") && tr.path != kept
+    if !tr.path.is_empty() && !past && (try playback.file_info(tr.path)).is_ok() { return tr.path.clone() }
     if !kept.is_empty() && (try playback.file_info(kept)).is_ok() { kept } else { "" }
+}
+
+/// Whether the file at `path` holds clearly less than a song of `ms`: a clip to try it, the notice of a source, or one that broke off. False when one
+/// of the two lengths is not known.
+/// shortcut: an AAC file, whose length takes decoding it, and a FLAC that broke off, which still says its whole length, count as the whole song;
+/// upgrade when one is seen kept.
+pub fn cut_short(path: str, ms: u64) -> bool needs { playback.Native } {
+    let .Ok(d) = try playback.Decoder.open(path) else { return false }
+    let (frames, rate) = (d.length(), d.rate().to_u64())
+    d.close()
+    frames != 0 && rate != 0 && frames / rate < ms * 3 / 4000
 }
 
 /// Starts the download of the play on its way beside the other requests, to play it before it is whole (poll_stream). False when it has to come as
@@ -57,7 +72,10 @@ pub fn begin_stream(mut s: State, url: str) -> bool needs { lxsdk.Native } {
     // No other download has this name, not even one that was left and still ends.
     let name = "${std.perf.now_ns()}.part"
     let .Some(get) = lxsdk.begin_song(s.songs_dir, url, name) else { return false }
-    s.stream = .Some(Stream { get, path: std.path.join(s.songs_dir, name), keep: kept_file(s, track_of_song(song)) })
+    let ms = interval_ms_of(song.interval)
+    // Without a length it is not sure that a copy from another platform is the same recording, so it plays this once.
+    let keep = if s.play_for is .Some(_) && ms == 0 { "" } else { kept_file(s, track_of_song(song)) }
+    s.stream = .Some(Stream { get, path: std.path.join(s.songs_dir, name), keep, ms })
     true
 }
 
@@ -100,11 +118,12 @@ pub fn poll_stream(mut s: State) -> bool needs { lxsdk.Native, playback.Native, 
 }
 
 /// Looks after the download of the song that plays already: its file is kept when it is whole. When it breaks off for good, the song plays to where its
-/// file ends, and its link is asked for once more, to go on there. Nobody waits for the download of a song that was left.
+/// file ends, and its link is asked for once more, to go on there. Nobody waits for the download of a song that was left; while it is still the job
+/// that runs, poll_stream ends both.
 pub fn tend_stream(mut s: State) needs { lxsdk.Native, playback.Native, std.sys.Fs } {
     let .Some(st) = s.stream.clone() else { return }
     if !s.streams {
-        if s.job != 10 || play_left(s) || s.saving || s.checking { drop_stream(mut s) }
+        if s.job != 10 || s.saving || s.checking { drop_stream(mut s) }
         return
     }
     match st.get.state() {
@@ -133,12 +152,14 @@ pub fn tend_stream(mut s: State) needs { lxsdk.Native, playback.Native, std.sys.
     }
 }
 
-/// The download `st` is whole. Returns its file, which has the name it is kept by now; one that is not kept goes when the app closes.
-priv fn finish_stream(mut s: State, st: Stream) -> str needs { lxsdk.Native, std.sys.Fs } {
+/// The download `st` is whole. Returns its file, which has the name it is kept by now. One that is not all of the song is not kept, so that the song
+/// is asked for again the next time.
+priv fn finish_stream(mut s: State, st: Stream) -> str needs { lxsdk.Native, playback.Native, std.sys.Fs } {
     st.get.end()
     s.stream = .None
-    if st.keep.is_empty() || (try std.sys.Fs.rename(st.path, st.keep)).is_err() {
-        s.fetched.push(st.path.clone())
+    s.came = 0.0
+    if st.keep.is_empty() || cut_short(st.path, st.ms) || (try std.sys.Fs.rename(st.path, st.keep)).is_err() {
+        hold_file(mut s, st.path)
         return st.path.clone()
     }
     for i in 0..s.queue.tracks.len() { if s.queue.tracks[i].path == st.path { s.queue.tracks[i].path = st.keep.clone() } }
@@ -147,9 +168,23 @@ priv fn finish_stream(mut s: State, st: Stream) -> str needs { lxsdk.Native, std
     st.keep.clone()
 }
 
-/// Ends the download under way, if any. Its file goes soon after.
+/// The file of an online song that is not kept stays until the app closes or five others have come after it; then the song is asked for again.
+pub fn hold_file(mut s: State, path: str) needs { lxsdk.Native, playback.Native, std.sys.Fs } {
+    if s.fetched.contains(path) { return }
+    s.fetched.push(path.clone())
+    for _ in 5..s.fetched.len() {
+        let old = s.fetched.remove(0) ?? ""
+        remove_song(old)
+        // Windows does not delete a file that is open somewhere: it goes with a later song.
+        if playback.file_len(old) > 0 { s.fetched.push(old) }
+    }
+}
+
+/// Ends the download under way, if any. Its file goes soon after, or stays as one that is not kept (hold_file) when all of it was there already.
 pub fn drop_stream(mut s: State) needs { lxsdk.Native } {
-    if s.stream.take() is .Some(st) { st.get.end() }
+    let .Some(st) = s.stream.take() else { return }
+    if st.get.state() is .Whole { s.fetched.push(st.path.clone()) }
+    st.get.end()
 }
 
 /// A song that plays from the file it is kept in is the newest again, as the oldest go first.

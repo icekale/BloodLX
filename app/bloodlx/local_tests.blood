@@ -158,7 +158,7 @@ test "a ticked song whose file is gone is not counted any more" {
             assert s.layers.tally.all == 2
             std.sys.Fs.remove(std.path.join(t.path(), "a.mp3"))?
             if tab is .Saved { task_done(mut s, "") } else { rescan(mut s, false) }
-            assert !look_local(mut s) && ids_of(marked(s)) == "local:${std.path.join(t.path(), "b.mp3")}" && s.layers.tally.all == 1
+            assert !look_local(mut s) && ids_of(marked(s)) == local_id(std.path.join(t.path(), "b.mp3")) && s.layers.tally.all == 1
         }
     }
 }
@@ -320,7 +320,7 @@ test "what the files say comes to their songs in every list, while the rows, the
         assert s.local.unread.len() == 3
         read_files(mut s)
         assert ids_of(s.library) == ids && names_in(s.library) == "甲、乙: 夜曲 (Album) 0:01 | : Mike (Album) 0:01 | Some: One (Album) 0:01"
-        assert ids_of(marked(s)) == "local:${std.path.join(t.path(), "3. Some - One.mp3")}"
+        assert ids_of(marked(s)) == local_id(std.path.join(t.path(), "3. Some - One.mp3"))
         let n = 0u64
         every_list(mut s, |mut list: Vec<Track>| -> () {
             if list.len() == 2 && names_in(list) == "甲、乙: 夜曲 (Album) 0:01 | : Named there () --:--" { n += 1 }
@@ -425,5 +425,23 @@ test "the thread reads the songs asked for last first, and ends with the window 
         let n = 0u64
         while got.try_recv() is .Ok(more) { n += more.len() }
         assert n < 900_000
+    }
+}
+
+test "a file is one song whichever way Windows writes its path, and what an older version saved of it is found again" {
+    let file = "C:/Users/me/Music/BloodLX/S - x.mp3"
+    for path in ["C:\\Users\\me\\Music/BloodLX/S - x.mp3", "C:\\Users\\me\\Music\\BloodLX/S - x.mp3", "C:\\Users\\me\\Music\\BloodLX\\S - x.mp3", file.clone()] {
+        assert local_track(path, "S - x.mp3").id == "local:$file" && saved_track(path, "S - x.mp3").id == "local:$file"
+    }
+    // A whole drive, and another computer.
+    assert local_id(std.path.join("D:\\", "x.mp3")) == local_id("D:\\x.mp3") && local_id("\\\\nas\\music/x.mp3") == "local://nas/music/x.mp3"
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-ids")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let saved = std.path.join(t.path(), "config.json")
+        std.sys.write_text(saved, "{\"loved\":[{\"id\":\"local:C:\\\\m\\\\a.mp3\",\"name\":\"a\",\"path\":\"C:\\\\m\\\\a.mp3\"}],\"hidden\":[\"local:C:\\\\m/b.mp3\"]}")?
+        let s = State {}
+        load_config(saved, mut s)
+        assert s.loves(local_track("C:\\m/a.mp3", "a.mp3")) && s.loved[0].path == "C:\\m\\a.mp3" && s.local.hidden.contains(local_id("C:\\m\\b.mp3"))
     }
 }

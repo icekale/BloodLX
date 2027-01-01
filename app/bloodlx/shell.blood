@@ -26,7 +26,7 @@ pub fn Pop.button(p: Pop) -> ui.Id {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     if !s.now_open { shortcuts(mut v, s) }
-    let c = palette(s.is_dark)
+    let c = Palette { hair: hair(s, 1.0), ..palette(s.is_dark) }
     // How far the play page is up, 0 to 1. Asked on every draw, so it is not forgotten while the page is shut.
     let up = v.spring("now-up", if s.now_open { 1.0 } else { 0.0 }, COVER_MORPH)
     let pull = if s.now_open || up > 0.001 { now_pull(s, mut v) } else { 0.0 }
@@ -110,8 +110,8 @@ pub fn side_row_in(s: State, scene: ui.Scene<Msg>, at: ui.Id) -> Option<u64> {
     if stands_in(scene, at, list) { side_row_at(s, r.y + r.h / 2.0 - body.y) } else { .None }
 }
 
-/// Whether a control of the window's frame shows by its own look that the keyboard is on it, and not by a ring: a row of the sidebar, the settings'
-/// entry, what plays, the song's bar with its knob, and the slider of the volume.
+/// Whether a control of the window's frame shows by its own look that the keyboard is on it, and not by the window's ring: a row of the sidebar, the
+/// settings' entry, what plays, the song's bar with its knob or a ring of its own, and the slider of the volume.
 pub fn own_look(s: State, scene: ui.Scene<Msg>, at: ui.Id) -> bool {
     let window = ui.key("window")
     let root = window.child("root")
@@ -139,8 +139,8 @@ pub fn side_row_of(s: State) -> Option<u64> {
     if at is .Some(i) && i < side_rows(s) { at } else { .None }
 }
 
-/// Whether the system's material shows through the sidebar.
-pub fn see_through(s: State) -> bool { s.glass && !s.solid }
+/// Whether the system's material shows through the sidebar. Under the play page of a light app it would show black, as that page turns the window dark.
+pub fn see_through(s: State) -> bool { s.glass && !s.solid && (s.is_dark || !s.now.dark) }
 
 /// What the sidebar stands on where that does not show.
 pub fn side_ground(s: State, c: Palette) -> ui.Color { if s.solid { c.gray(3) } else { c.side } }
@@ -311,7 +311,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, unde
                     v.row("time-at", ui.Box { w: .Fixed { pt: 34.0 }, justify: .End }) { mut v =>
                         v.text("time", if s.queue.at is .Some(_) { clock(at) } else { "0:00" }, v.style(ui.Style { font: small, color: .Some(if looked { quiet } else { c.faint }) }))
                     }
-                    seek_bar(s, mut v, c, "progress", mid - 88.0, 14.0, quiet, c.press)
+                    seek_bar(s, mut v, c, "progress", mid - 88.0, 14.0, quiet, c.press, wash(c.press, c.text, 0.26))
                     v.row("length-at", ui.Box { w: .Fixed { pt: 34.0 } }) { mut v =>
                         v.text("length", if s.queue.at is .Some(_) { length_text(song_length(s)) } else { "0:00" }, v.style(ui.Style { font: small, color: .Some(c.faint) }))
                     }
@@ -343,17 +343,23 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, unde
 priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: bool) {
     let (title, small) = (font(13.5, ui.FACE_SEMIBOLD), font(12.0, ui.FACE_REGULAR))
     let .Some(tr) = s.queue.current() else {
-        v.row("now-none", ui.Box { w: .Hug, h: .Fill, gap: 12.0, align: .Center }) { mut v =>
+        // Or why there is nothing: no song was picked, or the settings could not be read, and the queue with them.
+        let say = if s.problem.is_empty() { t(s.lang, "未在播放", "Not playing") } else { s.problem.clone() }
+        v.row("now-none", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center }) { mut v =>
             v.row("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(c.hover), radius: BAR_COVER_R }) }) { mut v =>
                 draw_icon(mut v, c, "now-cover-icon", .Note, 18.0, c.faint)
             }
-            v.text("now-name", t(s.lang, "未在播放", "Not playing"), v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(c.muted) }))
+            v.col("now-text", ui.Box { w: .Fixed { pt: side - 60.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                for line in lines(mut v, say, font(13.0, ui.FACE_REGULAR), side - 60.0, 2) { words(mut v, line, line.clone(), 13.0, ui.FACE_REGULAR, if s.problem.is_empty() { c.muted } else { c.accent }) }
+            }
         }
+        // The whole of it, where two lines are too short.
+        if !s.problem.is_empty() { v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, say) }) }
         return
     }
-    // What is said in place of the singers: that the song is on its way, or what went wrong with it. The steps of getting another one are neither.
+    // What is said in place of the singers: that the song is on its way, or what went wrong with it.
     let waits = buffers(s)
-    let say = if waits { t(s.lang, "正在缓冲…", "Buffering…") } else if coming(s) is .Some(_) { "" } else { s.problem.clone() }
+    let say = if waits { t(s.lang, "正在缓冲…", "Buffering…") } else { trouble(s) }
     let under = if say.is_empty() { by_width(s, mut v, tr, 12.0) } else { v.measure_text(say, small) }
     // The words take what they need, up to what the cover and the heart leave them.
     let w = std.num.min(std.f32.ceil(std.num.max(v.measure_text(tr.name, title), under)), side - 60.0 - 36.0)
@@ -455,7 +461,7 @@ priv fn volume_pop(s: State, mut v: ui.View<Msg>, c: Palette) {
                             _ => .None
                         }
                     })
-                    slides(mut v, t(s.lang, "音量", "Volume"), s.volume, |r| .SetVolume(r))
+                    slides(mut v, t(s.lang, "音量", "Volume"), s.volume, true, |r| .SetVolume(r))
                     let held = s.pressed == v.scope_id()
                     v.canvas("volume-line", ui.Size { w: 28.0, h: 124.0 }) { mut cx, _t =>
                         let (top, long) = (10.0f32, 104.0f32)

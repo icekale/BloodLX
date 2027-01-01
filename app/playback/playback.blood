@@ -37,7 +37,8 @@ pub fn Engine.open(exclusive: bool, rate: u32, format: u32) -> Engine needs { Na
     engine_from(h, flags, true)
 }
 
-/// Test only: while `on`, every open of a sound output fails, so a caller can check what it says. The app never calls it.
+/// Test only: while `on`, every open of a sound output fails and every engine has `stopped`, so a caller can check what it says. The app never
+/// calls it.
 pub fn fail_device_opens(on: bool) needs { Native } {
     Native.test_fail_device(if on { 1u32 } else { 0u32 })
 }
@@ -61,6 +62,10 @@ pub fn Engine.fell_back(e: Engine) -> bool { e.back }
 
 /// The device's sample format code, 0 when the engine has no device.
 pub fn Engine.output_format(e: Engine) -> u32 { e.fmt }
+
+/// True while the device asks for no sound. Once its output was pulled out or got another format, that stays so, and only another engine plays on. An
+/// output that changes to another one while it is shared stops for a moment only.
+pub fn Engine.stopped(e: Engine) -> bool needs { Native } { Native.engine_stopped(e.h) != 0 }
 
 pub fn Engine.close(move e: Engine) needs { Native } {
     let Engine { h } = e
@@ -107,10 +112,8 @@ pub fn file_info(path: str) -> FileInfo needs { Native } fails { Error } {
     let format: u32 = 0
     let name: Vec<u8> = std.bytes.of_str(path)
     if is_aac(name) {
-        match try aac.info_of(file_bytes(name)?) {
-            .Ok(info) => return FileInfo { rate: info.rate.to_u32(), format: 1 }
-            .Err(_) => fail Error.Code { code: NOT_DECODED }
-        }
+        let (song, _, _) = aac_song(name)?
+        return FileInfo { rate: song.rate().to_u32(), format: 1 }
     }
     check(Native.file_info(name, mut rate, mut format))?
     FileInfo { rate, format }
@@ -126,7 +129,7 @@ pub fn file_len(path: str) -> u64 needs { Native } {
 /// miniaudio's MA_INVALID_FILE: what an AAC song the `aac` package refuses (HE-AAC, say) fails with.
 priv const NOT_DECODED: i32 = -10
 
-/// miniaudio decodes no AAC, so an AAC song is decoded by the `aac` package to a 16-bit WAV in memory and plays from that. True
+/// miniaudio decodes no AAC, so an AAC song is decoded by the `aac` package to a 16-bit WAV in memory and plays from that, as far as it is there. True
 /// when the file at `name` starts like one: an MP4 `ftyp` box (M4A), or an ADTS sync word. An MP3 frame's layer bits differ.
 priv fn is_aac(name: Vec<u8>) -> bool needs { Native } {
     let head: [u8; 8] = [0; 8]
@@ -174,36 +177,60 @@ priv fn file_bytes(name: Vec<u8>) -> Vec<u8> needs { Native } fails { Error } {
     data
 }
 
-/// One song, streamed from its file through an engine. It is paused until `play`.
-pub struct Sound { h: u64 }
+/// How much of an AAC song's WAV is there when it opens: three seconds of the usual kind, which are decoded in a few milliseconds.
+priv const AAC_FIRST: u64 = 512 * 1024
 
-/// The song at `path` on `e`. An AAC song (see `is_aac`) is decoded whole first.
+/// The AAC song in the file at `name` with the start of its WAV, and whether there is more of it. Fails when most of that does not decode.
+priv fn aac_song(name: Vec<u8>) -> (aac.Song, Vec<u8>, bool) needs { Native } fails { Error } {
+    let song = match try aac.Song.open(file_bytes(name)?) {
+        .Ok(s) => s
+        .Err(_) => fail Error.Code { code: NOT_DECODED }
+    }
+    let wav = song.wav_head()
+    let more = true
+    while more && wav.len() < AAC_FIRST { more = song.next(mut wav) }
+    if song.broken() { fail Error.Code { code: NOT_DECODED } }
+    (song, wav, more)
+}
+
+/// One song, streamed from its file through an engine. It is paused until `play`. `rest` is an AAC song whose end is not decoded yet (see `decode_on`).
+pub struct Sound { h: u64, rest: Option<aac.Song> }
+
+/// The song at `path` on `e`. Of an AAC song (see `is_aac`) only the start is there, and `decode_on` brings the rest.
 pub fn Sound.open(e: Engine, path: str) -> Sound needs { Native } fails { Error } {
     let h: u64 = 0
     let name: Vec<u8> = std.bytes.of_str(path)
-    if is_aac(name) {
-        // shortcut: decoding first stalls the caller (about 0.13 s per minute of song, release build) and holds about 10 MB of WAV a
-        // minute, copied once more while it opens; stream the blocks to the native side if slow machines or long recordings need it.
-        let wav = match try aac.wav_of(file_bytes(name)?) {
-            .Ok(w) => w
-            .Err(_) => fail Error.Code { code: NOT_DECODED }
-        }
-        check(Native.sound_open_mem(e.h, wav, mut h))?
-    } else {
+    if !is_aac(name) {
         check(Native.sound_open(e.h, name, 0, mut h))?
+        return Sound { h, rest: .None }
     }
-    Sound { h }
+    let (song, wav, more) = aac_song(name)?
+    check(Native.sound_open_mem(e.h, wav, 44 + song.size(), mut h))?
+    Sound { h, rest: if more { .Some(song) } else { .None } }
+}
+
+/// Decodes on in an AAC song for about `ms` milliseconds: call it often while the song is open, since it plays as far as it is decoded and waits there
+/// (see `waiting`). Does nothing for any other song, nor once all of it is there.
+/// shortcut: about 10 MB of WAV a minute are held while the song is open, let go of what has played when recordings of hours need it.
+pub fn Sound.decode_on(mut s: Sound, ms: u64) needs { Native } {
+    let .Some(song) = s.rest.take() else { return }
+    let start = std.perf.now_ns()
+    let pcm: Vec<u8> = Vec.new()
+    let more = true
+    while more && std.perf.now_ns() - start < ms * 1_000_000 { more = song.next(mut pcm) }
+    Native.sound_more(s.h, pcm)
+    if more { s.rest = .Some(song) }
 }
 
 /// The song at `path` on `e` while its file is still being downloaded and will have `whole` bytes. It plays as far as the file has come, and waits
-/// there for more. A place moved to that has not come yet is waited for too. Fails while too little of the file is there, and for an AAC song, which
-/// is decoded whole. The file may be renamed meanwhile.
+/// there for more. A place moved to that has not come yet is waited for too. Fails while too little of the file is there, and for an AAC song, whose
+/// file is read whole. The file may be renamed meanwhile.
 pub fn Sound.open_growing(e: Engine, path: str, whole: u64) -> Sound needs { Native } fails { Error } {
     let h: u64 = 0
     let name: Vec<u8> = std.bytes.of_str(path)
     if whole == 0 || is_aac(name) { fail Error.Code { code: NOT_DECODED } }
     check(Native.sound_open(e.h, name, whole, mut h))?
-    Sound { h }
+    Sound { h, rest: .None }
 }
 
 pub fn Sound.close(move s: Sound) needs { Native } {
@@ -240,7 +267,7 @@ pub fn Sound.playing(s: Sound) -> bool needs { Native } {
     Native.sound_playing(s.h) != 0
 }
 
-/// True while the song plays and stands still, as its file has not come far enough (see `Sound.open_growing`).
+/// True while the song plays and stands still, as its file has not come far enough (see `Sound.open_growing`), or is not decoded far enough.
 pub fn Sound.waiting(s: Sound) -> bool needs { Native } {
     Native.sound_waiting(s.h) != 0
 }

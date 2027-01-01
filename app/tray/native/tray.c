@@ -26,6 +26,7 @@
 #define BL_HOTKEY_NEXT 2u
 #define BL_HOTKEY_PREV 3u
 #define BL_HOTKEY_WAKE 4u
+#define BL_HOTKEY_LOOK 5u
 
 #define BL_TRAY_MSG (WM_APP + 0x51)
 #define BL_TRAY_UID 1u
@@ -235,6 +236,7 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             default: break;
         }
     }
+    if (msg == WM_SETTINGCHANGE && lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0) PostMessageW(hwnd, WM_HOTKEY, BL_HOTKEY_LOOK, 0);
     LRESULT answer = CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
     /* The toolkit knows Mica only, and lays it again in these three. */
     if (acrylic && (msg == WM_NCACTIVATE || msg == WM_ACTIVATE || msg == WM_SETTINGCHANGE)) lay_material(hwnd);
@@ -278,6 +280,11 @@ uint32_t bl_tray_add(uint32_t en) {
     SendMessageW(main_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)nid.hIcon);
     SendMessageW(main_hwnd, WM_SETICON, ICON_BIG, (LPARAM)app_icon(SM_CXICON));
     return tray_icon_add() ? 1u : 0u;
+}
+
+/* 1 while the window is hidden or minimized. */
+uint32_t bl_tray_away(void) {
+    return main_hwnd && (!IsWindowVisible(main_hwnd) || IsIconic(main_hwnd)) ? 1u : 0u;
 }
 
 /* 1 when the system has Mica: build 22621, Windows 11 22H2, and later. GetVersion would name an older system than there is. */
@@ -350,6 +357,10 @@ uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
 
 uint32_t bl_tray_add(uint32_t en) {
     (void)en;
+    return 0u;
+}
+
+uint32_t bl_tray_away(void) {
     return 0u;
 }
 

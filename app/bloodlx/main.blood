@@ -82,6 +82,8 @@ pub enum Msg {
     ToggleExclusive
     /// Settings: the look picked. It shows at once.
     SetTheme(ThemeMode)
+    /// The system says that its own look has changed.
+    SystemLook
     /// Settings: the interface language picked. It shows at once.
     SetLang(Lang)
     /// Opens the settings page at its sources.
@@ -280,6 +282,8 @@ pub struct State {
     pub problem: str = ""
     /// Which timer chain is current; ticks from older chains stop.
     pub timer: u64 = 0
+    /// How many ticks in a row the output has stood still under the song (look_output).
+    pub still: u64 = 0
     /// Where a drag on the progress bar points, in milliseconds; None when not dragging.
     pub scrub: Option<u64> = .None
     /// The search: what is typed, the platform its songs are searched on, the tab shown, and the last searches, the latest first (kept).
@@ -302,13 +306,13 @@ pub struct State {
     pub lrc_key: str = ""
     /// Whether the song that plays has a readable .lrc file beside it; that lyric wins over the online one.
     pub lrc_local: bool = false
-    /// The song whose online lyric the background request (job 3 or 4) is for; "" when none.
-    pub online_job: str = ""
+    /// The song whose words (jobs 3 and 4) or cover (jobs 5 and 6) the background request is for.
+    pub extras_for: Track = Track { id: "", name: "" }
+    /// The songs for which such a request failed, by song_key: it is made again the next time the song starts (ask_again).
+    pub extras_failed: Set<str> = Set.new()
     /// The online lyric of each song played with no .lrc beside it, by song_key, for the session.
     /// shortcut: not kept across runs, so a song is searched again when the app starts; upgrade when a cache file exists.
     pub online: Map<str, OnlineLyric> = Map.new()
-    /// The song whose cover the background request (jobs 5 and 6) is for, by song_key; "" when none.
-    pub cover_job: str = ""
     /// The songs whose cover was looked for online in this run, by song_key.
     pub cover_looked: Set<str> = Set.new()
     /// The covers of rows, cards and the play page, by address (pics.blood).
@@ -323,6 +327,8 @@ pub struct State {
     pub sources: Vec<Source> = Vec.new()
     /// Whether the sources changed since they were saved; the window loop saves them.
     pub sources_dirty: bool = false
+    /// As config_off, for the file of the sources.
+    pub sources_off: bool = false
     pub source_path: str = ""
     pub source_note: str = ""
     /// The source read and checked: its handshake is on its way (job 8), then it waits to be installed; None when none is.
@@ -336,15 +342,16 @@ pub struct State {
     pub copy_next: u64 = 0
     /// The queue place begin_replay starts once no request runs: a saved online song that waits for its link, or the song after one that failed.
     pub replay_wait: Option<u64> = .None
-    /// The files of the online songs fetched in this run, in the temporary folder: tidy_up deletes them when the window closes.
+    /// The files of the last online songs that are not kept (hold_file): tidy_up deletes them when the window closes.
     pub fetched: Vec<str> = Vec.new()
     /// The folder the online songs are kept in (open_songs); "" when there is none.
     pub songs_dir: str = ""
     /// The song that is downloaded beside the other requests (songs.blood); whether it plays already, and whether it stands still there, as no more of
-    /// it has come.
+    /// it has come. And how much of it is there, 0 to 1, for its bar; 0 for a song that was there before it played.
     pub stream: Option<Stream> = .None
     pub streams: bool = false
     pub starves: bool = false
+    pub came: f32 = 0.0
     /// The id of the song whose download broke off and was asked for once more, and the file of the kept song that was made the newest last.
     pub broke: str = ""
     pub touched: str = ""
@@ -360,9 +367,10 @@ pub struct State {
     pub checking: bool = false
     /// Whether the play on its way is a download: its file is saved into the download folder, not queued.
     pub saving: bool = false
-    /// The songs that are to be downloaded, in their order (downloads.blood), and the step the one on its way is at.
+    /// The songs that are to be downloaded, in their order (downloads.blood), the step the one on its way is at, and its file while that comes.
     pub downloads: Vec<Task> = Vec.new()
     pub download_note: str = ""
+    pub fetch: Option<Fetch> = .None
     /// The download folder set in Settings; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
     /// How many MB the songs and the covers from the net may take in their folders, one of CACHE_MBS; 0 when no song is kept.
@@ -377,8 +385,12 @@ pub struct State {
     pub kuwo_try: u64 = 0
     /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
     pub import_step: u64 = 0
-    /// Whether the settings changed since they were saved; the window loop saves them.
+    /// What waits for another request to end: the import of what stands in source_path, and the self-test of the source with this path, "" for none.
+    pub import_waits: bool = false
+    pub check_waits: str = ""
+    /// Whether a message changed the settings, and when the window loop saves them, a moment later (config_due).
     pub config_dirty: bool = false
+    pub config_at: Option<u64> = .None
     /// Whether the settings file could be neither read nor set aside; it is then left as it is, and nothing is saved in this run.
     pub config_off: bool = false
     /// Files and folders to open, given at start, dropped on the window or sent by a second start; the window's loop opens them (open_paths).
@@ -399,8 +411,9 @@ pub struct State {
     pub home: Home = Home {}
     /// The search field, its suggestions and what else the search page keeps (finder.blood).
     pub finder: Finder = Finder {}
-    /// Whether the next Beat is on its way.
+    /// Whether the next Beat is on its way, and whether nobody sees the window, so that none is needed (tray.away).
     pub beating: bool = false
+    pub unseen: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
     pub pressed: ui.Id = ui.Id.none()
     /// The control the keyboard is on (learn), none after a click, and the ring round it: the control's place in the window, that of the part it scrolls
@@ -538,7 +551,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         }
         .StageStyle(k) => {
             s.stage_style = k
-            s.now.show_pop(false)
+            shut_head(mut s)
         }
         .SourcePath(p) => s.source_path = p.clone()
         .WebdavUrl(u) => {
@@ -569,9 +582,13 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             s.now.browse = .None
             seek_to_ms(mut s, ms)
         }
-        .Tick(_) => tick(mut s)
+        .Tick(_) => {
+            tick(mut s)
+            look_output(mut s)
+        }
         .ToggleExclusive => toggle_exclusive(mut s)
         .SetTheme(m) => s.theme = m
+        .SystemLook => {}
         .SetLang(l) => {
             s.lang = l
             // The lines on the screen were written in the other language: they go, and the next action writes them again.
@@ -694,8 +711,8 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
                 .Ok(_) => {
                     s.length_ms = snd.length_ms()
                     s.bits = playback.lossless_bits(path)
-                    // The length of an MP3 that is still coming can be a guess, so the one its platform gave stays.
-                    if whole == 0 || (s.queue.current() is .Some(now) && now.interval_ms == 0) { remember_length(mut s) }
+                    // The length of an MP3 that is still coming can be a guess, and a clip has one of its own, so the one a platform gave stays.
+                    if s.queue.current() is .Some(now) && (now.interval_ms == 0 || whole == 0 && !is_platform(now.source)) { remember_length(mut s) }
                     s.streams = whole > 0
                     s.song = .Some(snd)
                     s.playing = true
@@ -725,10 +742,10 @@ priv fn remember_length(mut s: State) {
     match s.queue.at {
         .Some(i) => {
             s.queue.tracks[i].interval_ms = s.length_ms
-            let (path, id) = (s.queue.tracks[i].path.clone(), s.queue.tracks[i].id.clone())
-            for k in 0..s.library.len() { if s.library[k].path == path { s.library[k].interval_ms = s.length_ms } }
-            for k in 0..s.local.saved.len() { if s.local.saved[k].path == path { s.local.saved[k].interval_ms = s.length_ms } }
-            for k in 0..s.local.opened.len() { if s.local.opened[k].path == path { s.local.opened[k].interval_ms = s.length_ms } }
+            let id = s.queue.tracks[i].id.clone()
+            for k in 0..s.library.len() { if s.library[k].id == id { s.library[k].interval_ms = s.length_ms } }
+            for k in 0..s.local.saved.len() { if s.local.saved[k].id == id { s.local.saved[k].interval_ms = s.length_ms } }
+            for k in 0..s.local.opened.len() { if s.local.opened[k].id == id { s.local.opened[k].interval_ms = s.length_ms } }
             for k in 0..s.remote.songs.len() { if s.remote.songs[k].id == id { s.remote.songs[k].interval_ms = s.length_ms } }
         }
         .None => {}
@@ -746,6 +763,7 @@ priv fn unload(mut s: State) needs { playback.Native } {
     s.bits = 0
     s.streams = false
     s.starves = false
+    s.came = 0.0
 }
 
 /// Plays the song at the queue's place from its beginning, as the user chose.
@@ -755,8 +773,9 @@ pub fn start_current(mut s: State) needs { playback.Native } {
 }
 
 /// Plays the song at the queue's place, from where its bar was moved to when it was not loaded yet (seek_to_ms). Any other song on its way or waiting
-/// is left, so it cannot play over this one.
+/// is left, and so is a playlist whose play button was pressed before (play_head), so neither can play over this one.
 priv fn start_from_bar(mut s: State) needs { playback.Native } {
+    s.net.play = .None
     // The song already on its way goes on when it is started again (start_track).
     if !(s.queue.current() is .Some(t) && needs_link(t) && coming(s) == .Some(t.id)) { leave_play(mut s) }
     s.skips = 0
@@ -793,6 +812,7 @@ priv fn start_track(mut s: State) needs { playback.Native } {
     s.replay_wait = .None
     match s.queue.current() {
         .Some(track) => {
+            ask_again(mut s, song_key(track))
             if is_fetched(track.source) && s.queue.at is .Some(at) {
                 track.path = song_file(s, track)
                 s.queue.tracks[at].path = track.path.clone()
@@ -879,9 +899,10 @@ pub fn ratio_ms(s: State, r: f32) -> u64 {
     (r * song_length(s).to_f32()).to_u64()
 }
 
-/// Moves the song to the bar position the drag ended at.
+/// Moves the song to the bar position a drag ended at or a key chose.
 priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
-    s.scrub = .None
+    // After a key the time before the bar is the song's, though the pointer may still lie on the bar.
+    if s.scrub.take() is .None { s.now.peek = .None }
     // The next song would start at once from the last second of this one.
     seek_to_ms(mut s, before_end(song_length(s), ratio_ms(s, r)))
 }
@@ -889,6 +910,7 @@ priv fn seek_to(mut s: State, r: f32) needs { playback.Native } {
 /// Jumps `delta` ms from where the song is, within the song. Nothing when its length is not known.
 priv fn seek_by(mut s: State, delta: i64) needs { playback.Native } {
     let len = song_length(s)
+    s.now.peek = .None
     if len > 0 { seek_to_ms(mut s, seek_target(s.position_ms, len, delta)) }
 }
 
@@ -904,6 +926,8 @@ pub const MEDIA_NEXT: u32 = 2
 pub const MEDIA_PREV: u32 = 3
 /// No key has this id: it is posted to wake the window's loop, once at start and when paths come in from outside.
 pub const WAKE: u32 = 4
+/// Nor this one: app/tray posts it when the system's look has changed.
+pub const LOOK: u32 = 5
 
 /// The window's keys: Space plays or pauses, [ and ] go to the song before and after, ← and → jump 5 s, ↑ and ↓, Page Up, Page Down, Home and
 /// End scroll the page, and on the play page ↑ and ↓ move the volume 5%. Ctrl+A ticks all songs of the page, and Escape ends the ticking.
@@ -966,9 +990,18 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
 }
 
 /// Whether the window leaves an event out: a key held down comes again and again, which is meant for what goes on step by step (the page, the
-/// volume, the place in the song, Tab). Not asked while a text field has the keyboard: letters and Backspace repeat there.
-fn left_out(e: ui.engine.HostEvent) -> bool {
+/// volume, the place in the song, Tab). While a text `field` has the keyboard, letters, Backspace and its own keys repeat, and only what is the
+/// app's there too comes once (`shortcuts`).
+fn left_out(e: ui.engine.HostEvent, field: bool) -> bool {
     if (e.kind != ui.engine.EV_KEY && e.kind != ui.engine.EV_TEXT) || (e.mods & ui.engine.MOD_REPEAT) == 0 { return false }
+    if field {
+        let own: Vec<u32> = ['d', 'l', 'f', 'n', ',', '[', '1', '2', '3', '4']
+        return e.kind == ui.engine.EV_KEY && match ui.engine.mac_key(e.a) {
+            .Enter | .Escape => true
+            .Char { ch } => ui.engine.mac_mods(e.mods).cmd && own.contains(ch)
+            _ => false
+        }
+    }
     match ui.engine.mac_key(e.a) {
         .Up | .Down | .PageUp | .PageDown | .Tab => false
         .Left | .Right => ui.engine.mac_mods(e.mods).cmd
@@ -978,9 +1011,10 @@ fn left_out(e: ui.engine.HostEvent) -> bool {
 
 /// Whether the place `x`, `y` in the window lies beside the open popover, and not on the button it opened from either.
 fn beside_pop(s: State, w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
-    if s.pop is .None || s.layers.dialog.open { return false }
-    let .Some(box) = w.rect_of(s.pop.id()) else { return false }
-    let on_button = match w.rect_of(s.pop.button()) {
+    if s.pop is .None && !s.now.pop || s.layers.dialog.open { return false }
+    let (pop, button) = if s.now.pop { (head_pop_id(s), head_tool_id()) } else { (s.pop.id(), s.pop.button()) }
+    let .Some(box) = w.rect_of(pop) else { return false }
+    let on_button = match w.rect_of(button) {
         .Some(b) => b.contains(x, y)
         .None => false
     }
@@ -1006,6 +1040,7 @@ priv fn route(
     let down = e.kind == ui.engine.EV_DOWN
     if down && !menu && beside_pop(s, w, e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) {
         s.pop = .None
+        s.now.show_pop(false)
         w.invalidate()
     }
     let open = sh.route_event_with(e, mut w, mut s, draw, on)
@@ -1031,6 +1066,7 @@ priv fn seek_to_ms(mut s: State, ms: u64) needs { playback.Native } {
 /// The master volume: kept in the state, and applied to the output when there is one.
 priv fn set_volume(mut s: State, v: f32) needs { playback.Native } {
     s.volume = v
+    s.config_dirty = true
     match s.out.take() {
         .Some(e) => {
             match try e.set_volume(v) {
@@ -1108,12 +1144,33 @@ priv fn tick(mut s: State) needs { playback.Native } {
             if s.scrub.is_none() { s.position_ms = snd.position_ms() }
             s.length_ms = snd.length_ms()
             s.starves = snd.waiting()
+            if s.streams && s.stream is .Some(st) { s.came = clamp01(playback.file_len(st.path).to_f32() / st.whole.to_f32()) }
             let done = snd.at_end()
             s.song = .Some(snd)
             if done { advance(mut s) }
         }
         .None => {}
     }
+}
+
+/// An AAC song is decoded while it plays (playback.Sound.decode_on): a little between two pictures, and more while it waits for that.
+priv fn decode_on(mut s: State) needs { playback.Native } {
+    let .Some(snd) = s.song.take() else { return }
+    snd.decode_on(if snd.waiting() { 12 } else { 4 })
+    s.song = .Some(snd)
+}
+
+/// An output that was pulled out, or got another format in the system's settings, stays silent from then on, for the songs after this one too. So when
+/// it has stood still for longer than a change to another output takes, a new one is opened, and the song goes on there from where it stood.
+priv fn look_output(mut s: State) needs { playback.Native } {
+    s.still = if s.playing && s.song is .Some(_) && s.out is .Some(e) && e.stopped() { s.still + 1 } else { 0 }
+    if s.still < 5 { return }
+    s.still = 0
+    let stood = s.position_ms
+    unload(mut s)
+    s.position_ms = stood
+    if s.out.take() is .Some(e) { e.close() }
+    start_or_skip(mut s)
 }
 
 /// After a song ends: the next one by the play mode, or stop when there is none. A song the user clicked that is still on its way is not left.
@@ -1373,10 +1430,10 @@ priv fn tell_time(mut s: State) needs { std.sys.Clock } {
     }
 }
 
-/// Starts the next request once none runs: a song to play first, then what the page waits for, then the words and the cover of the song that
-/// plays, then the downloads.
+/// Starts the next request once none runs: a song to play first, then what an import and the page wait for, then the words and the cover of the song
+/// that plays, then the downloads.
 priv fn begin_next(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    let _ = begin_replay(mut s) || begin_want(mut s) || begin_online(mut s) || begin_online_cover(mut s) || next_download(mut s)
+    let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_want(mut s) || begin_online(mut s) || begin_online_cover(mut s) || next_download(mut s)
 }
 
 /// What the window does with a message: `update`, and what needs the window, the network or the clock.
@@ -1399,10 +1456,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     match msg.clone() {
         .SetLang(l) => tray.set_english(l is .En)
         .Prefs(.ToTray(on)) => tray.set_hides(on)
-        .SetTheme(m) => {
-            st.is_dark = resolve_dark(m)
-            let _ = ui.WindowHost.set_theme(host, if st.is_dark { 0u64 } else { 1u64 })
-        }
+        .SetTheme(_) | .SystemLook => st.is_dark = resolve_dark(st.theme)
         .Prefs(.Side(i)) => tray.set_acrylic(i == 1)
         .MoveWindow => tray.drag()
         .PickMusicDir => {
@@ -1478,10 +1532,6 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         st.sources_dirty = false
         persist(mut st)
     }
-    if st.config_dirty {
-        st.config_dirty = false
-        persist_config(mut st)
-    }
     refresh_lyric(mut st)
     now_tick(mut st, host, ui.WindowHost.now_ns())
     st.popped.tick(ui.WindowHost.now_ns())
@@ -1494,7 +1544,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     tend_stream(mut st)
     touch_song(mut st)
     begin_next(mut st)
-    if (st.job != 0 || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
+    if (st.job != 0 || st.fetch is .Some(_) || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
         st.polling = true
         c.after(std.time.millis(50), .Poll)
     }
@@ -1516,9 +1566,9 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     }
     if side_row_of(st) is .Some(i) { st.side_row = i }
     if msg == .Beat { st.daily.step(std.sys.Clock.now(), st.playing && day_ours(st)) }
-    // The wave of the progress bar and the play page move with every picture, and so do the card of the day and the light over what still loads. A
-    // window that is hidden draws none, and this keeps its loop from spinning.
-    if (st.playing || now_busy(st) || st.popped.at != 0 || st.finder.lit_at != 0 || st.daily.moves() || page_waits(st)) && !st.beating {
+    // The wave of the progress bar and the play page move with every picture, and so do the card of the day and the light over what still loads. The
+    // toolkit draws them for a window nobody sees as well, hour after hour while the music plays from the tray.
+    if (st.playing || now_busy(st) || st.popped.at != 0 || st.finder.lit_at != 0 || st.daily.moves() || page_waits(st)) && !st.beating && !st.unseen {
         st.beating = true
         c.after(std.time.millis(16), .Beat)
     }
@@ -1558,6 +1608,12 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         s.prefs.held = false
         news = true
     }
+    // So is what the pointer holds on the play page, and the song's bar: they may have gone while it held them, and nobody tells that it let go.
+    if s.now.held is .Some(h) && !h.swipe && scene.eph.input_grip is .None || s.scrub is .Some(_) && scene.eph.drag is .None {
+        s.now.held = .None
+        s.scrub = .None
+        news = true
+    }
     // An open menu goes when the window changes its size, as Windows' own do.
     if scene.vp() != s.layers.win {
         if s.layers.win.w > 0.0 && s.layers.menu is .Some(_) {
@@ -1567,7 +1623,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         s.layers.win = scene.vp()
     }
     let ring = s.ring
-    let came = ring != was && !ring.is_none()
+    // Not when the pointer put it there: into a field, which shows at once that it is typed in.
+    let came = ring != was && !ring.is_none() && !scene.eph.pointer_focus
     let at = scene.rect_of(ring)
     // The sidebar's pill goes to the row Tab came to, as to the one the pointer came to, and leaves with it.
     if ring != was {
@@ -1581,6 +1638,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     if s.daily.on is .Some(card) && scene.rect_of(card) is .None { s.daily.on = .None }
     for a in AREAS {
         let .Some(view) = scene.rect_of(a.id()) else { continue }
+        // The thumb of its scrollbar, too, may have gone while it was held, with the page.
+        if scene.eph.drag is .None { s.panes[a.ix()].grip = .None }
         let list = a.id().child("list").child("body")
         let .Some(body) = scene.rect_of(list) else { continue }
         let p = s.panes[a.ix()]
@@ -1626,12 +1685,18 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         }
         s.panes[a.ix()] = p
     }
-    let bare = s.layers.away || is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
+    let bare = s.layers.away || is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring)
+        || s.now_open && !s.layers.dialog.open && !now_ringed(ring)
     let ring_at = if bare { Option<ui.Rect>.None } else { at }
     if ring_at != s.ring_at || ring_in != s.ring_in {
         s.ring_at = ring_at
         s.ring_in = ring_in
         s.ring_round = ring_round(scene, ring)
+        news = true
+    }
+    // A button that is gone does not say that the pointer or the keyboard has left it: its hint goes with it.
+    if !s.hint.words.is_empty() && (if s.hint.keyed { ring.is_none() } else { scene.eph.input_hover is .None }) {
+        s.hint = Hint { run: s.hint.run + 1 }
         news = true
     }
     // The hint of a button Tab came to shows at once, and goes along with it.
@@ -1656,7 +1721,6 @@ pub fn main() -> u8 {
     s.prefs.dialogs = has_dialogs()
     // A failure here shows later, when a save cannot be written.
     provide { std.sys.Host } { let _ = try std.sys.Fs.make_dir_all(config_dir()) }
-    s.sources = provide { std.sys.Host } { load_saved() }
     // Without a seed of its own, each run shuffles in the same order.
     let random = provide { std.sys.Host } { try std.sys.Random.bytes(8) }
     if random is .Ok(bytes) {
@@ -1666,6 +1730,7 @@ pub fn main() -> u8 {
         s.queue.seed = seed | 1
     }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
+    provide { std.sys.Host } { load_sources(sources_file(), mut s) }
     // A folder given on the command line is the library; the saved music folder and the files opened before only fill in when there is none.
     if dir.is_empty() {
         set_library(mut s, Vec.new())
@@ -1728,7 +1793,19 @@ pub fn main() -> u8 {
                     let wanted: Vec<Wanted> = Vec.new()
                     let moving = false
                     let lettered = ""
+                    let dark = s.is_dark
                     loop {
+                        // What moves goes on with a message once the window is back (answer).
+                        if tray.away() != s.unseen {
+                            s.unseen = !s.unseen
+                            if !s.unseen { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
+                        }
+                        // The window is dark under the play page too, for its buttons, and the material of the sidebar with it: it turns light before the
+                        // picture that lets the material through, and dark after the one that no longer does (see_through).
+                        if dark && !s.is_dark && !s.now.dark {
+                            dark = false
+                            let _ = ui.WindowHost.set_theme(host, 1u64)
+                        }
                         if s.lyric_font != lettered {
                             lettered = s.lyric_font.clone()
                             s.lettered = !lettered.is_empty() && set_lyric_font(mut sh, lettered)
@@ -1757,13 +1834,17 @@ pub fn main() -> u8 {
                             if frost_step(mut s, scene, host) { scene.invalidate() }
                         }
                         moving = more
+                        if !dark && (s.is_dark || s.now.dark) {
+                            dark = true
+                            let _ = ui.WindowHost.set_theme(host, 0u64)
+                        }
                         let _ = sh.set_cursor(pointer_on(scene))
                         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
                         let came_in = sh.poll_window(16u64, mut into, mut scene, ui.OutlineText {})
                         let open = !scene.quit
                         for i in 0..came_in {
                             let e = events[i]
-                            if left_out(e) && scene.field_route(scene.focused()) is .None { continue }
+                            if left_out(e, scene.field_route(scene.focused()) is .Some(_)) { continue }
                             // A key goes to what stands in the window after the events before it, a dialog one of them opened for instance.
                             if ui.engine.ev_needs_routes(e) && scene.needs_routes_step() { let _ = scene.step_host_with(s, mut sh, draw) }
                             open = open && route(mut sh, e, mut scene, mut s, |mut st: State, move sent: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
@@ -1772,11 +1853,16 @@ pub fn main() -> u8 {
                             // A tap goes down and up between two pictures, and what it presses asks which control that was.
                             if learn_press(mut s, scene.pressed()) { scene.invalidate() }
                         }
+                        if config_due(mut s, ui.WindowHost.now_ns(), !open) {
+                            persist_config(mut s)
+                            scene.invalidate()
+                        }
                         if !open {
                             // The music may take a moment to fade out (tidy_up), the window goes at once.
                             ui.Window.set_visible(mut sh, false)
                             break
                         }
+                        decode_on(mut s)
                         let named = tags_tick(mut s, files, said)
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)

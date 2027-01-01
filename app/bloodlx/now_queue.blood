@@ -18,14 +18,6 @@ priv fn songs_row_at(n: u64, y: f32, head: f32) -> Option<u64> {
     if i < n && y - head - i.to_f32() * QUEUE_PITCH < QUEUE_PITCH - 2.0 { .Some(i) } else { .None }
 }
 
-/// How much is seen of what lies at `y` in a pane `view` points high that is scrolled by `at` of `most`: less towards an edge the songs go on behind.
-pub fn songs_seen(y: f32, view: f32, at: f32, most: f32) -> f32 {
-    let (top, foot) = (48.0 * f32.smoothstep(0.0, 24.0, at), 60.0 * f32.smoothstep(0.0, 24.0, most - at))
-    let above = if top <= 0.0 { 1.0 } else { clamp01(y / top) }
-    let below = if foot <= 0.0 { 1.0 } else { clamp01((view - y) / foot) }
-    above * below
-}
-
 pub fn queue_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     let (n, p) = (s.queue.tracks.len(), s.panes[Area.Now.ix()])
     let (view, head) = (z.h - NOW_BODY, z.at.head())
@@ -34,7 +26,9 @@ pub fn queue_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
     v.key(.Home, ui.Mods {}, .Pane(.Now, .To(0.0)))
     v.key(.End, ui.Mods {}, .Pane(.Now, .To(p.most)))
     v.stack("songs", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let at = p.y
         scroll_area(s, mut v, c, .Now, view, |y| songs_row_at(n, y, head), |i, x, y| Option.Some(.RowMenu(.Queue, i, x, y))) { mut v, y =>
+            at = y
             let (first, end) = rows_shown(n, QUEUE_PITCH, y - head, view)
             v.stack("songs-in", ui.Box { w: .Fill, h: .Fixed { pt: head + n.to_f32() * QUEUE_PITCH - 2.0 + 40.0 }, pad: at_point(0.0, head) }) { mut v =>
                 let top = p.row.to_f32() * QUEUE_PITCH
@@ -46,26 +40,40 @@ pub fn queue_pane(s: State, mut v: ui.View<Msg>, z: NowSheet) {
                 }
             }
         }
+        // The songs fade into the backdrop towards an edge they go on behind.
+        let (above, below) = (f32.smoothstep(0.0, 24.0, at), f32.smoothstep(0.0, 24.0, p.most - at))
+        if above > 0.0 { songs_edge(s, mut v, z, "songs-top", 0.0, 48.0, |t| above * (1.0 - f32.smoothstep(0.05, 0.95, t))) }
+        if below > 0.0 { songs_edge(s, mut v, z, "songs-foot", view - 60.0, 60.0, |t| below * f32.smoothstep(0.04, 0.95, t)) }
+    }
+}
+
+/// The backdrop over `high` points of the pane from `top` down.
+priv fn songs_edge(s: State, mut v: ui.View<Msg>, z: NowSheet, key: str, top: f32, high: f32, seen: |f32| -> f32) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: at_point(0.0, top) }) { mut v =>
+        v.stack("net", ui.Box { w: .Fill, h: .Fixed { pt: high } }) { mut v =>
+            veil_net(s, mut v, z, ui.Rect { x: z.at.pane_x, y: NOW_BODY + top, w: z.at.pane_w, h: high }, seen)
+        }
     }
 }
 
 /// A song of the queue, `top` down the pane.
-/// shortcut: a row fades as a whole near an edge, where Lilt fades each of its points by its place, upgrade when pkg/ui masks a node.
 priv fn song_row(s: State, mut v: ui.View<Msg>, z: NowSheet, i: u64, top: f32) {
     let .Some(tr) = s.queue.tracks.get_cloned(i) else { return }
     let (p, me, on, plays) = (s.panes[Area.Now.ix()], v.id_at("song", i), s.queue.at == .Some(i), can_play(s, tr))
     let hot = p.hot && p.row == i
     let c = now_inks(s, z, z.at.pane_x + z.at.pane_w / 2.0, NOW_BODY + top + 29.0)
-    let seen = songs_seen(top + 29.0, z.h - NOW_BODY, p.y, p.most) * if plays { 1.0 } else { 0.4 }
     let fill = v.spring("song-fill-$i", if on { 1.0 } else { 0.0 }, over(0.1)) * if s.pressed == me { 0.2 } else if hot { 0.16 } else { 0.12 }
     let held = if s.pressed == me && !on || s.ring == me { 0.08 } else { 0.0 }
     let ground = plate(plate(c, fill), held)
     let bg: Option<ui.Color> = if fill + held > 0.001 { .Some(pale(c, 1.0 - (1.0 - fill) * (1.0 - held))) } else { .None }
-    let look = v.style(ui.Style { bg, radius: 12.0, opacity: seen, transition: .Snap })
+    let look = v.style(ui.Style { bg, radius: 12.0, opacity: if plays { 1.0 } else { 0.4 }, transition: .Snap })
     let row = ui.Box { w: .Fill, h: .Fixed { pt: QUEUE_PITCH - 2.0 }, gap: 14.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }
     v.row_at("song", i, row) { mut v =>
         if plays { press(s, mut v, if on { .Toggle } else { .PlayAt(i) }) }
-        if s.ring == me { v.on_key(.Char { ch: 'm' }, ui.Mods {}, .RowMenu(.Queue, i, z.at.pane_x, NOW_BODY + top + 32.0)) }
+        if s.ring == me {
+            // Caps Lock makes the letter a large one.
+            for key in [ui.KeyIn.Char { ch: 'm' }, .Char { ch: 'M' }] { v.on_key(key, ui.Mods {}, .RowMenu(.Queue, i, z.at.pane_x, NOW_BODY + top + 32.0)) }
+        }
         v.describe(if on { ui.SELECTED } else { 0u8 }, "${tr.name} ${tr.singer}")
         let sign = v.spring("sign", if plays && (hot && p.rested || s.ring == me) { 1.0 } else { 0.0 }, over(0.12))
         let k = if on { 1.0 } else { sign }
@@ -84,7 +92,7 @@ priv fn song_row(s: State, mut v: ui.View<Msg>, z: NowSheet, i: u64, top: f32) {
         }
         v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
             line_of_text(mut v, "name", tr.name.clone(), 14.0, if on { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD }, c.text)
-            by_line(s, mut v, ground, tr, false, z.at.pane_w - 132.0, 12.5, 0.55)
+            by_line(s, mut v, ground, tr, false, z.at.pane_w - 132.0, 12.5, 0.55, true)
         }
         if tr.interval_ms > 0 {
             v.text("length", clock(tr.interval_ms), v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(pale(ground, 0.4)) }))

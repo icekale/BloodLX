@@ -46,6 +46,9 @@ pub enum Act {
     NewList
     AddTo(u64)
     Love
+    /// The song changes places with the one over it, or under it, in the user's playlist.
+    MoveUp
+    MoveDown
     /// They go out of the page, or the song out of the queue.
     TakeOut
     Drop
@@ -130,6 +133,17 @@ priv fn list_entries(s: State) -> Vec<Entry> {
     joined([[entry(t(s.lang, "新建歌单…", "New playlist…"), .NewList)], own])
 }
 
+/// The song's row in the open playlist, and the one it would change places with; `.None` where the list ends.
+priv fn step_of(s: State, up: bool) -> Option<(u64, u64)> {
+    if s.page != .Mine || s.layers.from != .Mine(s.mine_open) || s.mine_open >= s.mine.len() { return .None }
+    let list = s.mine[s.mine_open].tracks
+    for i in 0..list.len() {
+        if list[i].id != s.layers.songs[0].id { continue }
+        return if up && i > 0 { .Some((i, i - 1)) } else if !up && i + 1 < list.len() { .Some((i, i + 1)) } else { .None }
+    }
+    .None
+}
+
 /// The menu of one song.
 priv fn song_entries(s: State) -> Vec<Entry> {
     let l = s.lang
@@ -154,7 +168,11 @@ priv fn song_entries(s: State) -> Vec<Entry> {
     }
     if !track.album.trim().is_empty() { about.push(entry(t(l, "查看专辑", "Go to album"), .Album)) }
     let lists: Vec<Entry> = [Entry { words: t(l, "添加到歌单", "Add to playlist"), more: list_entries(s) }]
-    if from is .Mine(_) { lists.push(entry(t(l, "从歌单中移除", "Remove from this playlist"), .TakeOut)) }
+    if from is .Mine(_) {
+        lists.push(entry(t(l, "上移", "Move up"), .MoveUp, step_of(s, true) is .Some(_)))
+        lists.push(entry(t(l, "下移", "Move down"), .MoveDown, step_of(s, false) is .Some(_)))
+        lists.push(entry(t(l, "从歌单中移除", "Remove from this playlist"), .TakeOut))
+    }
     let file: Vec<Entry> = Vec.new()
     if here { file.push(entry(t(l, "打开文件所在位置", "Show in folder"), .Reveal, !track.path.is_empty())) }
     if from is .Local { file.push(entry(t(l, "从列表移除", "Remove from the list"), .TakeOut)) }
@@ -512,7 +530,7 @@ priv fn menu_panel(
                     if e.words.is_empty() {
                         v.row_at("line", i, ui.Box { w: .Fill, h: .Fixed { pt: MENU_LINE_H }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
                             let line = v.style(ui.Style { bg: .Some(rgb(if c.is_dark { 0x3d3d3du32 } else { 0xeaeaeau32 })) })
-                            v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+                            v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: c.hair }, style: line })
                         }
                         continue
                     }
@@ -626,6 +644,13 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
             s.config_dirty = true
             say(mut s, if n == 0 { t(l, "所选歌曲均已喜欢", "You already like them all") } else { t(l, "已喜欢 $n 首歌曲", "You like ${songs_of(n, l)} more") })
         }
+        .MoveUp | .MoveDown => if step_of(s, act is .MoveUp) is .Some(step) {
+            let (from, to) = step
+            update(mut s, .MoveRow(from, to))
+            s.config_dirty = true
+            // The keyboard stays on the song it moves.
+            if s.layers.focus == row_id(from) { give_focus(mut s, row_id(to)) }
+        }
         .TakeOut => if s.layers.many { open_question(mut s, .TakeOut) } else { take_out(mut s) }
         // The queue may have changed while the menu was open.
         .Drop => if s.layers.from is .Queue(i) && s.queue.tracks.get_cloned(i) is .Some(track) && track.id == songs[0].id { drop_queued(mut s, i) }
@@ -672,6 +697,8 @@ priv fn drop_queued(mut s: State, i: u64) needs { playback.Native } {
     leave_play(mut s)
     unload(mut s)
     s.playing = false
+    // What the player bar said was of that song.
+    s.problem = ""
     if s.queue.at is .None {
         s.now_open = false
         s.pop = .None

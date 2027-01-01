@@ -94,6 +94,67 @@ test "importing a backup with nothing new says so and leaves the config alone; a
     }
 }
 
+/// A file as LX writes one (saveLxConfigFile), with this JSON in it.
+priv fn lxmc(dir: str, name: str, json: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.write(path, std.compress.gzip.compress(std.bytes.of_str(json)))?
+    path
+}
+
+/// A list of LX with one song of NetEase for each of `ids`.
+priv fn lx_list(id: str, name: str, ids: [str]) -> str {
+    let songs = std.text.join(["{\"id\":\"wy_$i\",\"name\":\"歌$i\",\"singer\":\"S\",\"source\":\"wy\",\"interval\":\"03:45\",\"meta\":{\"songId\":\"$i\",\"albumName\":\"\"}}" for i in ids], ",")
+    "{\"id\":\"$id\",\"name\":\"$name\",\"list\":[$songs]}"
+}
+
+test "a song of an LX backup has all that a search would give it, so its own source can be asked for it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-lxmc-song")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let kg = "{\"id\":\"32100650_0A1B\",\"name\":\"歌\",\"singer\":\"歌手\",\"source\":\"kg\",\"interval\":\"03:45\",\"meta\":{\"songId\":32100650,\"albumName\":\"专辑\",\"picUrl\":null,\"albumId\":\"77\",\"hash\":\"0A1B\"}}"
+        let mg = "{\"id\":\"mg_600929000009\",\"name\":\"歌\",\"singer\":\"歌手\",\"source\":\"mg\",\"interval\":null,\"meta\":{\"songId\":\"600929000009\",\"albumName\":\"\",\"picUrl\":\"https://h/1.jpg\",\"copyrightId\":\"60054701920\"}}"
+        let tx = "{\"id\":\"tx_002B2EAA3brD5b\",\"name\":\"歌\",\"singer\":\"歌手\",\"source\":\"tx\",\"interval\":\"04:29\",\"meta\":{\"songId\":\"002B2EAA3brD5b\",\"albumName\":\"\",\"id\":97773}}"
+        let file = lxmc(t.path(), "a.lxmc", "{\"type\":\"allData_v2\",\"playList\":[{\"id\":\"love\",\"name\":\"list__name_love\",\"list\":[$kg,$mg,$tx]}]}")?
+        let .Some(list) = lxmc_loved(file) else { assert false }
+        assert list == [
+            Track { id: "kg:32100650", name: "歌", singer: "歌手", album: "专辑", interval_ms: 225_000, source: "kg", hash: "0A1B", album_id: "77" }
+            Track { id: "mg:600929000009", name: "歌", singer: "歌手", source: "mg", copyright_id: "60054701920", img: "https://h/1.jpg" }
+            Track { id: "tx:002B2EAA3brD5b", name: "歌", singer: "歌手", interval_ms: 269_000, source: "tx", song_id: "97773" }
+        ]
+    }
+}
+
+test "every list of LX comes in, from each kind of file it writes, also beside one of the same name, and only once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-lxmc-kinds")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (run, love) = (lx_list("userlist_1", "跑步", ["3", "4"]), lx_list("love", "list__name_love", ["2"]))
+        let every = "[${lx_list("default", "list__name_default", ["1"])},$love,$run,${lx_list("userlist_2", "跑步", ["5"])},${lx_list("userlist_3", "空的", [])}]"
+        let files = [
+            lxmc(t.path(), "lx_datas_v2.lxmc", "{\"type\":\"allData_v2\",\"setting\":{},\"playList\":$every}")?
+            lxmc(t.path(), "lx_list.lxmc", "{\"type\":\"playList_v2\",\"data\":$every}")?
+        ]
+        for file in files {
+            let s = State { mine: [UserList { name: "跑步", tracks: many_songs(1) }] }
+            for again in [false, true] {
+                assert import_backup(mut s, file)
+                assert std.text.join([l.name.clone() for l in s.mine], " ") == "跑步 试听列表 跑步 跑步 空的" && s.loved.len() == 1
+                assert s.source_note.starts_with("已导入 1 首收藏歌曲") != again
+            }
+            assert s.mine[2].tracks.len() == 2 && s.mine[3].tracks[0].id == "wy:5"
+        }
+        let s = State {}
+        assert import_backup(mut s, lxmc(t.path(), "lx_list_part_跑步.lxmc", "{\"type\":\"playListPart_v2\",\"data\":$run}")?)
+        assert s.mine.len() == 1 && s.mine[0].name == "跑步" && s.mine[0].tracks.len() == 2 && s.loved.is_empty()
+        assert import_backup(mut s, lxmc(t.path(), "lx_list_part_我的收藏.lxmc", "{\"type\":\"playListPart_v2\",\"data\":$love}")?)
+        assert s.mine.len() == 1 && s.loved.len() == 1
+        assert !import_backup(mut s, lxmc(t.path(), "lx_setting_v2.lxmc", "{\"type\":\"setting_v2\",\"data\":{}}")?)
+        // LX's list of songs that were tried is always there, and mostly empty.
+        assert import_backup(mut s, lxmc(t.path(), "b.lxmc", "{\"type\":\"allData_v2\",\"playList\":[${lx_list("default", "list__name_default", [])}]}")?)
+        assert s.mine.len() == 1
+    }
+}
+
 // A synthetic LX backup with an empty love list, LX's temporary list, a list "夜跑" with one song, and a nameless list.
 priv fn backup_lists_hex() -> str { "1f8b08006592346b02ffab562ac849acf4c92c2e51b25288ae56ca4c01d24a39f965a94a3a0a4a7989b9a920feb38e89cf67b53c9d36e7d99a4520f11ca8fad85a1d05989e94d4b4c4d29c12646d2f77cf78b16ec9d38ee92f16ae40d606d3925d1e6f8862cdcc2d4f97ac04891467e6a5a71681c49e4e5cf16cee86277b968185f34b8b9253215a41fcdcd4924420af5a293127a934d70f6accd3fe6dcf9a173cdfd7a7545b8becc292d4dc0264eb5eac9ffa74c21adcce2baf8cb744561f82eab2605417955722bb08d5e65c146f3e5d32e7c5f689386c344256e98466a3110956a21884c332636435ce68961913b22cb61600aad781a43e020000" }
 
@@ -105,7 +166,7 @@ test "an LX backup's own lists come in by name, without the love, temp and namel
             defer std.r#test.TempDir.close_quiet(move t)
             let file = std.path.join(t.path(), "lists.lxmc")
             std.sys.Fs.write(file.clone(), lxsdk.hex_bytes(backup_lists_hex()))?
-            match lxmc_lists(file.clone()) {
+            match lxmc_lists(file.clone(), .Zh) {
                 .Some(lists) => {
                     assert lists.len() == 2
                     assert lists[0].name == "默认列表" && lists[0].tracks.len() == 1 && lists[0].tracks[0].id == "kw:1"
