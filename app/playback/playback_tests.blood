@@ -12,7 +12,7 @@ test "a wav knows its length, plays and pauses" {
         assert !s.playing()
         s.play()?
         assert s.playing()
-        s.pause()?
+        s.pause()
         assert !s.playing()
         s.close()
         e.close()
@@ -65,6 +65,90 @@ test "volume zero makes the engine silent" {
             if buf[i] != 0.0 { loud = true }
         }
         assert !loud
+        s.close()
+        e.close()
+    }
+}
+
+/// The left side of the next `blocks` blocks of 512 frames.
+priv fn heard(e: Engine, blocks: u64) -> Vec<f32> needs { playback.Native } fails { playback.Error } {
+    let buf: Vec<f32> = Vec.filled(blocks * 1024, 0.0)
+    assert e.read(mut buf)? == blocks * 512
+    let left: Vec<f32> = Vec.with_capacity(blocks * 512)
+    for i in 0..blocks * 512 { left.push(buf[i * 2]) }
+    left
+}
+
+/// Whether `have` is the song `plain` from frame `at` on, each frame at the level `level` gives it.
+priv fn follows(have: Vec<f32>, plain: Vec<f32>, at: u64, level: |u64| -> f64) -> bool {
+    for i in 0..have.len() {
+        let off = have[i].to_f64() - plain[at + i].to_f64() * level(i)
+        if off > 0.0001 || off < -0.0001 { return false }
+    }
+    true
+}
+
+/// The half of a cosine that leads from 0 to 1 over `frames`, at its frame `i` (from 0).
+priv fn rise(i: u64, frames: u64) -> f64 {
+    if i + 1 >= frames { return 1.0 }
+    0.5 - 0.5 * (3.141592653589793 * (i + 1).to_f64() / frames.to_f64()).cos()
+}
+
+test "a pause can fade out, and the song waits where it has become silent; playing on can fade in" {
+    provide { playback.Native } {
+        let whole = Engine.offline(44100)?
+        let all = Sound.open(whole, fixture("tone.wav"))?
+        all.play()?
+        let plain = heard(whole, 86)?
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.play()?
+        assert follows(heard(e, 10)?, plain, 0, |_i| 1.0)
+        // 100 ms are 4410 frames, which end in the ninth block.
+        s.pause(100)
+        assert !s.playing()
+        assert follows(heard(e, 9)?, plain, 10 * 512, |i| 1.0 - rise(i, 4410))
+        let at = s.position_ms()
+        assert at == 19 * 512 * 1000 / 44100
+        for x in heard(e, 4)? { assert x == 0.0 }
+        assert s.position_ms() == at && !s.at_end()
+        s.play(50)?
+        assert s.playing()
+        assert follows(heard(e, 6)?, plain, 19 * 512, |i| rise(i, 2205))
+        // Overtaken on its way down, it goes up again from where it was, in the part of the time that is left.
+        s.pause(100)
+        assert follows(heard(e, 4)?, plain, 25 * 512, |i| 1.0 - rise(i, 4410))
+        let low = 1.0 - rise(4 * 512 - 1, 4410)
+        s.play(100)?
+        let span = ((1.0 - low) * 4410.0).to_u64()
+        assert span > 1500 && span < 2500
+        assert follows(heard(e, 8)?, plain, 29 * 512, |i| low + (1.0 - low) * rise(i, span))
+        // Without a time both are at once.
+        s.pause()
+        for x in heard(e, 2)? { assert x == 0.0 }
+        s.play()?
+        assert follows(heard(e, 2)?, plain, 37 * 512, |_i| 1.0)
+        s.close()
+        e.close()
+        all.close()
+        whole.close()
+    }
+}
+
+test "a song that ends while a pause fades it out has not ended for the app until it plays on" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.seek_ms(900)?
+        s.play()?
+        let _ = heard(e, 2)?
+        s.pause(750)
+        let _ = heard(e, 40)?
+        assert !s.at_end() && !s.playing()
+        s.play(500)?
+        let buf: Vec<f32> = Vec.filled(2048, 0.0)
+        let _ = e.read(mut buf)?
+        assert s.at_end()
         s.close()
         e.close()
     }

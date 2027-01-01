@@ -15,8 +15,8 @@ BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.2
 
     blood test app/playback
 
-10 个测试，用的是真实的 miniaudio 和 `testdata/` 里的文件：播放、暂停、渲染到结束、跳转、音量为零时静音、
-FLAC 和 MP3 的解码、不存在的文件返回错误；另外三个专门防止这次发现的问题回归：
+用的是真实的 miniaudio 和 `testdata/` 里的文件：播放、暂停、淡出淡入、渲染到结束、跳转、音量为零时静音、
+各种格式的解码、不存在的文件返回错误；另外三个专门防止出现过的问题回归：
 48 kHz 下的歌长度正确、重采样后没有断音、同采样率时逐样本等于文件。
 
 ## 基准
@@ -78,6 +78,12 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 
 以上是在 Linux 上测的。macOS 上的音质和听感还需要有人听过确认。
 
+## 淡出和淡入
+
+`Sound.pause(ms)` 和 `Sound.play(ms)` 让歌用 `ms` 毫秒变到无声或回到原来的音量，0 是立刻。音量按半个余弦变化，和 Lilt 相同；
+半路反过来时从当时的音量开始，用剩下的那部分时间。每个样本的音量在 `bl_pb_src_read`（读歌的地方）里算，不用 miniaudio
+自带的直线淡变。到了无声就不再往下读，歌停在那里；全音量时样本原样通过，所以独占输出仍然逐位等于文件。
+
 ## 输出模式（独占和共享）
 
 `Engine.open(exclusive, rate, format)` 打开声音输出。
@@ -104,8 +110,6 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 - ALAC、APE、Ogg 这些格式 miniaudio 不内置解码，目前不支持。AAC-LC（M4A 或 ADTS）由 `aac` 包整首解成内存中的
   16 位 WAV，再交给 miniaudio 播放（`Sound.open`、`file_info`）。4 分钟的歌在 release 构建下打开约 0.5 秒（实测），
   解成的 WAV 约 42 MB，开歌时 C 侧还会复制一份；HE-AAC 会报错。
-- 标签、封面、EQ 还没有接到 Blood 里。
-- `pause`、`seek_ms`、`set_volume` 还没有被界面调用，lint 会提示 `unwired_export`，接入界面后消失。
 - 只测了 1 秒和 10 秒的素材，长歌的跳转精度和首尾边界没有专门测。
 
 ## 复现质量对照
