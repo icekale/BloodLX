@@ -1,0 +1,87 @@
+namespace bloodlx
+
+priv fn copy_song(platform: str, id: str, name: str) -> lxsdk.Song {
+    lxsdk.Song { platform: platform.clone(), songmid: id.clone(), name: name.clone(), singer: "周杰伦", album: "", interval: "4:29", tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" }
+}
+
+@tag("sdk-engine")
+test "a song its platform cannot give is asked for at the same recording found elsewhere, stays the song that comes, and when that fails too the message says both" {
+    provide { lxsdk.Native, playback.Native, std.sys.Host } {
+        let song = copy_song("wy", "1", "晴天")
+        // Migu has no link of its own, so once its only source fails nothing is asked of the net.
+        let a = Source { path: "/nonexistent/bloodlx-a.js", name: "甲", offers: [lxsdk.Offer { platform: "mg", qualitys: ["320k"] }] }
+        let s = State { sources: [a], play_qualitys: ["320k"], queue: Queue { tracks: [track_of_song(song)], at: .Some(0) }, replay: .Some(0), play_hit: .Some(song.clone()), play_for: .Some(song.clone()), play_why: "播放失败", play_fails: ["内置网易云（x）"], copy_next: 5, job: 28 }
+        assert coming(s) == .Some("wy:1") && !copies_came(mut s, .Pending) && s.job == 28
+        assert !copies_came(mut s, .Songs { list: [copy_song("mg", "7", "晴天 (Live)"), copy_song("mg", "8", "晴天")] })
+        assert s.job == 9 && s.play_hit is .Some(h) && h.songmid == "8" && s.play_fails.is_empty() && coming(s) == .Some("wy:1")
+        for _ in 0..600 {
+            if poll_sources(mut s) { break }
+            playback.sleep_ms(10)
+        }
+        assert s.job == 0 && s.problem == "播放失败（其他平台也取不到）" && s.play_for is .None && s.copy_next == 0
+    }
+}
+
+@tag("sdk-engine")
+test "the file of a copy plays as the song that was asked for" {
+    provide { std.sys.Host } {
+        provide { lxsdk.Native, playback.Native } {
+            let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move door)
+            let wav = std.sys.Fs.read("app/playback/testdata/tone.wav")?
+            let song = copy_song("mg", "1", "晴天")
+            let s = State { queue: Queue { tracks: [track_of_song(song)], at: .Some(0) }, replay: .Some(0), play_hit: .Some(copy_song("kw", "228908", "晴天")), play_for: .Some(song), job: 10 }
+            s.out = .Some(playback.Engine.offline(48000)?)
+            assert lxsdk.begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/a")
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+            std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${wav.len()}\r\n\r\n"))?
+            std.sys.Net.send(peer, wav)?
+            for _ in 0..600 {
+                if poll_sources(mut s) { break }
+                playback.sleep_ms(10)
+            }
+            assert s.playing && s.queue.tracks[0].id == "mg:1" && !s.queue.tracks[0].path.is_empty() && s.play_for is .None
+            tidy_up(mut s)
+            finish(mut s)
+        }
+    }
+}
+
+test "the same song further down the queue is asked for anew when the file that came does not play" {
+    provide { lxsdk.Native, playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-twice")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "song.aac")
+        // Two AAC frames: the check of the format reads the first one, which is silence, and the broken second one stops the song from opening.
+        let bytes: Vec<u8> = [255, 241, 80, 64, 1, 127, 252, 0, 0, 0, 7, 255, 241, 80, 64, 1, 127, 252, 255, 255, 255, 255]
+        std.sys.Fs.write(file.clone(), bytes)?
+        let track = track_of_song(copy_song("mg", "1", "晴天"))
+        let s = State { queue: Queue { tracks: [track.clone(), track], at: .Some(0) }, next_on_error: true, replay: .Some(0), play_hit: .Some(copy_song("mg", "1", "晴天")), job: 10 }
+        s.out = .Some(playback.Engine.offline(48000)?)
+        assert add_and_play(mut s, file)
+        assert s.queue.at == .Some(1) && s.replay_wait == .Some(1) && s.job == 0
+        finish(mut s)
+    }
+}
+
+// Live: no source offers Migu here, so 晴天 is found on Kuwo, or on the next platform that has it, and plays through that one's own link.
+@tag("sdk-engine")
+@timeout(ms: 300000)
+test "a Migu song with no source for Migu plays from another platform" {
+    provide { std.sys.Host } {
+        provide { lxsdk.Native, playback.Native } {
+            let s = State { play_qualitys: ["128k"], queue: Queue { tracks: [track_of_song(copy_song("mg", "1", "晴天"))], at: .Some(0) }, replay_wait: .Some(0) }
+            s.out = .Some(playback.Engine.offline(48000)?)
+            assert begin_replay(mut s) && s.job == 28 && coming(s) == .Some("mg:1")
+            for _ in 0..17000 {
+                if poll_reply(mut s) { break }
+                playback.sleep_ms(10)
+            }
+            assert s.playing && s.queue.tracks[0].id == "mg:1" && s.length_ms > 200_000
+            tidy_up(mut s)
+            finish(mut s)
+        }
+    }
+}

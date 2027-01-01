@@ -10,12 +10,15 @@ pub struct OnlineLyric {
 
 /// A name or singer as the match compares it: full-width forms are folded to ASCII, a bracketed suffix such as "(Live)" or
 /// "[remastered]" is left off, then the letters are lower case, spaces and punctuation are dropped, and Traditional characters are Simplified ones.
-pub fn match_key(s: str) -> str {
+pub fn match_key(s: str) -> str { key_of(s, false) }
+
+/// The same with the bracketed suffix kept when `whole` is set.
+priv fn key_of(s: str, whole: bool) -> str {
     let cps: Vec<u32> = Vec.new()
     for c: u32 in s.chars() {
         cps.push(if c >= 0xFF01 && c <= 0xFF5E { c - 0xFEE0 } else if c == 0x3000 { 32 } else { c })
     }
-    let cut = bracket_suffix_at(cps)
+    let cut = if whole { 0 } else { bracket_suffix_at(cps) }
     let stop = if cut == 0 { cps.len() } else { cut }
     let out = ""
     for i in 0..stop {
@@ -102,6 +105,28 @@ pub fn first_match(song: Track, hits: [lxsdk.Song]) -> Option<u64> {
         }
     }
     found
+}
+
+/// The singers who are known, as match_key has them, in one order.
+pub fn singer_keys(singer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in known_singers(singer) { out.push(match_key(name)) }
+    out.sort()
+    out
+}
+
+/// The index of the first hit that is the same recording as the song, so that it can play in the song's place, or None. This is stricter than
+/// first_match, which looks for words: a bracketed suffix counts, since "(Live)" or "(DJ版)" is another recording, all singers have to be the same,
+/// and the lengths are within 5 seconds of each other when both are known.
+pub fn copy_of(song: Track, hits: [lxsdk.Song]) -> Option<u64> {
+    let (name, singers) = (key_of(song.name, true), singer_keys(song.singer))
+    if name.is_empty() || singers.is_empty() { return .None }
+    for i in 0..hits.len() {
+        let (a, b) = (song.interval_ms, interval_ms_of(hits[i].interval))
+        let off = if a == 0 || b == 0 { 0 } else if a > b { a - b } else { b - a }
+        if off <= 5_000 && key_of(hits[i].name, true) == name && singer_keys(hits[i].singer) == singers { return .Some(i) }
+    }
+    .None
 }
 
 /// The song of the queue whose song_key is `key`, or None when it is not there.
