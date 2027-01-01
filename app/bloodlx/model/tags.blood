@@ -227,10 +227,11 @@ priv fn id3v2(mut s: Pieces, fd: std.os.Fd, at: u64, end: u64, mut f: Found) -> 
     let (version, flags, from, len) = (h[3], h[5], at + 10, sevens(h[6..10]))
     let to = std.num.min(from + len, end)
     if version >= 2u8 && version <= 4u8 && from <= to {
-        if flags & 0x80u8 == 0u8 {
+        // The first flag says that a zero was put behind each FF: in version 2.4 in each frame, whose size counts them (id3_frames).
+        if flags & 0x80u8 == 0u8 || version == 4u8 {
             id3_frames(mut s, fd, Span { at: from, len: to - from }, version, flags, mut f)
         } else if to - from <= PIC_MAX {
-            // A zero was put behind each FF of the whole tag; the sizes in it count without them.
+            // Before that in the whole tag, and the sizes in it count without them.
             let whole = without_zeros(s.cut(fd, from, to - from))
             let all = Span { at: 0, len: whole.len() }
             let inner = Pieces { pieces: [all], end: all.len, held: whole }
@@ -240,11 +241,15 @@ priv fn id3v2(mut s: Pieces, fd: std.os.Fd, at: u64, end: u64, mut f: Found) -> 
     from + len + if version == 4u8 && flags & 0x10u8 != 0u8 { 10 } else { 0 }
 }
 
-/// Without the zero that ID3 puts behind each FF.
+/// Without the zero that ID3 puts behind each FF. Some programs only say that they did: then a byte from E0 on stands behind one.
 priv fn without_zeros(b: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(b.len())
     for i in 0..b.len() {
-        if b[i] != 0u8 || i == 0 || b[i - 1] != 0xFFu8 { out.push(b[i]) }
+        if i > 0 && b[i - 1] == 0xFFu8 {
+            if b[i] >= 0xE0u8 { return b.to_vec() }
+            if b[i] == 0u8 { continue }
+        }
+        out.push(b[i])
     }
     out
 }
@@ -264,12 +269,13 @@ priv fn id3_frames(mut s: Pieces, fd: std.os.Fd, all: Span, version: u8, flags: 
         if h.len() < head { return }
         for i in 0..letters { if !std.text.is_ascii_upper(h[i]) && !std.text.is_ascii_digit(h[i]) { return } }
         let size = h[letters..letters * 2].to_vec()
+        let marks = if old { 0u8 } else if flags & 0x80u8 != 0u8 { h[9] | 2u8 } else { h[9] }
         // Version 2.4 has 7 bits in a byte, but some programs wrote 8.
         let plain = version != 4u8 || be(size) & 0x80808080 != 0
         let len = if plain { be(size) } else { sevens(size) }
         at += head
         if len > end - at { return }
-        id3_frame(mut s, fd, Named { name: name_at(h, 0, letters), body: Span { at, len } }, version, if old { 0u8 } else { h[9] }, mut f)
+        id3_frame(mut s, fd, Named { name: name_at(h, 0, letters), body: Span { at, len } }, version, marks, mut f)
         at += len
     }
 }
