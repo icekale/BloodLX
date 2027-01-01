@@ -15,6 +15,8 @@ pub struct Tags {
     pub album: str = ""
     /// In milliseconds, 0 when the file does not say. Read for `.Length`.
     pub ms: u64 = 0
+    /// The quality as a platform names it (tier_of), "" when the file does not say. Read for `.Length`.
+    pub tiers: str = ""
     /// Whether there is a picture inside; not looked for beside the words. Its bytes are read for `.Picture`.
     pub picture: bool = false
     pub pic: Vec<u8> = []
@@ -242,6 +244,15 @@ priv fn ms_of(samples: u64, rate: u64) -> u64 {
     if rate == 0 || samples / rate > 604800 { 0 } else { samples * 1000 / rate }
 }
 
+/// The quality of a file that keeps all of the sound, with so many bits a sample; a file can say any number.
+priv fn kept_tier(bits: u64, rate: u64) -> str { tier_of(playback.Quality { bits: std.num.min(bits, 64).to_u32(), rate: std.num.min(rate, 1_000_000_000).to_u32() }) }
+
+/// The quality of a file that has lost some of the sound: `bytes` of it last `ms`. "" for a rate that no song has.
+priv fn lossy_tier(bytes: u64, ms: u64) -> str {
+    let kbps = if ms == 0 { 0 } else { bytes * 8 / ms }
+    if kbps > 9999 { "" } else { tier_of(playback.Quality { kbps: playback.near_rate(kbps.to_u32()) }) }
+}
+
 /// A number with its high byte first; `b` has 8 bytes at the most.
 priv fn be(b: [u8]) -> u64 {
     let n: u64 = 0
@@ -456,7 +467,11 @@ priv fn flac(mut s: Pieces, fd: std.os.Fd, from: u64, mut f: Found) needs { std.
             0 => {
                 let b = s.cut(fd, body.at, 18)
                 // The rate has 20 bits, and the number of samples 36.
-                if b.len() == 18 { f.tags.ms = ms_of(be(b[13..18]) & 0xFFFFFFFFF, be(b[10..13]) >> 4) }
+                if b.len() == 18 {
+                    let rate = be(b[10..13]) >> 4
+                    f.tags.ms = ms_of(be(b[13..18]) & 0xFFFFFFFFF, rate)
+                    f.tags.tiers = kept_tier((be(b[12..14]) >> 4 & 31) + 1, rate)
+                }
             }
             4 => comments(mut s, fd, body, mut f)
             6 => if body.len <= PIC_MAX {
@@ -574,6 +589,7 @@ priv fn ogg(mut s: Pieces, fd: std.os.Fd, from: u64, mut f: Found) needs { std.s
             // Opus counts 48,000 a second, whatever went in, and says how many of the first ones to leave out.
             let (skip, rate): (u64, u64) = if opus { (le(head[10..12]), 48000) } else { (0, le(head[12..16])) }
             f.tags.ms = ms_of(samples - std.num.min(samples, skip), rate)
+            f.tags.tiers = lossy_tier(s.end - std.num.min(s.end, at), f.tags.ms)
             return
         }
     }
@@ -595,7 +611,10 @@ priv fn chunks(mut s: Pieces, fd: std.os.Fd, all: Span, kind: Chunks, mut f: Fou
         at += 8
         let len = std.num.min(said, end - at)
         match name_at(h, 0, 4) {
-            "fmt " => rate = le(s.cut(fd, at + 8, 4))
+            "fmt " => {
+                rate = le(s.cut(fd, at + 8, 4))
+                f.tags.tiers = kept_tier(le(s.cut(fd, at + 14, 2)), le(s.cut(fd, at + 4, 4)))
+            }
             // A file written while it was recorded says 0, or more than there is.
             "data" => if sound == 0 { sound = if said == 0 { end - at } else { len } }
             "COMM" if kind == .Aiff => {
@@ -603,7 +622,9 @@ priv fn chunks(mut s: Pieces, fd: std.os.Fd, all: Span, kind: Chunks, mut f: Fou
                 if b.len() == 18 {
                     // The rate is a number with 80 bits, whose first 16 say where its point is.
                     let power = be(b[8..10])
-                    f.tags.ms = ms_of(be(b[2..6]), if power >= 16383 && power <= 16446 { be(b[10..18]) >> (16446 - power) } else { 0 })
+                    let rate = if power >= 16383 && power <= 16446 { be(b[10..18]) >> (16446 - power) } else { 0 }
+                    f.tags.ms = ms_of(be(b[2..6]), rate)
+                    f.tags.tiers = kept_tier(be(b[6..8]), rate)
                 }
             }
             "LIST" if kind == .Wav && len >= 4 => {
@@ -680,7 +701,15 @@ priv fn mp4_ms(mut s: Pieces, fd: std.os.Fd, moov: Span) -> u64 needs { std.sys.
 /// An M4A file: boxes in boxes.
 priv fn mp4(mut s: Pieces, fd: std.os.Fd, mut f: Found) needs { std.sys.Fs, tray.Native } {
     let .Some(moov) = box_in(mut s, fd, Span { at: 0, len: s.end }, ["moov"]) else { return }
-    if f.want == .Length { f.tags.ms = mp4_ms(mut s, fd, moov) }
+    if f.want == .Length {
+        f.tags.ms = mp4_ms(mut s, fd, moov)
+        let (rest, sound) = (Span { at: 0, len: s.end }, 0u64)
+        for _ in 0..PARTS_MAX {
+            let .Some(b) = next_box(mut s, fd, mut rest) else { break }
+            if b.name == "mdat" { sound += b.body.len }
+        }
+        f.tags.tiers = lossy_tier(sound, f.tags.ms)
+    }
     let .Some(meta) = box_in(mut s, fd, moov, ["udta", "meta"]) else { return }
     // 4 bytes more stand in front of its boxes, but not in a file for QuickTime.
     let more = if name_at(s.cut(fd, meta.at, 8), 4, 4) == "hdlr" { 0 } else { std.num.min(meta.len, 4) }
@@ -773,6 +802,7 @@ priv fn frames_of_sound(mut s: Pieces, fd: std.os.Fd, from: u64, mut f: Found) n
         end -= std.num.min(end, le(last[n - 20..n - 16]) + if last[n - 9] >= 128u8 { 32 } else { 0 })
     }
     f.tags.ms = if f.said_ms > 0 { f.said_ms } else { sound_ms(mut s, fd, from, end) }
+    f.tags.tiers = lossy_tier(end - std.num.min(end, from), f.tags.ms)
 }
 
 /// A name of the old tag, which fills its place up with zeros or blanks.
