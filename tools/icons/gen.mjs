@@ -3,6 +3,7 @@
 //
 // The canvas draws lines, cubic curves and triangles, so arcs become cubics and a filled shape becomes triangles with a thin line
 // round them, as a triangle's own edge is not smoothed. Only the SVG that icons.json uses is read: path, rect, circle, ellipse, g.
+// A pixel right on the edge between two triangles may be left out by both. HeartFilled, which is also drawn as large as a cover, lies there twice, a little apart.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

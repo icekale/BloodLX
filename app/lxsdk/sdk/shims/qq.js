@@ -12,11 +12,12 @@ const checked = (answer, status) => {
   return answer.data || {};
 };
 
-const ask = async (module, method, param, { timeout, ct = 24 } = {}) => {
+// The client is the one LX's own requests name: others are not told which songs there are in 24 bits.
+const ask = async (module, method, param, { timeout, ct = 20 } = {}) => {
   const { statusCode, body } = await httpFetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
     method: 'POST',
     timeout,
-    body: { comm: { ct, cv: 0, format: 'json', uin: 0 }, req: { module, method, param } },
+    body: { comm: { ct, cv: 1859, format: 'json', uin: 0 }, req: { module, method, param } },
   }).promise;
   return checked(body?.req, statusCode);
 };
