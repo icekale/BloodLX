@@ -373,9 +373,11 @@ pub struct State {
     pub beating: bool = false
     /// The control held down now (learn): it shrinks a little under the press.
     pub pressed: ui.Id = ui.Id.none()
-    /// The control the keyboard is on (learn), none after a click, and the ring round it: the control's place in the window, and how round its corners are.
+    /// The control the keyboard is on (learn), none after a click, and the ring round it: the control's place in the window, that of the part it scrolls
+    /// in, and how round its corners are.
     pub ring: ui.Id = ui.Id.none()
     pub ring_at: Option<ui.Rect> = .None
+    pub ring_in: Option<ui.Rect> = .None
     pub ring_round: f32 = 3.0
     /// The heart that swells after a press (kit.blood).
     pub popped: Popped = Popped {}
@@ -1495,6 +1497,7 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         if side_row_in(s, scene, ring) is .Some(i) { p.take(.Over(i)) }
         s.panes[Area.Side.ix()] = p
     }
+    let ring_in: Option<ui.Rect> = .None
     // A card that is gone with its page does not say that the pointer has left it.
     if s.daily.on is .Some(card) && scene.rect_of(card) is .None { s.daily.on = .None }
     for a in AREAS {
@@ -1513,9 +1516,11 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
             p.take(.Fits(most))
             news = true
         }
+        let inside = at is .Some(_) && stands_in(scene, ring, list)
+        if inside { ring_in = .Some(view) }
         // Tab came to a control near the part's edge, or half behind it: the part jumps until the one after it shows too, as Tab finds only what
         // shows. It does not glide there, so a Tab held down does not run ahead of it.
-        if came && at is .Some(r) && r.h < view.h && stands_in(scene, ring, list) {
+        if came && inside && at is .Some(r) && r.h < view.h {
             // How far the next control is off: on the settings it is far, elsewhere as far as this one is high. A card in a small window comes to the middle.
             let room = std.num.min(if a is .Page && s.page == .Settings { REVEAL } else { r.h }, (view.h - r.h) / 2.0)
             let (above, below) = (r.y - room - view.y, r.y + r.h + room - view.y - view.h)
@@ -1541,8 +1546,9 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
     }
     let bare = is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
     let ring_at = if bare { Option<ui.Rect>.None } else { at }
-    if ring_at != s.ring_at {
+    if ring_at != s.ring_at || ring_in != s.ring_in {
         s.ring_at = ring_at
+        s.ring_in = ring_in
         s.ring_round = ring_round(scene, ring)
         news = true
     }
@@ -1638,10 +1644,14 @@ pub fn main() -> u8 {
                     let moving = false
                     loop {
                         let kind = scene.step_host_with(s, mut sh, draw)
-                        // A list that is opened at one of its songs does not show its top first.
-                        if !s.finder.jump.is_empty() && learn(mut s, scene) {
+                        // Read right after the picture is made: once a message has turned to another page, the window still tells of the one before. What
+                        // it changes is drawn before the picture shows, so a list opened at one of its songs does not show its top first.
+                        if learn(mut s, scene) {
                             scene.invalidate()
-                            continue
+                            kind = scene.step_host_with(s, mut sh, draw)
+                        }
+                        if s.layers.tab is .Some(back) {
+                            let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
                         }
                         let more = scene.wants_frame()
                         if !(kind is .Idle) || sh.has_pending_submit() || (moving && !more) {
@@ -1671,11 +1681,8 @@ pub fn main() -> u8 {
                         let named = tags_tick(mut s, files, said)
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
-                        if learn(mut s, scene) || read || came { scene.invalidate() }
+                        if read || came { scene.invalidate() }
                         if wants_clock(s) { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
-                        if s.layers.tab is .Some(back) {
-                            let _ = sh.post_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: back }), ui.engine.HOST_KEY_TAB, 0)
-                        }
                     }
                 }
             }
