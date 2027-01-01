@@ -395,15 +395,35 @@ test "what comes for older words, or for a platform that is no longer picked, is
     assert !useful(s, .Songs("kw", "x", 1)) && useful(s, .Songs("tx", "x", 1)) && useful(s, .Albums("x", 1))
 }
 
+/// The ids of the songs found, once `list` came after a song was chosen from the suggestions.
+priv fn with_pin(mut s: State, list: Vec<Track>) -> str {
+    s.finder.pinned = .Some(a_pin())
+    s.net.find.songs.take(list.clone(), 1)
+    pin_first(mut s)
+    ids_of(s.net.find.songs.list.view_of())
+}
+
+priv fn a_pin() -> Track { Track { id: "tx:m1", name: "Lake", singer: "Al", source: "tx" } }
+
 test "the song chosen from the suggestions stands first among the songs found, once" {
-    let pin = Track { id: "tx:m1", name: "Lake", singer: "Al", source: "tx" }
     // The platform's own entry of it takes its place, as it knows more of it.
-    let list: Vec<Track> = [Track { id: "kw:1", name: "Other" }, Track { id: "kw:2", name: "Lake", singer: "Al" }, Track { id: "kw:3", name: "Third" }]
-    pin_first(mut list, pin)
-    assert ids_of(list.view_of()) == "kw:2 kw:1 kw:3"
-    let without_it: Vec<Track> = [Track { id: "kw:1", name: "Other" }]
-    pin_first(mut without_it, pin)
-    assert ids_of(without_it.view_of()) == "tx:m1 kw:1"
+    let list: Vec<Track> = [Track { id: "kw:1", name: "Other" }, Track { id: "kw:2", name: "Lake", singer: "Al", album: "Shore", interval_ms: 9, img: "p", tiers: "flac" }, Track { id: "kw:3", name: "Third" }]
+    let s = State {}
+    assert with_pin(mut s, list) == "kw:2 kw:1 kw:3"
+    assert with_pin(mut s, [Track { id: "kw:1", name: "Other" }]) == "tx:m1 kw:1"
+    // The song itself goes before another one of the same name.
+    assert with_pin(mut s, [Track { id: "tx:m0", name: "Lake", singer: "Al" }, a_pin()]) == "tx:m1 tx:m0"
+    // Once it plays, is liked or is ticked its row stays the song it is, and only learns what it did not know.
+    for how in 0..3 {
+        let used = State {}
+        match how {
+            0 => used.queue = Queue { tracks: [a_pin()], at: .Some(0) }
+            1 => used.loved = [a_pin()]
+            _ => { let _ = used.marks.ids.insert("tx:m1") }
+        }
+        assert with_pin(mut used, list) == "tx:m1 kw:1 kw:3"
+        assert used.net.find.songs.list[0] == Track { album: "Shore", interval_ms: 9, img: "p", ..a_pin() }
+    }
 }
 
 test "the covers wanted are those the search page draws, on each tab and wherever it is scrolled to" {
