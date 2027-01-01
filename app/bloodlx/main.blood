@@ -235,6 +235,8 @@ pub struct State {
     pub length_ms: u64 = 0
     /// The quality of the loaded song's file, read from it.
     pub quality: playback.Quality = playback.Quality {}
+    /// What was asked and found about where the songs' files came from.
+    pub origins: Origins = Origins {}
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
     /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
@@ -1839,6 +1841,10 @@ pub fn main() -> u8 {
             defer files.release()
             let said: std.sync.Channel<Vec<(str, Option<Tags>)>> = std.sync.Channel.unbounded()
             defer said.release()
+            let suspects: std.sync.Channel<(str, str)> = std.sync.Channel.unbounded()
+            defer suspects.release()
+            let found: std.sync.Channel<(str, str, Option<playback.Origin>)> = std.sync.Channel.unbounded()
+            defer found.release()
             provide { std.tasks.PoolTasks } {
                 scope {
                     let thread = fork { provide { std.sys.Host, tray.Native } { pics_work(covers, songs, most, asks, got) } }
@@ -1847,6 +1853,9 @@ pub fn main() -> u8 {
                     let reader = fork { provide { std.sys.Host, tray.Native } { tags_work(files, said) } }
                     defer reader.join_ok()
                     defer files.close()
+                    let judge = fork { origin_work(suspects, found) }
+                    defer judge.join_ok()
+                    defer suspects.close()
                     // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are
                     // (learn), gets the covers the window shows, and leaves some events out. Without anything to do it comes round 60 times a second.
                     let wanted: Vec<Wanted> = Vec.new()
@@ -1930,7 +1939,8 @@ pub fn main() -> u8 {
                         }
                         decode_on(mut s)
                         let named = tags_tick(mut s, files, said)
-                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
+                        let judged = origin_tick(mut s, suspects, found)
+                        let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named || judged
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
                         if read || came { scene.invalidate() }
                         // What is noted here, as the end of a scan, is done with the next message.

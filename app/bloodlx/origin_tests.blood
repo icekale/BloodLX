@@ -1,0 +1,78 @@
+namespace bloodlx
+
+/// What the newest toast says.
+priv fn last_said(s: State) -> str { if s.layers.toasts.is_empty() { "" } else { s.layers.toasts[s.layers.toasts.len() - 1].words.clone() } }
+
+test "the menu has a lossless file looked at, and says at once why another song can't be" {
+    provide { playback.Native } {
+        let data = "app/playback/testdata"
+        for (track, want) in [
+            (Track { id: "a", name: "A", path: "$data/tone.mp3" }, "MP3 本来就是有损格式，不用检测")
+            (Track { id: "b", name: "B", path: "$data/none.flac" }, "读不了这个文件")
+            (Track { id: "tx:1", name: "C", source: "tx" }, "先播放或下载这首歌，再检测")
+        ] {
+            let s = State {}
+            open_song_menu(mut s, [track.clone()], .Net, 300.0, 200.0)
+            do_act(mut s, .Judge)
+            assert last_said(s) == want && s.origins.asked.is_empty()
+        }
+        let s = State {}
+        open_song_menu(mut s, [Track { id: "d", name: "D", path: "$data/tone.flac" }], .Local, 300.0, 200.0)
+        do_act(mut s, .Judge)
+        assert s.origins.asked == [("$data/tone.flac", "D")] && s.layers.toasts.is_empty()
+    }
+}
+
+test "the thread's answer is told once and stands beside the quality of that file only" {
+    provide { playback.Native, std.tasks.PoolTasks } {
+        let path = "app/playback/testdata/tone.flac"
+        let s = State { queue: Queue { tracks: [Track { id: "a", name: "A", path: path.clone() }, Track { id: "b", name: "B", path: "b.flac" }], at: .Some(0) } }
+        s.origins.asked = [(path.clone(), "A"), ("none.flac", "N")]
+        let asks: std.sync.Channel<(str, str)> = std.sync.Channel.unbounded()
+        defer asks.release()
+        let got: std.sync.Channel<(str, str, Option<playback.Origin>)> = std.sync.Channel.unbounded()
+        defer got.release()
+        scope {
+            let _ = origin_tick(mut s, asks, got)
+            assert s.origins.asked.is_empty() && s.origins.out == 2 && origin_mark(s) == ""
+            asks.close()
+            let work = fork { origin_work(asks, got) }
+            work.join_ok()
+        }
+        assert origin_tick(mut s, asks, got) && s.origins.out == 0 && !origin_tick(mut s, asks, got)
+        assert s.layers.toasts.len() == 2 && s.layers.toasts[0].words == "《A》太短、太轻或高频太少，判断不了" && last_said(s) == "读不了这个文件"
+        assert origin_mark(s) == "判断不了真假"
+        for (o, mark, words) in [
+            (playback.Origin.Clean, "未见有损痕迹", "没有发现有损转码的痕迹"), (.Cut { hz: 16_300 }, "疑似有损", "疑似由有损文件转成：高频在 16.3kHz 处"), (.Raised { hz: 22_000 }, "疑似升频", "疑似升频：高频在 22.0kHz 处")
+            (.Padded, "实为 16bit", "实际只有 16bit")
+        ] {
+            take_origin(mut s, path, "A", .Some(o))
+            assert origin_mark(s) == mark && last_said(s).contains(words)
+        }
+        s.queue.at = .Some(1)
+        assert origin_mark(s) == ""
+    }
+}
+
+test "the mark stands whole beside the quality between the two times, in the smallest window too, where the figures make room for it" {
+    for (w, h) in [(WINDOW_W, WINDOW_H), (WIN_MIN_W, WIN_MIN_H)] {
+        for lang in [Lang.Zh, .En] {
+            for (rate, o) in [(44_100u32, playback.Origin.Clean), (44_100, .Cut { hz: 16_000 }), (176_400, .Raised { hz: 22_100 }), (192_000, .Unclear)] {
+                let scene: ui.Scene<Msg> = ui.Scene.new(w, h)
+                let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+                let s = page_state(.Lyrics, 2)
+                s.lang = lang
+                s.queue.tracks[0].path = "/songs/a.flac"
+                s.quality = playback.Quality { kind: "FLAC", bits: 24, rate: rate + 0 }
+                let _ = s.origins.found.insert("/songs/a.flac", o)
+                for at in [0u64, 20, 500] { draw_at(mut scene, mut sh, s, at) }
+                let row = now_id().child("now-times-at").child("now-times").child("times")
+                let .Some(from) = scene.rect_of(row.child("at")) else { assert false; return }
+                let .Some(badge) = scene.rect_of(row.child("badge")) else { assert false; return }
+                let .Some(mark) = scene.rect_of(row.child("origin")) else { assert false; return }
+                let .Some(end) = scene.rect_of(row.child("end")) else { assert false; return }
+                assert from.x + from.w + 3.9 <= badge.x && near(mark.x - badge.x - badge.w, 4.0, 0.02) && mark.x + mark.w + 3.9 <= end.x
+            }
+        }
+    }
+}
