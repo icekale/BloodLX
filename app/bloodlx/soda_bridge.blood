@@ -377,3 +377,214 @@ pub fn soda_stop_workers(p_asks: std.sync.Channel<SodaPlayReq>, p_cancel: std.sy
     std.sync.Channel.close(s_asks)
     let _ = misc.try_send(SodaMiscReq { op: "stop", cfg: "", stop: true })
 }
+
+// ---------- Settings QR login (pure Blood Passport QR worker + UI panel pump) ----------
+
+pub struct SodaQrReq {
+    pub id: u64 = 0
+    pub cfg: str = ""
+    pub device_path: str = ""
+}
+
+pub struct SodaQrEvent {
+    pub id: u64 = 0
+    pub kind: str = "" // "qr" (png + scan_url ready) or "status"
+    pub phase: str = "" // waiting|scanned|success|expired|need_verify|failed
+    pub message: str = ""
+    pub png: Vec<u8> = Vec.new()
+    pub scan_url: str = ""
+}
+
+pub fn sb_qr_base64_png(qr_image: str) -> Vec<u8> {
+    let s = qr_image.trim()
+    let start = match try s.find(",") {
+        .Ok(i) => i + 1u64
+        .Err(_) => return Vec.new()
+    }
+    if !s.starts_with("data:") { return Vec.new() }
+    std.enc.base64_decode_vec(std.bytes.of_str(s[start..s.len()]), .Standard) catch { _ => Vec.new() }
+}
+
+fn sb_qr_image_bytes(qr_image: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let s = qr_image.trim()
+    if s.starts_with("data:") { return sb_qr_base64_png(s) }
+    if s.starts_with("https://") || s.starts_with("http://") {
+        let tmp = soda.temp_file_path("qr.png")
+        defer { let _ = try std.sys.Fs.remove(tmp) }
+        let hs: Vec<soda.Header> = []
+        match try soda.download_file(s, tmp, hs, 2 * 1024 * 1024) {
+            .Err(_) => return Vec.new()
+            .Ok(_) => return std.sys.Fs.read(tmp) catch { _ => Vec.new() }
+        }
+    }
+    Vec.new()
+}
+
+fn sb_qr_msg(png_phase: bool, reply: soda.LoginReply) -> str {
+    if !reply.message.trim().is_empty() { return reply.message.clone() }
+    if reply.status is .Scanned { "已扫码，请在手机上确认" } else { "用汽水音乐 App 扫码" }
+}
+
+pub fn soda_qr_worker(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>, got: std.sync.Channel<SodaQrEvent>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        if asks.is_closed() { return }
+        let req = asks.recv() catch { _ => return }
+        if asks.is_closed() { return }
+        let id = req.id
+        if id == 0u64 || soda.cancel_wanted(cancel, id) { continue }
+        let c = soda.client_load_file(req.cfg)
+        let dev = soda.load_qr_device(req.device_path, "bloodlx-qr:${id}:${std.perf.now_ns()}")
+        let created: Result<(soda.QrCodeInfo, soda.QrLoginState), soda.Error> = try soda.qr_create(c, dev)
+        let pair = match created {
+            .Err(e) => {
+                let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "failed", message: soda.err_text(e) })
+                continue
+            }
+            .Ok(p) => p
+        }
+        let info = pair.0
+        let state = pair.1
+        if soda.cancel_wanted(cancel, id) { continue }
+        let png = sb_qr_image_bytes(info.qr_image)
+        let _ = got.try_send(SodaQrEvent { id, kind: "qr", phase: "waiting", message: "", png, scan_url: info.scan_url.clone() })
+        let done = false
+        loop {
+            if done { break }
+            while !soda.qr_should_poll(state, soda.now_ms()) {
+                if soda.cancel_wanted(cancel, id) {
+                    done = true
+                    break
+                }
+                std.time.sleep(std.time.millis(100))
+            }
+            if done { break }
+            if soda.cancel_wanted(cancel, id) { break }
+            let polled: Result<(soda.LoginReply, soda.QrLoginState), soda.Error> = try soda.qr_poll(c, state)
+            match polled {
+                .Err(e) => {
+                    if soda.is_stopped_error(e) { done = true; break }
+                    let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "failed", message: soda.err_text(e) })
+                    done = true
+                }
+                .Ok(p) => {
+                    let reply = p.0
+                    state = p.1
+                    if reply.status is .Waiting {
+                        let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "waiting", message: sb_qr_msg(false, reply.clone()) })
+                    } else if reply.status is .Scanned {
+                        let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "scanned", message: sb_qr_msg(false, reply.clone()) })
+                    } else if reply.status is .Success {
+                        let saved = soda.update_cookie(req.cfg, reply.cookie)
+                        let phase = if saved { "success" } else { "failed" }
+                        let msg = if saved { "登录成功，Cookie 已保存" } else { "登录成功，但写 Cookie 失败（请检查配置目录权限）" }
+                        let _ = got.try_send(SodaQrEvent { id, kind: "status", phase, message: msg })
+                        done = true
+                    } else if reply.status is .Expired {
+                        let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "expired", message: if reply.message.is_empty() { "二维码已过期，请重新扫码" } else { reply.message.clone() } })
+                        done = true
+                    } else if reply.status is .NeedVerify {
+                        let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "need_verify", message: if reply.message.is_empty() { "需要二次验证" } else { reply.message.clone() } })
+                        done = true
+                    } else {
+                        let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "failed", message: if reply.message.is_empty() { "扫码失败" } else { reply.message.clone() } })
+                        done = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn soda_qr_stop(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>) {
+    let _ = cancel.try_send(0u64)
+    std.sync.Channel.close(asks)
+}
+
+/// Pure panel state reducer; cookie itself never enters UI state.
+pub fn soda_qr_absorb(mut s: State, ev: SodaQrEvent) -> bool {
+    let id = ev.id
+    if id == 0u64 || id != s.prefs.soda_qr.id { return false }
+    let cur = s.prefs.soda_qr.phase
+    let active = cur == "creating" || cur == "waiting" || cur == "scanned"
+    if !active { return false }
+    if ev.kind == "qr" {
+        let msg = if ev.message.is_empty() { t(s.lang, "用汽水音乐 App 扫码", "Scan with the Soda Music app") } else { ev.message.clone() }
+        s.prefs.soda_qr.png = ev.png.clone()
+        s.prefs.soda_qr.png_rev += 1u64
+        s.prefs.soda_qr.scan_url = ev.scan_url.clone()
+        s.prefs.soda_qr.phase = "waiting"
+        s.prefs.soda_qr.status = msg
+        return true
+    }
+    if ev.kind == "status" {
+        let ph = ev.phase
+        let msg = if ph == "waiting" { t(s.lang, "用汽水音乐 App 扫码", "Scan with the Soda Music app") }
+            else if ph == "scanned" { t(s.lang, "已扫码，请在手机上确认", "Scanned — confirm on your phone") }
+            else if ph == "success" { t(s.lang, "登录成功，Cookie 已保存", "Signed in — cookie saved") }
+            else if ph == "need_verify" { t(s.lang, "需要二次验证：请先在汽水音乐 App 内完成验证后重试", "Second verification required — complete it in the Soda Music app and retry") }
+            else if ph == "expired" { t(s.lang, "二维码已过期，请重新扫码", "QR code expired — scan a fresh one") }
+            else if ev.message.is_empty() { ev.phase.clone() } else { ev.message.clone() }
+        s.prefs.soda_qr.phase = ph.clone()
+        s.prefs.soda_qr.status = msg
+        if ph == "success" { s.prefs.soda_qr.has_cookie = true }
+        if ph != "waiting" && ph != "scanned" {
+            s.prefs.soda_qr.png = Vec.new()
+            s.prefs.soda_qr.png_rev += 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Called from main's UI loop (non-blocking). Owns GPU image upload/release.
+pub fn soda_qr_tick(mut s: State, asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>, got: std.sync.Channel<SodaQrEvent>, host: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let changed = false
+    if !s.prefs.soda_qr.checked {
+        s.prefs.soda_qr.checked = true
+        s.prefs.soda_qr.has_cookie = !soda.client_load_file(sb_cfg_file()).cookie.trim().is_empty()
+        changed = true
+    }
+    if s.prefs.soda_qr.cancel_id != 0u64 {
+        let cid = s.prefs.soda_qr.cancel_id
+        s.prefs.soda_qr.cancel_id = 0u64
+        let _ = cancel.try_send(cid)
+    }
+    if s.prefs.soda_qr.cancel {
+        let cid = s.prefs.soda_qr.id
+        s.prefs.soda_qr.cancel = false
+        if cid != 0u64 { let _ = cancel.try_send(cid) }
+    }
+    if s.prefs.soda_qr.start {
+        s.prefs.soda_qr.start = false
+        let id = s.prefs.soda_qr.id
+        let dev_path = std.path.join(config_dir(), "soda-qr-device.json")
+        let _ = asks.try_send(SodaQrReq { id, cfg: sb_cfg_file(), device_path: dev_path })
+    }
+    loop {
+        let ev = match got.try_recv() {
+            .Ok(e) => e
+            .Err(_) => break
+        }
+        if soda_qr_absorb(mut s, ev) { changed = true }
+    }
+    if host != 0 && s.prefs.soda_qr.pic_rev != s.prefs.soda_qr.png_rev {
+        if !s.prefs.soda_qr.pic.is_none() {
+            ui.WindowHost.release_image(host, s.prefs.soda_qr.pic.raw.to_u64())
+            s.prefs.soda_qr.pic = ui.ImageId.none()
+        }
+        if !s.prefs.soda_qr.png.is_empty() {
+            let decoded = decode_cover(s.prefs.soda_qr.png)
+            if upload_picture(host, decoded) is .Some(id) { s.prefs.soda_qr.pic = id }
+        }
+        s.prefs.soda_qr.pic_rev = s.prefs.soda_qr.png_rev
+        changed = true
+    }
+    changed
+}
+
+pub fn soda_qr_release_pic(mut s: State, host: u64) needs { ui.WindowHost } {
+    if host != 0 && !s.prefs.soda_qr.pic.is_none() {
+        ui.WindowHost.release_image(host, s.prefs.soda_qr.pic.raw.to_u64())
+        s.prefs.soda_qr.pic = ui.ImageId.none()
+    }
+}
