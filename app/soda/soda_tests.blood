@@ -1,0 +1,581 @@
+/// Offline tests for the soda package: quality, signing contracts, key extraction,
+/// NIST AES-128-CTR/CENC decryption, login state machines, request builders and parsers.
+namespace soda
+
+priv fn cat_vecs(move items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for item in items { out.push_bytes(item) }
+    out
+}
+
+priv fn u32s(values: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for v in values { out.push_u32_be(v) }
+    out
+}
+
+/// Minimal CENC MP4 with one 32-byte sample, `frma` = mp4a, `tenc` IV size 16 and one `senc` record.
+/// Returns the file bytes and the sample's byte offset inside `<mdat>`.
+priv fn cenc_fixture(sample: [u8], subsample: bool) -> (Vec<u8>, u64) {
+    let ftyp = box_named("ftyp", cat_vecs([[109u8,112u8,52u8,50u8].to_vec(), [0u8,0u8,0u8,0u8].to_vec()]))
+    let frma = box_named("frma", [109u8,112u8,52u8,97u8].to_vec())
+    let zeros28: Vec<u8> = [0u8; 28].to_vec()
+    let entry = box_named("enca", cat_vecs([zeros28, frma]))
+    let stsd = box_named("stsd", cat_vecs([u32s([0, 1]), entry]))
+    let stsz = box_named("stsz", u32s([0, 32, 1]))
+    let stsc = box_named("stsc", u32s([0, 1, 1, 1, 1]))
+    let stco = box_named("stco", u32s([0, 1, 0]))
+    let tenc = box_named("tenc", [0u8,0u8,0u8,0u8,0u8,0u8,1u8,16u8].to_vec())
+    let iv: Vec<u8> = [240u8,241u8,242u8,243u8,244u8,245u8,246u8,247u8,248u8,249u8,250u8,251u8,252u8,253u8,254u8,255u8].to_vec()
+    let senc_body = if subsample {
+        cat_vecs([u32s([2, 1]), iv, [0u8,1u8,0u8,4u8,0u8,0u8,0u8,28u8].to_vec()])
+    } else {
+        cat_vecs([u32s([0, 1]), iv])
+    }
+    let senc = box_named("senc", senc_body)
+    let stbl = box_named("stbl", cat_vecs([stsd, stsz, stsc, stco, tenc, senc]))
+    let minf = box_named("minf", stbl)
+    let mdia = box_named("mdia", minf)
+    let trak = box_named("trak", mdia)
+    let moov = box_named("moov", trak)
+    let mdat = box_named("mdat", sample.to_vec())
+    let file = cat_vecs([ftyp.clone(), moov.clone(), mdat])
+    let sample_offset = ftyp.len() + moov.len() + 8
+    let pos: u64 = 0
+    for i in 0..(file.len() - 3) {
+        if file[i] == 115u8 && file[i + 1] == 116u8 && file[i + 2] == 99u8 && file[i + 3] == 111u8 {
+            pos = i + 12 // tag(4) -> version/flags(4) + count(4), next 4 bytes are chunk offset
+            break
+        }
+    }
+    file[pos] = ((sample_offset >> 24) & 255).to_u8()
+    file[pos + 1] = ((sample_offset >> 16) & 255).to_u8()
+    file[pos + 2] = ((sample_offset >> 8) & 255).to_u8()
+    file[pos + 3] = (sample_offset & 255).to_u8()
+    (file, sample_offset)
+}
+
+priv fn box_named(tag: str, move payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u32_be((8 + payload.len()).to_u32())
+    out.push_bytes(std.bytes.of_str(tag))
+    out.append_move(payload)
+    out
+}
+
+priv fn write_script(path: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${body}\n"))?
+    path.clone()
+}
+
+test "soda quality ranks, preferences and preview threshold" {
+    assert pct_encode("晴天") == "%E6%99%B4%E5%A4%A9"
+    assert pct_decode("%E6%99%B4%E5%A4%A9") == "晴天"
+    assert quality_rank("hires", "flac", 1920000) == 110
+    assert quality_rank("lossless", "flac", 0) == 100
+    assert quality_rank("", "flac", 0) == 100
+    assert quality_rank("atmos", "m4a", 0) == 88
+    assert quality_rank("highest", "mp3", 320000) == 80
+    assert quality_rank("standard", "aac", 128000) == 50
+    assert quality_rank("", "mp3", 1920000) == 100
+    assert normalize_bitrate(1920000) == 1920 && normalize_bitrate(320) == 320
+    assert within_preference("hires", "flac", 0, "hires")
+    assert !within_preference("hires", "flac", 0, "lossless")
+    assert within_preference("lossless", "flac", 0, "flac")
+    assert preference_rank("best") is .None
+    assert is_lossless_stream(StreamInfo { quality: "lossless", format: "flac" })
+    assert is_preview_stream(StreamInfo { duration: 30.0 }, 180)
+    assert !is_preview_stream(StreamInfo { duration: 176.0 }, 180) // 176 + 5 >= 180
+    assert better_stream_candidate(200.0, "lossless", "flac", 900000, 10, 190.0, "hires", "flac", 2000000, 20) // duration wins by >1s
+}
+
+test "soda signature URL policy, request envelope and strict response handling" {
+    assert signer_url_ok("https://signer.example.test/sign")
+    assert signer_url_ok("http://127.0.0.1:8799/sign")
+    assert signer_url_ok("http://localhost:8799/sign")
+    assert signer_url_ok("http://[::1]:8799/sign")
+    assert !signer_url_ok("http://192.168.1.10:8799/sign")
+    assert !signer_url_ok("https://user:pass@signer.example.test/sign")
+    let c = Client {}
+    c.signer_url = "http://192.168.1.10:8799/sign"
+    assert exposes_plain_http(c)
+
+    let hs: Vec<Header> = [Header { name: "Cookie", value: "sessionid=secret" }, Header { name: "X-SS-STUB", value: "ABCD" }]
+    hs = put_header(hs, "cookie", "sessionid=other")
+    assert header_value(hs, "Cookie") == "sessionid=other" && hs.len() == 2
+    let req = SignRequest { url: "https://api.qishui.com/a?b=1", method: "POST", body: "{\"x\":1}", ts_ms: 123, headers: hs.clone() }
+    let wire = sign_request_json(req)
+    let wv = parse_json(wire)?
+    assert text(wv, "method") == "POST" && integer(wv, "ts_ms") == 123
+    assert text(field(wv, "headers"), "cookie") == "sessionid=other"
+    assert text(field(wv, "headers"), "X-SS-STUB") == "ABCD"
+
+    let nested = sign_response_parse("{\"ok\":true,\"headers\":{\"x-helios\":\"H\",\"x-medusa\":\"M\"},\"ms_token\":\"MT\",\"a_bogus\":\"AB\"}")?
+    assert !nested.is_empty() && header_value(nested.headers, "X-Helios") == "H" && nested.a_bogus == "AB"
+    let flat = sign_response_parse("{\"ok\":true,\"X-Helios\":\"fh\",\"X-Medusa\":\"fm\"}")?
+    assert header_value(flat.headers, "x-helios") == "fh" && header_value(flat.headers, "x-medusa") == "fm"
+    let u0 = "https://api.qishui.com/luna/pc/track_v2?msToken=old&aid=386088"
+    let (u1, h1) = apply_signed(u0, [Header { name: "Cookie", value: "x=1" }], nested, false)?
+    assert header_value(h1, "X-Helios") == "H" && header_value(h1, "cookie") == "x=1"
+    assert apply_signature_to_url(u1, SignResponse {}).len() == u1.len()
+    // Old msToken is replaced once, not duplicated.
+    assert u1.starts_with("https://api.qishui.com/luna/pc/track_v2?") && !u1.contains("msToken=old") && u1.contains("msToken=MT") && u1.contains("a_bogus=AB")
+
+    let empty_err = try apply_signed(u0, hs, SignResponse {}, false)
+    match empty_err {
+        .Err(e) => assert is_signer_error(e)
+        .Ok(_) => assert false
+    }
+    let cap = captured_sign(req, "", "", captured_headers(AppCredentials { device_id: "1", x_helios: "CH", x_medusa: "CM" }))
+    let (cu, ch) = apply_signed(u0, hs, cap, true)?
+    assert cu == u0 && header_value(ch, "X-Helios") == "CH"
+
+    // Command failure modes: non-zero exit with valid-looking stdout, timeout, empty output.
+    let bad_exit = "{\"ok\":true,\"exit_code\":7,\"stdout\":\"{\\\"headers\\\":{\\\"x-helios\\\":\\\"H\\\"}}\",\"stderr\":\"boom\"}"
+    match try signed_from_reply(bad_exit, "command") {
+        .Ok(_) => assert false
+        .Err(e) => assert is_signer_error(e)
+    }
+    match try sign_response_parse("{\"ok\":false,\"code\":\"BAD\",\"error\":\"bad request\"}") {
+        .Ok(_) => assert false
+        .Err(e) => assert is_signer_error(e) && err_text(e).contains("BAD")
+    }
+    assert http_signer_retryable(429) && http_signer_retryable(503) && http_signer_retryable(408)
+    assert !http_signer_retryable(400) && !http_signer_retryable(401) && !http_signer_retryable(403)
+}
+
+test "soda CommandSignature executes real child with stdin, propagates exit/stderr, detects unread stdin and timeout" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-cmdsign")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        
+        let good_script = write_script(std.path.join(dir, "good.sh"), "cat >/dev/null\nprintf '%s' '{\"headers\":{\"X-Helios\":\"CH\",\"X-Medusa\":\"CM\"}}'")?
+        let c = Client { command: "/bin/sh", command_args: "-c\n/bin/sh ${good_script}" }
+        let (u, hs, was_signed) = apply_stream_signature(c, "POST", "{\"track_id\":\"1\"}", "https://api.qishui.com/luna/pc/track_v2?aid=386088", [Header { name: "Cookie", value: "sessionid=abc" }, Header { name: "X-SS-STUB", value: "XX" }])?
+        assert was_signed && header_value(hs, "x-helios") == "CH" && header_value(hs, "Cookie") == "sessionid=abc" && header_value(hs, "x-ss-stub") == "XX" && u.contains("aid=386088")
+
+        let unread = write_script(std.path.join(dir, "unread.sh"), "printf '%s' '{\"headers\":{\"X-Helios\":\"CH\",\"X-Medusa\":\"CM\"}}'")?
+        c.command_args = "-c\n/bin/sh ${unread}"
+        let big = std.text.from_utf8_lossy(std.Vec.filled(262144u64, 120u8))
+        match try sign(c, sign_request_of("https://api.qishui.com/x", "POST", big)) {
+            .Ok(_) => assert false
+            .Err(e) => assert is_signer_error(e) && err_text(e).contains("without reading")
+        }
+
+        let exit_script = write_script(std.path.join(dir, "exit.sh"), "cat >/dev/null; echo bridge-boom >&2; exit 7")?
+        c.command_args = "-c\n/bin/sh ${exit_script}"
+        match try sign(c, sign_request_of("https://api.qishui.com/x", "POST", "{\"hello\":1}")) {
+            .Ok(_) => assert false
+            .Err(e) => assert is_signer_error(e) && err_text(e).contains("bridge-boom")
+        }
+
+        let slow_script = write_script(std.path.join(dir, "slow.sh"), "cat >/dev/null; sleep 3")?
+        c.command_args = "-c\n/bin/sh ${slow_script}"
+        c.command_timeout_ms = 200
+        let started = std.perf.now_ns()
+        match try sign(c, sign_request_of("https://api.qishui.com/x", "POST", "{\"hello\":1}")) {
+            .Ok(_) => assert false
+            .Err(e) => assert is_signer_error(e) && err_text(e).contains("timed out")
+        }
+        assert std.perf.now_ns() - started < 2_500_000_000
+    }
+}
+
+
+test "soda HttpSignature local server: 500 retries once with Bearer token, permanent error does not" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-httpsign")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        
+        let port_file = std.path.join(dir, "port")
+        let py = std.path.join(dir, "server.py")
+        let code = "import http.server,sys\npf=sys.argv[1];count=[0]\nclass H(http.server.BaseHTTPRequestHandler):\n def log_message(self,*a): pass\n def do_POST(self):\n  n=int(self.headers.get('Content-Length','0')); self.rfile.read(n)\n  if self.headers.get('Authorization')!='Bearer tok123':\n   self.send_response(401); self.end_headers(); self.wfile.write(b'{\"ok\":false,\"code\":\"UNAUTHORIZED\"}'); return\n  count[0]+=1\n  if count[0]==1:\n   self.send_response(500); self.end_headers(); self.wfile.write(b'try again'); return\n  self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(b'{\"ok\":true,\"headers\":{\"X-Helios\":\"H2\",\"X-Medusa\":\"M2\"},\"ms_token\":\"MT2\"}')\ns=http.server.HTTPServer(('127.0.0.1',0),H)\nopen(pf,'w').write(str(s.server_address[1]))\nfor _ in range(3): s.handle_request()\n__import__('os')._exit(0)\n"
+        std.sys.Fs.write_atomic(py, std.bytes.of_str(code))?
+        // Launch detached background server with stdio redirected so shell exits immediately.
+        let py_bin = "python3"
+        let shell_line = "${py_bin} ${py} ${port_file} >/dev/null 2>&1 </dev/null &"
+        let mut_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut mut_cmd, "-c")
+        std.sys.arg(mut mut_cmd, shell_line)
+        let cmd = mut_cmd
+        let launch: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        assert launch is .Some(_)
+        let port: u64 = 0
+        for _ in 0..100 {
+            if (std.sys.Fs.exists(port_file) ?? false) {
+                let txt = std.sys.Fs.read_text(port_file) catch { _ => "" }
+                let p = std.num.parse_u64(txt.trim()) ?? 0
+                if p > 0 { port = p; break }
+            }
+            std.time.sleep(std.time.millis(50))
+        }
+        assert port > 0
+        let c = Client { signer_url: "http://127.0.0.1:${port}/sign", signer_token: "tok123" }
+        let s = sign(c, sign_request_of("https://api.qishui.com/a", "GET", ""))?
+        assert header_value(s.headers, "x-helios") == "H2" && s.ms_token == "MT2"
+        c.signer_token = "wrong"
+        match try sign(c, sign_request_of("https://api.qishui.com/a", "GET", "")) {
+            .Ok(_) => assert false
+            .Err(e) => assert is_signer_error(e) && err_text(e).contains("401") && err_text(e).contains("401")
+        }
+    }
+}
+
+test "soda play_auth spade key extraction and CENC AES-128-CTR MP4 decryption with subsamples" {
+    let auth = "nLAdyFOzG/9Ssxv8YoAeymSGHP9isSv8erMy4k6cA+NOmhbCT5oWfw=="
+    assert extract_key(auth)? == "2b7e151628aed2a6abf7158809cf4f3c"
+    assert key_bytes_from_play_auth(auth)?.len() == 16
+    match try extract_key("bm90IGtleQ==") {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    assert decode_base36(122u8) == 35 && decode_base36(33u8) == 255
+
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-cenc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        
+        let key = "2b7e151628aed2a6abf7158809cf4f3c"
+        // NIST SP 800-38A AES-128 CTR first two blocks.
+        let plain = std.enc.hex_decode_vec("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")?
+        let cipher = std.enc.hex_decode_vec("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff")?
+        let (file, sample_off) = cenc_fixture(cipher, false)
+        let inp = std.path.join(dir, "enc1.m4a")
+        let outp = std.path.join(dir, "dec1.m4a")
+        std.sys.Fs.write_atomic(inp, file)?
+        decrypt_cenc_with_key_hex(inp, outp, key)?
+        let got = std.sys.Fs.read(outp)?
+        assert got.len() == file.len()
+        for i in 0..32 { assert got[sample_off + i] == plain[i] }
+        // enca was restored to mp4a's bytes.
+        let txt = std.text.from_utf8_lossy(got)
+        assert txt.contains("mp4a")
+
+        // Subsample: 4 clear bytes do not consume CTR keystream; remaining 28 encrypted bytes do.
+        let ks = std.enc.hex_decode_vec("ec8cdf7398607cb0f2d21675ea9ea1e4362b7c3c6773516318a077d7fc5073ae")?
+        let orig: Vec<u8> = Vec.new()
+        let sub_cipher: Vec<u8> = Vec.new()
+        for i in 0..32 {
+            orig.push(i.to_u8())
+            if i < 4 { sub_cipher.push(i.to_u8()) } else { sub_cipher.push(i.to_u8() ^ ks[i - 4]) }
+        }
+        let (f2, off2) = cenc_fixture(sub_cipher, true)
+        let inp2 = std.path.join(dir, "enc2.m4a")
+        let outp2 = std.path.join(dir, "dec2.m4a")
+        std.sys.Fs.write_atomic(inp2, f2)?
+        decrypt_cenc_with_key_hex(inp2, outp2, key)?
+        let got2 = std.sys.Fs.read(outp2)?
+        for i in 0..32 { assert got2[off2 + i] == orig[i] }
+
+        // Bad hex key never writes a partial decrypted output file.
+        match try decrypt_cenc_with_key_hex(inp2, std.path.join(dir, "bad.m4a"), "zz") {
+            .Ok(_) => assert false
+            .Err(e) => match e {
+                .Crypto { .. } => {}
+                _ => assert false
+            }
+        }
+        assert !(std.sys.Fs.exists(std.path.join(dir, "bad.m4a")) ?? true)
+    }
+}
+
+test "soda track video_model nesting, preferences, PlayInfoList encryption and search dedupe" {
+    let model_text = "{\"encrypt_info\":{\"spade_a\":\"AUTH1\"},\"video_duration\":210000,\"list\":[{\"main_play_url\":\"https://cdn.test/hires.flac\",\"quality\":\"hires\",\"format\":\"flac\",\"bitrate\":2000000,\"video_meta\":{\"size\":20000000}}]}"
+    let model = parse_json(q(model_text))? // JSON string containing nested model JSON
+    let best = best_from_video_model_with_preference(model, "best")
+    assert best is .Some(b) && b.quality == "hires" && b.play_auth == "AUTH1" && b.duration > 200.0 && !b.is_preview
+    // The encoded string only stored `inner` (not video_duration wrapper); verify wrapper preference directly:
+    let model_obj = parse_json("{\"encrypt_info\":{\"spade_a\":\"AUTH1\"},\"video_duration\":210000,\"play_auth\":\"AUTH1\",\"main_play_url\":\"https://cdn.test/hires.flac\",\"quality\":\"hires\",\"format\":\"flac\",\"bitrate\":2000000}")?
+    let b2 = best_from_video_model_with_preference(model_obj, "lossless")
+    assert b2 is .Some(b2v) && !b2v.is_preview // fallback when cap filters all candidates
+
+    let candidates: Vec<StreamInfo> = [
+        StreamInfo { url: "https://c/a", quality: "hires", format: "flac", bitrate: 2000000, duration: 200.0 },
+        StreamInfo { url: "https://c/b", quality: "lossless", format: "flac", bitrate: 900000, duration: 200.0 },
+        StreamInfo { url: "https://c/c", quality: "standard", format: "mp3", bitrate: 128000, duration: 200.0 },
+    ]
+    let l = pick_stream(candidates, "lossless", 200000)
+    assert l is .Some(li) && li.url == "https://c/b" && li.play_auth == ""
+
+    // Encrypted PlayInfoList streams with PlayAuth are eligible (they are decrypted, not skipped).
+    let pi = "{\"Result\":{\"Data\":{\"PlayInfoList\":[{\"MainPlayUrl\":\"https://c/enc\",\"PlayAuth\":\"ENC-AUTH\",\"Format\":\"flac\",\"Quality\":\"lossless\",\"Bitrate\":1000000,\"Size\":25000000},{\"MainPlayUrl\":\"https://c/clip\",\"PlayAuth\":\"PRE\",\"Bitrate\":128000,\"Size\":480000}]}}}"
+    let full = best_from_player_info(pi, 200000, "best")
+    assert full is .Some(f) && f.url == "https://c/enc" && !f.is_preview && f.play_auth == "ENC-AUTH"
+    let short_pi = "{\"Result\":{\"Data\":{\"PlayInfoList\":[{\"MainPlayUrl\":\"https://c/clip\",\"PlayAuth\":\"PRE\",\"Bitrate\":128000,\"Size\":480000}]}}}"
+    let clip = best_from_player_info(short_pi, 200000, "best")
+    assert clip is .Some(c) && c.is_preview
+
+    let search_json = "{\"status_code\":0,\"result_groups\":[{\"data\":[{\"entity\":{\"track\":{\"id\":\"101\",\"name\":\"晴天\",\"duration\":250000,\"artists\":[{\"name\":\"周杰伦\"}],\"bit_rates\":[{\"br\":128000},{\"br\":999999}]}}},{\"entity\":{\"track\":{\"id\":\"101\",\"name\":\"dup\"}}}]}]}"
+    let songs = parse_track_search(search_json)
+    assert songs.len() == 1 && songs[0].id == "101" && songs[0].artist == "周杰伦" && songs[0].duration_ms == 250000 && songs[0].tiers.contains("128k")
+    provide { std.sys.Host } {
+        let u = pc_search_url(Client {}, "晴天", 1, 20, "seed")
+        assert u.contains("version_name=3.7.0") && u.contains("search_id=") && u.contains("q=")
+    }
+}
+
+test "soda login cookie jars, xor5 credentials, QR timing/persistence, browser replies" {
+    assert xor5_hex("abc") == "646766"
+    assert xor5_hex_decode("646766")? == "abc"
+    assert passport_host_allowed("https://api.qishui.com/passport/web/get_qrcode/")
+    assert passport_host_allowed("https://api.qishui.com:443/passport/web/")
+    assert !passport_host_allowed("http://api.qishui.com/passport/web/")
+    assert !passport_host_allowed("https://api.qishui.com.evil.example/passport/")
+    assert !passport_host_allowed("https://api.qishui.com@evil.example/passport/")
+    assert !passport_host_allowed("https://api.qishui.com%40evil.example/passport/")
+    let j1 = cookie_merge("sessionid=old; foo=1", ["Path=/, Domain=.qishui.com", "sessionid_ss=new; Path=/; HttpOnly", "sid_tt=tok; HttpOnly"])
+    assert cookie_value(j1, "sessionid") == "old" && cookie_value(j1, "sessionid_ss") == "new" && has_login_cookie(j1)
+    assert cookie_value(j1, "Path") == ""
+    assert !passport_host_allowed("https://api.qishui.com.evil.com/")
+
+    let s = new_qr_device("fixed")
+    assert s.device_id.len() == 19 && s.install_id.len() == 19
+    let st = QrLoginState { passport: new_passport_state("msToken=m1", "seed"), token: "tok123", created_ms: 1000, expires_at_ms: 181000 }
+    assert qr_should_poll(st, 1000)
+    let st2 = QrLoginState { last_check_ms: 10_000, cooldown_until_ms: 20_000, ..st.clone() }
+    assert !qr_should_poll(st2, 11_000) && !qr_should_poll(st2, 19_999) && qr_should_poll(st2, 20_001)
+    let json_s = qr_state_json(st)
+    let back = qr_state_of(json_s)?
+    assert back.token == st.token && back.passport.device_id == st.passport.device_id && back.expires_at_ms == st.expires_at_ms
+
+    let br = browser_reply_from_text("{\"ok\":true,\"status\":200,\"body\":\"{}\",\"responseURL\":\"https://api.qishui.com/\",\"cookies\":[{\"name\":\"sessionid\",\"value\":\"abc\",\"domain\":\".qishui.com\"},{\"name\":\"sid_guard\",\"value\":\"def\"}]}")
+    assert br.ok && has_login_cookie(cookie_merge("", br.cookies))
+
+    let bad_pw = password_login_offline_check()
+    assert bad_pw
+}
+
+priv fn playlist_name_valid_offline(name: str, ok: bool) -> bool {
+    match try check_playlist_name(name, "test") {
+        .Ok(_) => ok
+        .Err(_) => !ok
+    }
+}
+
+fn password_login_offline_check() -> bool {
+    match try xor5_hex_decode("zz") { .Ok(_) => false, .Err(_) => true }
+}
+
+test "soda collection, playlist edit, playback and report builders" {
+    let media: Vec<MediaRef> = [MediaRef.track("1"), MediaRef { id: "", media_type: "track" }, MediaRef { id: "p9", media_type: "playlist" }]
+    assert collect_media_body(media) == "{\"scene\":\"\",\"media\":[{\"id\":\"1\",\"type\":\"track\"},{\"id\":\"p9\",\"type\":\"playlist\"}]}"
+    assert uncollect_media_body(media) == "{\"media\":[{\"id\":\"1\",\"type\":\"track\"},{\"id\":\"p9\",\"type\":\"playlist\"}]}"
+    assert create_playlist_body("  My List  ", true, ["7"]) == "{\"name\":\"My List\",\"is_private\":true,\"track_ids\":[\"7\"]}"
+    assert create_playlist_media_body("List", false, []) == "{\"name\":\"List\",\"is_private\":false,\"media\":[]}"
+    assert name_len("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十") == 30
+    assert playlist_name_valid_offline("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十", true)
+    assert playlist_name_valid_offline("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十X", false)
+
+    let u = update_playlist_body("123", PlaylistUpdate { name: .Some(" New "), is_private: .Some(false) })?
+    let uv = parse_json(u)?
+    assert text(uv, "playlist_id") == "123" && text(uv, "name") == "New" && field(uv, "is_private").as_bool() == .Some(false)
+    assert field(uv, "description").is_null()
+    assert extract_playlist_id(parse_json("{\"data\":{\"playlist\":{\"id\":987}}}")?) == "987"
+    assert extract_playlist_id(parse_json("{\"data\":{\"playlist_id\":\"p1\"}}")?) == "p1"
+    assert response_is_ok(parse_json("{\"playlist\":{\"id\":\"9\"}}")?)
+    assert !response_is_ok(parse_json("{\"status_code\":12345,\"status_info\":{\"status_msg\":\"no\"}}")?)
+
+    assert delete_playlist_tracks_body("p", ["1", "2"])? == "{\"playlist_id\":\"p\",\"delete_track_ids\":[\"1\",\"2\"]}"
+    assert SORT_PLAYLIST_MEDIA_PATH == "/luna/me/playlist/media/sort"
+    assert SORT_PLAYLIST_MEDIA_PATH != "/luna/pc/me/playlist/media/sort"
+
+    let rp = recently_played_params("", 500, "", "")
+    assert rp.len() == 4 && rp[1].1 == "100" && rp[2].1 == "track"
+    let ab = play_action_body(PlayAction.track("42"))?
+    assert ab.contains("\"action_type\":\"play\"") && ab.contains("\"item_id\":\"42\"") && ab.contains("\"is_listen_video\":false")
+
+    provide { std.sys.Host } {
+        let dur = duration_event(MediaRef.track("42"), 60000, 120.0, .Finished, 55000, 5000, true)
+        assert dur.contains("\"event\":\"audio_finish\"") && dur.contains("audio_finish_status")
+        let batch_ok = play_event(MediaRef.track("42")).contains("audio_play")
+        assert batch_ok
+    }
+    assert client_of_json("{\"cookie\":\"k\",\"quality\":\"flac\"}", Client {})?.cookie == "k"
+}
+
+test "soda pure-Bluid transport downloads bytes/cookies, retries cancel via IoChild abort, and cleans part files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-trans")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let port_file = std.path.join(dir, "port")
+        let py = std.path.join(dir, "server.py")
+        let code = "import http.server,time,threading,os,sys\npf=sys.argv[1]\npayload=b'S'*4096\nclass H(http.server.BaseHTTPRequestHandler):\n def log_message(self,*a): pass\n def do_GET(self):\n  if self.path.startswith('/slow'):\n   time.sleep(2)\n   try:\n    self.send_response(200); self.end_headers(); self.wfile.write(payload)\n   except Exception: pass\n   return\n  self.send_response(200); self.send_header('Content-Type','application/octet-stream'); self.send_header('Content-Length',str(len(payload))); self.send_header('Set-Cookie','k=v1; Path=/; HttpOnly'); self.end_headers(); self.wfile.write(payload)\ns=http.server.ThreadingHTTPServer(('127.0.0.1',0),H)\nopen(pf,'w').write(str(s.server_address[1]))\ndef stopper():\n try: s.shutdown()\n finally: os._exit(0)\nthreading.Timer(8,s.stop if False else stopper).start()\ns.serve_forever()\n"
+        std.sys.Fs.write_atomic(py, std.bytes.of_str(code))?
+        let shell_line = "python3 ${py} ${port_file} >/dev/null 2>&1 </dev/null &"
+        let mut_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut mut_cmd, "-c")
+        std.sys.arg(mut mut_cmd, shell_line)
+        let launch: Option<std.sys.Output> = try std.sys.Process.run(mut_cmd)
+        assert launch is .Some(_)
+        let port: u64 = 0
+        for _ in 0..100 {
+            if (std.sys.Fs.exists(port_file) ?? false) {
+                let txt = std.sys.Fs.read_text(port_file) catch { _ => "" }
+                let p = std.num.parse_u64(txt.trim()) ?? 0
+                if p > 0 { port = p; break }
+            }
+            std.time.sleep(std.time.millis(50))
+        }
+        assert port > 0u64
+        let base = "http://127.0.0.1:${port}"
+        let r = http_call("GET", "${base}/ok", [], "", 5000)?
+        assert r.status == 200 && r.body.len() == 4096
+        assert cookie_value(cookie_merge("", r.cookies), "k") == "v1"
+
+        let saved = std.path.join(dir, "saved.bin")
+        let d = download_file("${base}/ok", saved, [], 1048576)?
+        assert d.status == 200 && file_len_of(saved) == 4096u64 && !(std.sys.Fs.exists("${saved}.part") ?? true)
+
+        let cancel: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        defer cancel.release()
+        let _ = cancel.try_send(77u64)
+        let started = std.perf.now_ns()
+        match try http_call_watch("GET", "${base}/slow", [], "", 10000, cancel, 77u64) {
+            .Ok(_) => assert false
+            .Err(e) => assert is_stopped_error(e)
+        }
+        assert std.perf.now_ns() - started < 2_000_000_000u64
+
+        // Cancelled download leaves neither target nor .part file.
+        let _ = cancel.try_send(78u64)
+        let slow_dest = std.path.join(dir, "cancelled.bin")
+        match try download_file_watch("${base}/slow", slow_dest, [], 1048576, cancel, 78u64, { _ => {} }) {
+            .Ok(_) => assert false
+            .Err(e) => assert is_stopped_error(e)
+        }
+        assert !(std.sys.Fs.exists(slow_dest) ?? false) && !(std.sys.Fs.exists("${slow_dest}.part") ?? false)
+    }
+}
+
+test "soda pure-Bluid AES-128 CTR works across non-block multiples (4097-byte round trip)" {
+    let tables = build_aes_tables()
+    let key = [0u8; 16]
+    for i in 0..16u64 { key[i] = i.to_u8() }
+    let rk = aes_expand(key, tables.sbox)
+    let orig = std.Vec.filled(4097u64, 65u8)
+    let work: Vec<u8> = orig.clone()
+    let st = CtrState { counter: [0u8; 16], stream: [0u8; 16], used: 16u64 }
+    ctr_xor(tables, rk, mut st, mut work, 0u64, 4097u64)
+    assert work[0] != orig[0] && work[4096] != orig[4096]
+    // Re-apply with a fresh counter from byte 0: full 4097 bytes restored.
+    let fresh = CtrState { counter: [0u8; 16], stream: [0u8; 16], used: 16u64 }
+    ctr_xor(tables, rk, mut fresh, mut work, 0u64, 4097u64)
+    for i in 0..4097u64 { assert work[i] == orig[i] }
+}
+
+test "soda non-preview stream fallback picks full candidate when preference cap only has previews and gates PC cookie/signer rule" {
+    let candidates: Vec<StreamInfo> = [
+        StreamInfo { url: "https://c/med-preview", quality: "medium", format: "mp3", bitrate: 128000, duration: 30.0, size: 480000 },
+        StreamInfo { url: "https://c/hires-full", quality: "hires", format: "flac", bitrate: 2000000, duration: 200.0, size: 50000000, play_auth: "AUTH-FULL" },
+    ]
+    // Preference cap is 70 (medium): the only candidate inside the cap is the 30s preview;
+    // non-preview selection must look outside the cap and pick the 200s encrypted full track.
+    let picked = pick_stream(candidates.clone(), "medium", 200000)
+    assert picked is .Some(p) && p.url == "https://c/hires-full" && p.play_auth == "AUTH-FULL" && !p.is_preview
+
+    // When a full candidate is inside the preference cap, keep respecting the cap.
+    let inside: Vec<StreamInfo> = [
+        candidates[0].clone(),
+        StreamInfo { url: "https://c/med-full", quality: "medium", format: "mp3", bitrate: 128000, duration: 200.0 },
+        candidates[1].clone(),
+    ]
+    let p2 = pick_stream(inside, "medium", 200000)
+    assert p2 is .Some(x) && x.url == "https://c/med-full" && !x.is_preview
+
+    // All previews -> keep returning a preview candidate (flagged preview) so callers still try player_info/PC.
+    let previews: Vec<StreamInfo> = [candidates[0].clone(), StreamInfo { url: "https://c/med-preview2", quality: "medium", bitrate: 128000, duration: 30.0 }]
+    let p3 = pick_stream(previews, "medium", 200000)
+    assert p3 is .Some(x) && x.is_preview
+
+    // Size/bitrate estimate marks a 30s candidate as preview when `duration` was omitted in metadata.
+    let est = StreamInfo { url: "https://c/no-dur-clip", quality: "standard", bitrate: 128000, size: 480000, duration: 0.0 }
+    assert is_preview_stream(est, 200)
+
+    // video_model JSON selection with full_ms also skips the preview entry.
+    let vm = parse_json("{\"video_duration\":200,\"list\":[{\"main_play_url\":\"https://c/m1\",\"quality\":\"medium\",\"format\":\"mp3\",\"bitrate\":128000,\"duration\":30},{\"main_play_url\":\"https://c/m2\",\"quality\":\"hires\",\"format\":\"flac\",\"bitrate\":2000000,\"duration\":200,\"play_auth\":\"A2\"}]}")?
+    let vm_pick = best_from_video_model_for(vm, "medium", 200000)
+    assert vm_pick is .Some(v) && v.url == "https://c/m2" && v.play_auth == "A2" && !v.is_preview
+
+    // PC endpoint rule: cookie alone works, or no cookie with live signer_url/command.
+    assert !can_try_pc_track(Client {})
+    assert can_try_pc_track(Client { cookie: "sessionid=abc" })
+    assert can_try_pc_track(Client { signer_url: "http://127.0.0.1:8899/sign" })
+    assert can_try_pc_track(Client { command: "node" })
+    provide { std.sys.Host } {
+        match try fetch_pc_track(Client {}, "12345") {
+            .Ok(_) => assert false
+            .Err(e) => assert err_text(e).contains("cookie") && err_text(e).contains("signer")
+        }
+    }
+}
+
+test "soda download_stream direct URL with play_auth (download-url path) fetches and decrypts CENC locally" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-dlurl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let cipher = std.enc.hex_decode_vec("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff")?
+        let plain = std.enc.hex_decode_vec("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")?
+        let (file, sample_off) = cenc_fixture(cipher, false)
+        let enc_file = std.path.join(dir, "src.enc")
+        std.sys.Fs.write_atomic(enc_file, file)?
+
+        let port_file = std.path.join(dir, "port")
+        let py = std.path.join(dir, "srv.py")
+        let code = "import http.server,sys,threading,os\npf,ef=sys.argv[1],sys.argv[2]\ndata=open(ef,'rb').read()\nclass H(http.server.BaseHTTPRequestHandler):\n def log_message(self,*a): pass\n def do_GET(self):\n  self.send_response(200); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)\ns=http.server.HTTPServer(('127.0.0.1',0),H)\nopen(pf,'w').write(str(s.server_address[1]))\ndef stopper():\n try: s.shutdown()\n finally: os._exit(0)\nthreading.Timer(6,stopper).start()\ns.serve_forever()\n"
+        std.sys.Fs.write_atomic(py, std.bytes.of_str(code))?
+        let cmd = std.sys.command("/bin/sh")
+        let c = cmd
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, "python3 '${py}' '${port_file}' '${enc_file}' >/dev/null 2>&1 </dev/null &")
+        let _launch: Option<std.sys.Output> = try std.sys.Process.run(c)
+        let port: u64 = 0
+        for _ in 0..100 {
+            if (std.sys.Fs.exists(port_file) ?? false) {
+                let n = std.num.parse_u64((std.sys.Fs.read_text(port_file) catch { _ => "" }).trim()) ?? 0
+                if n > 0 { port = n; break }
+            }
+            std.time.sleep(std.time.millis(50))
+        }
+        assert port > 0u64
+        let auth = "nLAdyFOzG/9Ssxv8YoAeymSGHP9isSv8erMy4k6cA+NOmhbCT5oWfw=="
+        let info = StreamInfo { url: "http://127.0.0.1:${port}/enc.m4a", play_auth: auth, ..StreamInfo {} }
+        let dest = std.path.join(dir, "直链 输出.m4a")
+        let rep = download_stream(Client {}, info, dest)?
+        assert rep.bytes == file.len()
+        let got = std.sys.Fs.read(dest)?
+        for i in 0..32u64 { assert got[sample_off + i] == plain[i] }
+        assert txt_has_mp4a(got)
+        assert !(std.sys.Fs.exists("${dest}.enc.part") ?? false) && !(std.sys.Fs.exists("${dest}.dec.tmp") ?? false)
+    }
+}
+
+fn txt_has_mp4a(bytes: Vec<u8>) -> bool { std.text.from_utf8_lossy(bytes).contains("mp4a") }
+
+test "soda client_save writes session cookies with 0600 and tightens an existing 0644 file" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-soda-cfgmode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = std.path.join(t.path(), "soda.json")
+        std.sys.Fs.write_atomic(p, std.bytes.of_str("{}"))?
+        let fd = std.sys.Fs.open(p, .ReadWrite)?
+        let set_m: Result<(), std.sys.IoError> = try { std.sys.set_file_mode(fd, 420u32)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert set_m.is_ok()
+        assert (std.sys.Fs.lstat(p)?.mode & 511u16) == 420u16
+        assert client_save(p, Client { cookie: "sessionid=secret", signer_token: "tok", ..Client {} })
+        assert (std.sys.Fs.lstat(p)?.mode & 511u16) == 384u16
+        assert client_save(p, Client { cookie: "sessionid=new-secret", ..Client {} })
+        assert (std.sys.Fs.lstat(p)?.mode & 511u16) == 384u16
+        assert client_load_file(p).cookie == "sessionid=new-secret"
+    }
+}

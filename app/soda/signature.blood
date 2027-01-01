@@ -1,0 +1,288 @@
+/// Application request signing: external HTTP signer, mssdk CommandSignature bridge,
+/// captured AppCredentials / CapturedSignature, plus strict failure propagation.
+namespace soda
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+pub fn has_live_signer(c: Client) -> bool {
+    !c.signer_url.trim().is_empty() || !c.command.trim().is_empty()
+}
+
+pub fn has_any_signer(c: Client) -> bool {
+    has_live_signer(c) || !c.app.x_helios.trim().is_empty() || !c.app.x_medusa.trim().is_empty()
+}
+
+/// PC App `track_v2` may be attempted when a session cookie exists, or without a
+/// cookie when a live per-request signer is configured (signatures are request-bound).
+pub fn can_try_pc_track(c: Client) -> bool {
+    !c.cookie.trim().is_empty() || has_live_signer(c)
+}
+
+fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Extracts host[:port] from an http(s) URL, rejecting embedded userinfo.
+pub fn signer_url_ok(raw: str) -> bool {
+    let url = raw.trim()
+    if url.contains("@") { return false }
+    let rest = ""
+    let https = false
+    if url.starts_with("https://") { rest = url[8..url.len()].clone(); https = true }
+    else if url.starts_with("http://") { rest = url[7..url.len()].clone() }
+    else { return false }
+    if rest.is_empty() { return false }
+    let slash = rest.find("/") ?? rest.len()
+    let hostport = rest[0..slash].clone()
+    if hostport.is_empty() || hostport.contains("?") || hostport.contains("#") { return false }
+    if https { return true }
+    if hostport.starts_with("[") {
+        let rb = hostport.find("]") ?? hostport.len()
+        return is_loopback_host(hostport[0..rb + 1].clone())
+    }
+    let colon = hostport.find(":") ?? hostport.len()
+    is_loopback_host(hostport[0..colon].clone())
+}
+
+pub fn exposes_plain_http(c: Client) -> bool {
+    !c.signer_url.trim().is_empty() && !signer_url_ok(c.signer_url)
+}
+
+pub fn headers_json(hs: [Header]) -> str {
+    let parts: Vec<str> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for h in hs {
+        let duplicate = false
+        for old in seen { if std.text.eq_ignore_ascii_case(old, h.name) { duplicate = true } }
+        if duplicate { continue }
+        seen.push(h.name.clone())
+        parts.push("${q(h.name)}:${q(h.value)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+pub fn sign_request_of(url: str, method: str, body: str) -> SignRequest needs { std.sys.Clock } {
+    SignRequest { url: url.clone(), method: method.clone(), body: body.clone(), ts_ms: now_ms(), headers: Vec.new() }
+}
+
+pub fn sign_request_with_headers(url: str, method: str, body: str, headers: [Header]) -> SignRequest needs { std.sys.Clock } {
+    SignRequest { url: url.clone(), method: method.clone(), body: body.clone(), ts_ms: now_ms(), headers: headers.to_vec() }
+}
+
+pub fn sign_request_json(req: SignRequest) -> str {
+    "{\"url\":${q(req.url)},\"method\":${q(req.method)},\"body\":${q(req.body)},\"ts_ms\":${req.ts_ms},\"headers\":${headers_json(req.headers)}}"
+}
+
+/// Converts an object's string/scalar properties to key/value pairs.
+pub fn object_pairs(value: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if !value.is_object() { return out }
+    let raw = value.encode()
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return out }
+    let root = doc.root()
+    let it: std.json.DocFields = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if !k.is_empty() {
+            let v = f.value
+            let s = if v.as_str() is .Some(t) { t } else if v.is_null() { "" } else { v.to_value().encode() }
+            out.push((k, s))
+        }
+    }
+    out
+}
+
+pub fn sign_response_parse(raw: str) -> SignResponse fails { Error } {
+    let v = std.json.Value.parse(raw) catch { _ => fail Error.Signer { message: "signer error: signer response decode failed" } }
+    if field(v, "ok").as_bool() == .Some(false) {
+        let msg = text(v, "error")
+        if msg.is_empty() { msg = "签名服务返回失败" }
+        let code = text(v, "code")
+        let retry = integer(v, "retry_after_seconds")
+        if !code.is_empty() { msg = "$msg [code=$code]" }
+        if retry > 0 { msg = "$msg [retry_after_seconds=$retry]" }
+        fail Error.Signer { message: "signer error: $msg" }
+    }
+    let ms = first_str(v, ["ms_token", "msToken"])
+    let ab = first_str(v, ["a_bogus", "aBogus"])
+    let hs: Vec<Header> = Vec.new()
+    for (k, value) in object_pairs(field(v, "headers")) { hs = put_header(hs, k, value) }
+    // Meting-API's flat reply shape.
+    for name in ["X-Helios", "X-Medusa", "x-helios", "x-medusa", "bd-ticket-guard-version", "bd-ticket-guard-client-version"] {
+        let value = text(v, name)
+        if !value.trim().is_empty() { hs = put_header(hs, name, value.trim()) }
+    }
+    SignResponse { ms_token: ms.trim(), a_bogus: ab.trim(), headers: hs }
+}
+
+/// Pure adapter for an already-finished native task. `kind` is `"http"` or `"command"`.
+pub fn signed_from_reply(raw: str, kind: str) -> SignResponse fails { Error } {
+    if kind == "http" {
+        let reply = http_reply_of(raw)?
+        if reply.status < 200 || reply.status >= 300 {
+            fail Error.Signer { message: http_signer_error(reply.status, reply.body) }
+        }
+        let s = sign_response_parse(reply.body)?
+        if s.is_empty() { fail Error.Signer { message: "signer error: empty signature response" } }
+        return s
+    }
+    let cmd = command_reply_of(raw)
+    if !cmd.ok {
+        if cmd.timed_out { fail Error.Signer { message: "signer timed out" } }
+        let tail = cmd.stderr.trim()
+        if cmd.stopped { fail Error.Signer { message: "signer stopped" } }
+        fail Error.Signer { message: "signer exited with ${cmd.exit_code}: $tail" }
+    }
+    if cmd.exit_code != 0 {
+        fail Error.Signer { message: "signer exited with exit status ${cmd.exit_code}: ${cmd.stderr.trim()}" }
+    }
+    let s = sign_response_parse(cmd.stdout.trim())?
+    if s.is_empty() { fail Error.Signer { message: "signer error: empty signature response" } }
+    s
+}
+
+priv fn http_signer_error(status: i64, body: str) -> str {
+    let short = body.trim()
+    if short.len() > 4096 { short = short[0..short.floor_char_boundary(4096)].clone() }
+    // Never echo query tokens or Authorization headers in an error message.
+    short = redact_tokens(short)
+    let code = ""
+    let doc: Option<std.json.Value> = try std.json.Value.parse(short)
+    if doc is .Some(v) { code = text(v, "code") }
+    if status == 401 || std.text.ascii_lower_str(code) == "unauthorized" {
+        return "signer error: HTTP $status unauthorized (检查 QISHUI_SIGNER_TOKEN 或 Authorization 请求头)"
+    }
+    "signer error: HTTP $status${if code.is_empty() { "" } else { " [code=$code]" }}: $short"
+}
+
+priv fn redact_tokens(s: str) -> str {
+    // Remove URL query strings and replace common credential prefixes with <redacted>.
+    let out = s.replace("token=", "redacted-token=")
+    out = out.replace("Bearer ", "Bearer <redacted> ")
+    out
+}
+
+/// Static captured signature injection (allows empty, as the user explicitly supplied it).
+pub fn captured_sign(req: SignRequest, ms_token: str, a_bogus: str, headers: [Header]) -> SignResponse {
+    SignResponse { ms_token: ms_token.clone(), a_bogus: a_bogus.clone(), headers: headers.to_vec() }
+}
+
+/// Returns headers in `base` with `extra` layered over them (case-insensitive).
+pub fn merge_headers(base: [Header], extra: [Header]) -> Vec<Header> {
+    let out = base.to_vec()
+    for h in extra { out = put_header(out, h.name, h.value) }
+    out
+}
+
+pub fn apply_signature_to_url(url: str, response: SignResponse) -> str {
+    let out = url.clone()
+    if !response.ms_token.is_empty() { out = set_query(out, "msToken", response.ms_token) }
+    if !response.a_bogus.is_empty() { out = set_query(out, "a_bogus", response.a_bogus) }
+    out
+}
+
+/// Merges `signed` into the real outgoing URL/headers. `allow_empty` is true only for
+/// Noop/Captured providers or an unconfigured provider; real providers reject empty results.
+pub fn apply_signed(url: str, base_headers: [Header], signed: SignResponse, allow_empty: bool) -> (str, Vec<Header>) fails { Error } {
+    if signed.is_empty() {
+        if allow_empty { return (url.clone(), base_headers.to_vec()) }
+        fail Error.Signer { message: "signer error: empty signature response" }
+    }
+    (apply_signature_to_url(url, signed), merge_headers(base_headers, signed.headers))
+}
+
+fn command_args(c: Client) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in c.command_args.lines() { if !line.trim().is_empty() { out.push(line.trim()) } }
+    out
+}
+
+fn http_signer_headers(c: Client) -> Vec<Header> {
+    let hs: Vec<Header> = [
+        Header { name: "Content-Type", value: "application/json; charset=utf-8" },
+        Header { name: "Accept", value: "application/json" },
+    ]
+    if !c.signer_token.trim().is_empty() { hs = put_header(hs, "Authorization", "Bearer ${c.signer_token.trim()}") }
+    hs
+}
+
+/// Synchronous signature, with HttpSignature's bounded retry (default 1 retry on transport/429/5xx).
+pub fn sign(c: Client, req: SignRequest) -> SignResponse needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !c.signer_url.trim().is_empty() {
+        if !signer_url_ok(c.signer_url) { fail Error.Signer { message: "signer error: 签名器地址须为 HTTPS 或本机回环 HTTP。" } }
+        let max_try: i64 = 1
+        let attempt: i64 = 0
+        while attempt <= max_try {
+            let attempt_res: Result<HttpReply, Error> = try http_call("POST", c.signer_url.trim(), http_signer_headers(c), sign_request_json(req), 6000)
+            match attempt_res {
+                .Ok(reply) => {
+                    if reply.status >= 200 && reply.status < 300 {
+                        let parsed = sign_response_parse(reply.body)?
+                        if parsed.is_empty() { fail Error.Signer { message: "signer error: empty signature response" } }
+                        return parsed
+                    }
+                    let retryable = reply.status == 429 || reply.status >= 500
+                    if !retryable || attempt == max_try { fail Error.Signer { message: http_signer_error(reply.status, reply.body) } }
+                }
+                .Err(err) => {
+                    if is_signer_error(err) { fail err }
+                    if attempt == max_try { fail Error.Signer { message: "signer error: ${err_text(err)}" } }
+                }
+            }
+            attempt += 1
+            std.time.sleep(std.time.millis(200))
+        }
+        fail Error.Signer { message: "signer error: 请求失败" }
+    }
+    if !c.command.trim().is_empty() {
+        let timeout = if c.command_timeout_ms > 0 { c.command_timeout_ms } else { 5000 }
+        let wire = sign_request_json(req)
+        let raw = command_call_plain(c.command.trim(), command_args(c), wire, timeout)
+        return command_reply_sign(raw)?
+    }
+    captured_sign(req, "", "", captured_headers(c.app))
+}
+
+/// Applies signing before a PC App request is sent. Returns (url, merged headers, was_signed).
+pub fn apply_stream_signature(c: Client, method: str, body: str, url: str, headers: [Header]) -> (str, Vec<Header>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if c.signer_url.trim().is_empty() && c.command.trim().is_empty() {
+        let captured = captured_sign(SignRequest { url: url.clone(), method: method.clone(), body: body.clone(), ts_ms: now_ms(), headers: headers.to_vec() }, "", "", captured_headers(c.app))
+        let (u, h) = apply_signed(url, headers, captured, true)?
+        return (u, h, !captured.is_empty())
+    }
+    let req = SignRequest { url: url.clone(), method: method.clone(), body: body.clone(), ts_ms: now_ms(), headers: headers.to_vec() }
+    let s = sign(c, req)?
+    let (u, h) = apply_signed(url, headers, s, false)?
+    (u, h, true)
+}
+
+pub fn captured_headers(c: AppCredentials) -> Vec<Header> {
+    let hs: Vec<Header> = Vec.new()
+    if !c.x_helios.trim().is_empty() { hs = put_header(hs, "x-helios", c.x_helios.trim()) }
+    if !c.x_medusa.trim().is_empty() { hs = put_header(hs, "x-medusa", c.x_medusa.trim()) }
+    hs
+}
+
+fn command_reply_sign(cmd: CommandReply) -> SignResponse fails { Error } {
+    if cmd.timed_out {
+        fail Error.Signer { message: "signer timed out after ${cmd.timeout_ms} ms" }
+    }
+    if cmd.stdin_broken {
+        fail Error.Signer { message: "signer exited without reading the request" }
+    }
+    if cmd.stopped {
+        fail Error.Signer { message: "signer stopped" }
+    }
+    if !cmd.ok || cmd.exit_code != 0 {
+        let why = if cmd.exit_code == -1 && !cmd.error.is_empty() { cmd.error.clone() } else { cmd.stderr.trim() }
+        fail Error.Signer { message: "signer exited with exit status ${cmd.exit_code}: $why" }
+    }
+    let s = sign_response_parse(cmd.stdout.trim())?
+    if s.is_empty() { fail Error.Signer { message: "signer error: empty signature response" } }
+    s
+}
+
+pub fn http_signer_retryable(status: i64) -> bool {
+    status == 408 || status == 425 || status == 429 || status >= 500 || status <= 0
+}

@@ -315,6 +315,15 @@ pub struct State {
     /// 24 to 26 a download's lyric and picture, 27 a NetEase, Kugou or QQ Music play address, 28 the search for the song on another platform
     /// (copies.blood); and the platform it was started on.
     pub job: u64 = 0
+    pub soda_live: bool = false
+    pub soda_epoch: u64 = 0
+    pub soda_search_req: Option<SodaSearchReq> = .None
+    pub soda_search_id: u64 = 0
+    pub soda_search_cancel: u64 = 0
+    pub soda_play_req: Option<SodaPlayReq> = .None
+    pub soda_play_id: u64 = 0
+    pub soda_play_dest: str = ""
+    pub soda_reports: Vec<str> = Vec.new()
     /// Whether a Poll is on its way, so there is one at a time.
     pub polling: bool = false
     /// The lyric of the song that plays: its .lrc file beside it, or else its online lyric; empty when there is neither.
@@ -1910,6 +1919,22 @@ pub fn main() -> u8 {
             defer suspects.release()
             let found: std.sync.Channel<(str, str, Option<playback.Origin>)> = std.sync.Channel.unbounded()
             defer found.release()
+            let p_asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
+            defer p_asks.release()
+            let p_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            defer p_cancel.release()
+            let p_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+            defer p_got.release()
+            let s_asks: std.sync.Channel<SodaSearchReq> = std.sync.Channel.unbounded()
+            defer s_asks.release()
+            let s_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            defer s_cancel.release()
+            let s_got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+            defer s_got.release()
+            let misc_asks: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+            defer misc_asks.release()
+            s.soda_live = true
+
             provide { std.tasks.PoolTasks } {
                 scope {
                     let thread = fork { provide { std.sys.Host, tray.Native } { pics_work(covers, songs, most, asks, got) } }
@@ -1917,6 +1942,12 @@ pub fn main() -> u8 {
                     defer pics_end(asks)
                     let reader = fork { provide { std.sys.Host, tray.Native } { tags_work(files, said) } }
                     defer reader.join_ok()
+                    let soda_pw = fork { provide { std.sys.Host } { soda_play_worker(p_asks, p_cancel, p_got) } }
+                    defer soda_pw.join_ok()
+                    let soda_sw = fork { provide { std.sys.Host } { soda_search_worker(s_asks, s_cancel, s_got) } }
+                    defer soda_sw.join_ok()
+                    let soda_mw = fork { provide { std.sys.Host } { soda_misc_worker(misc_asks) } }
+                    defer soda_mw.join_ok()
                     defer files.close()
                     let judge = fork { origin_work(suspects, found) }
                     defer judge.join_ok()
@@ -2010,10 +2041,14 @@ pub fn main() -> u8 {
                         let judged = origin_tick(mut s, suspects, found)
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named || judged
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
+                        if soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc_asks) { scene.invalidate() }
                         if read || came { scene.invalidate() }
                         // What is noted here, as the end of a scan, is done with the next message.
                         if wants_clock(s) || !s.layers.errands.is_empty() { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
                     }
+                    // Stop and wake the Soda workers before this scope runs `join_ok` on them.
+                    soda_stop_workers(p_asks, p_cancel, s_asks, s_cancel, misc_asks)
+                    s.soda_live = false
                 }
             }
             cloud_end(mut s, config_dir())

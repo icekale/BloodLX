@@ -1,0 +1,249 @@
+/// Passport transport (`HttpLogin` / pure HTTP or local Chromium requester) and password
+/// login. Only official HTTPS Passport hosts are contacted with Cookie credentials.
+namespace soda
+
+@derive(Eq)
+pub enum LoginStatus { Waiting, Scanned, Success, Expired, NeedVerify, Failed }
+
+pub struct LoginReply {
+    pub status: LoginStatus = .Failed
+    pub message: str = ""
+    pub cookie: str = ""
+    pub extra: Vec<(str, str)> = Vec.new()
+}
+
+pub struct PassportState {
+    pub jar: str = ""
+    pub device_id: str = ""
+    pub install_id: str = ""
+    pub ms_token: str = ""
+    pub verify_portrait_id: str = ""
+    pub session_key: str = "default"
+}
+
+/// ByteDance Passport `mix_mode=1` credential encoding: UTF-8 bytes XOR 0x05, lower hex.
+pub fn xor5_hex(value: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str(value) {
+        let x = b ^ 5
+        out.push(std.enc.hex_digit_lower((x >> 4).to_u64()))
+        out.push(std.enc.hex_digit_lower((x & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn xor5_hex_decode(value: str) -> str fails { Error } {
+    let bytes = std.enc.hex_decode_vec(value) catch { _ => fail Error.Invalid { message: "invalid hex credential" } }
+    let out: Vec<u8> = Vec.new()
+    for b in bytes { out.push(b ^ 5) }
+    std.text.from_utf8_lossy(out)
+}
+
+fn digest_expand(seed: str, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let block: u64 = 0
+    while out.len() < count {
+        let d = std.crypto.sha256(std.bytes.of_str("${seed}:${block}"))
+        for i in 0..8 { if out.len() < count { out.push(d[i]) } }
+        block += 1
+    }
+    out
+}
+
+fn decimal_digits(seed: str, count: u64) -> str {
+    let bytes = digest_expand(seed, count)
+    let out: Vec<u8> = Vec.new()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if i == 0 { out.push(49 + b % 9) } else { out.push(48 + b % 10) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn b64url(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out: Vec<u8> = Vec.new()
+    let mut_i: u64 = 0
+    while mut_i < bytes.len() {
+        let b0 = bytes[mut_i].to_u64()
+        let b1 = if mut_i + 1 < bytes.len() { bytes[mut_i + 1].to_u64() } else { 0 }
+        let b2 = if mut_i + 2 < bytes.len() { bytes[mut_i + 2].to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push(alphabet.byte((triple >> 18) & 63))
+        out.push(alphabet.byte((triple >> 12) & 63))
+        if mut_i + 1 < bytes.len() { out.push(alphabet.byte((triple >> 6) & 63)) }
+        if mut_i + 2 < bytes.len() { out.push(alphabet.byte(triple & 63)) }
+        mut_i += 3
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn new_passport_state(jar: str, seed: str) -> PassportState {
+    let did = if cookie_value(jar, "device_id").is_empty() { decimal_digits("${seed}:did", 19) } else { cookie_value(jar, "device_id") }
+    let iid = if cookie_value(jar, "install_id").is_empty() { decimal_digits("${seed}:iid", 19) } else { cookie_value(jar, "install_id") }
+    let existing_ms = cookie_value(jar, "msToken")
+    let ms = if existing_ms.is_empty() { b64url(digest_expand("${seed}:ms", 66)) } else { existing_ms }
+    PassportState {
+        jar: jar.clone(), device_id: did, install_id: iid, ms_token: ms,
+        verify_portrait_id: "${uuid4_of("${seed}:portrait")}.login",
+        session_key: "qr-${uuid4_of(seed).replace("-", "")}",
+    }
+}
+
+pub fn passport_common_params(state: PassportState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("aid", "386088")); out.push(("app_name", "luna_pc"))
+    out.push(("device_id", state.device_id.clone())); out.push(("iid", state.install_id.clone()))
+    out.push(("install_id", state.install_id.clone())); out.push(("cdid", uuid4_of("cdid:${state.device_id}")))
+    out.push(("device_platform", "windows")); out.push(("os", "windows")); out.push(("version_code", "30030000"))
+    out.push(("version_name", "3.3.0")); out.push(("channel", "official")); out.push(("region", "cn"))
+    out.push(("sys_region", "cn")); out.push(("carrier_region", "cn")); out.push(("ac", "wifi"))
+    out.push(("tz_name", "Asia/Shanghai")); out.push(("passport_csrf_token_default", cookie_value(state.jar, "passport_csrf_token")))
+    out.push(("passport_csrf_token", cookie_value(state.jar, "passport_csrf_token")))
+    out.push(("msToken", state.ms_token.clone()))
+    out
+}
+
+pub fn passport_url(path: str, state: PassportState, extra: [(str, str)]) -> str {
+    let params = passport_common_params(state)
+    for (k, v) in extra { params.push((k.clone(), v.clone())) }
+    "${API}${path}?${form_encode(params)}"
+}
+
+/// Refuses non-HTTPS hosts, userinfo, backslash and percent tricks before attaching Cookie.
+pub fn passport_host_allowed(url: str) -> bool {
+    if !url.starts_with("https://") || url.contains("\\") || url.contains("@") { return false }
+    let rest = url[8..url.len()].clone()
+    let authority_end = rest.find("/") ?? rest.len()
+    let authority = rest[0..authority_end].clone()
+    if authority.contains("%") { return false }
+    let colon = authority.find(":") ?? authority.len()
+    let host = authority[0..colon].clone()
+    let port_ok = colon == authority.len() || authority[colon..authority.len()] == ":443"
+    (host == "api.qishui.com" || host == "bff-pc.qishui.com" || host == "auth.zijieapi.com") && port_ok
+}
+
+pub fn passport_headers(state: PassportState, method: str, body: str, portrait: str, trace_id: str, extra: [Header]) -> Vec<Header> {
+    let jar_with_ms = if cookie_value(state.jar, "msToken").is_empty() && !state.ms_token.is_empty() { cookie_merge(state.jar, ["msToken=${state.ms_token}"]) } else { state.jar.clone() }
+    let hs: Vec<Header> = [
+        Header { name: "User-Agent", value: PASSPORT_UA },
+        Header { name: "Accept", value: "application/json, text/javascript, */*; q=0.01" },
+        Header { name: "Accept-Language", value: "zh-CN,zh;q=0.9" },
+        Header { name: "Origin", value: API },
+        Header { name: "Referer", value: "https://api.qishui.com/" },
+        Header { name: "x-luna-background-type", value: "foreground" },
+        Header { name: "x-luna-is-local-user", value: "1" },
+    ]
+    let hs = if jar_with_ms.is_empty() { hs } else { put_header(hs, "Cookie", jar_with_ms) }
+    let vp = if portrait.trim().is_empty() { state.verify_portrait_id } else { portrait.trim() }
+    if !vp.is_empty() { hs = put_header(hs, "x-tt-passport-verify-portrait", vp) }
+    if !trace_id.trim().is_empty() { hs = put_header(hs, "x-tt-passport-trace-id", trace_id.trim()) }
+    if method != "GET" && !body.is_empty() {
+        hs = put_header(hs, "Content-Type", "application/x-www-form-urlencoded")
+        hs = put_header(hs, "X-SS-STUB", md5_upper(std.bytes.of_str(body)))
+    }
+    merge_headers(hs, extra)
+}
+
+pub fn merge_passport_body_cookies(jar: str, v: std.json.Value) -> str {
+    let data = field(v, "data")
+    let sc = text(data, "session_cookie")
+    let incoming: Vec<str> = Vec.new()
+    if !sc.is_empty() { incoming.push(sc) }
+    let sid = text(data, "sessionid")
+    if !sid.is_empty() { incoming.push("sessionid=${sid}") }
+    let sids = text(data, "sessionid_ss")
+    if !sids.is_empty() { incoming.push("sessionid_ss=${sids}") }
+    let sgid = text(data, "sid_guard")
+    if !sgid.is_empty() { incoming.push("sid_guard=${sgid}") }
+    cookie_merge(jar, incoming)
+}
+
+/// Sends one Passport request through local Chromium bdms (`browser_url`) or directly over HTTP.
+pub fn passport_send(c: Client, state: PassportState, method: str, path: str, extra: [(str, str)], body: str, trace: str, headers: [Header]) -> HttpReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let st = state.clone()
+    let url = passport_url(path, st, extra)
+    if !passport_host_allowed(url) { fail Error.Invalid { message: "passport host is not allowlisted" } }
+    let hs = passport_headers(st, method, body, "", trace, headers)
+    let reply = if !c.browser_url.trim().is_empty() {
+        let br = browser_request(c, BrowserRequest {
+            session_key: st.session_key, method: method.clone(), url: url.clone(), headers: hs, body: body.clone(), ms_token: st.ms_token, cookies: st.jar,
+        })?
+        if !br.ok { fail Error.Http { message: if br.error.is_empty() { "browser passport request failed (HTTP ${br.status})" } else { br.error } } }
+        HttpReply { status: br.status, headers: br.headers, body: br.body, cookies: br.cookies }
+    } else {
+        http_call(method, url, hs, body, 30000)?
+    }
+    // Merge cookies back into caller's state by returning reply.cookies + body session fields.
+    reply
+}
+
+pub fn passport_roundtrip(c: Client, state: PassportState, method: str, path: str, extra: [(str, str)], body: str, trace: str, headers: [Header]) -> (HttpReply, PassportState) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let r = passport_send(c, state, method, path, extra, body, trace, headers)?
+    let mut_st = state.clone()
+    mut_st.jar = cookie_merge(state.jar, r.cookies)
+    if mut_st.ms_token.is_empty() { mut_st.ms_token = cookie_value(mut_st.jar, "msToken") }
+    (r, mut_st)
+}
+
+pub fn passport_harvest_redirect(c: Client, state: PassportState, url: str) -> (PassportState, HttpReply) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !passport_host_allowed(url) { fail Error.Invalid { message: "refused untrusted passport redirect url" } }
+    let hs = passport_headers(state, "GET", "", "", "", [])
+    let r = if !c.browser_url.trim().is_empty() {
+        let br = browser_request(c, BrowserRequest { session_key: state.session_key.clone(), method: "GET", url: url.clone(), headers: hs, cookies: state.jar.clone() })?
+        if !br.ok { fail Error.Http { message: br.error } }
+        HttpReply { status: br.status, headers: br.headers, body: br.body, cookies: br.cookies }
+    } else {
+        http_call("GET", url, hs, "", 30000)?
+    }
+    let next_state = PassportState { jar: cookie_merge(state.jar, r.cookies), device_id: state.device_id.clone(), install_id: state.install_id.clone(), ms_token: state.ms_token.clone(), verify_portrait_id: state.verify_portrait_id.clone(), session_key: state.session_key.clone() }
+    (next_state, r)
+}
+
+/// Password login against Web Passport (`/passport/web/user/login/`), `mix_mode=1`.
+/// Official PC mobile code `aid=8478` refuses passwords (`error_code=16`); Web aid 386088 is used.
+pub fn password_login(c: Client, account: str, password: str) -> LoginReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if account.trim().is_empty() || password.is_empty() { fail Error.Invalid { message: "账号或密码不能为空" } }
+    let seed = "${account}:${now_ms()}"
+    let state = new_passport_state(c.cookie, seed)
+    let trace = uuid4_of("${seed}:trace")[0..16].clone()
+    let form: Vec<(str, str)> = [
+        ("account", xor5_hex(account.trim())), ("password", xor5_hex(password)),
+        ("account_type", "0"), ("service", "next"), ("need_check_base_info", "true"),
+        ("mix_mode", "1"), ("is_new_login", "1"), ("safe_mobile_register_to_login", "true"),
+        ("aid", "386088"), ("next", "https://api.qishui.com"),
+    ].to_vec()
+    let (r, st) = passport_roundtrip(c, state, "POST", "/passport/web/user/login/", [], form_encode(form), trace, [])?
+    if r.status < 200 || r.status >= 300 {
+        return LoginReply { status: .Failed, message: "密码登录接口 HTTP ${r.status}（可配置 browser_url 后重试）", extra: [("status_code", "${r.status}")], cookie: "" }
+    }
+    let v = parse_json(r.body)?
+    let jar = merge_passport_body_cookies(st.jar, v)
+    if passport_code(v) == 0 && has_login_cookie(jar) {
+        return LoginReply { status: .Success, message: "登录成功", cookie: merge_passport_body_cookies(jar, v), extra: [] }
+    }
+    let code = passport_code(v)
+    let desc = passport_message(v)
+    if code == 2046 || text(v, "description").contains("验证") {
+        let data = field(v, "data")
+        let uid = text(data, "encrypt_uid")
+        let mobile = text(data, "mobile")
+        return LoginReply { status: .NeedVerify, message: if desc.is_empty() { "需要二次验证" } else { desc }, extra: [("error_code", "$code"), ("encrypt_uid", uid), ("mobile", mobile), ("biz_params", text(data, "biz_params"))], cookie: jar }
+    }
+    LoginReply { status: .Failed, message: if desc.is_empty() { "密码登录失败" } else { desc }, extra: [("error_code", "$code"), ("raw_error_code", "${integer(v, "error_code")}")], cookie: jar }
+}
+
+pub fn passport_code(v: std.json.Value) -> i64 {
+    if !field(v, "error_code").is_null() { return integer(v, "error_code") }
+    integer(v, "status_code")
+}
+
+pub fn passport_message(v: std.json.Value) -> str {
+    for k in ["description", "message", "status_msg"] {
+        let s = text(v, k)
+        if !s.is_empty() { return s }
+        let ds = text(field(v, "data"), k)
+        if !ds.is_empty() { return ds }
+    }
+    ""
+}

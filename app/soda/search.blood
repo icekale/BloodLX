@@ -1,0 +1,288 @@
+/// Search: signed PC `/luna/pc/search/all` when a live signer is configured, Android
+/// search as the anonymous/fallback shape, entity parsing and PC search suggestions.
+namespace soda
+
+pub const ANDROID_SEARCH_UA: str = "com.luna.music/100198030 (Linux; U; Android 15; zh_CN_#Hans; ABR-AL80; Build/V417IR;tt-ok/3.12.13.19)"
+pub const ANDROID_SEARCH_PAGE_SIZE: u64 = 20
+
+pub struct NamedItem {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+}
+
+fn search_type_ok(kind: str) -> bool {
+    kind == "all" || kind == "track" || kind == "artist" || kind == "album" || kind == "playlist"
+}
+
+pub fn android_search_params(now_ms: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("device_platform", "android"))
+    out.push(("os", "android"))
+    out.push(("ssmix", "a"))
+    out.push(("cdid", "46556f98-1720-4248-83da-62b74b60b46a"))
+    out.push(("channel", "xiaomi_8478_64"))
+    out.push(("aid", "386088"))
+    out.push(("app_name", "luna"))
+    out.push(("version_code", "100198030"))
+    out.push(("version_name", "19.8.0"))
+    out.push(("manifest_version_code", "100198030"))
+    out.push(("update_version_code", "100198030"))
+    out.push(("resolution", "1080*1920"))
+    out.push(("dpi", "480"))
+    out.push(("device_type", "ABR-AL80"))
+    out.push(("device_brand", "HUAWEI"))
+    out.push(("language", "zh"))
+    out.push(("os_api", "35"))
+    out.push(("os_version", "15"))
+    out.push(("ac", "wifi"))
+    out.push(("device_model", "ABR-AL80"))
+    out.push(("save_power", "0"))
+    out.push(("font_size", "1.00"))
+    out.push(("luna_first_launch_apk_type", "normal_apk"))
+    out.push(("diversion_channel_name", "xiaomi_8478_64"))
+    out.push(("is_car_play", "0"))
+    out.push(("battery", "0.99"))
+    out.push(("network_speed", "10156"))
+    out.push(("hybrid_version_code", "100198030"))
+    out.push(("tz_name", "Asia/Shanghai"))
+    out.push(("tz_offset", "28800"))
+    out.push(("luna_register_time", "1784311292"))
+    out.push(("package", "com.luna.music"))
+    out.push(("charge", "0"))
+    out.push(("luna_apk_type", "normal_apk"))
+    out.push(("output_device_type", "Phone"))
+    out.push(("volume", "1.00"))
+    out.push(("brightness", "0.08"))
+    out.push(("need_personal_recommend", "1"))
+    out.push(("is_teen_mode", "0"))
+    out.push(("sim_region", "cn"))
+    out.push(("android_device_type", "default"))
+    out.push(("iid", "2204957404569386"))
+    out.push(("device_id", "2204957404565290"))
+    out.push(("_rticket", "$now_ms"))
+    out
+}
+
+pub fn android_search_url(search_type: str, keyword: str, page: u64, page_size: u64, now_ms: i64) -> str {
+    let p = if page < 1 { 1 } else { page }
+    let n = if page_size == 0 { ANDROID_SEARCH_PAGE_SIZE } else { page_size }
+    let params = android_search_params(now_ms)
+    let p2 = add_params(params, [("q", keyword.clone()), ("cursor", "${(p - 1) * n}"), ("count", "$n")])
+    let kind = if search_type_ok(search_type) { search_type } else { "track" }
+    "${LUNA_BASE}/search/${kind}?${form_encode(p2)}"
+}
+
+fn add_params(base: [(str, str)], extra: [(str, str)]) -> Vec<(str, str)> {
+    let out = base.to_vec()
+    for (k, v) in extra {
+        let replaced = false
+        for item in mut out {
+            if item.0 == k { item.1 = v.clone(); replaced = true }
+        }
+        if !replaced { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+pub fn uuid4_of(seed: str) -> str {
+    let bytes = std.crypto.sha256(std.bytes.of_str(seed))
+    let b: Vec<u8> = [bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]].to_vec()
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8].clone()}-${h[8..12].clone()}-${h[12..16].clone()}-${h[16..20].clone()}-${h[20..32].clone()}"
+}
+
+pub fn pc_search_url(c: Client, keyword: str, page: u64, page_size: u64, seed: str) -> str needs { std.sys.Clock } {
+    let p = if page < 1 { 1 } else { page }
+    let n = if page_size == 0 { 20 } else { page_size }
+    let did = if c.app.device_id.trim().is_empty() { "${now_ms()}" } else { c.app.device_id.trim() }
+    let iid = if c.app.iid.trim().is_empty() { "${now_ms() + 1}" } else { c.app.iid.trim() }
+    let fp = creds_fp(c.app)
+    let params: Vec<(str, str)> = [
+        ("aid", "386088"), ("app_name", "luna_pc"), ("region", "cn"), ("geo_region", "cn"),
+        ("os_region", "cn"), ("sim_region", ""), ("device_id", did.clone()), ("cdid", ""),
+        ("iid", iid), ("version_name", "3.7.0"), ("version_code", "30070000"), ("channel", "official"),
+        ("build_mode", "master"), ("network_carrier", ""), ("ac", "wifi"), ("tz_name", "Asia/Shanghai"),
+        ("resolution", ""), ("device_platform", "windows"), ("device_type", "Windows"),
+        ("os_version", "Windows 11"), ("fp", if fp.is_empty() { did } else { fp }),
+        ("q", keyword.clone()), ("cursor", "${(p - 1) * n}"), ("count", "$n"),
+        ("search_id", uuid4_of(seed)), ("search_method", "input"), ("debug_params", ""),
+        ("from_search_id", ""), ("search_scene", ""), ("_rticket", "${now_ms()}"),
+    ].to_vec()
+    "${LUNA_BASE}/pc/search/all?${form_encode(params)}"
+}
+
+pub fn pc_search_headers(c: Client) -> Vec<Header> {
+    let hs: Vec<Header> = [
+        Header { name: "User-Agent", value: "LunaPC/3.7.0(452316191)" },
+        Header { name: "Accept", value: "application/json" },
+        Header { name: "Accept-Encoding", value: "identity" },
+        Header { name: "X-Luna-Background-Type", value: "foreground" },
+        Header { name: "X-Luna-Is-Background-Req", value: "0" },
+        Header { name: "X-Luna-Is-Local-User", value: "0" },
+    ]
+    if !c.cookie.trim().is_empty() { hs = put_header(hs, "Cookie", c.cookie.trim()) }
+    hs
+}
+
+pub fn prepare_search(c: Client, keyword: str, page: u64, page_size: u64) -> Prepared needs { std.sys.Clock } {
+    if has_live_signer(c) {
+        if exposes_plain_http(c) { return Prepared {} }
+        let t = now_ms()
+        return Prepared { url: pc_search_url(c, keyword, page, page_size, "${t}"), method: "GET", body: "", headers: pc_search_headers(c) }
+    }
+    let t = now_ms()
+    let hs: Vec<Header> = [
+        Header { name: "User-Agent", value: ANDROID_SEARCH_UA },
+        Header { name: "Content-Type", value: "application/json; charset=UTF-8" },
+    ]
+    let headers = hs
+    if !c.cookie.trim().is_empty() { headers = put_header(headers, "Cookie", c.cookie.trim()) }
+    Prepared { url: android_search_url("track", keyword, page, page_size, t), method: "GET", body: "", headers }
+}
+
+pub fn parse_track_search(body: str) -> Vec<Song> {
+    let out: Vec<Song> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let .Ok(doc) = try std.json.Value.parse(body) else { return out }
+    for group in array(doc, "result_groups") {
+        for item in array(group, "data") {
+            let tr = field(field(item, "entity"), "track")
+            if !tr.is_object() { continue }
+            let s = song_from_track(tr)
+            if s.id.is_empty() || seen.contains(s.id) { continue }
+            seen.insert(s.id.clone())
+            out.push(s)
+        }
+    }
+    if out.is_empty() {
+        for tr in array(doc, "tracks") {
+            let s = song_from_track(tr)
+            if !s.id.is_empty() && !seen.contains(s.id) { seen.insert(s.id.clone()); out.push(s) }
+        }
+    }
+    out
+}
+
+pub fn parse_named_search(body: str, kind: str) -> Vec<NamedItem> {
+    let out: Vec<NamedItem> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let .Ok(doc) = try std.json.Value.parse(body) else { return out }
+    for group in array(doc, "result_groups") {
+        for item in array(group, "data") {
+            let ent = field(item, "entity")
+            let obj = field(ent, kind)
+            let id = text(obj, "id")
+            if id.is_empty() || seen.contains(id) { continue }
+            let name = if text(obj, "name").is_empty() { first_str(obj, ["title", "public_title"]) } else { text(obj, "name") }
+            seen.insert(id.clone())
+            out.push(NamedItem { id, name, kind: kind.clone() })
+        }
+    }
+    out
+}
+
+pub fn search_songs(c: Client, keyword: str, page: u64, page_size: u64) -> Vec<Song> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let prep = prepare_search(c, keyword, page, page_size)
+    if prep.url.is_empty() { fail Error.Signer { message: "signer error: 签名器使用非本机明文 HTTP，拒绝发送搜索凭据" } }
+    if has_live_signer(c) {
+        let reply = send_prepared(c, prep, 30000)?
+        let body = body_json(reply, "GET", "/luna/pc/search/all", true)?.encode()
+        return parse_track_search(body)
+    }
+    // Anonymous web search/all keeps current BloodLX relevance; Android `/luna/search/track` is the fallback.
+    let web = "https://api.qishui.com/luna/pc/search/all?q=${pct_encode(keyword)}&cursor=${(if page < 1 { 0 } else { page - 1 }) * (if page_size == 0 { 20 } else { page_size })}&count=${if page_size == 0 { 20 } else { page_size }}&search_method=input&aid=386088&device_platform=web&channel=pc_web"
+    match try web_get_body(c, web, USER_AGENT) {
+        .Ok(b) => {
+            let songs = parse_track_search(b)
+            if !songs.is_empty() { return songs }
+        }
+        .Err(_) => {}
+    }
+    let reply = send_prepared(c, prep, 30000)?
+    let body = body_json(reply, "GET", "/luna/search/track", false)?.encode()
+    parse_track_search(body)
+}
+
+pub fn search_named(c: Client, kind: str, keyword: str, page: u64, page_size: u64) -> Vec<NamedItem> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let prep = if has_live_signer(c) { prepare_search(c, keyword, page, page_size) } else {
+        let t = now_ms()
+        Prepared { url: android_search_url(kind, keyword, page, page_size, t), method: "GET", body: "", headers: [
+            Header { name: "User-Agent", value: ANDROID_SEARCH_UA },
+            Header { name: "Content-Type", value: "application/json; charset=UTF-8" },
+        ] }
+    }
+    let reply = send_prepared(c, prep, 30000)?
+    parse_named_search(body_json(reply, "GET", "search", has_live_signer(c))?.encode(), kind)
+}
+
+pub fn sug_params(keyword: str, sug_search_id: str) -> Vec<(str, str)> {
+    [
+        ("q", keyword.trim()), ("sug_scene", "main"),
+        ("sug_search_id", if sug_search_id.trim().is_empty() { uuid4_of("${keyword.trim()}") } else { sug_search_id.trim() }),
+    ].to_vec()
+}
+
+fn word_items(v: std.json.Value, primary: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let arr = array(v, primary)
+    if arr.is_empty() { arr = array(field(v, "data"), primary) }
+    if arr.is_empty() { arr = array(field(v, "data"), "words") }
+    for item in arr {
+        let s = if item.is_str() { item.as_str() ?? "" } else { first_str(item, ["word", "text", "title", "name", "keyword"]) }
+        if !s.trim().is_empty() { out.push(s.trim()) }
+    }
+    out
+}
+
+pub fn suggest(c: Client, keyword: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if keyword.trim().is_empty() { fail Error.Invalid { message: "soda suggest requires keyword" } }
+    let t = now_ms()
+    let v = pc_get_json(c, "/luna/pc/sug", sug_params(keyword, "${t}"))?
+    word_items(v, "sugs")
+}
+
+pub fn suggest_words(c: Client, suggest_type: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let kind = if suggest_type.trim().is_empty() { "default" } else { suggest_type.trim() }
+    for b in std.bytes.of_str(kind) {
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok { fail Error.Invalid { message: "invalid suggest_type" } }
+    }
+    let v = pc_get_json(c, "/luna/suggest-words/${kind}", [])?
+    word_items(v, "suggest_words")
+}
+
+pub fn search_songs_watch(c: Client, keyword: str, page: u64, page_size: u64, cancel: std.sync.Channel<u64>, watch_id: u64) -> Vec<Song> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if cancel_wanted(cancel, watch_id) { fail Error.Stopped { message: "已取消" } }
+    let prep = prepare_search(c, keyword, page, page_size)
+    if prep.url.is_empty() { fail Error.Signer { message: "signer error: 非本机明文 HTTP 签名器地址不安全" } }
+    if has_live_signer(c) {
+        let reply = send_prepared_watch(c, prep, 30000, cancel, watch_id)?
+        let body = body_json(reply, "GET", "/luna/pc/search/all", true)?.encode()
+        return parse_track_search(body)
+    }
+    let p = if page < 1 { 0u64 } else { page - 1 }
+    let n = if page_size == 0 { 20u64 } else { page_size }
+    let web = "https://api.qishui.com/luna/pc/search/all?q=${pct_encode(keyword)}&cursor=${p * n}&count=${n}&search_method=input&aid=386088&device_platform=web&channel=pc_web"
+    let hs: Vec<Header> = [Header { name: "User-Agent", value: USER_AGENT }, Header { name: "Accept", value: "application/json, text/javascript" }]
+    match try http_call_watch("GET", web, hs, "", 20000, cancel, watch_id) {
+        .Ok(reply) => if reply.status >= 200 && reply.status < 300 {
+            let songs = parse_track_search(reply.body)
+            if !songs.is_empty() { return songs }
+        }
+        .Err(e) => { if is_stopped_error(e) { fail e } }
+    }
+    let reply = send_prepared_watch(c, prep, 20000, cancel, watch_id)?
+    let body = body_json(reply, "GET", "/luna/search/track", false)?.encode()
+    parse_track_search(body)
+}
+
+pub fn songs_to_json(songs: [Song]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for s in songs {
+        parts.push("{\"id\":${q(s.id)},\"name\":${q(s.name)},\"artist\":${q(s.artist)},\"album\":${q(s.album)},\"duration_ms\":${s.duration_ms},\"cover\":${q(s.cover)},\"is_vip\":${if s.is_vip { "true" } else { "false" }},\"tiers\":${q(s.tiers)}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}

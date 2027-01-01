@@ -1,0 +1,99 @@
+/// PC App HTTP primitives: common parameters, request preparation (for async UI flows),
+/// `pc_get_json` and `pc_post_json`. Signing covers the final URL, body bytes and every
+/// outgoing header, including Cookie and X-SS-STUB.
+namespace soda
+
+pub struct Prepared {
+    pub url: str = ""
+    pub method: str = "GET"
+    pub body: str = ""
+    pub headers: Vec<Header> = Vec.new()
+}
+
+pub fn endpoint_path(url: str) -> str {
+    let no_q = url.split("?").get_cloned(0) ?? ""
+    let p = no_q.find("://") ?? 0
+    let after = if no_q.contains("://") { no_q[p + 3..no_q.len()].clone() } else { no_q.clone() }
+    match try after.find("/") {
+        .Ok(at) => after[at..after.len()].clone()
+        .Err(_) => "/"
+    }
+}
+
+pub fn prepare_pc_get(c: Client, path: str, extra: [(str, str)]) -> Prepared needs { std.sys.Clock } {
+    Prepared { url: pc_url(c, path, extra, now_ms()), method: "GET", body: "", headers: pc_base_headers(c) }
+}
+
+pub fn prepare_pc_post(c: Client, path: str, body: str) -> Prepared needs { std.sys.Clock } {
+    let hs = pc_base_headers(c)
+    hs = put_header(hs, "Content-Type", "application/json; charset=utf-8")
+    hs = put_header(hs, "X-SS-STUB", md5_upper(std.bytes.of_str(body)))
+    Prepared { url: pc_url(c, path, [], now_ms()), method: "POST", body: body.clone(), headers: hs }
+}
+
+pub fn finish_prepared(prep: Prepared, signed: SignResponse, allow_empty: bool) -> Prepared fails { Error } {
+    let (url, headers) = apply_signed(prep.url, prep.headers, signed, allow_empty)?
+    Prepared { url, method: prep.method.clone(), body: prep.body.clone(), headers }
+}
+
+pub fn send_prepared_watch(c: Client, prep: Prepared, timeout_ms: i64, cancel: std.sync.Channel<u64>, watch_id: u64) -> HttpReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if cancel_wanted(cancel, watch_id) { fail Error.Stopped { message: "已取消" } }
+    let final = if has_live_signer(c) {
+        if exposes_plain_http(c) { fail Error.Signer { message: "signer error: 拒绝把凭据发送到非本机明文 HTTP 签名器" } }
+        finish_prepared(prep, sign(c, sign_request_with_headers(prep.url, prep.method, prep.body, prep.headers))?, false)?
+    } else { prep.clone() }
+    http_call_watch(final.method, final.url, final.headers, final.body, timeout_ms, cancel, watch_id)?
+}
+
+/// Sends a prepared request, attaching a live signature when configured. Returns raw reply facts.
+pub fn send_prepared(c: Client, prep: Prepared, timeout_ms: i64) -> HttpReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let final = prep.clone()
+    if has_live_signer(c) {
+        if exposes_plain_http(c) { fail Error.Signer { message: "signer error: 拒绝把凭据发送到非本机明文 HTTP 签名器" } }
+        final = finish_prepared(prep, sign(c, sign_request_with_headers(prep.url, prep.method, prep.body, prep.headers))?, false)?
+    }
+    http_call(final.method, final.url, final.headers, final.body, timeout_ms)?
+}
+
+pub fn body_json(reply: HttpReply, method: str, path: str, signed: bool) -> std.json.Value fails { Error } {
+    if reply.status < 200 || reply.status >= 300 {
+        fail Error.Http { message: "$method $path HTTP ${reply.status}：${reply.body.trim().clone()}" }
+    }
+    if reply.body.trim().is_empty() {
+        let hint = if signed { "（通常是缺少应用级签名头，或设备指纹与签名器不一致）" } else { "" }
+        fail Error.Http { message: "$method $path returned empty body$hint" }
+    }
+    std.json.Value.parse(reply.body) catch { _ => fail Error.Http { message: "$method $path 返回的 JSON 无法解析。" } }
+}
+
+/// GET a PC App endpoint with common query parameters and extra repeated parameters.
+pub fn pc_get_json(c: Client, path: str, extra: [(str, str)]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let prep = prepare_pc_get(c, path, extra)
+    let reply = send_prepared(c, prep, if c.http_timeout_ms > 0 { c.http_timeout_ms } else { 30000 })?
+    body_json(reply, "GET", path, has_live_signer(c))?
+}
+
+/// POST an exact JSON body to a PC App endpoint. Returns the parsed envelope without
+/// judging business `status_code` (some successful writes omit it).
+pub fn pc_post_json(c: Client, path: str, body: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let prep = prepare_pc_post(c, path, body)
+    let reply = send_prepared(c, prep, if c.http_timeout_ms > 0 { c.http_timeout_ms } else { 30000 })?
+    body_json(reply, "POST", path, has_live_signer(c))?
+}
+
+/// Raw JSON GET (web endpoints) with optional cookie; no App signature.
+pub fn web_get(c: Client, url: str, user_agent: str) -> HttpReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let hs: Vec<Header> = [Header { name: "User-Agent", value: user_agent.clone() }, Header { name: "Accept", value: "application/json, text/javascript" }]
+    if !c.cookie.trim().is_empty() { hs = put_header(hs, "Cookie", c.cookie.trim()) }
+    http_call("GET", url, hs, "", if c.http_timeout_ms > 0 { c.http_timeout_ms } else { 30000 })?
+}
+
+pub fn web_get_body(c: Client, url: str, user_agent: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let r = web_get(c, url, user_agent)?
+    if r.status < 200 || r.status >= 300 { fail Error.Http { message: "HTTP ${r.status} ${endpoint_path(url)}" } }
+    if r.body.is_empty() {
+        let h = r.headers.replace("\r", " ").replace("\n", " | ")
+        fail Error.Http { message: "empty body HTTP ${r.status} ${endpoint_path(url)}: ${h}" }
+    }
+    r.body
+}
