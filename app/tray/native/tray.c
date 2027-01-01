@@ -26,6 +26,7 @@ struct Place {
 #include <shellapi.h>
 #include <dwmapi.h>
 #define COBJMACROS
+#include <dxgi.h>
 #include <objbase.h>
 #include <shobjidl.h>
 #include <stdlib.h>
@@ -424,6 +425,24 @@ uint32_t bl_tray_glass(void) {
     return version && version(&v) == 0 && v.dwBuildNumber >= 22621u ? 1u : 0u;
 }
 
+/* 1 when there is no graphics card: then pkg/ui has the processor draw, which BLOOD_UI_FORCE_WARP tells it to do for a test.
+ * shortcut: a card too old for pkg/ui counts as one, upgrade when pkg/ui says what it draws with. */
+uint32_t bl_tray_soft(void) {
+    IDXGIFactory1 *all = NULL;
+    IDXGIAdapter1 *one = NULL;
+    bool card = false;
+    if (GetEnvironmentVariableA("BLOOD_UI_FORCE_WARP", NULL, 0u) != 0u) return 1u;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&all))) return 0u;
+    for (UINT i = 0u; !card && IDXGIFactory1_EnumAdapters1(all, i, &one) == S_OK; i++) {
+        DXGI_ADAPTER_DESC1 d;
+        /* Microsoft's Basic Render Driver does not always say that it is software. */
+        card = SUCCEEDED(IDXGIAdapter1_GetDesc1(one, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && !(d.VendorId == 0x1414u && d.DeviceId == 0x8Cu);
+        IDXGIAdapter1_Release(one);
+    }
+    IDXGIFactory1_Release(all);
+    return card ? 0u : 1u;
+}
+
 /* Lays acrylic behind the window in place of Mica, or Mica again. */
 void bl_tray_set_acrylic(uint32_t on) {
     acrylic = on != 0u;
@@ -542,6 +561,10 @@ uint32_t bl_tray_away(void) {
 }
 
 uint32_t bl_tray_glass(void) {
+    return 0u;
+}
+
+uint32_t bl_tray_soft(void) {
     return 0u;
 }
 
