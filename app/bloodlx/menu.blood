@@ -56,6 +56,11 @@ pub enum Act {
     Reveal
     /// Its file is looked at for what an encoder left out (ask_origin).
     Judge
+    /// The platform of this number is searched for songs whose words may be the song's; those of the hit of this number are shown from then on; the
+    /// choice is given up.
+    SeekWords(u64)
+    WordsOf(u64)
+    OwnWords
     /// The playlist at this place gets another name, or goes.
     Rename(u64)
     DeleteList(u64)
@@ -82,6 +87,8 @@ pub struct Menu {
     pub sub: Option<u64> = .None
     /// The first entry shown where they are too many for the window: of the open submenu, or of the menu while none is open.
     pub first: u64 = 0
+    /// The platform whose hits it waits for (begin_hits), else "".
+    pub seeks: str = ""
     /// The wait after which the submenu of the lit entry opens, or another one closes.
     pub wait: u64 = 0
 }
@@ -146,6 +153,19 @@ priv fn step_of(s: State, up: bool) -> Option<(u64, u64)> {
     .None
 }
 
+/// 「更换歌词」 of the song that plays, when it has no words in its file or beside it. The name of a song on the user's own server is asked of nobody.
+priv fn words_entry(s: State, track: Track) -> Vec<Entry> {
+    let key = song_key(track)
+    if key.is_empty() || key != s.lrc_key || s.lrc_local || track.source == "webdav" { return [] }
+    let seek: Vec<Entry> = []
+    for i in 0..8 {
+        let name = platform_label(platform_id_at(i), s.lang)
+        if has_extras(platform_id_at(i)) { seek.push(entry(t(s.lang, "在${name}找", "Search $name"), .SeekWords(i))) }
+    }
+    let own: Vec<Entry> = if s.picks.contains(key) { [entry(t(s.lang, "恢复自动匹配", "Match automatically again"), .OwnWords)] } else { [] }
+    [Entry { words: t(s.lang, "更换歌词", "Change the lyrics"), more: joined([seek, own]) }]
+}
+
 /// The menu of one song.
 priv fn song_entries(s: State) -> Vec<Entry> {
     let l = s.lang
@@ -169,6 +189,7 @@ priv fn song_entries(s: State) -> Vec<Entry> {
         about.push(Entry { words: look, more })
     }
     if !track.album.trim().is_empty() { about.push(entry(t(l, "查看专辑", "Go to album"), .Album)) }
+    for e in words_entry(s, track) { about.push(e.clone()) }
     let lists: Vec<Entry> = [Entry { words: t(l, "添加到歌单", "Add to playlist"), more: list_entries(s) }]
     if from is .Mine(_) {
         lists.push(entry(t(l, "上移", "Move up"), .MoveUp, step_of(s, true) is .Some(_)))
@@ -223,8 +244,8 @@ pub fn open_list_menu(mut s: State, k: u64, x: f32, y: f32) {
 /// The playlists the bar's button offers for the songs ticked, at the button.
 pub fn open_lists(mut s: State, at: ui.Rect) { open_menu(mut s, at, list_entries(s)) }
 
-priv fn open_menu(mut s: State, at: ui.Rect, move entries: Vec<Entry>) {
-    s.layers.menu = .Some(Menu { at, entries })
+priv fn open_menu(mut s: State, at: ui.Rect, move entries: Vec<Entry>, seeks: str = "") {
+    s.layers.menu = .Some(Menu { at, entries, seeks: seeks.clone() })
     s.layers.errands.push(.Focus(menu_id(false)))
 }
 
@@ -345,25 +366,41 @@ pub fn take_menu(mut s: State, msg: MenuMsg) needs { playback.Native } {
             if m.open is .None { m.lit = row } else { m.sub = row }
         }
         .Open(i) => m.unfold(.Some(i))
-        .Do(act) => {
-            shut(mut s)
-            do_act(mut s, act)
-            return
-        }
+        .Do(act) => return act_of_menu(mut s, m, act)
         .Key(key, win_h) => {
             s.layers.keyed = true
             if key is .Escape && m.open is .None { return shut(mut s) }
-            if key is .Enter && m.chosen() is .Some(act) {
-                shut(mut s)
-                do_act(mut s, act)
-                return
-            }
+            if key is .Enter && m.chosen() is .Some(act) { return act_of_menu(mut s, m, act) }
             m.press(key, win_h)
             let row = if m.sub is .Some(i) { ui.Id.index(menu_id(true).child("row"), i) } else { ui.Id.index(menu_id(false).child("row"), m.lit ?? 0) }
             s.layers.errands.push(.Focus(row))
         }
     }
     s.layers.menu = .Some(m)
+}
+
+/// Closes the menu and does what its entry says. A search opens it again at its place, for what it finds.
+priv fn act_of_menu(mut s: State, m: Menu, act: Act) needs { playback.Native } {
+    shut(mut s)
+    do_act(mut s, act)
+    if act is .SeekWords(i) {
+        open_menu(mut s, m.at, [Entry { words: t(s.lang, "正在搜索…", "Searching…"), on: false }], platform_id_at(i))
+    }
+}
+
+/// The menu that waited for them offers the songs found, ten at most; without one it says `why`.
+pub fn show_hits(mut s: State, hits: Vec<Track>, why: str) {
+    let .Some(m) = s.layers.menu.clone() else { return }
+    s.word_hits = hits.slice(0, std.num.min(hits.len(), 10)).clone()
+    let list: Vec<Entry> = []
+    for i in 0..s.word_hits.len() {
+        let hit = s.word_hits[i].clone()
+        let parts: Vec<str> = []
+        for part in [hit.name, hit.singer, if hit.interval_ms == 0 { "" } else { clock(hit.interval_ms) }] { if !part.trim().is_empty() { parts.push(part.trim().clone()) } }
+        list.push(entry(std.text.join(parts, " · "), .WordsOf(i)))
+    }
+    if list.is_empty() { list.push(Entry { words: why.clone(), on: false }) }
+    s.layers.menu = .Some(Menu { at: m.at, entries: list })
 }
 
 /// The entries of the open submenu.
@@ -658,6 +695,16 @@ pub fn do_act(mut s: State, act: Act) needs { playback.Native } {
         .Drop => if s.layers.from is .Queue(i) && s.queue.tracks.get_cloned(i) is .Some(track) && track.id == songs[0].id { drop_queued(mut s, i) }
         .Reveal => s.layers.errands.push(.Show(songs[0].path.clone()))
         .Judge => ask_origin(mut s, songs[0])
+        // The menu that opens now has it begin.
+        .SeekWords(_) => {}
+        .WordsOf(i) => if s.word_hits.get_cloned(i) is .Some(hit) {
+            s.picks.insert(song_key(songs[0]), hit)
+            new_words(mut s, song_key(songs[0]))
+        }
+        .OwnWords => {
+            let _ = s.picks.remove(song_key(songs[0]))
+            new_words(mut s, song_key(songs[0]))
+        }
         .Rename(k) => open_question(mut s, .Rename(k))
         .DeleteList(k) => open_question(mut s, .DeleteList(k))
     }

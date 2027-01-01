@@ -1,0 +1,148 @@
+/// What happened while songs were fetched and played, for whoever looks into a fault: a text file for each start, in the folder of the settings. It is
+/// sent nowhere. It names songs by their platform and number, and holds no address beyond its server, no name of a file and no key (log_safe).
+namespace bloodlx
+
+/// No file gets longer than this.
+priv const LOG_MAX: u64 = 1_000_000
+/// The files of older days are deleted at the next start.
+priv const LOG_DAYS: i64 = 7
+
+pub struct Log {
+    /// The lines since the window last wrote them (write_log), the file they go to, "" before the first, and how long it is.
+    pub lines: Vec<str> = []
+    pub file: str = ""
+    size: u64 = 0
+}
+
+/// Keeps `words` as a line of the log. The window writes it, with the time, before the next picture.
+pub fn log_line(mut s: State, words: str) { if s.log.lines.len() < 200 { s.log.lines.push(log_safe(words)) } }
+
+/// What the log calls `tr`: the platform and the song's number there. Of a file of the user's own it says only what kind it is.
+pub fn log_name(s: State, tr: Track) -> str {
+    if is_platform(tr.source) { return tr.id.clone() }
+    let file = if tr.path.is_empty() { tr.id.clone() } else { tr.path.clone() }
+    let dot = match try file.rfind(".") { .Ok(i) => i, .Err(_) => file.len() }
+    let kind = file[dot..file.len()].clone()
+    for i in 0..kind.len() { if kind.len() > 5 || !log_code(kind.byte(i)) { kind = ""; break } }
+    "${if tr.source == "webdav" { t(s.lang, "网盘歌曲", "song of the server") } else { t(s.lang, "本地歌曲", "local song") }}$kind"
+}
+
+/// `words` as others may read them: of an address only the server is left, of a path nothing, nor of what follows an equals sign or the name of a
+/// secret, nor of a word as long as a key is. A source's script may say anything when it fails.
+pub fn log_safe(words: str) -> str {
+    let (text, out) = ("", "")
+    for c: u32 in words[0..words.floor_char_boundary(std.num.min(words.len(), 600))].chars() { text.push(if c < 32 { " " } else { std.text.from_scalar(c) }) }
+    let at: u64 = 0
+    // Whether the name of a secret was the last word, and whether a colon or an equals sign came after it, so that its value is next.
+    let (secret, due) = (false, false)
+    while at < text.len() {
+        let end = at
+        let code = log_code(text.byte(at))
+        while end < text.len() && log_code(text.byte(end)) == code { end += 1 }
+        if due {
+            end = at
+            while end < text.len() && log_gap(text.byte(end)) { end += 1 }
+            out.push(text[at..end])
+            at = end
+            end = log_end(text, at)
+            let value = std.text.lower(text[at..end])
+            if at < end { out.push("…") }
+            at = end
+            due = value == "bearer" || value == "basic"
+            continue
+        }
+        if !code {
+            out.push(text[at..end])
+            at = end
+            continue
+        }
+        // An address, or a value behind its name, can hold letters beyond ASCII, brackets and commas: it goes on to the next space or quote.
+        let names = log_secret(text[at..end])
+        if end - at > 1 && (names && text[at..end].contains(":") || text[at..end].contains("=") || text[at..end].contains("://")) { end = log_end(text, at) }
+        let run = text[at..end].clone()
+        at = end
+        // What stands between a name and its value.
+        if run == ":" || run == "=" {
+            out.push(run)
+            due = secret
+            secret = false
+            continue
+        }
+        let (equals, site) = (run.find_from("=", 0) ?? run.len(), run.find_from("://", 0) ?? run.len())
+        if equals < run.len() && equals < site {
+            out.push("${run[0..equals]}=…")
+            // A path can have spaces in it, so nothing after it is kept either.
+            if run.contains("=/") || run.contains("file:") || run.contains("\\") { return out }
+        } else if site < run.len() && !log_secret(run[0..site]) {
+            let host = run[site + 3..run.len()].clone()
+            let stop = host.len()
+            for mark in ["/", "?", "#"] { stop = std.num.min(stop, host.find_from(mark, 0) ?? stop) }
+            let from = match try host[0..stop].rfind("@") { .Ok(i) => i + 1, .Err(_) => 0 }
+            // Without its port, which could be the half of a password that has a slash in it.
+            let server = host[from..stop].clone()
+            out.push("${run[0..site]}://${server[0..server.find_from(":", 0) ?? server.len()]}${if stop < host.len() { "/…" } else { "" }}")
+            if stop == 0 { return out }
+        } else if run.len() > 1 && (run.starts_with("/") || run.starts_with("~/") || run.contains(":/")) || run.contains("\\") {
+            out.push("…")
+            return out
+        } else if secret || run.len() >= 24 {
+            out.push("…")
+            names = secret && (std.text.lower(run) == "bearer" || std.text.lower(run) == "basic")
+        } else if names && (run.find_from(":", 0) ?? run.len()) + 1 < run.len() {
+            out.push("${run[0..run.find_from(":", 0) ?? 0]}:…")
+            names = false
+        } else {
+            out.push(run)
+            due = names && run.ends_with(":")
+        }
+        secret = names && !due
+    }
+    out
+}
+
+/// Where the word at `at` ends: at the next space or quote.
+priv fn log_end(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && !log_gap(text.byte(end)) { end += 1 }
+    end
+}
+
+priv fn log_gap(b: u8) -> bool { b == ' ' || b == '"' || b == '<' || b == '>' }
+
+/// Whether a byte can stand inside an address, a path or a key: what is no space, no bracket, no quote, no comma and no letter beyond ASCII.
+priv fn log_code(b: u8) -> bool {
+    if b <= 32 || b >= 127 { return false }
+    !(b == '"' || b == '\'' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '<' || b == '>' || b == ',' || b == ';')
+}
+
+priv fn log_secret(run: str) -> bool {
+    let low = std.text.lower(run)
+    for name in ["key", "token", "pass", "auth", "cookie", "secret", "sign", "session", "bearer"] { if low.contains(name) { return true } }
+    false
+}
+
+/// Writes the lines there are into the log of this start in `dir`, each with the time to a thousandth of a second, by which tools/windows-start tells how
+/// long a song took to start. The first makes the file, and deletes those of more than a week ago.
+/// A log that cannot be written is left out without a word.
+pub fn write_log(mut log: Log, dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    if log.lines.is_empty() { return }
+    let lines = std.mem.take(mut log.lines)
+    let told = try std.time.local(std.sys.Clock.wall())
+    let now = match told { .Ok(at) => at, .Err(_) => std.time.utc(std.sys.Clock.wall()) }
+    if log.file.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return }
+        let least = "BloodLX-${std.time.format_date(std.time.add_days(now.date, 0 - LOG_DAYS))}"
+        if (try std.sys.Fs.list(dir)) is .Ok(files) {
+            for f in files { if f.name.starts_with("BloodLX-") && f.name.ends_with(".log") && f.name < least { let _ = try std.sys.Fs.remove(std.path.join(dir, f.name)) } }
+        }
+        log.file = std.path.join(dir, "BloodLX-${std.time.format_civil(now, "%Y-%m-%d-%H%M%S")}.log")
+    }
+    let body = ""
+    let ms = "${now.time.nano / 1_000_000 + 1000}"
+    for line in lines { body.push("${std.time.format_civil(now, "%H:%M:%S")}.${ms[1..4]} $line\n") }
+    if log.size + body.len() > LOG_MAX { return }
+    log.size += body.len()
+    let .Ok(fd) = try std.sys.Fs.open(log.file, .Append) else { return }
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(body))
+    std.sys.Fs.close_quiet(move fd)
+}

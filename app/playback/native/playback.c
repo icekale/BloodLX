@@ -612,6 +612,8 @@ static void bl_pb_write_out(void *out, const float *in, ma_uint32 frames, ma_for
 #define BL_PB_SCRATCH 1024 /* frames rendered per step inside the device callback */
 #define BL_PB_BANDS 10
 #define BL_PB_EQ_MAX_DB 12.0f
+#define BL_PB_LIMIT 0.94406f      /* -0.5 dB of full scale */
+#define BL_PB_LIMIT_BACK_S 0.080  /* how long the limiter takes to let go */
 static const double BL_PB_BAND_HZ[BL_PB_BANDS] = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
 
 typedef struct {
@@ -631,6 +633,7 @@ typedef struct {
     int32_t coef_cdb[BL_PB_BANDS];
     double coef[BL_PB_BANDS][5];                   /* b0 b1 b2 -a1 -a2, normalised */
     double eq_st[BL_PB_BANDS][BL_PB_CHANNELS][4];  /* x1 x2 y1 y2 per channel */
+    float limit_gain;                              /* what the limiter turns the sound down to, 1 when it does not */
 } bl_pb_engine;
 
 /* Peaking bands from the RBJ cookbook, Q √2 (an octave wide), at the centres below. */
@@ -658,11 +661,30 @@ static void bl_pb_eq_refresh(bl_pb_engine *e) {
     e->coef_gen = gen;
 }
 
-/* Runs the ten bands over `frames` interleaved stereo frames in place, one band after another. */
+/* Keeps what the bands made louder than full scale from being cut off, which crackles: both channels are turned down at once, as far as the louder
+ * one needs, and come back over some 80 ms. Ported from the limiter of NonsPlayer (see NOTICE).
+ * Copyright (C) 2026-2027 Miaoyww; GPL-3.0. */
+static void bl_pb_limit(bl_pb_engine *e, float *buf, size_t frames) {
+    const float stay = (float)exp(-1.0 / (BL_PB_LIMIT_BACK_S * ma_engine_get_sample_rate(&e->engine)));
+    float gain = e->limit_gain;
+    for (size_t k = 0; k < frames; k++) {
+        float *s = &buf[k * BL_PB_CHANNELS];
+        float peak = fmaxf(fabsf(s[0]), fabsf(s[1]));
+        float want = peak > BL_PB_LIMIT ? BL_PB_LIMIT / peak : 1.0f;
+        gain = want < gain ? want : stay * gain + (1.0f - stay) * want;
+        s[0] *= gain;
+        s[1] *= gain;
+    }
+    e->limit_gain = gain;
+}
+
+/* Runs the ten bands over `frames` interleaved stereo frames in place, one band after another, and the limiter when any does something. */
 static void bl_pb_eq_apply(bl_pb_engine *e, float *buf, size_t frames) {
     bl_pb_eq_refresh(e);
+    int flat = 1;
     for (int b = 0; b < BL_PB_BANDS; b++) {
         if (e->coef_cdb[b] == 0) continue;
+        flat = 0;
         const double *c = e->coef[b];
         for (int ch = 0; ch < BL_PB_CHANNELS; ch++) {
             double *st = e->eq_st[b][ch];
@@ -678,6 +700,8 @@ static void bl_pb_eq_apply(bl_pb_engine *e, float *buf, size_t frames) {
             }
         }
     }
+    if (flat) e->limit_gain = 1.0f;
+    else bl_pb_limit(e, buf, frames);
 }
 
 static bl_pb_engine *bl_pb_engine_of(uint64_t h) { return (bl_pb_engine *)(uintptr_t)h; }
@@ -772,6 +796,7 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
     const ma_device_id *id = output_len > 0 ? &chosen : NULL;
     bl_pb_engine *e = (bl_pb_engine *)calloc(1, sizeof *e);
     if (e == NULL) return MA_OUT_OF_MEMORY;
+    e->limit_gain = 1.0f;
     if (!device) {
         if (rate == 0) {
             free(e);

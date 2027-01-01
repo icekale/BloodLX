@@ -678,6 +678,38 @@ test "Soda's translation goes to the line it belongs to, although its stamps are
     assert lines[0].translation == "若是梦" && lines[1].translation == "" && lines[2].translation == "至今"
 }
 
+test "a line that is to start beyond all time is left out, and the one after it stays" {
+    for start in ["18446744073709551615", "18446744073709551616", "1000000000"] {
+        assert soda_lyric_lrcs("[${start},1]<0,1,0>x\n[1000,500]<0,500,0>la") == ("[00:01.000]la", "[00:01.000]<0,500>la")
+        assert soda_lyric_lrcs(netease_timed("[${start},1](${start},1,0)x\n[1000,500](1000,500,0)la")) == ("[00:01.000]la", "[00:01.000]<0,500>la")
+    }
+}
+
+test "NetEase's words come with the times of the words and the translation, without the lines that name who wrote the song" {
+    let yrc = "{\\\"t\\\":0,\\\"c\\\":[{\\\"tx\\\":\\\"作词: \\\"}]}\\n[2730,1500](2730,300,0)I (3030,200,0)found (3230,0,0)(oh)\\n[10320,900](10000,300,0)夢(10620,200,0)は"
+    let lrc = "{\\\"t\\\":0}\\n[00:02.83]I found (oh)\\n[00:10.40]夢は"
+    let old = "\"lrc\":{\"lyric\":\"${lrc}\"},\"tlyric\":{\"lyric\":\"[00:02.830]我找到\\n[00:05.00]多余\"}"
+    let l = netease_lyric_of("{$old,\"yrc\":{\"lyric\":\"${yrc}\"},\"ytlrc\":{\"lyric\":\"[00:02.730]我找到了\"}}") ?? lxsdk.Lyric { text: "", translated: "", words: "" }
+    let lines = online_lines(l.text, l.translated, l.words)
+    assert lines.len() == 2 && lines[0].start == 2730 && lines[0].text == "I found (oh)" && lines[0].translation == "我找到了"
+    assert lines[0].words.len() == 3 && lines[0].words[1] == (LrcWord { from: 2, to: 7, start: 3030, end: 3230 })
+    // A word that begins before its line begins with it.
+    assert lines[1].text == "夢は" && lines[1].words[0].start == 10320 && lines[1].words[1] == (LrcWord { from: 3, to: 6, start: 10620, end: 10820 })
+
+    // Most songs have the times of the lines only. They are paired with their own translation, and what is saved as a file has no JSON in it.
+    let l = netease_lyric_of("{$old}") ?? lxsdk.Lyric { text: "", translated: "", words: "" }
+    let lines = online_lines(l.text, l.translated, l.words)
+    assert lines.len() == 2 && lines[0].start == 2830 && lines[0].translation == "我找到" && lines[0].words.is_empty() && !l.text.contains("{")
+
+    // Nobody sings on the first. The words of the others NetEase does not have, so they are looked for elsewhere.
+    assert netease_lyric_of("{\"pureMusic\":true,\"lrc\":{\"lyric\":\"[00:05.00]纯音乐，请欣赏\"}}") is .Some(l) && l.text.is_empty()
+    for body in ["{\"uncollected\":true,\"lrc\":{\"lyric\":\"[00:00.00]暂无歌词\"}}", "{\"lrc\":{\"lyric\":\"\"}}", "{\"code\":-460}", "no json"] {
+        assert netease_lyric_of(body) is .None
+    }
+    assert lyric_page("wy", "460043703").contains("id=460043703&") && lyric_page("qs", "7654496187366426641") == soda_seo_request("7654496187366426641")
+    assert lyric_page("wy", "1&x=2") == "" && lyric_page("kw", "1") == ""
+}
+
 test "Soda's playlist answer gives its head and its distinct tracks only" {
     let body = "{\"playlist\":{\"title\":\"我的歌单\",\"owner\":{\"nickname\":\"小明\"},\"desc\":\"简介\",\"count_tracks\":2,\"url_cover\":{\"template_prefix\":\"tplv-b8\",\"uri\":\"tos/a1\",\"urls\":[\"https://p3.example/img/\"]}},\"media_resources\":[{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000,\"artists\":[{\"name\":\"甲\"}]}}}},{\"type\":\"video\",\"entity\":{}},{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000}}}}]}"
     assert soda_playlist_songs(body).len() == 1 && soda_playlist_songs(body)[0].songmid == "7654496187366426641"

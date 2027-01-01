@@ -566,6 +566,8 @@ test "an offline engine keeps its engine for a song, and is never exclusive" {
 /// The sine is steady at 62 Hz, so the band at 62 Hz is what changes its level.
 priv fn tone_energy(band: u64, db: f32, blocks: u64) -> f64 needs { playback.Native } fails { playback.Error } {
     let e = Engine.offline(44100)?
+    // Soft enough that the limiter has nothing to do.
+    e.set_volume(0.2)?
     if band < 10 { e.set_eq(band, db)? }
     let s = Sound.open(e, fixture("sine62.wav"))?
     s.play()?
@@ -598,6 +600,31 @@ test "a flat equalizer leaves the song as it was, a boost at 62 Hz is louder, a 
         // The bounds sit at about 10 dB and -10 dB, which leaves room for the filter to settle.
         assert tone_energy(1, 12.0, 40)? > low * 10.0
         assert tone_energy(1, -12.0, 40)? < low * 0.1
+    }
+}
+
+/// The loudest sample of the sine with the band at 62 Hz at `db`, on an engine at `volume`.
+priv fn tone_peak(db: f32, volume: f32) -> f32 needs { playback.Native } fails { playback.Error } {
+    let e = Engine.offline(44100)?
+    e.set_volume(volume)?
+    e.set_eq(1, db)?
+    let s = Sound.open(e, fixture("sine62.wav"))?
+    s.play()?
+    let most: f32 = 0.0
+    for x in heard(e, 40)? { most = std.num.max(most, std.f32.abs(x)) }
+    s.close()
+    e.close()
+    most
+}
+
+test "what the equalizer makes louder stays below full scale, and is not turned down where there is room for it" {
+    provide { playback.Native } {
+        // The sine is at half of full scale, so four times that would be cut off.
+        assert tone_peak(0.0, 1.0)? > 0.49
+        let most = tone_peak(12.0, 1.0)?
+        assert most > 0.9 && most < 0.9441
+        let (low, high) = (tone_peak(0.0, 0.2)?, tone_peak(12.0, 0.2)?)
+        assert high > low * 3.8 && high < low * 4.2
     }
 }
 
