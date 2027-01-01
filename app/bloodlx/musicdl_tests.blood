@@ -493,30 +493,37 @@ test "a song is asked of its own site only with the id that site takes, and JOOX
 }
 
 @tag("sdk-engine")
-test "a song its platform gives no address for says so in Lilt's words when it plays, and names the platform when it is downloaded" {
+test "a song its platform gives no address for says so in Lilt's words when it plays, and names the platform when it is downloaded; Kugou asked too often says that" {
     provide { lxsdk.Native } {
         provide { playback.Native } {
             provide { std.sys.Host } {
                 let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
                 defer std.sys.Net.close_quiet(move door)
-                for saving in [false, true] {
-                    let song = builtin_song("tx", "0023kJ2p0xKlZt", "", "only for members")
+                let often = "{\"errcode\":1002,\"status\":0,\"error\":\"您操作太频繁了，请稍后再试\"}"
+                for (platform, answer, saving, says) in [
+                    ("tx", "{}", false, "这首歌暂时无法播放，可能需要购买单曲或开通会员")
+                    ("tx", "{}", true, "QQ音乐 没有这首歌的播放地址")
+                    ("kg", "{\"errcode\":0,\"status\":0,\"error\":\"需要付费\"}", false, "这首歌暂时无法播放，可能需要购买单曲或开通会员")
+                    ("kg", often.clone(), false, "播放失败（取地址）：酷狗：您操作太频繁了，请稍后再试")
+                    ("kg", often, true, "下载失败（取地址）：酷狗：您操作太频繁了，请稍后再试")
+                ] {
+                    let song = builtin_song(platform, "0023kJ2p0xKlZt", "", "only for members")
                     let s = State { job: 27, play_hit: .Some(song.clone()), saving, queue: Queue { tracks: [track_of_song(song.clone())], at: .Some(0) }, replay: .Some(0) }
                     if saving { s.downloads = [Task { track: track_of_song(song), state: .Running }] }
                     assert lxsdk.begin_fetch("http://127.0.0.1:${std.sys.Net.local_port(door)?}/link")
                     let peer = std.sys.Net.accept(door)?
                     defer std.sys.Net.close_quiet(move peer)
                     let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
-                    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}"))?
+                    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${answer.len()}\r\n\r\n$answer"))?
                     for _ in 0..600 {
                         if poll_sources(mut s) { break }
                         playback.sleep_ms(10)
                     }
                     assert s.job == 0
                     if saving {
-                        assert s.downloads[0].state is .Failed && s.downloads[0].why.contains("QQ音乐 没有这首歌的播放地址")
+                        assert s.downloads[0].state is .Failed && s.downloads[0].why.contains(says)
                     } else {
-                        assert s.problem == "这首歌暂时无法播放，可能需要购买单曲或开通会员"
+                        assert s.problem == says
                     }
                 }
             }

@@ -514,6 +514,15 @@ pub fn kugou_link_of(body: str) -> str {
     lxsdk.text_of(doc, "url")
 }
 
+/// What Kugou says when it is asked too often (errcode 1002), which tells nothing about the song; "" for every other answer.
+priv fn kugou_refusal(body: str) -> str {
+    let doc = match try std.json.decode_value_bytes(std.bytes.of_str(body), 16) {
+        .Ok(d) => d
+        .Err(_) => return ""
+    }
+    if lxsdk.text_of(doc, "errcode") == "1002" { lxsdk.text_of(doc, "error") } else { "" }
+}
+
 /// The address that asks QQ Music for the play address of song `mid` as its 128 kbps MP3, with the request JSON in `data` (QQ's vkey
 /// module, GetVkeyServer/CgiGetVkey); qq_link_of reads its answer.
 /// shortcut: only the 128 kbps MP3 is asked, since QQ's 320 kbps (M800) and FLAC (F000) files gave no address in a live check; a fixed guid stands for the device, as Kuwo's fixed user does; upgrade when a song with those files is checked.
@@ -593,7 +602,9 @@ priv fn poll_builtin(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
                 .Some(h) => h.platform.clone()
                 .None => ""
             }
-            let link = builtin_link_of(platform.clone(), body ?? "")
+            let link = builtin_link_of(platform.clone(), body.clone() ?? "")
+            let refusal = if platform == "kg" { kugou_refusal(body ?? "") } else { "" }
+            if !refusal.is_empty() { return attempt_failed(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "酷狗：$refusal", "Kugou: $refusal")) }
             if link.is_empty() && play_runs(s) && s.play_fails.is_empty() { return give_up(mut s, t(s.lang, "这首歌暂时无法播放，可能需要购买单曲或开通会员", "This song can't be played right now. It may need a purchase or a membership.")) }
             if link.is_empty() { return attempt_failed(mut s, t(s.lang, "取地址", "Get address"), t(s.lang, "${platform_label(platform, s.lang)} 没有这首歌的播放地址。", "${platform_label(platform, s.lang)} has no play address for this song.")) }
             fetch_link(mut s, link)
