@@ -1115,24 +1115,31 @@ static const char *lx_fetch(const char *url) {
     return g_out;
 }
 
+/* How many bytes the file has whose headers curl writes to `path`; 0 while that is not known. */
+static int64_t head_length(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char line[1024];
+    int64_t length = 0;
+    int found = 0; /* an address that leads to another one answers first, and its own length is not the file's */
+    while (fgets(line, sizeof line, f)) {
+        for (char *k = line; *k; k++) *k = (char)tolower((unsigned char)*k);
+        /* curl may be writing the last line just now, and after its body a server can add lines that curl does not check */
+        long long n = strncmp(line, "content-length:", 15) == 0 && strchr(line, '\n') ? atoll(line + 15) : 0;
+        if (strncmp(line, "http/", 5) == 0) found = strstr(line, " 200") != NULL;
+        else if (found && n > 0 && n <= 209715200) length = n;
+    }
+    fclose(f);
+    return length;
+}
+
 /* How many bytes of the download running now have come, or with `whole` how many it has; 0 while that is not known. The numbers stay when it
  * ends, until the next request starts. */
 int64_t lx_fetched(int32_t whole) {
     JOB_LOCK();
-    FILE *f = !fetch_file[0] || (whole && fetch_whole) ? NULL : fopen(whole ? fetch_head : fetch_file, "rb");
-    if (f && whole) {
-        char line[1024];
-        int found = 0; /* an address that leads to another one answers first, and its own length is not the file's */
-        while (fgets(line, sizeof line, f)) {
-            for (char *k = line; *k; k++) *k = (char)tolower((unsigned char)*k);
-            /* curl may be writing the last line just now, and after its body a server can add lines that curl does not check */
-            long long n = strncmp(line, "content-length:", 15) == 0 && strchr(line, '\n') ? atoll(line + 15) : 0;
-            if (strncmp(line, "http/", 5) == 0) found = strstr(line, " 200") != NULL;
-            else if (found && n > 0 && n <= 209715200) fetch_whole = n;
-        }
-    } else if (f && fseek(f, 0, SEEK_END) == 0) {
-        fetch_got = ftell(f);
-    }
+    FILE *f = !fetch_file[0] || whole ? NULL : fopen(fetch_file, "rb");
+    if (fetch_file[0] && whole && !fetch_whole) fetch_whole = head_length(fetch_head);
+    if (f && fseek(f, 0, SEEK_END) == 0) fetch_got = ftell(f);
     if (f) fclose(f);
     int64_t n = whole ? fetch_whole : fetch_got;
     JOB_UNLOCK();
@@ -1161,7 +1168,8 @@ struct job {
     int op;
     char *a;
     char *b;
-    size_t len; /* of b, when it is a list of pictures */
+    size_t len; /* of b, when it is a list of pictures or a song */
+    struct song *song;
 };
 
 static const char *run_job(int op, const char *a, const char *b) {
@@ -1347,4 +1355,121 @@ int32_t lx_pics_poll(void) {
 /* Ends the batch running now, if any, and returns at once: poll says when it has ended. */
 void lx_pics_stop(void) {
     pics_stop = 1;
+}
+
+/* ---- the song that plays, beside both -----------------------------------------
+ * It is played while it comes, so it must not wait for the words or the covers, nor they for it. Each download is an object of its own: a new
+ * song starts at once, while the curl of the one before still ends. */
+struct song {
+    _Atomic int stop;   /* nobody wants it any more */
+    _Atomic int result; /* -1 while it runs, then curl's exit code, 0 when the file is whole */
+    _Atomic int owners; /* the thread and the caller: the last one frees it */
+    int64_t whole;      /* under the lock, as `head` */
+    char head[512];     /* the file of its headers, "" when there is none */
+};
+
+static void song_release(struct song *s) {
+    if (--s->owners == 0) free(s);
+}
+
+/* Deletes the file `name` of the folder `dir`, which is UTF-8. A player may still have it open. */
+static void remove_in(const char *dir, const char *name) {
+    size_t n = strlen(dir) + strlen(name) + 2;
+    char *path = malloc(n);
+    if (!path) return;
+    snprintf(path, n, "%s/%s", dir, name);
+#if defined(_WIN32)
+    wchar_t *wide = malloc(n * sizeof *wide);
+    if (wide && MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)n)) DeleteFileW(wide);
+    free(wide);
+#else
+    unlink(path);
+#endif
+    free(path);
+}
+
+/* A line that breaks is taken up again where it broke, three times at most, so the song plays on: the server sends the rest when it can. A file
+ * that does not become whole is deleted. */
+static void song_run(struct job *j) {
+    struct song *s = j->song;
+    const char *name = j->b + strlen(j->b) + 1;
+    char cfg[512], none[1];
+    int rc = -1;
+    if (url_config(cfg, sizeof cfg, j->b, j->len) == 0) {
+        /* A server that sends nothing for 20 seconds is given up. The last two are for the later runs only. */
+        char *argv[] = {"curl", "-gfsSL", "--connect-timeout", "10", "--speed-time", "20", "--max-time", "3600", "--max-filesize", "209715200",
+                        "-D", s->head, "-K", cfg, NULL, "-", NULL};
+        for (int i = 0; i < 4 && !s->stop; i++) {
+            rc = run_curl(argv, none, sizeof none, j->a, &s->stop);
+            JOB_LOCK();
+            if (!s->whole) s->whole = head_length(s->head);
+            int64_t whole = s->whole;
+            JOB_UNLOCK();
+            /* 6, 7, 28, 35, 52 and 56 are a line that fails, 18 is one that ends early. */
+            if (!whole || !(rc == 6 || rc == 7 || rc == 18 || rc == 28 || rc == 35 || rc == 52 || rc == 56)) break;
+            argv[14] = "-C";
+            sleep_ms(300);
+        }
+        lx_remove(cfg);
+    }
+    JOB_LOCK();
+    lx_remove(s->head);
+    s->head[0] = 0;
+    JOB_UNLOCK();
+    if (s->stop || rc != 0) {
+        remove_in(j->a, name);
+        if (rc <= 0) rc = 1000;
+    }
+    s->result = rc;
+    song_release(s);
+}
+
+/* Starts downloading a song; `what` is `address NUL file name NUL`, the name in ASCII, and the file goes into the folder dir, as in
+ * lx_pics_start. Returns its handle, for lx_song_end, or 0 when it could not start. */
+uint64_t lx_song_start(const char *dir, const uint8_t *what, size_t len) {
+    struct song *s = calloc(1, sizeof *s);
+    struct job *j = calloc(1, sizeof *j);
+    if (s && j) {
+        j->run = song_run;
+        j->song = s;
+        j->a = strdup(dir);
+        j->b = malloc(len + 2);
+        j->len = len;
+        s->result = -1;
+        s->owners = 2;
+    }
+    if (!s || !j || !j->a || !j->b || make_temp(s->head, sizeof s->head) != 0) {
+        if (j) job_free(j);
+        free(s);
+        return 0;
+    }
+    memcpy(j->b, what, len);
+    j->b[len] = j->b[len + 1] = 0;
+    if (job_thread(j) != 0) {
+        lx_remove(s->head);
+        job_free(j);
+        free(s);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)s;
+}
+
+/* -1 while it runs, 0 when the file is whole, else what went wrong: curl's exit code, or 1000 for anything else. */
+int32_t lx_song_poll(uint64_t song) { return ((struct song *)(uintptr_t)song)->result; }
+
+/* How many bytes the file will have; 0 while that is not known. */
+int64_t lx_song_whole(uint64_t song) {
+    struct song *s = (struct song *)(uintptr_t)song;
+    JOB_LOCK();
+    if (!s->whole && s->head[0]) s->whole = head_length(s->head);
+    int64_t whole = s->whole;
+    JOB_UNLOCK();
+    return whole;
+}
+
+/* Lets go of it: a download that still runs ends, and its file is deleted soon after. The handle is no longer valid. */
+void lx_song_end(uint64_t song) {
+    struct song *s = (struct song *)(uintptr_t)song;
+    s->stop = 1;
+    song_release(s);
 }

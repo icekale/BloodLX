@@ -1,0 +1,101 @@
+namespace lxsdk
+
+priv fn part(len: u64, from: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in from..from + len { out.push((i * 7 % 251).to_u8()) }
+    out
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.len
+        .Err(_) => 0
+    }
+}
+
+/// Takes one request, answers it with `head` and `body`, and hangs up. Returns what was asked.
+priv fn serve(door: std.os.Fd, head: str, body: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move peer)
+    let asked = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut asked)?
+    std.sys.Net.send(peer, std.bytes.of_str(head))?
+    std.sys.Net.send(peer, body)?
+    asked.to_str() ?? ""
+}
+
+test "a song that has no web address does not start" {
+    provide { Native } {
+        for bad in ["", "file:///etc/passwd", "-o x", "http://h/a b"] { assert begin_song("/tmp", bad, "a.part") is .None }
+    }
+}
+
+// The server never answers the SDK's own request, and the song does not wait for it.
+@tag("sdk-engine")
+test "a song can be read while it comes, beside a running request, and a broken line goes on where it broke" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk song 歌 ä")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+        let path = std.path.join(t.path(), "a.part")
+        provide { Native } {
+            assert begin_fetch("$at/other")
+            let other = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move other)
+
+            let .Some(song) = begin_song(t.path(), "$at/a.flac?k=\"1\"", "a.part") else {
+                assert false
+                return
+            }
+            let asked = serve(door, "HTTP/1.1 200 OK\r\nContent-Length: 50000\r\nAccept-Ranges: bytes\r\n\r\n", part(20_000, 0))?
+            assert asked.starts_with("GET /a.flac?k=")
+            while file_len(path) < 20_000 {}
+            assert song.whole() == 50_000 && song.state() is .Coming
+
+            let again = serve(door, "HTTP/1.1 206 Partial Content\r\nContent-Length: 30000\r\nContent-Range: bytes 20000-49999/50000\r\n\r\n", part(30_000, 20_000))?
+            assert again.contains("Range: bytes=20000-")
+            while song.state() is .Coming {}
+            assert song.state() is .Whole && song.whole() == 50_000
+            song.end()
+            assert std.sys.Fs.read(path)? == part(50_000, 0)
+            assert poll_text() is .Pending
+            stop()
+            assert wait_text() is .Failed(_)
+        }
+    }
+}
+
+@tag("sdk-engine")
+test "a song nobody wants any more, and one the server refuses, leave no file, and the next one starts at once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk song")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+        provide { Native } {
+            let .Some(left) = begin_song(t.path(), "$at/a.mp3", "a.part") else {
+                assert false
+                return
+            }
+            let first = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move first)
+            std.sys.Net.send(first, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 50000\r\n\r\n"))?
+            std.sys.Net.send(first, part(20_000, 0))?
+            while file_len(std.path.join(t.path(), "a.part")) < 20_000 {}
+            left.end()
+
+            let .Some(next) = begin_song(t.path(), "$at/b.mp3", "b.part") else {
+                assert false
+                return
+            }
+            let _ = serve(door, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n", std.bytes.of_str("no"))?
+            while next.state() is .Coming {}
+            assert next.state() is .Failed && next.whole() == 0
+            next.end()
+            while !std.sys.Fs.list(t.path())?.is_empty() {}
+        }
+    }
+}
