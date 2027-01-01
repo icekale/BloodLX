@@ -1,0 +1,201 @@
+namespace bloodlx
+
+/// One of the user's computers.
+priv struct Desk { s: State, l: Ledger }
+
+priv fn desk(name: str) -> Desk { Desk { s: State {}, l: Ledger { device: name.clone() } } }
+
+/// The lists of a desk as other computers can have them: each playlist's name and songs.
+priv fn shown(s: State) -> str {
+    let out: Vec<str> = ["love: ${std.text.join(shared_ids(s.loved), " ")}"]
+    for u in s.mine { if !u.id.is_empty() { out.push("${u.name}: ${std.text.join(shared_ids(u.tracks), " ")}") } }
+    out.sort()
+    std.text.join(out, " | ")
+}
+
+/// What a round of sync does, with the other computers' books as they lie on the server.
+priv fn round(mut d: Desk, others: [Vec<Book>], now: u64, first: bool) needs { playback.Native } {
+    if !first { let _ = stamp(mut d.s, mut d.l, now, false) }
+    for b in others { let _ = merge_books(mut d.l, b) }
+    if first { let _ = stamp(mut d.s, mut d.l, now, true) }
+    let _ = apply_ledger(mut d.s, d.l)
+    assert to_lose(d.s, d.l).0 == 0
+    // The lists are now as the ledger says.
+    assert !stamp(mut d.s, mut d.l, now, false)
+}
+
+/// The books as another computer reads them.
+priv fn sent(d: Desk) -> Vec<Book> {
+    let doc: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str("{\"books\":[${books_json(d.l.books)}]}"), 64)
+    books_of(doc ?? std.json.Value.Null)
+}
+
+test "two computers that join keep everything, and lists of one name become one" {
+    provide { playback.Native } {
+        let (a, b) = (desk("a"), desk("b"))
+        a.s.loved = [kw("1"), disk("x.mp3"), kw("2")]
+        a.s.mine = [UserList { name: "跑步", tracks: [kw("3"), kw("4")] }, UserList { name: "本机", tracks: [disk("y.mp3")] }]
+        b.s.loved = [kw("2"), kw("5")]
+        b.s.mine = [UserList { name: "新" }, UserList { name: "跑步", tracks: [kw("4"), disk("z.mp3"), kw("6")] }]
+        round(mut a, [], 1000, true)
+        round(mut b, [sent(a)], 2000, true)
+        round(mut a, [sent(b)], 3000, false)
+        assert shown(a.s) == shown(b.s) && shown(a.s) == "love: kw:1 kw:2 kw:5 | 新:  | 跑步: kw:3 kw:4 kw:6"
+        assert ids(a.s.loved) == "kw:1 local:/m/x.mp3 kw:2 kw:5"
+        assert ids(b.s.mine[1].tracks) == "kw:3 kw:4 local:/m/z.mp3 kw:6"
+        // A list of this computer's files alone stays here.
+        assert a.s.mine.len() == 3 && a.s.mine[1].name == "本机" && a.s.mine[1].id.is_empty() && b.s.mine.len() == 2
+    }
+}
+
+test "what is taken out, renamed and moved on one computer is so on the other, and the later change of a song counts" {
+    provide { playback.Native } {
+        let (a, b) = (desk("a"), desk("b"))
+        a.s.loved = [kw("1"), kw("2"), kw("3")]
+        a.s.mine = [UserList { name: "L", tracks: [kw("1"), kw("2"), kw("3")] }, UserList { name: "M", tracks: [kw("7")] }]
+        round(mut a, [], 1000, true)
+        round(mut b, [sent(a)], 1000, true)
+        a.s.loved = [kw("1"), kw("3")]
+        a.s.mine[0].name = "L2"
+        a.s.mine[0].tracks = [kw("3"), kw("1"), kw("2")]
+        b.s.mine[0].tracks.push(kw("4"))
+        // The clock of this one is a day behind, and still its change is the later one.
+        round(mut a, [], 90_000_000, false)
+        round(mut b, [sent(a)], 2000, false)
+        assert shown(b.s) == "L2: kw:3 kw:1 kw:2 kw:4 | M: kw:7 | love: kw:1 kw:3"
+        b.s.loved.push(kw("2"))
+        round(mut b, [], 2000, false)
+        round(mut a, [sent(b)], 90_000_000, false)
+        assert shown(a.s) == shown(b.s) && ids(a.s.loved) == "kw:1 kw:3 kw:2"
+    }
+}
+
+test "a playlist deleted on one computer goes on the other, but not its local songs, nor a playlist that got a song after that" {
+    provide { playback.Native } {
+        let (a, b) = (desk("a"), desk("b"))
+        a.s.mine = [UserList { name: "L", tracks: [kw("1")] }, UserList { name: "M", tracks: [kw("2")] }, UserList { name: "N", tracks: [kw("3")] }]
+        round(mut a, [], 1000, true)
+        round(mut b, [sent(a)], 1000, true)
+        b.s.page = .Mine
+        b.s.mine_open = 2
+        a.s.mine = Vec.new()
+        round(mut a, [], 2000, false)
+        b.s.mine[1].tracks.push(disk("x.mp3"))
+        b.s.mine[2].tracks.push(kw("9"))
+        round(mut b, [sent(a)], 3000, false)
+        assert b.s.mine.len() == 2 && b.s.mine[0].name == "M" && ids(b.s.mine[0].tracks) == "local:/m/x.mp3" && b.s.mine[0].id.is_empty()
+        // The page that is open still shows its own list.
+        assert b.s.mine[1].name == "N" && ids(b.s.mine[1].tracks) == "kw:3 kw:9" && b.s.mine_open == 1
+        round(mut a, [sent(b)], 4000, false)
+        assert shown(a.s) == "N: kw:3 kw:9 | love: "
+    }
+}
+
+test "how much would be lost is told before it is, and keeping it brings it back to the others" {
+    provide { playback.Native } {
+        let (a, b) = (desk("a"), desk("b"))
+        a.s.loved = [kw("$i") for i in 0u64..30]
+        round(mut a, [], 1000, true)
+        round(mut b, [sent(a)], 1000, true)
+        a.s.loved = [kw("1")]
+        round(mut a, [], 2000, false)
+        let next = b.l.clone()
+        assert merge_books(mut next, sent(a)) && to_lose(b.s, next) == (29, 30)
+        assert stamp(mut b.s, mut next, 3000, true) && to_lose(b.s, next).0 == 0
+        b.l = next
+        round(mut a, [sent(b)], 4000, false)
+        assert a.s.loved.len() == 30
+    }
+}
+
+test "what was taken out is forgotten after 180 days, and a list saved without its id finds it again by its name" {
+    provide { playback.Native } {
+        let a = desk("a")
+        let day: u64 = 86_400_000
+        a.s.loved = [kw("1"), kw("2")]
+        a.s.mine = [UserList { name: "L", tracks: [kw("3")] }, UserList { name: "M", tracks: [kw("4")] }]
+        round(mut a, [], 1000 * day, true)
+        a.s.loved = [kw("1")]
+        let _ = a.s.mine.pop()?
+        round(mut a, [], 1001 * day, false)
+        forget_gone(mut a.l, 1100 * day)
+        assert a.l.books.len() == 3 && a.l.books[0].songs.len() == 2
+        forget_gone(mut a.l, 1182 * day)
+        assert a.l.books.len() == 2 && a.l.books[0].songs.len() == 1
+        // An older version of the app saves the lists without it.
+        let id = a.s.mine[0].id.clone()
+        a.s.mine[0].id = ""
+        let _ = stamp(mut a.s, mut a.l, 1183 * day, false)
+        assert a.s.mine[0].id == id && a.l.books.len() == 2
+    }
+}
+
+test "books are read as they were written, and nothing that BloodLX would not write" {
+    provide { playback.Native } {
+        let a = desk("a")
+        a.s.loved = [kw("1"), kw("2")]
+        a.s.mine = [UserList { name: "引\"号\"", tracks: [kw("3"), kw("4")] }]
+        round(mut a, [], 1000, true)
+        a.s.loved = [kw("2")]
+        a.s.mine[0].tracks = [kw("4"), kw("3")]
+        round(mut a, [], 2000, false)
+        let back = sent(a)
+        assert books_json(back) == books_json(a.l.books)
+        let same = a.l.clone()
+        assert !merge_books(mut same, back)
+        let odd: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str("{\"books\":[3,{\"id\":\"\",\"name\":\"a\",\"at\":1,\"named\":1,\"ordered\":0},{\"id\":\"late\",\"name\":\"a\",\"at\":999999999999999999,\"named\":1,\"ordered\":0},{\"id\":\"b\",\"name\":\"\",\"at\":1,\"named\":1,\"ordered\":0},{\"id\":\"love\",\"at\":1,\"named\":0,\"ordered\":0,\"order\":[1],\"songs\":[{\"at\":1,\"song\":{\"id\":\"local:/etc/x\",\"name\":\"x\",\"source\":\"local\",\"path\":\"/etc/x\"}},{\"at\":-1,\"song\":{\"id\":\"kw:1\",\"name\":\"x\",\"source\":\"kw\"}},{\"song\":{}},{\"at\":5,\"gone\":true},7]}]}"), 64)
+        let left = books_of(odd ?? std.json.Value.Null)
+        assert left.len() == 1 && left[0].id == LOVE_BOOK && left[0].songs.is_empty() && left[0].order.is_empty()
+    }
+}
+
+/// A number below `n`, the next one of the row that `x` stands in.
+priv fn dice(mut x: u64, n: u64) -> u64 {
+    x = (x * 1103515245 + 12345) % 2147483648
+    (x / 65536) % n
+}
+
+test "three computers that change their lists at random, and sync now and then, end with the same lists" {
+    provide { playback.Native } {
+        for seed in 1u64..25 {
+            let r: u64 = seed * 2654435761 % 2147483648
+            let desks = [desk("a"), desk("b"), desk("c")]
+            let server: Vec<Vec<Book>> = [Vec.new(), Vec.new(), Vec.new()]
+            let joined = [false, false, false]
+            let now: u64 = 1_000_000
+            for i in 0u64..3 { desks[i].s.loved.push(disk("own$i.mp3")) }
+            for step in 0u64..90 {
+                // In the last rounds nothing changes any more.
+                let d = if step < 84 { dice(mut r, 3) } else { step % 3 }
+                now += dice(mut r, 5000)
+                let what = if step < 84 { dice(mut r, 9) } else { 8 }
+                let song = kw("${dice(mut r, 8)}")
+                let n = desks[d].s.mine.len()
+                let k = if n == 0 { 0 } else { dice(mut r, n) }
+                if what == 0 { toggle_loved(mut desks[d].s, song) }
+                else if what == 1 { add_list(mut desks[d].s, UserList { name: "L${dice(mut r, 3)}", tracks: [song] }) }
+                else if what >= 2 && what <= 6 && n == 0 { continue }
+                else if what == 2 { remove_list(mut desks[d].s, k) }
+                else if what == 3 { desks[d].s.mine[k].name = "R$step" }
+                else if what == 4 || what == 5 {
+                    let had = desks[d].s.mine[k].tracks.len()
+                    desks[d].s.mine[k].tracks = without(desks[d].s.mine[k].tracks.clone(), song.id)
+                    if desks[d].s.mine[k].tracks.len() == had { desks[d].s.mine[k].tracks.push(song) }
+                }
+                else if what == 6 { desks[d].s.mine[k].tracks.reverse() }
+                else {
+                    let others: Vec<Vec<Book>> = Vec.new()
+                    for i in 0u64..3 { if i != d { others.push(server[i].clone()) } }
+                    // The clocks of the three do not go the same.
+                    round(mut desks[d], others, now + d * 1_000_000, !joined[d])
+                    joined[d] = true
+                    server[d] = sent(desks[d])
+                }
+            }
+            for i in 0u64..3 {
+                assert shown(desks[i].s) == shown(desks[0].s)
+                assert desks[i].s.loved.contains(disk("own$i.mp3"))
+            }
+        }
+    }
+}

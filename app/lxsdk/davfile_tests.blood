@@ -1,0 +1,88 @@
+namespace lxsdk
+
+/// Takes one request with all of its body, answers it with `status` and `body`, and hangs up. Returns what was asked.
+priv fn dav_serve(door: std.os.Fd, status: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move peer)
+    let asked = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv(peer, mut asked)? == 0 { break }
+        let text = asked.to_str() ?? ""
+        let .Ok(head) = try text.find("\r\n\r\n") else { continue }
+        let want: u64 = 0
+        for line in text[0..head].lines() {
+            if std.text.lower(line).starts_with("content-length:") {
+                let n: Option<u64> = try std.num.parse_u64(line[15..line.len()].trim())
+                want = n ?? 0
+            }
+        }
+        if text.len() >= head + 4 + want { break }
+    }
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))?
+    asked.to_str() ?? ""
+}
+
+/// The status the request ends with; 0 when none came.
+priv fn dav_status() -> u64 needs { Native } {
+    loop {
+        match poll_dav() {
+            .Pending => {}
+            .Status { code } => return code
+            .Failed { message } => return 0
+        }
+    }
+}
+
+test "a request to what is no web address does not start" {
+    provide { Native } { for bad in ["", "file:///etc/passwd", "-o x", "http://h/a b"] { assert !begin_dav(.Get, bad, "/tmp", "a.json") } }
+}
+
+// The requests share the one place a running request has.
+@tag("sdk-engine")
+test "a file of any length is written to a server whole, one is read, a folder is made and listed, and only reading follows a redirect" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk dav 歌 ä")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let host = "127.0.0.1:${std.sys.Net.local_port(door)?}"
+        let (out, back) = (std.path.join(t.path(), "out.json"), std.path.join(t.path(), "in.json"))
+        // More than a command line of Windows holds, or one of macOS.
+        let body = "{\"歌\":\"${"a\\\"b ".repeat(400_000)}\"}"
+        std.sys.Fs.write(out, std.bytes.of_str(body))?
+        provide { Native } {
+            assert begin_dav(.Put, "http://me:a%40b@$host/dav/x.json", t.path(), "out.json")
+            assert !begin_dav(.Get, "http://$host/late", t.path(), "in.json")
+            let put = dav_serve(door, "201 Created", "made")?
+            assert put.starts_with("PUT /dav/x.json HTTP/1.1") && put.ends_with("\r\n\r\n$body")
+            assert put.contains("Authorization: Basic bWU6YUBi") && !std.text.lower(put[0..1000]).contains("expect:")
+            assert dav_status() == 201
+
+            assert begin_dav(.MakeFolder, "http://$host/dav/.bloodlx/", t.path(), "in.json")
+            assert dav_serve(door, "405 Method Not Allowed", "there")?.starts_with("MKCOL /dav/.bloodlx/ ")
+            assert dav_status() == 405
+
+            assert begin_dav(.List, "http://$host/dav/", t.path(), "in.json")
+            let asked = dav_serve(door, "207 Multi-Status", "<a/>")?
+            assert asked.starts_with("PROPFIND /dav/ ") && asked.contains("Depth: 1\r\n")
+            assert dav_status() == 207 && std.sys.Fs.read_text(back)? == "<a/>"
+
+            assert begin_dav(.Get, "http://$host/dav/x.json", t.path(), "in.json")
+            let _ = dav_serve(door, "302 Found\r\nLocation: http://$host/store/1", "")?
+            assert dav_serve(door, "200 OK", "{\"a\":1}")?.starts_with("GET /store/1 ")
+            assert dav_status() == 200 && std.sys.Fs.read_text(back)? == "{\"a\":1}"
+
+            assert begin_dav(.Put, "http://$host/dav/x.json", t.path(), "out.json")
+            let _ = dav_serve(door, "301 Moved Permanently\r\nLocation: http://$host/dav/y.json", "")?
+            assert dav_status() == 301
+
+            // One that is stopped ends, and leaves nothing of what it read.
+            std.sys.Fs.remove(back)?
+            assert begin_dav(.Get, "http://$host/never", t.path(), "in.json")
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            stop_dav()
+            assert dav_status() == 0 && std.sys.Fs.list(t.path())?.len() == 1
+        }
+    }
+}

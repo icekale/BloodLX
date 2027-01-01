@@ -178,6 +178,8 @@ pub enum Msg {
     Now(NowMsg)
     /// The settings page and its controls (settings.blood).
     Prefs(PrefsMsg)
+    /// The copy of the playlists on the WebDAV server (cloud.blood).
+    Cloud(CloudMsg)
     /// What lies over the page: toasts, questions, menus and the bars of batch selection (layers.blood).
     Layer(LayerMsg)
     /// The card of the day (daily.blood).
@@ -197,6 +199,8 @@ pub enum Msg {
 /// A list the user made: its name, and its songs in the order added.
 pub struct UserList {
     pub name: str
+    /// What it is known by on the user's other computers (ledger.blood); "" until it is on them.
+    pub id: str = ""
     pub tracks: Vec<Track> = Vec.new()
 }
 
@@ -223,6 +227,10 @@ pub struct State {
     /// The WebDAV server from the config, and its folder that the page 网盘 shows.
     pub webdav: Webdav = Webdav {}
     pub remote: Remote = Remote {}
+    /// The copy of the playlists that is written to that server now, or read from it. Not kept across runs.
+    pub cloud: Cloud = Cloud {}
+    /// How far the playlists here and on the user's other computers are the same (sync.blood).
+    pub sync: Sync = Sync {}
     /// 0 to 1.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
@@ -404,6 +412,8 @@ pub struct State {
     pub config_at: Option<u64> = .None
     /// Whether the settings file could be neither read nor set aside; it is then left as it is, and nothing is saved in this run.
     pub config_off: bool = false
+    /// Whether the settings of the last run were read.
+    pub config_read: bool = false
     /// Files and folders to open, given at start, dropped on the window or sent by a second start; the window's loop opens them (open_paths).
     pub given: Vec<str> = []
     /// The parts that scroll by themselves (Area). None of this group is kept across runs.
@@ -577,14 +587,17 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .WebdavUrl(u) => {
             s.webdav.url = u.clone()
             forget_remote(mut s)
+            sync_anew(mut s)
         }
         .WebdavUser(u) => {
             s.webdav.user = u.clone()
             forget_remote(mut s)
+            sync_anew(mut s)
         }
         .WebdavPassword(p) => {
             s.webdav.password = p.clone()
             forget_remote(mut s)
+            sync_anew(mut s)
         }
         .Import => {}
         .ToggleSource(i) => toggle_source(mut s, i)
@@ -615,6 +628,7 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
             for p in [Page.Home, .Charts, .Radio, .Search, .Square, .Shelf, .Remote] { again(mut s, p) }
         }
         .Prefs(m) => update_prefs(mut s, m)
+        .Cloud(m) => take_cloud(mut s, m)
         .SetStartPage(k) => s.start_page = k
         .SetShuffle(on) => {
             let was = s.queue.at
@@ -1769,6 +1783,7 @@ pub fn main() -> u8 {
         s.queue.seed = seed | 1
     }
     provide { std.sys.Host } { load_config(config_file(), mut s) }
+    provide { std.sys.Host } { load_sync(std.path.join(config_dir(), "sync.json"), mut s) }
     provide { std.sys.Host } { load_sources(sources_file(), mut s) }
     // A folder given on the command line is the library; the saved music folder and the files opened before only fill in when there is none.
     if dir.is_empty() {
@@ -1923,6 +1938,8 @@ pub fn main() -> u8 {
                             break
                         }
                         decode_on(mut s)
+                        if cloud_tick(mut s, config_dir()) { scene.invalidate() }
+                        if sync_tick(mut s, config_dir(), ui.WindowHost.now_ns()) { scene.invalidate() }
                         let named = tags_tick(mut s, files, said)
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
@@ -1932,6 +1949,8 @@ pub fn main() -> u8 {
                     }
                 }
             }
+            cloud_end(mut s, config_dir())
+            sync_end(mut s, config_dir())
             tidy_up(mut s)
             0u8
         }

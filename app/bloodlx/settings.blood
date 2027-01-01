@@ -27,6 +27,7 @@ pub enum SettingsTab {
     Equalizer
     Sources
     Storage
+    Remote
     Keys
 }
 
@@ -241,11 +242,11 @@ pub fn settings_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.col("column", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 8.0 }) { mut v =>
                 v.text_box("title", Page.title(.Settings, s.lang), .Fill, .Fixed { pt: 40.0 }, v.style(inked(30.0, ui.FACE_BOLD, c.title)))
                 v.describe_heading()
-                let tabs: [SettingsTab] = [.General, .Playback, .Equalizer, .Sources, .Storage, .Keys]
+                let tabs: [SettingsTab] = [.General, .Playback, .Equalizer, .Sources, .Storage, .Remote, .Keys]
                 let l = s.lang
                 let labels: Vec<str> = [
                     t(l, "常规", "General"), t(l, "播放", "Playback"), t(l, "均衡器", "Equalizer"), t(l, "音源", "Sources")
-                    t(l, "存储", "Storage"), t(l, "快捷键", "Shortcuts")
+                    t(l, "存储", "Storage"), t(l, "网盘", "WebDAV"), t(l, "快捷键", "Shortcuts")
                 ]
                 let on = 0u64
                 for i in 0..tabs.len() { if tabs[i] == s.prefs.tab { on = i } }
@@ -262,9 +263,10 @@ pub fn settings_page(s: State, mut v: ui.View<Msg>, c: Palette) {
                     }
                     .Equalizer => eq_settings(s, mut v, c)
                     .Sources => source_settings(s, mut v, c)
-                    .Storage => {
-                        storage_settings(s, mut v, c)
+                    .Storage => storage_settings(s, mut v, c)
+                    .Remote => {
                         webdav_settings(s, mut v, c)
+                        cloud_rows(s, mut v, c)
                     }
                     .Keys => key_settings(s, mut v, c)
                 }
@@ -688,6 +690,46 @@ priv fn webdav_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         let plain = t(s.lang, "和账号一起明文保存在 config.json 里", "Saved as plain text in config.json")
         setting(mut v, c, "password", t(s.lang, "密码", "Password"), plain) { mut v =>
             v.row("room", ui.Box { w: .Fixed { pt: FIELD_W }, h: .Hug }) { mut v => secret_field(s, mut v, c, "field") }
+        }
+    }
+}
+
+// ---- The copy on that server ----
+
+priv fn cloud_rows(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let l = s.lang
+    group(mut v, c, "cloud", t(l, "同步与备份", "Sync and backup")) { mut v =>
+        let place = t(l, "同步文件夹", "Backup folder")
+        setting(mut v, c, "dir", place, t(l, "不填就用上面的地址", "Without one, the address above")) { mut v =>
+            v.row("room", ui.Box { w: .Fixed { pt: FIELD_W }, h: .Hug }) { mut v =>
+                text_field(s, mut v, c, "field", t(l, "例如 /dav/备份", "Such as /dav/backup"), s.webdav.dir, false, .None, |move d: str| -> Msg { .Cloud(.Dir(d)) }, place)
+            }
+        }
+        let off = cloud_busy(s) || !configured(s.webdav)
+        rule(mut v, c, "rule-auto")
+        let plain = lower_ascii(s.webdav.url.trim()).starts_with("http://")
+        let about = if plain { t(l, "地址是 http:// 开头的，密码和歌单会明文传输", "The address begins with http://, so the login and the lists go as plain text") }
+            else { t(l, "我喜欢和歌单在几台电脑上保持一样，删除也会同步", "Liked songs and playlists stay the same on your computers, removals too") }
+        switch_row(s, mut v, c, "auto", t(l, "自动同步", "Sync"), about, s.webdav.sync, .Cloud(.Auto(!s.webdav.sync)))
+        if s.webdav.sync {
+            rule(mut v, c, "rule-now")
+            let last = if !configured(s.webdav) { t(l, "先填上面的地址", "Enter the address above first") } else if sync_busy(s) { t(l, "正在同步…", "Syncing…") }
+                else if !s.sync.why.is_empty() { t(l, "没有同步成：${s.sync.why}", "Not synced: ${s.sync.why}") }
+                else if s.sync.told.is_empty() { t(l, "还没有同步过", "Not synced yet") } else { t(l, "上次同步 ${s.sync.told}", "Last synced ${s.sync.told}") }
+            setting(mut v, c, "now", t(l, "立即同步", "Sync now"), last) { mut v =>
+                button(s, mut v, c, "go", t(l, "同步", "Sync"), false, .Cloud(.Now), sync_busy(s) || !configured(s.webdav))
+            }
+        }
+        rule(mut v, c, "rule-save")
+        let save = t(l, "备份我喜欢和歌单", "Back up liked songs and playlists")
+        let saving = cloud_busy(s) && s.cloud.step != .Get
+        setting(mut v, c, "save", save, if saving { t(l, "正在备份…", "Backing up…") } else { t(l, "电脑里的本地歌曲不备份", "Songs on this computer's disk are left out") }) { mut v =>
+            button(s, mut v, c, "go", t(l, "备份", "Back up"), false, .Cloud(.Save), off)
+        }
+        rule(mut v, c, "rule-load")
+        let load = t(l, "从网盘恢复", "Restore from the server")
+        setting(mut v, c, "load", load, if s.cloud.step == .Get { t(l, "正在恢复…", "Restoring…") } else { t(l, "只补上这里缺少的，不删除已有的", "Adds what is missing here and removes nothing") }) { mut v =>
+            button(s, mut v, c, "go", t(l, "恢复", "Restore"), false, .Cloud(.Load), off)
         }
     }
 }

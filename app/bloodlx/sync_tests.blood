@@ -1,0 +1,303 @@
+namespace bloodlx
+
+/// A WebDAV server of one folder, /dav/, which takes a request when it is told to.
+priv struct Cellar {
+    dirs: Set<str> = Set.new()
+    files: Map<str, str> = Map.new()
+    /// How often each was written, which is its tag.
+    times: Map<str, u64> = Map.new()
+    /// What was asked, in short, since it was looked at last.
+    log: Vec<str> = Vec.new()
+    /// The status it answers everything with, when it is not "".
+    ill: str = ""
+}
+
+priv fn Cellar.serve(mut c: Cellar, door: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move peer)
+    let asked = std.bytes.Bytes.new()
+    let body = ""
+    loop {
+        if std.sys.Net.recv(peer, mut asked)? == 0 { break }
+        let text = asked.to_str() ?? ""
+        let .Ok(head) = try text.find("\r\n\r\n") else { continue }
+        let want: u64 = 0
+        for line in text[0..head].lines() {
+            if std.text.lower(line).starts_with("content-length:") {
+                let n: Option<u64> = try std.num.parse_u64(line[15..line.len()].trim())
+                want = n ?? 0
+            }
+        }
+        if text.len() >= head + 4 + want {
+            body = text[head + 4..text.len()].clone()
+            break
+        }
+    }
+    let words = (asked.to_str() ?? "").split(" ")
+    let (what, path) = (words[0].clone(), words[1].clone())
+    let name = after_last(path, 47)
+    c.log.push(if what == "PROPFIND" || what == "MKCOL" { what.clone() } else { "$what $name" })
+    let (status, said) = ("404 Not Found", "")
+    if !c.ill.is_empty() { status = c.ill.clone() }
+    else if what == "MKCOL" {
+        status = if c.dirs.insert(path.clone()) { "201 Created" } else { "405 Method Not Allowed" }
+    } else if what == "PROPFIND" && c.dirs.contains(path) {
+        status = "207 Multi-Status"
+        said = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>$path</D:href></D:response>"
+        for key in c.files.keys_view() {
+            said = "$said<D:response><D:href>$key</D:href><D:propstat><D:prop><D:getetag>\"${c.times.lookup(key) ?? 0}\"</D:getetag><D:getcontentlength>5</D:getcontentlength></D:prop></D:propstat></D:response>"
+        }
+        said = "$said</D:multistatus>"
+    } else if what == "GET" && c.files.contains(path) {
+        status = "200 OK"
+        said = c.files.lookup(path) ?? ""
+    } else if what == "PUT" && c.dirs.contains("/dav/.bloodlx/v1/devices/") {
+        status = "204 No Content"
+        c.files.insert(path.clone(), body)
+        c.times.insert(path.clone(), (c.times.lookup(path) ?? 0) + 1)
+    }
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${said.len()}\r\nConnection: close\r\n\r\n$said"))?
+}
+
+/// One round of `s`, whose settings lie in `dir`, and what it asked of the server. It stops at a question.
+priv fn whole_round(mut s: State, mut c: Cellar, door: std.os.Fd, dir: str) -> str
+needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError } {
+    c.log = Vec.new()
+    s.sync.soon = true
+    let _ = sync_tick(mut s, dir, 1)
+    go_round(mut s, mut c, door, dir)?
+    std.text.join(c.log, ", ").replace("${s.sync.ledger.device}.json", "own")
+}
+
+priv fn go_round(mut s: State, mut c: Cellar, door: std.os.Fd, dir: str)
+needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError } {
+    while sync_busy(s) && s.sync.step != .Ask {
+        if !s.sync.sent {
+            let _ = sync_tick(mut s, dir, 1)
+            continue
+        }
+        c.serve(door)?
+        while s.sync.sent { let _ = sync_tick(mut s, dir, 1) }
+    }
+}
+
+/// Takes one file, and says which.
+priv fn one_put(door: std.os.Fd) -> str needs { std.sys.Net } {
+    let c = Cellar {}
+    let _ = c.dirs.insert("/dav/.bloodlx/v1/devices/")
+    let _ = try c.serve(door)
+    std.text.join(c.log, ", ")
+}
+
+/// The state a start finds in `dir`.
+priv fn started(dir: str) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let s = State {}
+    load_config(std.path.join(dir, "config.json"), mut s)
+    load_sync(std.path.join(dir, "sync.json"), mut s)
+    s
+}
+
+// The requests share the one place a running request has.
+@tag("sdk-engine")
+test "computers sync by way of a server: each writes its own file, reads what changed, and asks for nothing more" {
+    provide { std.sys.Host } {
+        let (ta, tb) = (std.r#test.TempDir.with_prefix("bloodlx-sync-a")?, std.r#test.TempDir.with_prefix("bloodlx-sync-b")?)
+        defer std.r#test.TempDir.close_quiet(move ta)
+        defer std.r#test.TempDir.close_quiet(move tb)
+        let (da, db) = (ta.path().clone(), tb.path().clone())
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let server = Webdav { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}/dav/", sync: true }
+        let c = Cellar {}
+        provide { lxsdk.Native, playback.Native } {
+            let a = State { webdav: server.clone(), loved: [kw("1"), disk("x.mp3"), kw("2")], mine: [UserList { name: "L", tracks: [kw("3")] }] }
+            let b = State { webdav: server.clone(), loved: [kw("2"), kw("4")], mine: [UserList { name: "L", tracks: [kw("5")] }] }
+            assert whole_round(mut a, mut c, door, da)? == "PROPFIND, MKCOL, MKCOL, MKCOL, PUT own"
+            assert a.sync.joined && !a.sync.dirty && a.sync.why.is_empty() && !a.sync.told.is_empty()
+            let text = std.sys.Fs.read_text(std.path.join(da, "sync.json"))?
+            assert !text.contains("x.mp3") && !(c.files.lookup("/dav/.bloodlx/v1/devices/${a.sync.ledger.device}.json") ?? "x.mp3").contains("x.mp3")
+            assert whole_round(mut b, mut c, door, db)? == "PROPFIND, GET ${a.sync.ledger.device}.json, PUT own"
+            // The first one learns what the second brought, and tells it on. The second then finds nothing new, and after that nobody asks for more.
+            assert whole_round(mut a, mut c, door, da)? == "PROPFIND, GET ${b.sync.ledger.device}.json, PUT own"
+            assert shown(a) == shown(b) && shown(a) == "L: kw:3 kw:5 | love: kw:1 kw:2 kw:4" && a.loved.len() == 4
+            assert whole_round(mut b, mut c, door, db)? == "PROPFIND, GET ${a.sync.ledger.device}.json"
+            assert whole_round(mut a, mut c, door, da)? == "PROPFIND" && whole_round(mut b, mut c, door, db)? == "PROPFIND"
+
+            // What changes between two rounds, and over a new start, goes on.
+            a = started(da)
+            assert a.sync.joined && shown(a) == shown(b) && a.webdav.sync
+            toggle_loved(mut a, kw("1"))
+            sync_note(mut a)
+            assert a.sync.dirty && a.sync.poke && save_config(std.path.join(da, "config.json"), a) && save_sync(std.path.join(da, "sync.json"), a)
+            a = started(da)
+            assert whole_round(mut a, mut c, door, da)? == "PROPFIND, PUT own"
+            assert whole_round(mut b, mut c, door, db)? == "PROPFIND, GET ${a.sync.ledger.device}.json, PUT own"
+            assert shown(b) == "L: kw:3 kw:5 | love: kw:2 kw:4" && shown(b) == shown(a)
+            // The lists from before lie in the folder of the settings.
+            assert std.sys.Fs.read_text(std.path.join(db, "sync-old-0.json"))?.contains("\"kw:1\"")
+
+            // Password that were lost are no lists the user emptied: they come back.
+            std.sys.Fs.write(std.path.join(da, "config.json"), std.bytes.of_str("{\"vol"))?
+            a = started(da)
+            assert a.loved.is_empty() && !a.sync.joined
+            a.webdav = server.clone()
+            let _ = whole_round(mut a, mut c, door, da)?
+            assert shown(a) == shown(b)
+
+            // The folder was copied to a third computer: it takes another name, and both go on.
+            let third = started(da)
+            toggle_loved(mut third, kw("7"))
+            let _ = whole_round(mut a, mut c, door, da)?
+            let _ = whole_round(mut third, mut c, door, da)?
+            toggle_loved(mut a, kw("8"))
+            let _ = whole_round(mut a, mut c, door, da)?
+            for _ in 0..3 {
+                let _ = whole_round(mut third, mut c, door, da)?
+                let _ = whole_round(mut a, mut c, door, da)?
+                let _ = whole_round(mut b, mut c, door, db)?
+            }
+            assert third.sync.ledger.device != a.sync.ledger.device && shown(third) == shown(a) && shown(a) == shown(b) && shown(a).contains("kw:7") && shown(a).contains("kw:8")
+        }
+    }
+}
+
+@tag("sdk-engine")
+test "a round that fails changes nothing and says why, many songs go only when the user agrees, and a menu that is open is waited for" {
+    provide { std.sys.Host } {
+        let (ta, tb) = (std.r#test.TempDir.with_prefix("bloodlx-sync-a")?, std.r#test.TempDir.with_prefix("bloodlx-sync-b")?)
+        defer std.r#test.TempDir.close_quiet(move ta)
+        defer std.r#test.TempDir.close_quiet(move tb)
+        let (da, db) = (ta.path().clone(), tb.path().clone())
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let server = Webdav { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}/dav", sync: true }
+        let c = Cellar {}
+        provide { lxsdk.Native, playback.Native } {
+            let a = State { webdav: server.clone(), loved: [kw("$i") for i in 0u64..30] }
+            let b = State { webdav: server.clone() }
+            for (ill, why) in [("401 Unauthorized", "账号和密码"), ("503 Busy", "503"), ("200 OK", "不是文件列表")] {
+                c.ill = ill.clone()
+                assert whole_round(mut a, mut c, door, da)? == "PROPFIND" && a.sync.why.contains(why) && !a.sync.joined && a.sync.due == .Some(1 + SYNC_EVERY)
+                // Only who asks for it is told in a toast.
+                assert a.layers.toasts.is_empty()
+            }
+            update(mut a, .Cloud(.Now))
+            let _ = whole_round(mut a, mut c, door, da)?
+            assert last_words(a).contains("没有同步成")
+            c.ill = ""
+            let _ = whole_round(mut a, mut c, door, da)?
+            let _ = whole_round(mut b, mut c, door, db)?
+            assert b.loved.len() == 30 && a.sync.why.is_empty()
+
+            for agrees in [false, true] {
+                a.loved = [kw("1")]
+                let _ = whole_round(mut a, mut c, door, da)?
+                // A menu goes by the places of the lists, so these stay until it is shut.
+                b.sync.soon = true
+                b.marks.on = true
+                let _ = sync_tick(mut b, db, 1)
+                while b.sync.step != .Settle {
+                    let _ = sync_tick(mut b, db, 1)
+                    if b.sync.sent { c.serve(door)? }
+                    while b.sync.sent { let _ = sync_tick(mut b, db, 1) }
+                }
+                assert !sync_tick(mut b, db, 1) && b.loved.len() == 30
+                b.marks.on = false
+                go_round(mut b, mut c, door, db)?
+                assert b.sync.step == .Ask && b.loved.len() == 30 && b.layers.dialog.words.contains("29 首") && !sync_tick(mut b, db, 1)
+                update(mut b, .Layer(if agrees { LayerMsg.Yes } else { .Shut }))
+                let _ = sync_tick(mut b, db, 1)
+                go_round(mut b, mut c, door, db)?
+                assert b.loved.len() == if agrees { 1u64 } else { 30 }
+                let _ = whole_round(mut a, mut c, door, da)?
+                assert shown(a) == shown(b)
+            }
+
+            // A change is sent as the app closes. Turned off, nothing is asked.
+            toggle_loved(mut a, kw("50"))
+            sync_note(mut a)
+            assert a.sync.dirty
+            provide { std.tasks.PoolTasks } {
+                scope {
+                    let shop = fork { provide { std.sys.Host } { one_put(door) } }
+                    sync_end(mut a, da)
+                    assert shop.join_ok() == "PUT ${a.sync.ledger.device}.json"
+                }
+            }
+            assert !a.sync.dirty
+            assert !started(da).sync.dirty && shown(started(da)) == shown(a)
+            update(mut b, .Cloud(.Auto(false)))
+            assert !sync_tick(mut b, db, 1) && !sync_busy(b)
+            sync_note(mut b)
+            assert !b.sync.dirty
+        }
+    }
+}
+
+test "a round begins a moment after the start and after a change, and then every quarter of an hour" {
+    provide { std.sys.Host } {
+        provide { lxsdk.Native, playback.Native } {
+            let s = State { webdav: Webdav { url: "http://h/", sync: true, dir: "http://other/" } }
+            assert !sync_tick(mut s, "/none", 1) && s.sync.due == .Some(1 + SYNC_START)
+            s.sync.due = .Some(SYNC_EVERY)
+            s.sync.poke = true
+            assert !sync_tick(mut s, "/none", 5) && s.sync.due == .Some(5 + SYNC_REST)
+            // A second change does not put it off.
+            s.sync.poke = true
+            assert !sync_tick(mut s, "/none", 1000) && s.sync.due == .Some(5 + SYNC_REST)
+            // This one fails at once: the folder is on another server.
+            assert sync_tick(mut s, "/none", 5 + SYNC_REST) && !sync_busy(s) && s.sync.why.contains("那个服务器") && s.sync.due == .Some(5 + SYNC_REST + SYNC_EVERY)
+        }
+    }
+}
+
+test "the files of a folder are read from the server's answer with their tags, and only ledgers are taken for such" {
+    let xml = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/v1/devices/</d:href><d:propstat><d:prop><d:getlastmodified>Mon</d:getlastmodified></d:prop></d:propstat></d:response><d:response><d:href>http://h/dav/v1/devices/ab.json</d:href><d:propstat><d:prop><d:getetag>&quot;1&quot;</d:getetag><d:getcontentlength>12</d:getcontentlength></d:prop></d:propstat></d:response><d:response><d:href>/dav/v1/devices/%E6%AD%8C.json</d:href></d:response></d:multistatus>"
+    let list = dav_files(xml)
+    assert list.len() == 2 && list[0].name == "ab.json" && list[0].tag.contains("12") && list[1].name == "歌.json" && list[1].tag.is_empty()
+    assert is_ledger("0aF-9.json")
+    for no in ["歌.json", ".json", "a.b.json", "a.txt", "a/b.json", "a b.json"] { assert !is_ledger(no) }
+}
+
+test "a ledger nobody wrote to for half a year is not taken, nor one that is cut short, and one of a later version ends the round" {
+    provide { std.sys.Host } {
+        let now = wall_ms()
+        let d = desk("old")
+        d.s.loved = [kw("1")]
+        let _ = stamp(mut d.s, mut d.l, now - SYNC_OLD - 1000, true)
+        d.s.sync.ledger = d.l.clone()
+        let s = State {}
+        s.sync.ledger.device = "me"
+        s.sync.files = [DavFile { name: "old.json", tag: "1" }]
+        let text = sync_copy(d.s, now)
+        assert sync_read(mut s, text[0..text.len() - 1]) && s.sync.got.is_empty() && s.sync.came.books.is_empty()
+        assert sync_read(mut s, sync_copy(d.s, now - SYNC_OLD - 1000)) && s.sync.got.len() == 1 && s.sync.came.books.is_empty()
+        assert !sync_read(mut s, text.replace("\"form\":1", "\"form\":2")) && s.sync.came.books.is_empty()
+        assert sync_read(mut s, text) && s.sync.came.books.len() == 1
+    }
+}
+
+test "the settings say how the sync stands, and typing an address puts the next round off until it has rested" {
+    provide { playback.Native } {
+        let s = State { page: .Settings, lang: .En, webdav: Webdav { url: "http://h/dav" } }
+        s.prefs.tab = .Remote
+        let w = ui.Scene<Msg>.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        redraw(mut w, mut s)
+        assert w.rect_of(node_at("cloud/card/now")) is .None && drawn(w).contains("begins with http://")
+        let .Some(r) = w.rect_of(node_at("cloud/card/auto/switch")) else { assert false; return }
+        press_at(mut w, mut s, node_at("cloud/card/auto/switch"), r.w / 2.0, r.h / 2.0)
+        assert s.webdav.sync && s.sync.soon && saves_config(.Cloud(.Auto(true))) && drawn(w).contains("Not synced yet")
+        s.sync.why = "no"
+        redraw(mut w, mut s)
+        assert drawn(w).contains("Not synced: no")
+        s.sync.due = .Some(5)
+        update(mut s, .WebdavUrl("https://h/dav"))
+        s.sync.told = "2027-01-01 10:00"
+        redraw(mut w, mut s)
+        assert s.sync.due is .None && drawn(w).contains("Last synced 2027-01-01 10:00") && !drawn(w).contains("begins with http://")
+        // The tab still fits the window but for a turn of the wheel.
+        let most = s.panes[Area.Page.ix()].most
+        assert most <= 120.0
+    }
+}

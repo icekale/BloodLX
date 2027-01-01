@@ -1,0 +1,396 @@
+/// What keeps the liked songs and the playlists of several computers the same. Each computer has a ledger: every song and playlist it knows of, those taken
+/// out as well, each with the time of its last change. Two ledgers become one by the later change of each (merge_books), in whatever order they come.
+/// Nothing in the app writes to it: it is compared with the lists as they are (stamp), and the lists are made as it says (apply_ledger).
+namespace bloodlx
+
+/// The book of the liked songs. It is never renamed or taken out.
+const LOVE_BOOK: str = "love"
+
+/// How long what was taken out is remembered, in milliseconds: 180 days. A computer that was away for longer brings it back.
+const GONE_KEPT: u64 = 15_552_000_000
+
+/// No time of a real clock is later than this. One in a file that is would stand above every change to come.
+const LAST_TIME: u64 = 100_000_000_000_000
+
+/// A song of a list, or that it was taken out, and when. Of one that is out only the id is kept.
+pub struct Kept {
+    pub song: Track
+    pub at: u64
+    pub gone: bool = false
+}
+
+/// A playlist. Its name, its order, whether it is there, and each song change on their own.
+pub struct Book {
+    pub id: str
+    pub name: str = ""
+    pub named: u64 = 0
+    /// When it was made or taken out.
+    pub at: u64 = 0
+    pub gone: bool = false
+    /// The ids in the order the user gave them, and when. Songs it does not name follow, in the order they were added.
+    pub order: Vec<str> = Vec.new()
+    pub ordered: u64 = 0
+    pub songs: Vec<Kept> = Vec.new()
+}
+
+pub struct Ledger {
+    /// The name of this computer among the others: random, and nothing it could be known by.
+    pub device: str = ""
+    /// The time of the last change known, in milliseconds since 1970. The next one is later, even when this computer's clock is behind another's.
+    pub clock: u64 = 0
+    pub books: Vec<Book> = Vec.new()
+}
+
+/// The time of a change made now: each has its own.
+pub fn Ledger.tick(mut l: Ledger) -> u64 {
+    l.clock += 1
+    l.clock
+}
+
+/// Whether a playlist is there. One that was taken out on one computer and changed on another after that stays.
+pub fn Book.live(b: Book) -> bool {
+    if b.id == LOVE_BOOK || !b.gone || b.named > b.at || b.ordered > b.at { return true }
+    for k in b.songs { if !k.gone && k.at > b.at { return true } }
+    false
+}
+
+/// The songs that are in it, by their places in `songs`, in their order.
+pub fn Book.row(b: Book) -> Vec<u64> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..b.songs.len() { if !b.songs[i].gone { at.insert(b.songs[i].song.id.clone(), i) } }
+    let out: Vec<u64> = Vec.new()
+    let put: Set<u64> = Set.new()
+    for id in b.order { if at.lookup(id) is .Some(i) && put.insert(i) { out.push(i) } }
+    let rest: Vec<u64> = Vec.new()
+    for i in 0..b.songs.len() { if !b.songs[i].gone && !put.contains(i) { rest.push(i) } }
+    rest.sort_by(|x: u64, y: u64| -> std.Ordering {
+        let (p, q) = (b.songs[x].at, b.songs[y].at)
+        if p != q { p.cmp(q) } else { b.songs[x].song.id.cmp(b.songs[y].song.id) }
+    })
+    for i in rest { out.push(i) }
+    out
+}
+
+priv fn Book.ids(b: Book) -> Vec<str> { [b.songs[i].song.id.clone() for i in b.row()] }
+
+/// Whether a song is one for other computers too: not a file of this one's disk.
+priv fn shared_song(tr: Track) -> bool { is_fetched(tr.source) && !tr.id.is_empty() }
+
+/// The ids of a list's songs that other computers can have, each once.
+priv fn shared_ids(list: [Track]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let have: Set<str> = Set.new()
+    for tr in list { if shared_song(tr) && have.insert(tr.id.clone()) { out.push(tr.id.clone()) } }
+    out
+}
+
+priv fn book_at(l: Ledger, id: str) -> Option<u64> {
+    for i in 0..l.books.len() { if l.books[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Writes down what changed in the lists since the ledger was made like them, as changes made at `now`. With `all` nothing counts as taken out, and names and
+/// orders stay as the ledger has them: so this computer's lists join what others have. True when there was something to write down.
+pub fn stamp(mut s: State, mut l: Ledger, now: u64, all: bool) -> bool {
+    l.clock = std.num.max(l.clock, now)
+    let changed = name_lists(mut s, mut l, all)
+    if stamp_book(mut l, LOVE_BOOK, "", s.loved, all) { changed = true }
+    let here: Set<str> = Set.new()
+    for u in s.mine {
+        if u.id.is_empty() { continue }
+        let _ = here.insert(u.id.clone())
+        if stamp_book(mut l, u.id, u.name, u.tracks, all) { changed = true }
+    }
+    if all { return changed }
+    for i in 0..l.books.len() {
+        if l.books[i].id == LOVE_BOOK || here.contains(l.books[i].id) || !l.books[i].live() { continue }
+        l.books[i].at = l.tick()
+        l.books[i].gone = true
+        changed = true
+    }
+    changed
+}
+
+/// Gives each playlist without an id the one of the ledger's playlist of its name that no list here has, or a new one. A list with nothing but songs of
+/// this computer's disk is no other computer's business and gets none.
+priv fn name_lists(mut s: State, mut l: Ledger, all: bool) -> bool {
+    let used: Set<str> = Set.new()
+    for u in s.mine { let _ = used.insert(u.id.clone()) }
+    let changed = false
+    for i in 0..s.mine.len() {
+        if !s.mine[i].id.is_empty() || (!s.mine[i].tracks.is_empty() && shared_ids(s.mine[i].tracks).is_empty()) { continue }
+        let id = ""
+        for b in l.books { if id.is_empty() && b.id != LOVE_BOOK && b.name == s.mine[i].name && !used.contains(b.id) && b.live() { id = b.id.clone() } }
+        // Two computers that join at the same moment give lists of one name the same id.
+        let plain = "n:${s.mine[i].name}"
+        if id.is_empty() && all && !used.contains(plain) && book_at(l, plain) is .None { id = plain }
+        if id.is_empty() { id = "${l.device}-${l.tick()}" }
+        let _ = used.insert(id.clone())
+        s.mine[i].id = id
+        changed = true
+    }
+    changed
+}
+
+priv fn stamp_book(mut l: Ledger, id: str, name: str, tracks: [Track], all: bool) -> bool {
+    let changed = false
+    let k = l.books.len()
+    if book_at(l, id) is .Some(i) { k = i } else {
+        let t = l.tick()
+        l.books.push(Book { id: id.clone(), name: name.clone(), named: t, at: t })
+        changed = true
+    }
+    if !l.books[k].live() {
+        l.books[k].at = l.tick()
+        l.books[k].gone = false
+        changed = true
+    }
+    if !all && l.books[k].name != name {
+        l.books[k].named = l.tick()
+        l.books[k].name = name.clone()
+        changed = true
+    }
+    let at: Map<str, u64> = Map.new()
+    for j in 0..l.books[k].songs.len() { at.insert(l.books[k].songs[j].song.id.clone(), j) }
+    let here: Set<str> = Set.new()
+    for tr in tracks {
+        if !shared_song(tr) || !here.insert(tr.id.clone()) { continue }
+        if at.lookup(tr.id) is .Some(j) {
+            if !l.books[k].songs[j].gone { continue }
+            let t = l.tick()
+            l.books[k].songs[j] = Kept { song: shared_copy(tr), at: t }
+        } else {
+            let t = l.tick()
+            l.books[k].songs.push(Kept { song: shared_copy(tr), at: t })
+        }
+        changed = true
+    }
+    if all { return changed }
+    for j in 0..l.books[k].songs.len() {
+        if l.books[k].songs[j].gone || here.contains(l.books[k].songs[j].song.id) { continue }
+        let t = l.tick()
+        l.books[k].songs[j] = Kept { song: Track { id: l.books[k].songs[j].song.id.clone(), name: "" }, at: t, gone: true }
+        changed = true
+    }
+    let ids = shared_ids(tracks)
+    if l.books[k].ids() != ids {
+        l.books[k].ordered = l.tick()
+        l.books[k].order = ids
+        changed = true
+    }
+    changed
+}
+
+/// A song without the file it was fetched to on this computer.
+priv fn shared_copy(tr: Track) -> Track { Track { path: "", ..tr.clone() } }
+
+/// Takes over what another ledger knows later. True when that was anything.
+pub fn merge_books(mut l: Ledger, from: [Book]) -> bool {
+    let changed = false
+    for b in from {
+        l.clock = std.num.max(l.clock, latest(b))
+        if book_at(l, b.id) is .Some(i) {
+            if merge_book(mut l.books[i], b) { changed = true }
+        } else {
+            l.books.push(b.clone())
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn latest(b: Book) -> u64 {
+    let t = std.num.max(b.at, std.num.max(b.named, b.ordered))
+    for k in b.songs { t = std.num.max(t, k.at) }
+    t
+}
+
+priv fn merge_book(mut a: Book, b: Book) -> bool {
+    let changed = false
+    if b.at > a.at || (b.at == a.at && a.gone && !b.gone) {
+        a.at = b.at
+        a.gone = b.gone
+        changed = true
+    }
+    // Two computers can change the same thing at the same time, as their clocks follow each other: every one must then choose alike.
+    if b.named > a.named || (b.named == a.named && b.name.cmp(a.name) is .Greater) {
+        a.named = b.named
+        a.name = b.name.clone()
+        changed = true
+    }
+    if b.ordered > a.ordered || (b.ordered == a.ordered && std.text.join(b.order, "\n").cmp(std.text.join(a.order, "\n")) is .Greater) {
+        a.ordered = b.ordered
+        a.order = b.order.clone()
+        changed = true
+    }
+    let at: Map<str, u64> = Map.new()
+    for j in 0..a.songs.len() { at.insert(a.songs[j].song.id.clone(), j) }
+    for k in b.songs {
+        if at.lookup(k.song.id) is .Some(j) {
+            let (was, out) = (a.songs[j].at, a.songs[j].gone)
+            if k.at < was || (k.at == was && !(out && !k.gone)) { continue }
+            a.songs[j] = k.clone()
+        } else {
+            at.insert(k.song.id.clone(), a.songs.len())
+            a.songs.push(k.clone())
+        }
+        changed = true
+    }
+    changed
+}
+
+/// Forgets what was taken out long ago.
+pub fn forget_gone(mut l: Ledger, now: u64) {
+    if now < GONE_KEPT { return }
+    let since = now - GONE_KEPT
+    l.books.retain(|b| b.at >= since || b.live())
+    for i in 0..l.books.len() { l.books[i].songs.retain(|k| !k.gone || k.at >= since) }
+}
+
+/// How many songs of the lists here the ledger no longer has in them, and how many there are.
+pub fn to_lose(s: State, l: Ledger) -> (u64, u64) {
+    let (lost, all) = lose_in(l, LOVE_BOOK, s.loved)
+    for u in s.mine {
+        if u.id.is_empty() { continue }
+        let (n, of) = lose_in(l, u.id, u.tracks)
+        lost += n
+        all += of
+    }
+    (lost, all)
+}
+
+priv fn lose_in(l: Ledger, id: str, tracks: [Track]) -> (u64, u64) {
+    let ids = shared_ids(tracks)
+    let .Some(i) = book_at(l, id) else { return (0, ids.len()) }
+    if !l.books[i].live() { return (ids.len(), ids.len()) }
+    let have: Set<str> = Set.new()
+    for k in l.books[i].songs { if !k.gone { let _ = have.insert(k.song.id.clone()) } }
+    let lost: u64 = 0
+    for x in ids { if !have.contains(x) { lost += 1 } }
+    (lost, ids.len())
+}
+
+/// The songs of a list as the ledger has them, None when `now` is so already. A song of this computer's disk stays behind the song it stood behind.
+priv fn made_like(b: Book, now: [Track]) -> Option<Vec<Track>> {
+    let ids = b.ids()
+    if shared_ids(now) == ids { return .None }
+    let live: Set<str> = Set.new()
+    for id in ids { let _ = live.insert(id.clone()) }
+    let have: Map<str, u64> = Map.new()
+    let behind: Map<str, Vec<Track>> = Map.new()
+    let last = ""
+    for i in 0..now.len() {
+        let tr = now[i]
+        if !shared_song(tr) {
+            let group = behind.lookup(last) ?? Vec.new()
+            group.push(tr.clone())
+            behind.insert(last.clone(), group)
+        } else if live.contains(tr.id) && !have.contains(tr.id) {
+            have.insert(tr.id.clone(), i)
+            last = tr.id.clone()
+        }
+    }
+    let out = behind.lookup("") ?? Vec.new()
+    for j in b.row() {
+        let id = b.songs[j].song.id.clone()
+        if have.lookup(id) is .Some(i) { out.push(now[i].clone()) } else { out.push(b.songs[j].song.clone()) }
+        if behind.lookup(id) is .Some(group) { for tr in group { out.push(tr.clone()) } }
+    }
+    .Some(out)
+}
+
+/// Makes the lists as the ledger says. A playlist that was taken out elsewhere goes, but for songs of this computer's disk in it, which stay as a list of this
+/// computer alone. True when anything changed.
+pub fn apply_ledger(mut s: State, l: Ledger) -> bool needs { playback.Native } {
+    let changed = false
+    for b in l.books {
+        if !b.live() { continue }
+        if b.id == LOVE_BOOK {
+            if made_like(b, s.loved) is .Some(list) {
+                s.loved = list
+                changed = true
+            }
+            continue
+        }
+        let i = s.mine.len()
+        for k in 0..s.mine.len() { if s.mine[k].id == b.id { i = k } }
+        if i == s.mine.len() {
+            s.mine.push(UserList { id: b.id.clone(), name: b.name.clone() })
+            changed = true
+        }
+        if s.mine[i].name != b.name {
+            s.mine[i].name = b.name.clone()
+            changed = true
+        }
+        if made_like(b, s.mine[i].tracks) is .Some(list) {
+            s.mine[i].tracks = list
+            changed = true
+        }
+    }
+    let i = s.mine.len()
+    while i > 0 {
+        i -= 1
+        if book_at(l, s.mine[i].id) is .Some(k) && !l.books[k].live() {
+            let own: Vec<Track> = Vec.new()
+            for tr in s.mine[i].tracks { if !shared_song(tr) { own.push(tr.clone()) } }
+            if own.is_empty() { remove_list(mut s, i) } else { s.mine[i] = UserList { name: s.mine[i].name.clone(), tracks: own } }
+            changed = true
+        }
+    }
+    if changed {
+        count_marks(mut s)
+        if !s.net.find.words.is_empty() { match_mine(mut s) }
+    }
+    changed
+}
+
+// ---- As text ----
+
+/// The books as JSON objects, separated by commas.
+pub fn books_json(books: [Book]) -> str {
+    let out: Vec<str> = Vec.new()
+    for b in books {
+        let songs: Vec<str> = Vec.new()
+        for k in b.songs {
+            songs.push(if k.gone { "{\"at\":${k.at},\"gone\":true,\"id\":${lxsdk.json_string(k.song.id)}}" } else { "{\"at\":${k.at},\"song\":${tracks_json([k.song.clone()])}}" })
+        }
+        let order: Vec<str> = Vec.new()
+        for id in b.order { order.push(lxsdk.json_string(id)) }
+        out.push("{\"id\":${lxsdk.json_string(b.id)},\"name\":${lxsdk.json_string(b.name)},\"named\":${b.named},\"at\":${b.at},\"gone\":${if b.gone { "true" } else { "false" }},\"ordered\":${b.ordered},\"order\":[${std.text.join(order, ",")}],\"songs\":[${std.text.join(songs, ",")}]}")
+    }
+    std.text.join(out, ",")
+}
+
+/// A time under `key`; None when it is missing or none that a clock could show.
+priv fn time_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = int_of(v, key) else { return .None }
+    if n < 0 || n.to_u64() > LAST_TIME { .None } else { .Some(n.to_u64()) }
+}
+
+/// The books under "books". The file lies where others may write: what BloodLX would not have written is left out.
+pub fn books_of(doc: std.json.Value) -> Vec<Book> {
+    let out: Vec<Book> = Vec.new()
+    let have: Set<str> = Set.new()
+    for v in items(doc, "books") {
+        let b = Book { id: lxsdk.text_of(v, "id"), name: lxsdk.text_of(v, "name"), gone: bool_of(v, "gone") ?? false }
+        let (Option.Some(at), Option.Some(named), Option.Some(ordered)) = (time_of(v, "at"), time_of(v, "named"), time_of(v, "ordered")) else { continue }
+        if b.id.is_empty() || (b.name.is_empty() && b.id != LOVE_BOOK) || !have.insert(b.id.clone()) { continue }
+        b.at = at
+        b.named = named
+        b.ordered = ordered
+        for x in items(v, "order") { if x.as_str() is .Some(id) { b.order.push(id.clone()) } }
+        let known: Set<str> = Set.new()
+        for x in items(v, "songs") {
+            let .Some(t) = time_of(x, "at") else { continue }
+            if bool_of(x, "gone") ?? false {
+                let id = lxsdk.text_of(x, "id")
+                if !id.is_empty() && known.insert(id.clone()) { b.songs.push(Kept { song: Track { id, name: "" }, at: t, gone: true }) }
+            } else if (try x.get("song")) is .Ok(song) {
+                let tr = track_of(song)
+                if shared_song(tr) && !tr.name.is_empty() && known.insert(tr.id.clone()) { b.songs.push(Kept { song: tr, at: t }) }
+            }
+        }
+        out.push(b)
+    }
+    out
+}
