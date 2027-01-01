@@ -90,8 +90,12 @@ priv fn sends(mut w: ui.Scene<Msg>, s: State, evs: [ui.Input]) -> Msg {
 test "a press, Enter and Space on a control of the settings send what it says, and after a press Space is the music's" {
     let s = all_settings()
     let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+    let rows = quality_rows(s.play_qualitys)
     let lines: [(str, Msg)] = [
         ("look/card/flow/switch", .Prefs(.ToggleFlow))
+        ("play/card/qualities-room/qualities/quality-${rows[0]}/down-slot/down", .QualityDown(rows[0]))
+        ("play/card/qualities-room/qualities/quality-${rows[1]}/up-slot/up", .QualityUp(rows[1]))
+        ("play/card/qualities-room/qualities/quality-${rows[3]}/switch", .ToggleQuality(rows[3]))
         ("play/card/next/switch", .ToggleNextOnError)
         ("eq/card/head/reset", .ResetEq)
         ("lyric/card/translation/switch", .ToggleTranslation)
@@ -444,10 +448,13 @@ priv fn hangs(w: ui.Scene<Msg>, s: State, id: ui.Id) -> bool {
 
 test "an open list stays by its select as the page glides on or the window changes its size, and goes when its select does" {
     provide { playback.Native } {
-        let id = node_at("play/card/quality/pick")
+        let id = node_at("play/card/download/pick")
         let s = all_settings()
         s.prefs.tab = .Playback
         let w = settings_window(mut s, WINDOW_W, 600.0)
+        // So far down that the list has room under its select.
+        s.panes[Area.Page.ix()].take(.To(150.0))
+        redraw(mut w, mut s)
         press_at(mut w, mut s, id, 20.0, 16.0)
         let was = s.prefs.list.at
         assert hangs(w, s, id)
@@ -458,10 +465,13 @@ test "an open list stays by its select as the page glides on or the window chang
         redraw(mut w, mut s)
         assert hangs(w, s, id) && s.prefs.list.at.x < was.x
         // Out of sight, or on a page that is left.
+        send(mut w, mut s, ui.Input.Resize { width: WIN_MIN_W, height: LOW_H })
+        redraw(mut w, mut s)
         s.panes[Area.Page.ix()].take(.By(900.0))
         redraw(mut w, mut s)
         assert !s.prefs.list.open
-        s.panes[Area.Page.ix()].take(.By(-900.0))
+        send(mut w, mut s, ui.Input.Resize { width: WIN_MIN_W, height: WIN_MIN_H })
+        s.panes[Area.Page.ix()].take(.To(150.0))
         redraw(mut w, mut s)
         press_at(mut w, mut s, id, 20.0, 16.0)
         assert hangs(w, s, id)
@@ -721,7 +731,7 @@ test "a press into a field near the page's edge leaves the page where it is" {
 test "the wheel scrolls the settings with the pointer on any control" {
     provide { playback.Native } {
         let paths = [
-            "look/card/theme/pick", "look/card/flow/switch", "look/card/start/pick", "play/card/quality/pick"
+            "look/card/theme/pick", "look/card/flow/switch", "look/card/start/pick", "play/card/qualities-room/qualities/quality-3/down-slot/down"
             "eq/card/head/reset", "eq/card/bands/sliders/band-0/slider", "lyric/card/size/slider", "sources/card/importing/path/field/text"
             "sources/card/importing/path/field/wipe-at/wipe", "storage/card/music/words/path", "webdav/card/password/room/field"
         ]
@@ -748,7 +758,7 @@ test "the wheel scrolls the settings with the pointer on any control" {
     }
 }
 
-test "each tab of the settings shows its own groups from its top, and in a window of the usual size only the keys are more than a turn of the wheel long" {
+test "each tab of the settings shows its own groups from its top, and in a window of the usual size only the keys are more than a turn of the wheel long, or two for the playback with its list of qualities" {
     provide { playback.Native } {
         // With the rows that only Windows has.
         let s = State { glass: true, tray: true, ..all_settings() }
@@ -760,7 +770,7 @@ test "each tab of the settings shows its own groups from its top, and in a windo
             press_at(mut w, mut s, tabs, 3.0 + (r.w - 6.0) / 7.0 * (i.to_f32() + 0.5), 16.0)
             for (k, group) in groups { assert (w.rect_of(node_at(group)) is .Some(_)) == (k == i) }
             assert s.panes[Area.Page.ix()].y == 0.0
-            assert i == 6 || s.panes[Area.Page.ix()].most <= 120.0
+            assert i == 6 || s.panes[Area.Page.ix()].most <= if i == 1 { 240.0 } else { 120.0 }
             send(mut w, mut s, ui.Input.Wheel { x: 1100.0, y: 300.0, dy: 30.0, precise: true })
             redraw(mut w, mut s)
         }
@@ -797,7 +807,8 @@ test "the controls of the settings say their names and how they are set" {
         ("look/card/lang", "Language")
         ("look/card/wave/pick", "Progress bar Wave")
         ("look/card/start/pick", "Start page Home")
-        ("play/card/quality/pick", "Playback quality Hi-Res (FLAC)")
+        ("play/card/qualities-room/qualities/quality-3/down-slot/down", "Move Hi-Res (FLAC) down, button")
+        ("play/card/qualities-room/qualities/quality-3/switch", "Prefer Hi-Res (FLAC), on, button")
         ("play/card/next/switch", "Next song after an error, on, button")
         ("eq/card/bands/sliders/band-0/slider", "31 Hz +4.0 dB")
         ("lyric/card/translation/switch", "Show translation, off, button")
@@ -942,14 +953,14 @@ test "the sidebar's material is a choice where the system has one, and the plain
     }
 }
 
-test "the quality of downloads goes with the one that plays until one is chosen" {
+test "the quality of downloads goes with the preferred ones until one is chosen" {
     provide { playback.Native } {
         let s = all_settings()
         s.prefs.tab = .Playback
         let w = settings_window(mut s, WINDOW_W, WHOLE_H)
         let id = node_at("play/card/download/pick")
-        assert w.a11y.speak(id).contains("Download quality Same as playback")
-        for (keys, chosen, says) in [([ui.KeyIn.End], "flac24bit", "Hi-Res (FLAC)"), ([.Up], "flac", "Lossless (FLAC)"), ([.Home], "", "Same as playback")] {
+        assert w.a11y.speak(id).contains("Download quality Same as preferred")
+        for (keys, chosen, says) in [([ui.KeyIn.End], "flac24bit", "Hi-Res (FLAC)"), ([.Up], "flac", "Lossless (FLAC)"), ([.Home], "", "Same as preferred")] {
             focus_on(mut w, mut s, id)
             key(mut w, mut s, .Enter)
             for k in keys { key(mut w, mut s, k) }
@@ -1090,21 +1101,25 @@ test "a source goes after a yes only, so two quick presses on its bin take neith
     }
 }
 
-test "the quality to play at is one choice, with what is asked for where a source lacks it, and a list of an earlier version stays until then" {
+test "a quality takes its switch and the keyboard with it wherever it moves, to the end of its way and no further" {
     provide { playback.Native } {
-        let s = State { play_qualitys: ["flac", "128k"], ..all_settings() }
+        let s = all_settings()
         s.prefs.tab = .Playback
         let w = settings_window(mut s, WINDOW_W, WHOLE_H)
-        let pick = node_at("play/card/quality/pick")
-        assert w.a11y.speak(pick).contains("Playback quality Lossless (FLAC)") && State {}.play_qualitys == quality_order("flac24bit")
-        for (down, asked) in [(0u64, "128k 320k"), (1, "320k 128k"), (2, "flac 320k"), (3, "flac24bit flac 320k")] {
-            focus_on(mut w, mut s, pick)
-            for k in [ui.KeyIn.Enter, .Home] { key(mut w, mut s, k) }
-            for _ in 0..down { key(mut w, mut s, .Down) }
-            key(mut w, mut s, .Enter)
-            assert std.text.join(s.play_qualitys.clone(), " ") == asked
+        let (first, n) = (quality_rows(s.play_qualitys)[0], s.play_qualitys.len())
+        let row = node_at("play/card/qualities-room/qualities/quality-$first")
+        let down = row.child("down-slot").child("down")
+        focus_on(mut w, mut s, down)
+        for k in 1u64..n + 2 {
+            key(mut w, mut s, ui.KeyIn.Enter)
+            assert s.ring == down && s.play_qualitys[std.num.min(k, n - 1)] == quality_at(first)
         }
-        assert w.a11y.speak(pick).contains("Playback quality Hi-Res (FLAC)") && saves_config(.Prefs(.PlayQuality("320k")))
+        key(mut w, mut s, .Tab)
+        assert s.ring == row.child("switch") && w.rect_of(down) is .None
+        for on in [false, true] {
+            key(mut w, mut s, .Space)
+            assert s.ring == row.child("switch") && has_quality(s.play_qualitys, quality_at(first)) == on && s.play_qualitys.len() == if on { n } else { n - 1 }
+        }
     }
 }
 
