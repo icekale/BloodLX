@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 const bundle = fs.readFileSync(new URL('../resources/lx-sdk.js', import.meta.url), 'utf8');
 
 // One call of the bundle, as the host makes it. A request is answered by the first of `answers` whose key is in its address or body, as text, as bytes
-// or as JSON; any other fails.
+// or as JSON; any other fails. The hashes and the encryption of a request are empty, since no server reads them here.
 const call = async (answers, module, method, ...args) => {
   const request = (url, options, done) => {
     const key = Object.keys(answers).find((k) => (url + options.body).includes(k));
@@ -18,7 +18,7 @@ const call = async (answers, module, method, ...args) => {
     setTimeout(() => (key ? done(null, { statusCode: 200, headers: {}, raw }, raw) : done(new Error('curl: (7) no answer'))), 0);
     return () => {};
   };
-  const host = { __decode: (text, enc) => new Uint8Array(Buffer.from(text, enc)), __encode: (bytes, enc) => Buffer.from(bytes).toString(enc), __inflate: (b) => zlib.inflateSync(b) };
+  const host = { __decode: (text, enc) => new Uint8Array(Buffer.from(text, enc)), __encode: (bytes, enc) => Buffer.from(bytes).toString(enc), __inflate: (b) => zlib.inflateSync(b), __md5: () => '', __sha1: () => '', __aes: () => new Uint8Array() };
   const context = vm.createContext({ lx: { request, utils: {}, env: 'desktop' }, setTimeout, clearTimeout, console, ...host });
   vm.runInContext(`${bundle}\n__sdkCall(${JSON.stringify({ module, method, args })})`, context);
   while (!context.__sdkResult) await new Promise((r) => setTimeout(r, 1));
@@ -100,6 +100,17 @@ assert.deepEqual((await call({ client_music_search_songlist: { code: 0 } }, 'tx.
 
 // Kugou gives 480 songs of a search, and an error code for the pages after them.
 assert.deepEqual((await call({ song_search_v2: { error_code: 149, error_msg: 'Out Page Range', data: { total: 0, lists: [] } } }, 'kg.musicSearch', 'search', '周杰伦', 17, 30)).value.list, []);
+
+// The songs of a search come with their covers. One of Kuwo's without an album has its singer's picture, and one without either has none.
+const pictures = async (platform, answer) => (await call({ http: answer }, `${platform}.musicSearch`, 'search', '晴天', 1, 30)).value.list.map((s) => s.img);
+const found = (id, pics) => ({ MUSICRID: `MUSIC_${id}`, N_MINFO: 'level:h,bitrate:128,format:mp3,size:3.2Mb', SONGNAME: '晴天', ARTIST: '周杰伦', DURATION: '269', ...pics });
+const ofKuwo = [found(1, { web_albumpic_short: '120/s3s94/93/2.jpg', web_artistpic_short: '120/s4/3.jpg' }), found(2, { web_albumpic_short: '', web_artistpic_short: '120/s4/3.jpg' }), found(3, {})];
+assert.deepEqual(await pictures('kw', { TOTAL: '3', SHOW: '1', abslist: ofKuwo }), ['https://img4.kuwo.cn/star/albumcover/120/s3s94/93/2.jpg', 'https://img4.kuwo.cn/star/starheads/120/s4/3.jpg', null]);
+const ofKugou = (id, pic) => ({ Audioid: id, FileHash: 'A', Singers: [{ name: '周杰伦' }], OriSongName: '晴天', Duration: 269, FileSize: 1, HQFileSize: 0, SQFileSize: 0, ResFileSize: 0, Grp: [], ...pic });
+const kugou = { error_code: 0, data: { total: 2, lists: [ofKugou(1, { Image: 'http://imge.kugou.com/stdmusic/{size}/20230920/2.jpg' }), ofKugou(2, {})] } };
+assert.deepEqual(await pictures('kg', kugou), ['http://imge.kugou.com/stdmusic/480/20230920/2.jpg', null]);
+const netease = { code: 200, result: { songCount: 2, songs: [{ id: 1, name: '晴天', ar: [{ name: '周杰伦' }], al: { id: 2, name: '叶惠美', picUrl: 'http://p1.music.126.net/a==/1.jpg' }, dt: 269000 }, { id: 3, name: '晴天' }] } };
+assert.deepEqual(await pictures('wy', netease), ['http://p1.music.126.net/a==/1.jpg', null]);
 
 // Kuwo's lyric: the time before each word, which looks like a tag of a web page but is none, comes beside the plain text, and what is one goes.
 const veil = (text) => zlib.deflateSync(Buffer.from(text).map((b, i) => b ^ 'yeelion'.charCodeAt(i % 7)).toString('base64'));
