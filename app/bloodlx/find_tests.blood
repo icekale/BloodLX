@@ -231,6 +231,42 @@ test "one light goes with the pointer over the last and the hot searches, also w
     }
 }
 
+test "in a small window the last and the hot searches are two tabs, each where it was left, and the keys turn the one that shows" {
+    provide { playback.Native } {
+        let s = State { page: .Search, lang: .En }
+        let hot: Vec<str> = []
+        for k in 0..20 {
+            s.searches.push("w$k")
+            hot.push("h$k")
+        }
+        s.net.hot.take(hot, 1)
+        let w: ui.Scene<Msg> = ui.Scene.new(880.0, 580.0)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        let titles = ui.key("window").child("root").child("main").child("content").child("past-titles")
+        live_key(mut w, mut sh, mut s, .Down)
+        assert s.panes[Area.Page.ix()].y == 40.0
+        let (x, y) = middle(w, titles.child("last-title").child("hot-tab"))
+        live_click(mut w, mut sh, mut s, x, y)
+        live_key(mut w, mut sh, mut s, .Down)
+        live_key(mut w, mut sh, mut s, .Down)
+        assert s.finder.hot_on && s.panes[Area.Hot.ix()].y == 80.0
+        let (x1, y1) = middle(w, titles.child("hot-title").child("last-tab"))
+        live_click(mut w, mut sh, mut s, x1, y1)
+        assert !s.finder.hot_on && s.panes[Area.Page.ix()].y == 40.0 && w.rect_of(Area.Hot.id()) is .None
+        live_click(mut w, mut sh, mut s, x, y)
+        assert s.finder.hot_on && s.panes[Area.Hot.ix()].y == 80.0
+        // The row pressed is not lit any more when the list comes back.
+        let (x2, y2) = middle(w, past_id(.Hot, 3).child("hot-row-3"))
+        live_click(mut w, mut sh, mut s, x2, y2)
+        assert stands(s) == "All: h3 []"
+        let (x3, y3) = middle(w, head_of_find("field/wipe-at/wipe"))
+        live_click(mut w, mut sh, mut s, x3, y3)
+        assert nothing_searched(s) && s.finder.hot_on && !s.panes[Area.Hot.ix()].hot
+    }
+}
+
 /// Suggestions for "l": a song of two singers, a singer, an album, and words alone.
 priv fn some_tips() -> Vec<lxsdk.Suggestion> {
     [
@@ -395,15 +431,35 @@ test "what comes for older words, or for a platform that is no longer picked, is
     assert !useful(s, .Songs("kw", "x", 1)) && useful(s, .Songs("tx", "x", 1)) && useful(s, .Albums("x", 1))
 }
 
+/// The ids of the songs found, once `list` came after a song was chosen from the suggestions.
+priv fn with_pin(mut s: State, list: Vec<Track>) -> str {
+    s.finder.pinned = .Some(a_pin())
+    s.net.find.songs.take(list.clone(), 1)
+    pin_first(mut s)
+    ids_of(s.net.find.songs.list.view_of())
+}
+
+priv fn a_pin() -> Track { Track { id: "tx:m1", name: "Lake", singer: "Al", source: "tx" } }
+
 test "the song chosen from the suggestions stands first among the songs found, once" {
-    let pin = Track { id: "tx:m1", name: "Lake", singer: "Al", source: "tx" }
     // The platform's own entry of it takes its place, as it knows more of it.
-    let list: Vec<Track> = [Track { id: "kw:1", name: "Other" }, Track { id: "kw:2", name: "Lake", singer: "Al" }, Track { id: "kw:3", name: "Third" }]
-    pin_first(mut list, pin)
-    assert ids_of(list.view_of()) == "kw:2 kw:1 kw:3"
-    let without_it: Vec<Track> = [Track { id: "kw:1", name: "Other" }]
-    pin_first(mut without_it, pin)
-    assert ids_of(without_it.view_of()) == "tx:m1 kw:1"
+    let list: Vec<Track> = [Track { id: "kw:1", name: "Other" }, Track { id: "kw:2", name: "Lake", singer: "Al", album: "Shore", interval_ms: 9, img: "p", tiers: "flac" }, Track { id: "kw:3", name: "Third" }]
+    let s = State {}
+    assert with_pin(mut s, list) == "kw:2 kw:1 kw:3"
+    assert with_pin(mut s, [Track { id: "kw:1", name: "Other" }]) == "tx:m1 kw:1"
+    // The song itself goes before another one of the same name.
+    assert with_pin(mut s, [Track { id: "tx:m0", name: "Lake", singer: "Al" }, a_pin()]) == "tx:m1 tx:m0"
+    // Once it plays, is liked or is ticked its row stays the song it is, and only learns what it did not know.
+    for how in 0..3 {
+        let used = State {}
+        match how {
+            0 => used.queue = Queue { tracks: [a_pin()], at: .Some(0) }
+            1 => used.loved = [a_pin()]
+            _ => { let _ = used.marks.ids.insert("tx:m1") }
+        }
+        assert with_pin(mut used, list) == "tx:m1 kw:1 kw:3"
+        assert used.net.find.songs.list[0] == Track { album: "Shore", interval_ms: 9, img: "p", ..a_pin() }
+    }
 }
 
 test "the covers wanted are those the search page draws, on each tab and wherever it is scrolled to" {

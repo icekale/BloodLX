@@ -90,6 +90,29 @@ test "a song that is saved leaves the line, one that fails stays in it with the 
     assert task_states(s) == "WWWW" && s.downloads[0].track.id == "tx:1" && s.local.stale
 }
 
+test "a download is asked for at the quality chosen for downloads, then at the lower ones, and one in line keeps its own" {
+    let offers: Vec<lxsdk.Offer> = [lxsdk.Offer { platform: "tx", qualitys: ["128k", "320k", "flac"] }]
+    let s = State { play_qualitys: ["320k", "flac"], sources: [Source { path: "a", name: "A", offers }] }
+    assert queue_download(mut s, net_song(0))
+    s.download_quality = "flac24bit"
+    assert queue_download(mut s, net_song(1))
+    // Without a choice it is asked for as a play is. The row says what the source will give.
+    for (i, asked, says) in [(0u64, "320k flac", "极高"), (1, "flac24bit flac 320k 128k", "无损")] {
+        assert asked_quality(s, s.downloads[i]) == says
+        s.saving = true
+        s.downloads[i].state = .Running
+        assert std.text.join(asked_qualitys(s), " ") == asked
+        take_task(mut s, .Pause("tx:$i"))
+        assert std.text.join(asked_qualitys(s), " ") == "320k flac"
+    }
+    // It goes on as it was put in line; downloading the song again takes the choice of now.
+    s.download_quality = "320k"
+    take_task(mut s, .Resume("tx:1"))
+    assert s.downloads[1].quality == "flac24bit"
+    take_task(mut s, .Pause("tx:1"))
+    assert queue_download(mut s, net_song(1)) && s.downloads[1].quality == "320k"
+}
+
 test "the song on its way says how far it is, with the numbers that are known only" {
     let s = four_tasks()
     assert way_of(s) == ("Downloading…", 0.0f32)

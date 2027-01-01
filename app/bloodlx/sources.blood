@@ -133,6 +133,22 @@ priv fn quality_on(offers: [lxsdk.Offer], platform: str, prefs: [str]) -> str {
     ""
 }
 
+/// The qualities a download that came with the choice `chosen` is asked for at: that one, then the lower ones; a play's for one without a choice.
+pub fn qualitys_from(s: State, chosen: str) -> Vec<str> {
+    if !is_quality(chosen) { return s.play_qualitys.clone() }
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..4 {
+        let q = quality_at(3 - i)
+        if q == chosen || !out.is_empty() { out.push(q) }
+    }
+    out
+}
+
+/// The qualities the request under way is for: those of the download on its way, else a play's.
+priv fn asked_qualitys(s: State) -> Vec<str> {
+    if s.saving && task_in(s, .Running) is .Some(i) { qualitys_from(s, s.downloads[i].quality) } else { s.play_qualitys.clone() }
+}
+
 /// True when a source is enabled and has no error: the sources the discover page counts as ready.
 pub fn any_source_ready(sources: [Source]) -> bool {
     for i in 0..sources.len() {
@@ -525,7 +541,8 @@ priv fn check_decoded(mut s: State, path: str) -> bool needs { playback.Native }
 pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
     if s.job != 0 { return false }
     if song.platform == "webdav" { return begin_webdav_song(mut s, song) }
-    let k = match source_offering(s.sources, song.platform.clone(), s.play_qualitys.clone()) {
+    let asked = asked_qualitys(s)
+    let k = match source_offering(s.sources, song.platform.clone(), asked) {
         .Some(k) => k
         .None => {
             // With no source for Kuwo, 5sing, Soda, NetEase, Kugou or QQ Music, its own link (ported from go-music-dl) is asked. JOOX's link needs a login BloodLX does not have.
@@ -541,7 +558,7 @@ pub fn play_song(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } 
             return false
         }
     }
-    let quality = quality_on(s.sources[k].offers, song.platform.clone(), s.play_qualitys.clone())
+    let quality = quality_on(s.sources[k].offers, song.platform.clone(), asked)
     if !lxsdk.begin_resolve(s.sources[k].path.clone(), song.clone(), quality) {
         set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
         return false
@@ -881,12 +898,13 @@ priv fn ask_next(mut s: State) -> bool needs { lxsdk.Native } {
         .Some(x) => x
         .None => return false
     }
-    let k = match source_offering_after(s.sources.clone(), song.platform.clone(), s.play_qualitys.clone(), s.play_tries.clone()) {
+    let asked = asked_qualitys(s)
+    let k = match source_offering_after(s.sources.clone(), song.platform.clone(), asked, s.play_tries.clone()) {
         .Some(k) => k
         .None => return false
     }
     let path = s.sources[k].path.clone()
-    let quality = quality_on(s.sources[k].offers.clone(), song.platform.clone(), s.play_qualitys.clone())
+    let quality = quality_on(s.sources[k].offers.clone(), song.platform.clone(), asked)
     if !lxsdk.begin_resolve(path.clone(), song, quality) { return false }
     s.play_tries.push(path.clone())
     s.play_from = path

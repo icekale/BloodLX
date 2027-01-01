@@ -215,7 +215,7 @@ pub struct State {
     pub playing: bool = false
     /// The loved songs, in the order they were loved.
     pub loved: Vec<Track> = Vec.new()
-    /// The songs played, the latest first, at most 100, each once; kept across runs.
+    /// The songs played, the latest first, at most 200, each once; kept across runs.
     pub recent: Vec<Track> = Vec.new()
     /// The lists the user made, the newest first, and the one the list page shows.
     pub mine: Vec<UserList> = Vec.new()
@@ -223,7 +223,7 @@ pub struct State {
     /// The WebDAV server from the config, and its folder that the page 网盘 shows.
     pub webdav: Webdav = Webdav {}
     pub remote: Remote = Remote {}
-    /// 0 to 1. Shown; dragging it is not wired yet.
+    /// 0 to 1.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
     pub out: Option<playback.Engine> = .None
@@ -247,15 +247,17 @@ pub struct State {
     pub lang: Lang = .Zh
     /// The qualities checked in the settings, in the order a play tries them: a play takes the first one that its source offers.
     pub play_qualitys: Vec<str> = ["flac24bit", "flac", "320k"]
+    /// The quality new downloads are asked for at, one of quality_at; "" goes with play_qualitys.
+    pub download_quality: str = ""
     /// The page a start opens: 0 the home page, 1 the local music, 2 the page last open.
     pub start_page: u64 = 0
-    /// Whether a song that will not play is followed by the next one, with a note on the status line.
+    /// Whether a song that will not play is followed by the next one, with a note in the player bar.
     pub next_on_error: bool = false
     /// The songs that would not play since the last one the user chose or that ended; skip_failed stops after one round of the queue.
     pub skips: u64 = 0
     /// Whether a lyric line shows its translation under it, on the lyric tab and the stage.
     pub show_translation: bool = true
-    /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set by the slider on the play page.
+    /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set on the play page and in the settings.
     pub lyric_size: u64 = LYRIC_SIZE
     /// Whether the colours behind the play page move, and whether the progress is drawn as a wave; else it is a plain bar.
     pub flow: bool = true
@@ -343,7 +345,7 @@ pub struct State {
     pub library: Vec<Track> = []
     /// What the page 本地与下载 shows beside it.
     pub local: Local = Local {}
-    /// The place in play_qualitys of the quality Kuwo's own link is asked at (job 18).
+    /// The place in asked_qualitys of the quality Kuwo's own link is asked at (job 18).
     pub kuwo_try: u64 = 0
     /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
     pub import_step: u64 = 0
@@ -393,7 +395,11 @@ pub struct State {
 pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
     match msg {
         .Go(p) => {
-            if p == .Square { return go_on(mut s, p) }
+            if p == .Square {
+                go_on(mut s, p)
+                s.panes[Area.Page.ix()].y = s.net.square_y
+                return
+            }
             go_to(mut s, p, true)
             if p == .Search { to_field(mut s) }
         }
@@ -671,8 +677,9 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
     }
 }
 
-/// Puts the loaded song's length on its place in the queue, so the list shows it from then on.
+/// Puts the loaded song's length on its place in the queue, so the list shows it from then on. A file that doesn't tell its length leaves the list's.
 priv fn remember_length(mut s: State) {
+    if s.length_ms == 0 { return }
     match s.queue.at {
         .Some(i) => {
             s.queue.tracks[i].interval_ms = s.length_ms
@@ -877,11 +884,13 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         let digits: [u32; 4] = ['1', '2', '3', '4']
         for i in 0u64..4 { v.key(.Char { ch: digits[i] }, cmd, .Now(.Pane(NOW_PANES[i]))) }
     } else {
-        // The list of an open popover scrolls in place of the page, and so do words that are open in full and longer than their panel.
+        // The list of an open popover scrolls in place of the page, and so do words that are open in full and longer than their panel, and the hot
+        // searches where they stand alone.
+        let (last, hot) = past_shown(s, v.vp().w)
         let a = match s.pop {
             .Queue => Area.Queue
             .Tags => Area.Tags
-            _ => if s.reading.open && s.panes[Area.Read.ix()].most > 0.5 { Area.Read } else { Area.Page }
+            _ => if s.reading.open && s.panes[Area.Read.ix()].most > 0.5 { Area.Read } else if nothing_searched(s) && hot && !last { Area.Hot } else { Area.Page }
         }
         let p = s.panes[a.ix()]
         let screen = std.num.max(p.view - 40.0, p.view / 2.0)
@@ -941,6 +950,12 @@ priv fn route(
     on: |mut State, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) -> bool needs { ui.WindowHost } {
     let menu = s.layers.menu is .Some(_)
+    // No ring shows in a window without the keyboard, and its menu goes, as Windows' own do.
+    if e.kind == ui.engine.EV_BLUR || e.kind == ui.engine.EV_FOCUS {
+        s.layers.away = e.kind == ui.engine.EV_BLUR
+        if s.layers.away && menu { shut(mut s) }
+        w.invalidate()
+    }
     let down = e.kind == ui.engine.EV_DOWN
     if down && !menu && beside_pop(s, w, e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) {
         s.pop = .None
@@ -1488,6 +1503,14 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         s.prefs.held = false
         news = true
     }
+    // An open menu goes when the window changes its size, as Windows' own do.
+    if scene.vp() != s.layers.win {
+        if s.layers.win.w > 0.0 && s.layers.menu is .Some(_) {
+            shut(mut s)
+            news = true
+        }
+        s.layers.win = scene.vp()
+    }
     let ring = s.ring
     let came = ring != was && !ring.is_none()
     let at = scene.rect_of(ring)
@@ -1548,7 +1571,7 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         }
         s.panes[a.ix()] = p
     }
-    let bare = is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
+    let bare = s.layers.away || is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
     let ring_at = if bare { Option<ui.Rect>.None } else { at }
     if ring_at != s.ring_at || ring_in != s.ring_in {
         s.ring_at = ring_at
@@ -1686,7 +1709,8 @@ pub fn main() -> u8 {
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
                         if read || came { scene.invalidate() }
-                        if wants_clock(s) { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
+                        // What is noted here, as the end of a scan, is done with the next message.
+                        if wants_clock(s) || !s.layers.errands.is_empty() { let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0) }
                     }
                 }
             }

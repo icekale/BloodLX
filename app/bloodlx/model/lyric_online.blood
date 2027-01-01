@@ -9,7 +9,7 @@ pub struct OnlineLyric {
 }
 
 /// A name or singer as the match compares it: full-width forms are folded to ASCII, a bracketed suffix such as "(Live)" or
-/// "[remastered]" is left off, then the letters are lower case and spaces and punctuation are dropped.
+/// "[remastered]" is left off, then the letters are lower case, spaces and punctuation are dropped, and Traditional characters are Simplified ones.
 pub fn match_key(s: str) -> str {
     let cps: Vec<u32> = Vec.new()
     for c: u32 in s.chars() {
@@ -19,7 +19,7 @@ pub fn match_key(s: str) -> str {
     let stop = if cut == 0 { cps.len() } else { cut }
     let out = ""
     for i in 0..stop {
-        if is_word(cps[i]) { out.push(std.text.from_scalar(cps[i])) }
+        if is_word(cps[i]) { out.push(simplified(std.text.from_scalar(cps[i]))) }
     }
     std.text.lower(out)
 }
@@ -72,7 +72,7 @@ pub fn song_query(song: Track) -> str {
 
 /// Whether a hit is the song: the names are equal after match_key (and not empty), and they have a singer in common, the one name containing the
 /// other. A singer who is not known may be any.
-/// shortcut: singers written in different scripts (Traditional or Simplified Chinese, or a romanised name) never match, so the song shows no lyric; upgrade when a script fold of the names is added.
+/// shortcut: a singer written in two alphabets (Jay Chou, 周杰伦) never matches, so the song shows no lyric, upgrade when a table of such names is at hand.
 pub fn name_matches(name: str, singer: str, hit_name: str, hit_singer: str) -> bool {
     let key = match_key(name)
     if key.is_empty() || key != match_key(hit_name) { return false }
@@ -87,10 +87,11 @@ pub fn name_matches(name: str, singer: str, hit_name: str, hit_singer: str) -> b
 }
 
 /// The index of the hit that is the song, or None: of those that name_matches the first that is as long as the song, give or take 3 seconds, else
-/// the nearest. More than 12 seconds off it is another recording, as in Lilt: its words would come at the wrong times.
+/// the nearest. More than 12 seconds off it is another recording, as in Lilt: its words would come at the wrong times. Where no singer is known, only
+/// the length tells one song from another of its name: it has to be known, and right to 5 seconds.
 pub fn first_match(song: Track, hits: [lxsdk.Song]) -> Option<u64> {
     let found: Option<u64> = .None
-    let least: u64 = 12_001
+    let least: u64 = if known_singers(song.singer).is_empty() { 5_001 } else { 12_001 }
     for i in 0..hits.len() {
         if !name_matches(song.name, song.singer, hits[i].name, hits[i].singer) { continue }
         let (a, b) = (song.interval_ms, interval_ms_of(hits[i].interval))
@@ -141,14 +142,15 @@ pub fn online_lines(text: str, translated: str, timed: str) -> Vec<LrcLine> {
 /// Gives the lines of a lyric the times of their words from `timed`, the lines as the platform writes them with those times: each from the one that
 /// starts at the same moment and says the same. Of more than LRC_MAX_STAMPS that start together the first are looked at, so a hostile file is quick too.
 priv fn time_words(mut lines: Vec<LrcLine>, timed: [LrcLine]) {
+    let sung: Vec<(str, Vec<LrcWord>)> = []
+    for l in timed { sung.push(timed_words(l.text, l.start)) }
     let first: u64 = 0
     for i in 0..lines.len() {
         while first < timed.len() && timed[first].start < lines[i].start { first += 1 }
         for k in first..std.num.min(first + LRC_MAX_STAMPS, timed.len()) {
             if timed[k].start != lines[i].start { break }
-            let (text, words) = timed_words(timed[k].text, timed[k].start)
-            if text != lines[i].text { continue }
-            lines[i].words = words
+            if sung[k].0 != lines[i].text { continue }
+            lines[i].words = sung[k].1.clone()
             break
         }
     }

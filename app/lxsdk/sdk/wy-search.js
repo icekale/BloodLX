@@ -43,7 +43,7 @@ const toSong = (s) => {
     albumId: String(album.id ?? ''),
     albumName: album.name ?? '',
     interval: `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`,
-    img: null,
+    img: album.picUrl || null,
     lrc: null,
     otherSource: null,
     types,

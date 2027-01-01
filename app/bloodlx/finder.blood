@@ -100,7 +100,8 @@ pub fn take_find(mut s: State, msg: FindMsg) {
         .Home(i) => if place_of(s, i) is .Some(at) && table_track(s, i) is .Some(tr) { open_at(mut s, at.first, tr.id) }
         .Hot(on) => {
             s.finder.hot_on = on
-            for a in [Area.Page, Area.Hot] { s.panes[a.ix()] = Pane { visit: s.panes[a.ix()].visit + 1 } }
+            // Each of the two lists stays where it was left, as in Lilt.
+            for a in [Area.Page, Area.Hot] { s.panes[a.ix()] = Pane { y: s.panes[a.ix()].y, visit: s.panes[a.ix()].visit + 1 } }
         }
     }
 }
@@ -190,17 +191,23 @@ pub fn songs_anew(s: State) -> Paged<Track> {
     }
 }
 
-/// Puts the song chosen from the suggestions before the others found: as the platform has it, or as the suggestion knew it.
-pub fn pin_first(mut list: Vec<Track>, pin: Track) {
-    let first = pin.clone()
+/// Puts the song chosen from the suggestions before the others found: as the platform has it, or as the suggestion knew it. Once it plays, is liked or
+/// is ticked it stays the song it is, as another platform's entry has another id, and its row only learns what it did not know.
+pub fn pin_first(mut s: State) {
+    let .Some(pin) = s.finder.pinned.clone() else { return }
+    let list = s.net.find.songs.list.clone()
+    let at: Option<u64> = .None
     for i in 0..list.len() {
-        if list[i].id == pin.id || name_matches(pin.name, pin.singer, list[i].name, list[i].singer) {
-            first = list[i].clone()
-            let _ = list.try_remove(i)
-            break
-        }
+        if list[i].id == pin.id || at is .None && name_matches(pin.name, pin.singer, list[i].name, list[i].singer) { at = .Some(i) }
     }
-    let _ = try list.insert(0, first)
+    let first = pin.clone()
+    if at is .Some(i) {
+        let used = s.loves(pin) || s.marks.ids.contains(pin.id) || s.queue.current() is .Some(t) && t.id == pin.id
+        first = list[i].clone()
+        if used && first.id != pin.id { first = Track { album: list[i].album.clone(), interval_ms: list[i].interval_ms, img: list[i].img.clone(), ..pin.clone() } }
+        let _ = s.net.find.songs.list.try_remove(i)
+    }
+    let _ = try s.net.find.songs.list.insert(0, first)
 }
 
 // ---- The user's own songs ----
@@ -382,8 +389,9 @@ pub fn lit_share(s: State, id: str, now: u64) -> f32 {
     1.0 - std.num.min(now.saturating_sub(s.finder.lit_at), LIT).to_f32() / LIT.to_f32()
 }
 
-/// Whether a clock has to start for what the window alone told (learn_press, learn_find), which takes a message: the loop then sends itself one.
-pub fn wants_clock(s: State) -> bool { s.finder.open && s.finder.run != s.finder.timed || s.finder.lit_at == 1 }
+/// Whether a clock has to start for what the window alone told (learn_press, learn_find), or the keyboard is to go elsewhere (shut). That takes a
+/// message: the loop then sends itself one.
+pub fn wants_clock(s: State) -> bool { s.finder.open && s.finder.run != s.finder.timed || s.finder.lit_at == 1 || !s.layers.errands.is_empty() }
 
 /// The number to wait with before QQ Music is asked what goes with the letters (FindMsg.Rest), if they changed since the last wait.
 pub fn tips_wait(mut s: State) -> Option<u64> {
