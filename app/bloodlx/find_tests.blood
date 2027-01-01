@@ -653,17 +653,42 @@ test "each tab is as far down as it was left, and a search begins at the top" {
     assert s.find_tab == .All && s.panes[0].y == 0.0 && s.finder.ys == [0.0f32; 6]
 }
 
-test "a Soda playlist or album link opens its shelf; a track or short link searches on Soda" {
+test "a Soda playlist or album link opens its shelf; a track or short link is searched for on Soda, and only it" {
     let s = State { page: .Search, lang: .Zh, platform_id: "kw" }
     search_for(mut s, "https://www.qishui.com/share/playlist?playlist_id=7145673767388186999")
     assert s.page == .Shelf && s.shelf.head.kind == .List && s.shelf.head.id == "qs:7145673767388186999"
     assert s.platform_id == "kw"
     search_for(mut s, "https://www.qishui.com/share/album?album_id=7145673767388186662")
     assert s.page == .Shelf && s.shelf.head.kind == .Album && s.shelf.head.id == "qs:7145673767388186662"
-    search_for(mut s, "https://qishui.douyin.com/s/iQeFw9cE/")
-    assert s.page == .Search && s.platform_id == "qs" && s.query == "https://qishui.douyin.com/s/iQeFw9cE/"
-    search_for(mut s, "https://www.qishui.com/track/7654496187366426641")
-    assert s.platform_id == "qs" && s.query == "https://www.qishui.com/track/7654496187366426641"
+    for link in ["https://qishui.douyin.com/s/iQeFw9cE/", "https://www.qishui.com/track/7654496187366426641"] {
+        search_for(mut s, link)
+        assert s.page == .Search && s.query == link && search_platform(s) == "qs" && s.platform_id == "kw"
+        s.net.wants = Vec.new()
+        need(mut s)
+        assert s.net.wants.contains(Want.Songs("qs", link.clone(), 1))
+    }
     search_for(mut s, "晴天")
-    assert s.platform_id == "qs" && s.query == "晴天"
+    assert s.query == "晴天" && search_platform(s) == "kw"
+    // The chip of the platform picked before is no dead one while a link is shown.
+    search_for(mut s, "https://qishui.douyin.com/s/iQeFw9cE/")
+    pick_platform(mut s, "kw")
+    assert search_platform(s) == "kw" && s.net.find.songs.load == .None
+}
+
+test "the playlist a Soda short link leads to opens once, and not over another page" {
+    let s = State { page: .Search, platform_id: "kw" }
+    let h = Head { kind: .List, id: "qs:7661483391803523099", name: "" }
+    search_for(mut s, "https://qishui.douyin.com/s/abc/")
+    need(mut s)
+    root_to(mut s, .Settings)
+    shared_arrived(mut s, h)
+    assert s.page == .Settings && s.net.find.songs.load == .None
+    root_to(mut s, .Search)
+    shared_arrived(mut s, h)
+    assert s.page == .Shelf && s.shelf.head.id == h.id
+    // Back shows an empty search page, which does not ask for the link again.
+    go_back(mut s)
+    s.net.wants = Vec.new()
+    need(mut s)
+    assert s.page == .Search && s.query == "" && !s.net.wants.contains(Want.Songs("qs", "https://qishui.douyin.com/s/abc/", 1))
 }

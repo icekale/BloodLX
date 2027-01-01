@@ -392,6 +392,44 @@ test "a Soda song without a numeric id says so" {
     }
 }
 
+// Live: a shared song's short link gives that song, and the page of a playlist, as its short link leads there, opens the playlist.
+// No short link of a playlist is at hand, so its page is fetched directly.
+@tag("sdk-engine")
+@timeout(ms: 180000)
+test "Soda's short link gives the song shared, and one of a playlist opens it" {
+    provide { lxsdk.Native } {
+        provide { playback.Native } {
+            provide { std.sys.Host } {
+                let t = std.r#test.TempDir.with_prefix("bloodlx-qs-short")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.TestControl.set("HOME", t.path())
+                    let s = State { page: .Search, platform_id: "kw" }
+                    search_for(mut s, "https://qishui.douyin.com/s/iQeFw9cE/")
+                    need(mut s)
+                    assert begin_want(mut s) && s.job == 12
+                    for i in 0..2 {
+                        let rounds: u64 = 0
+                        while !poll_reply(mut s) && rounds < 8000 {
+                            playback.sleep_ms(10)
+                            rounds += 1
+                        }
+                        if i == 0 {
+                            let hits = s.net.find.songs.list.clone()
+                            assert hits.len() == 1 && hits[0].id == "qs:7304719759323564095" && s.platform_id == "kw"
+                            search_for(mut s, "https://qishui.douyin.com/s/playlist/")
+                            s.net.asking = .Some(Want.Songs("qs", s.net.find.words.clone(), 1))
+                            s.job = 12
+                            assert lxsdk.begin_fetch("https://music.douyin.com/qishui/share/playlist?playlist_id=7661483391803523099")
+                        }
+                    }
+                    assert s.page == .Shelf && s.shelf.head.kind == .List && s.shelf.head.id == "qs:7661483391803523099"
+                }
+            }
+        }
+    }
+}
+
 // Live: looks up Soda's free track 梦的翅膀受了伤 (7654496187366426641, about 2 min) by its /track/ link and downloads its highest plain file.
 // Then plays the member track 7304719759323564095, which Soda gives only as 60 s previews: none of them may play.
 // If Soda changes its page or its play info, this fails at the look-up or the download.
@@ -589,12 +627,18 @@ test "Soda share links, short links and ids come out of share text without trail
     assert soda_track_id_in_page("track_id=7304719759323564095&x=1") == "7304719759323564095"
     assert soda_track_id_in_page("\"track_id\": \"7654496187366426641\"") == "7654496187366426641"
     assert soda_track_id_in_page("{\"track_id\":\"short\"}") == "" && soda_track_id_in_page("no ids") == ""
-    assert soda_list_id("https://www.qishui.com/share/playlist?playlist_id=7145673767388186999&x=1") == "7145673767388186999"
-    assert soda_list_id("https://www.qishui.com/playlist/7145673767388186999") == "7145673767388186999"
-    assert soda_album_id("https://www.qishui.com/share/album?album_id=7145673767388186662") == "7145673767388186662"
-    assert soda_album_id("https://www.qishui.com/album/7145673767388186662") == "7145673767388186662"
-    assert soda_list_id("https://www.qishui.com/share/album?album_id=7145673767388186662") == ""
-    assert soda_album_id("https://example.com/album/123456789012345") == "" && soda_list_id("plain text") == ""
+    for (text, kind, id) in [
+        ("https://www.qishui.com/share/playlist?playlist_id=7145673767388186999&x=1", Kind.List, "qs:7145673767388186999")
+        ("https://www.qishui.com/playlist/7145673767388186999", Kind.List, "qs:7145673767388186999")
+        ("https://www.qishui.com/share/album?album_id=7145673767388186662", Kind.Album, "qs:7145673767388186662")
+        ("https://www.qishui.com/album/7145673767388186662", Kind.Album, "qs:7145673767388186662")
+        // The pages a short link leads to, which name no track.
+        ("<a href=\"/qishui/share/playlist?playlist_id=7661483391803523099&amp;node_uuid=7\">", Kind.List, "qs:7661483391803523099")
+        ("<a href=\"/qishui/share/album?album_id=7145673767388186662&amp;node_uuid=7\">", Kind.Album, "qs:7145673767388186662")
+    ] {
+        assert soda_track_id_in_page(text) == "" && soda_shelf_in(text) is .Some(h) && h.kind == kind && h.id == id
+    }
+    assert soda_shelf_in(first_qishui_url("https://example.com/album/123456789012345")).is_none() && soda_shelf_in("album_id=short").is_none()
     assert is_soda_shelf_id("qs:123") && !is_soda_shelf_id("123") && !is_soda_shelf_id("kw:123")
     assert soda_playlist_request("123").contains("playlist_id=123") && soda_playlist_request("123").contains("device_platform=web")
     assert soda_album_request("456") == "https://www.qishui.com/share/album?album_id=456"
@@ -622,12 +666,21 @@ test "Soda's native lyric gives timed lines, word times, and plain lines, and su
     assert soda_lyric_of("{}").is_none() && soda_lyric_of("{\"lyric\":{\"content\":\"\"}}").is_none() && soda_lyric_of("not json").is_none()
 }
 
+test "Soda's translation goes to the line it belongs to, although its stamps are cut to hundredths of a second" {
+    let content = "[1114,2000]<0,500,0>夢ならば\\n[3692,2000]どれほど\\n[6470,1000]未だに"
+    let body = "{\"lyric\":{\"content\":\"${content}\",\"translations\":{\"cn\":\"[00:01.11]若是梦\\n[00:05.00]多余\\n[00:06.47]至今\"}}}"
+    let l = soda_lyric_of(body) ?? lxsdk.Lyric { text: "", translated: "", words: "" }
+    let lines = online_lines(l.text, l.translated, l.words)
+    assert lines.len() == 3 && lines[0].start == 1114 && lines[0].words.len() == 1
+    assert lines[0].translation == "若是梦" && lines[1].translation == "" && lines[2].translation == "至今"
+}
+
 test "Soda's playlist answer gives its head and its distinct tracks only" {
-    let body = "{\"playlist\":{\"title\":\"我的歌单\",\"owner\":{\"nickname\":\"小明\"},\"desc\":\"简介\",\"count_tracks\":2,\"url_cover\":{\"uri\":\"tos/a1\",\"urls\":[\"https://p3.example/img/\"]}},\"media_resources\":[{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000,\"artists\":[{\"name\":\"甲\"}]}}}},{\"type\":\"video\",\"entity\":{}},{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000}}}}]}"
+    let body = "{\"playlist\":{\"title\":\"我的歌单\",\"owner\":{\"nickname\":\"小明\"},\"desc\":\"简介\",\"count_tracks\":2,\"url_cover\":{\"template_prefix\":\"tplv-b8\",\"uri\":\"tos/a1\",\"urls\":[\"https://p3.example/img/\"]}},\"media_resources\":[{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000,\"artists\":[{\"name\":\"甲\"}]}}}},{\"type\":\"video\",\"entity\":{}},{\"type\":\"track\",\"entity\":{\"track_wrapper\":{\"track\":{\"id\":\"7654496187366426641\",\"name\":\"歌\",\"duration\":60000}}}}]}"
     assert soda_playlist_songs(body).len() == 1 && soda_playlist_songs(body)[0].songmid == "7654496187366426641"
     let h = soda_playlist_head("777", body)
     assert h.kind == .List && h.id == "qs:777" && h.name == "我的歌单" && h.by == "小明" && h.words == "简介" && h.count == "2"
-    assert h.pic == "https://p3.example/img/tos/a1~c5_400x400.jpg"
+    assert h.pic == "https://p3.example/img/tos/a1~tplv-b8-crop-center:400:400.jpg"
     assert soda_playlist_songs("{}").is_empty() && soda_playlist_head("1", "{}").name == ""
 }
 

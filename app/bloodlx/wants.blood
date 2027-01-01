@@ -99,6 +99,8 @@ pub enum FindTab { All, Songs, Artists, Albums, Lists, Mine }
 pub struct Find {
     /// The words searched for, "" before the first search; what is typed is State.query.
     pub words: str = ""
+    /// The platform this search alone is made on, for a link of its songs; "" for the one picked (search_platform).
+    pub platform: str = ""
     pub songs: Paged<Track> = Paged {}
     /// How many songs the tab 综合 showed of the platforms picked before this one.
     pub stood: u64 = 0
@@ -239,7 +241,7 @@ priv fn need_found(mut s: State) {
     }
     if (tab == .All || tab == .Songs) && s.net.find.songs.load == .None {
         s.net.find.songs.load = .Coming
-        ask(mut s, .Songs(s.platform_id.clone(), words.clone(), 1))
+        ask(mut s, .Songs(search_platform(s), words.clone(), 1))
     }
     if (tab == .All || tab == .Artists) && s.net.find.artists.load == .None {
         s.net.find.artists.load = .Coming
@@ -341,10 +343,14 @@ pub fn search(mut s: State, words: str) {
 /// How many of the last searches are kept.
 pub const SEARCHES_KEPT: u64 = 50
 
+/// The platform the songs of the search page come from.
+pub fn search_platform(s: State) -> str { if s.net.find.platform.is_empty() { s.platform_id.clone() } else { s.net.find.platform.clone() } }
+
 /// Picks the platform songs are searched on: the songs found are searched there again.
 pub fn pick_platform(mut s: State, id: str) {
-    if s.platform_id == id { return }
+    if s.platform_id == id && s.net.find.platform.is_empty() { return }
     s.platform_id = id.clone()
+    s.net.find.platform = ""
     s.net.find.stood = std.num.max(s.net.find.stood, songs_in_all(s))
     s.net.find.songs = songs_anew(s)
     // The tab 综合 and the settings stay where they are.
@@ -394,7 +400,7 @@ pub fn need_more(mut s: State) {
             let words = s.net.find.words.clone()
             if s.find_tab == .Songs && s.net.find.songs.has_more() {
                 s.net.find.songs.load = .Coming
-                ask(mut s, .Songs(s.platform_id.clone(), words, s.net.find.songs.page + 1))
+                ask(mut s, .Songs(search_platform(s), words, s.net.find.songs.page + 1))
             } else if s.find_tab == .Artists && s.net.find.artists.has_more() {
                 s.net.find.artists.load = .Coming
                 ask(mut s, .Artists(words, s.net.find.artists.page + 1))
@@ -433,7 +439,7 @@ priv fn useful(s: State, w: Want) -> bool {
         .Works(id, page) => shelf.head.kind == .Artist && shelf.head.id == id && shelf.albums.lacks(page)
         .Named(kind, name, by) => shelf.head.id.is_empty() && shelf.head.kind == kind && shelf.head.name == name && shelf.head.by == by
         .Play(kind, id) => s.net.play is .Some(h) && h.kind == kind && h.id == id
-        .Songs(p, words, page) => p == s.platform_id && words == find.words && find.songs.lacks(page)
+        .Songs(p, words, page) => p == search_platform(s) && words == find.words && find.songs.lacks(page)
         .Artists(words, page) => words == find.words && find.artists.lacks(page)
         .Albums(words, page) => words == find.words && find.albums.lacks(page)
         .Lists(words, page) => words == find.words && find.lists.lacks(page)
@@ -528,11 +534,11 @@ priv fn begin_songs(platform: str, words: str, page: u64) -> bool needs { lxsdk.
 }
 
 /// The songs a search answered with.
-priv fn poll_songs(platform: str, words: str, lang: Lang) -> lxsdk.Answer<Vec<Track>> needs { lxsdk.Native, std.sys.Fs } {
+priv fn poll_songs(platform: str, words: str, lang: Lang) -> lxsdk.Answer<ShelfGot> needs { lxsdk.Native, std.sys.Fs } {
     if platform != "qs" && !is_site_platform(platform) {
         return match lxsdk.poll(platform.clone()) {
             .Pending => .Pending
-            .Songs { list } => .Ready { value: tracks_of_songs(list) }
+            .Songs { list } => .Ready { value: ShelfGot { songs: tracks_of_songs(list) } }
             .Failed { message } => .Failed { message }
             _ => .Failed { message: "" }
         }
@@ -545,24 +551,28 @@ priv fn poll_songs(platform: str, words: str, lang: Lang) -> lxsdk.Answer<Vec<Tr
             let _ = lxsdk.delete_file(text)
             if platform == "qs" {
                 if soda_song_of(body ?? "") is .Some(song) {
-                    let one: Vec<Track> = Vec.new()
-                    one.push(track_of_song(song))
-                    return .Ready { value: one }
+                    return .Ready { value: ShelfGot { songs: [track_of_song(song)] } }
                 }
                 // A short link's page answered first: its first track_id names the shared song, whose seo_track is asked for next.
+                // The page of a playlist or album names no song, only itself.
                 if !soda_short_url(words).is_empty() && !(body ?? "").contains("\"seo_track\"") {
                     let tid = soda_track_id_in_page(body ?? "")
-                    if tid.is_empty() { return .Failed { message: t(lang, "链接里没有找到歌曲。", "No song was found in this link.") } }
+                    if tid.is_empty() {
+                        let head = soda_shelf_in(body ?? "")
+                        if head.is_some() { return .Ready { value: ShelfGot { head: head } } }
+                        return .Failed { message: t(lang, "链接里没有找到歌曲、歌单或专辑。", "No song, playlist or album was found in this link.") }
+                    }
                     if lxsdk.begin_fetch(soda_seo_request(tid)) { return .Pending }
                     return .Failed { message: t(lang, "取歌曲失败，请重试。", "Could not fetch the song. Try again.") }
                 }
             }
-            .Ready { value: tracks_of_songs(site_songs(platform, body ?? "")) }
+            .Ready { value: ShelfGot { songs: tracks_of_songs(site_songs(platform, body ?? "")) } }
         }
     }
 }
 
-/// The songs of a playlist, chart, album or artist, and what its answer says about it.
+/// The songs of a playlist, chart, album or artist, and what its answer says about it; or the songs a search found, or the playlist or album its
+/// short link leads to.
 priv struct ShelfGot {
     head: Option<Head> = .None
     songs: Vec<Track> = Vec.new()
@@ -746,8 +756,10 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
         }
         .Songs(p, words, page) => match poll_songs(p, words, s.lang) {
             .Pending => return false
-            .Ready { value } => if keep {
-                take_songs(mut s.net.find.songs, value.clone(), page)
+            .Ready { value } => if keep && value.head is .Some(h) {
+                shared_arrived(mut s, h)
+            } else if keep {
+                take_songs(mut s.net.find.songs, value.songs.clone(), page)
                 if page <= 1 { pin_first(mut s) }
                 // BloodLX asks the platforms it searches itself for one page.
                 if p == "qs" || is_site_platform(p) { s.net.find.songs.ended = true }
@@ -902,6 +914,14 @@ pub fn daily_of(pool: [Track], day: u64, n: u64) -> Vec<Track> {
         if left.try_remove(seed % left.len()) is .Some(t) { out.push(t) }
     }
     out
+}
+
+/// The playlist or album of a short link opens, as by its long link, and the link is no search to come back to. Who left the search page
+/// meanwhile stays there; the link is asked for again when they are back.
+pub fn shared_arrived(mut s: State, h: Head) {
+    if s.page != .Search { return s.net.find.songs.reset() }
+    s.net.find = Find {}
+    open_head(mut s, h)
 }
 
 /// The artists or albums found for a name: the page is now for the one of that name, and by the first of the singers `by` (a song names guests whom its

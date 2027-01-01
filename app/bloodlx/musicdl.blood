@@ -369,18 +369,13 @@ pub fn soda_track_id_in_page(body: str) -> str {
 /// Whether `id` names a Soda shelf: a playlist or album opened from a link ("qs:<id>").
 pub fn is_soda_shelf_id(id: str) -> bool { id.starts_with("qs:") }
 
-/// The Soda playlist id (`playlist_id=`, `/playlist/<id>`) in a qishui link in `text`; "" when there is none.
-pub fn soda_list_id(text: str) -> str {
-    let url = first_qishui_url(text)
-    if url.is_empty() { return "" }
-    id_after(url, ["playlist_id=", "/playlist/"])
-}
-
-/// The Soda album id in a qishui link in `text`; "" when there is none.
-pub fn soda_album_id(text: str) -> str {
-    let url = first_qishui_url(text)
-    if url.is_empty() { return "" }
-    id_after(url, ["album_id=", "/album/"])
+/// The Soda playlist or album that `text`, a qishui link or the page a short link led to, is the address of; its name comes with its songs.
+pub fn soda_shelf_in(text: str) -> Option<Head> {
+    let list = id_after(text, ["playlist_id=", "/playlist/"])
+    if !list.is_empty() { return .Some(Head { kind: .List, id: "qs:$list", name: "" }) }
+    let album = id_after(text, ["album_id=", "/album/"])
+    if !album.is_empty() { return .Some(Head { kind: .Album, id: "qs:$album", name: "" }) }
+    .None
 }
 
 /// The playlist on Soda's unsigned web page; its web page sends cnt=20, and the answer's media_resources still held every song (188 of 188 in a live check).
@@ -578,8 +573,21 @@ pub fn soda_lyric_lrcs(raw: str) -> (str, str) {
     (std.text.join(plain_lines, "\n"), std.text.join(word_lines, "\n"))
 }
 
-/// The native lyric of a Soda song from `seo_track` `body` (top-level `lyric.content`), as `lxsdk.Lyric` with `text` and `words` LRCs and no
-/// translation. None when the page has no lyric. It works for free songs and member songs alike (the page gives the words either way).
+/// The translation `cn` with each line stamped as the line of `text` it belongs to. Soda cuts its stamps to hundredths of a second, while the
+/// lines have thousandths, and online_lines pairs equal stamps only. A line that belongs to none is dropped.
+priv fn soda_translation(text: str, cn: str) -> str {
+    let lines = parse_lrc(text)
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    for tr in parse_lrc(cn) {
+        while i < lines.len() && lines[i].start / 10 < tr.start / 10 { i += 1 }
+        if i < lines.len() && lines[i].start / 10 == tr.start / 10 { out.push("[${stamp_mmss(lines[i].start)}]${tr.text}") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The native lyric of a Soda song from `seo_track` `body` (top-level `lyric`), as `lxsdk.Lyric` with `text` and `words` LRCs and its Chinese
+/// translation, when it has one. None when the page has no lyric. It works for free songs and member songs alike (the page gives the words either way).
 pub fn soda_lyric_of(body: str) -> Option<lxsdk.Lyric> {
     let .Ok(doc) = try std.json.decode_value_bytes(std.bytes.of_str(body), 64) else { return .None }
     let .Ok(l) = try doc.get("lyric") else { return .None }
@@ -587,7 +595,11 @@ pub fn soda_lyric_of(body: str) -> Option<lxsdk.Lyric> {
     if content.is_empty() { return .None }
     let (text, words) = soda_lyric_lrcs(content)
     if text.is_empty() { return .None }
-    .Some(lxsdk.Lyric { text: text, translated: "", words: words })
+    let translated = match try l.get("translations") {
+        .Ok(tr) => soda_translation(text, lxsdk.text_of(tr, "cn"))
+        .Err(_) => ""
+    }
+    .Some(lxsdk.Lyric { text: text, translated: translated, words: words })
 }
 
 /// The address that reads Soda's web page of track `id`: its name, artists, length, lyric and the play address of its files. It needs no
@@ -622,13 +634,16 @@ fn soda_track_song(tr: std.json.Value) -> Option<lxsdk.Song> {
 priv fn rate_of(file: std.json.Value) -> str { "${playback.near_rate((number_in(file, "br") / 1000).to_u32())}k" }
 
 /// The address of the picture `cover` (an album's url_cover): its first server, its name there, and the size, without which the server answers
-/// with an error; pic_address puts in the size that is shown. "" when a part is missing.
+/// with an error; pic_address puts in the size that is shown. "" when a part is missing. Playlist pictures come only by the template the
+/// answer names; c5_ is for an answer that names none.
 priv fn soda_cover(cover: std.json.Value) -> str {
     let name = lxsdk.text_of(cover, "uri")
     let servers = items(cover, "urls")
     if name.is_empty() || servers.is_empty() { return "" }
+    let template = lxsdk.text_of(cover, "template_prefix")
+    let size = if template.is_empty() { "c5_400x400" } else { "${template}-crop-center:400:400" }
     match servers[0].as_str() {
-        .Some(server) => if server.starts_with("https://") { "$server$name~c5_400x400.jpg" } else { "" }
+        .Some(server) => if server.starts_with("https://") { "$server$name~$size.jpg" } else { "" }
         .None => ""
     }
 }
