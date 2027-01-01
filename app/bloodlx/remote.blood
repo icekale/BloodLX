@@ -19,7 +19,8 @@ pub struct RemoteEntry {
 
 /// Whether the config has a server: an http or https address.
 pub fn configured(w: Webdav) -> bool {
-    w.url.starts_with("http://") || w.url.starts_with("https://")
+    let url = lower_ascii(w.url.trim())
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 /// The folder a server address starts in: its path after the host, "/" when there is none.
@@ -33,12 +34,24 @@ pub fn root_of(url: str) -> str {
 
 /// The address of `path` on the server, with the login in it when there is one. The name and password are percent-encoded, as curl reads them.
 pub fn url_of(w: Webdav, path: str) -> str {
-    let scheme = match try w.url.find("://") {
-        .Ok(i) => w.url[0..i + 3].clone()
+    let url = w.url.trim()
+    let scheme = match try url.find("://") {
+        .Ok(i) => url[0..i + 3].clone()
         .Err(_) => ""
     }
     let login = if w.user.is_empty() { "" } else { "${pct_encode(w.user.clone())}:${pct_encode(w.password.clone())}@" }
-    "$scheme$login${host_of(w.url.clone())}$path"
+    "$scheme$login${host_of(w.url.clone())}${lawful(path)}"
+}
+
+/// `path` as an address can hold it: a space typed in the settings, or a name the server gives as it is, gets its %XX. Those that are there stay.
+priv fn lawful(path: str) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let escape = c == 37 && i + 2 < path.len() && hex_at(path, i + 1) >= 0 && hex_at(path, i + 2) >= 0
+        if escape { out.push("%") } else { std.enc.push_percent_bytes(mut out, [c], .Path) }
+    }
+    out
 }
 
 /// The folder above `path`. `root`, the folder itself, and any path outside `root` stay at `root`.
@@ -261,6 +274,8 @@ priv fn xml_text(s: str) -> str {
 priv fn keep(mut out: Vec<RemoteEntry>, href: str, dir: bool, path: str) {
     if href.is_empty() || same_folder(href.clone(), path.clone()) || !under(href.clone(), path.clone()) { return }
     let name = name_of(href.clone())
+    // Hidden, as in a folder of this computer: a Mac leaves a "._song.mp3" beside each song it copies, which holds no sound.
+    if name.starts_with(".") { return }
     if dir || playable(name.clone()) {
         out.push(RemoteEntry { href: href.clone(), name, dir })
     }
@@ -300,7 +315,8 @@ priv fn text_after(piece: str) -> str {
 }
 
 /// The address after "scheme://", or "" when there is none.
-priv fn after_scheme(url: str) -> str {
+priv fn after_scheme(typed: str) -> str {
+    let url = typed.trim()
     match try url.find("://") {
         .Ok(i) => url[i + 3..url.len()].clone()
         .Err(_) => ""
