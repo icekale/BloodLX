@@ -45,6 +45,7 @@ app/tray/                Windows 托盘、只开一个程序、拖放；系统�
 app/folderpick/          选择文件和文件夹的窗口
 docs/SPEC.md             规格：定位、许可边界、切片计划、数据模型、界面尺寸
 tools/lx-probe/          落雪（LX）自定义源兼容探针（独立包，见其 README）
+tools/windows-start/     在真实的 Windows 程序里按步骤操作并量起播时间（见其 README）
 ```
 
 ## 开发
