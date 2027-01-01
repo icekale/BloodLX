@@ -209,27 +209,33 @@ pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32
     }
 }
 
-/// The scrollbar at a part's right edge: only while the pointer is over the part and there is more than fits. The thumb is dragged; a press
-/// above or below it goes on by most of a screen.
+/// The scrollbar at a part's right edge, there as long as the pointer is over the part and there is more than fits. The thumb is dragged; a press
+/// above or below it goes on by most of a screen. Tab goes past it, as the window's keys scroll too.
 priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32, y: f32, here: bool) {
     let p = s.panes[a.ix()]
     let held = p.grip is .Some(_)
-    let k = v.spring("bar-k", if p.most > 0.5 && (here || held) { 1.0 } else { 0.0 }, over(0.25))
-    if k <= 0.01 || p.most <= 0.5 { return }
+    if p.most <= 0.5 || !here && !held { return }
     let (track, thumb, least) = if a is .Now || a is .Page && !nothing_searched(s) { (12.0f32, 5.0f32, 32.0f32) } else { (10.0f32, 4.0f32, 24.0f32) }
-    let run = view - 4.0
+    let (top, foot) = if a is .Queue { (6.0f32, 10.0f32) } else { (2.0f32, 2.0f32) }
+    let run = std.num.max(view - top - foot, least + 1.0)
     let long = std.num.max(run * view / (view + p.most), least)
-    let at = (run - long) * std.num.clamp(y / p.most, 0.0, 1.0)
+    let at = (run - long) * clamp01(y / p.most)
     let hot = v.hover_within(v.scope_id().child("bar").child("bar-track"))
-    let deep: f32 = if held { 0.6 } else if hot { 0.46 } else { 0.24 }
-    let fill = match a {
-        .Now => pale(c, if held { 0.54 } else if hot { 0.38 } else { 0.2 })
-        .Side => if see_through(s) { c.sage(11).with_alpha(deep) } else { side_ground(s, c).over_srgb(c.sage(11), deep) }
-        _ => c.bg.over_srgb(c.sage(11), deep)
+    let fill = if a is .Now { pale(c, if held { 0.54 } else if hot { 0.38 } else { 0.2 }) } else {
+        let ground = match a {
+            .Side => side_ground(s, c)
+            .Queue | .Read | .Tags => c.card
+            _ => c.bg
+        }
+        let (ink, deep): (ui.Color, f32) = if held { (c.text, if c.is_dark { 0.58 } else { 0.6 }) }
+            else { (c.sage(11), if !hot { 0.24 } else if c.is_dark { 0.44 } else { 0.46 }) }
+        wash(ground, ink, deep)
     }
-    let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, opacity: k, transition: .Snap })
-    v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
-        v.col("bar-track", ui.Box { w: .Fixed { pt: track }, h: .Fill, align: .Center }) { mut v =>
+    // A held thumb is two points wider, towards the content.
+    let more: f32 = if held { 2.0 } else { 0.0 }
+    let look = v.style(ui.Style { bg: .Some(fill), radius: 999.0, transition: .Snap })
+    v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: sides(0.0, top, 0.0, foot) }) { mut v =>
+        v.col("bar-track", ui.Box { w: .Fixed { pt: track }, h: .Fill, align: .Center, pad: sides(0.0, 0.0, more, 0.0) }) { mut v =>
             v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
                 let up = e.y - e.rect.y
                 match e.kind {
@@ -244,8 +250,14 @@ priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32,
             })
             v.describe(0u8, t(s.lang, "滚动条", "Scroll bar"))
             v.spacer("bar-gap", .Fill, .Fixed { pt: at })
-            v.rect("bar-thumb", ui.Box { w: .Fixed { pt: thumb }, h: .Fixed { pt: long }, style: look })
+            v.rect("bar-thumb", ui.Box { w: .Fixed { pt: thumb + more }, h: .Fixed { pt: long }, style: look })
         }
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+            match e.kind {
+                .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+                _ => past(e)
+            }
+        })
     }
 }
 
