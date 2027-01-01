@@ -45,7 +45,7 @@ pub fn Area.id(a: Area) -> ui.Id {
 }
 
 /// Where a scrolling part stands, and what the pointer does to it.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Pane {
     /// How far it is scrolled, in points.
     pub y: f32 = 0.0
@@ -133,8 +133,11 @@ pub fn Pane.take(mut p: Pane, msg: PaneMsg) {
 /// A notch of the wheel moves 99 points, as in Lilt, where pkg/ui counts 24. A touchpad's own distance stays as it is.
 priv const NOTCH: f32 = 4.125
 
+/// How the wheel turns a part.
+priv fn turned_by(dy: f32, precise: bool) -> PaneMsg { .By(if precise { dy } else { dy * NOTCH }) }
+
 /// What the wheel over a part sends. It stops at the innermost control with an `on_input`, so a row that has one answers it with this too.
-pub fn wheel(a: Area, dy: f32, precise: bool) -> Msg { .Pane(a, .By(if precise { dy } else { dy * NOTCH })) }
+pub fn wheel(a: Area, dy: f32, precise: bool) -> Msg { .Pane(a, turned_by(dy, precise)) }
 
 /// What row `i` of a part answers when it has a menu.
 pub fn row_reply(a: Area, i: u64, e: ui.InputEvent) -> ui.Reply<Msg> { menu_reply(a, e, |x, y| .RowMenu(a, i, x, y)) }
@@ -205,32 +208,32 @@ pub fn scroll_area(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32
                 }
             })
         }
-        scrollbar(s, mut v, c, a, view, y, here)
+        scrollbar(s, mut v, c, .Some(a), p, view, y, here, |msg: PaneMsg| -> Msg { .Pane(a, msg) })
     }
 }
 
-/// The scrollbar at a part's right edge, there as long as the pointer is over the part and there is more than fits. The thumb is dragged; a press
-/// above or below it goes on by most of a screen. Tab goes past it, as the window's keys scroll too.
-priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32, y: f32, here: bool) {
-    let p = s.panes[a.ix()]
+/// The scrollbar at the right edge of a part, or of a select's list, which is no area. It is there as long as the pointer is over the part and there is
+/// more than fits. The thumb is dragged; a press above or below it goes on by most of a screen. Tab goes past it, as the window's keys scroll too.
+priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Option<Area>, p: Pane, view: f32, y: f32, here: bool, send: |PaneMsg| -> Msg) {
     let held = p.grip is .Some(_)
     if p.most <= 0.5 || !here && !held { return }
-    let (track, thumb, least) = if a is .Now || a is .Page && !nothing_searched(s) { (12.0f32, 5.0f32, 32.0f32) } else { (10.0f32, 4.0f32, 24.0f32) }
+    let (track, thumb, least) = if a is .Some(.Now) || a is .Some(.Page) && !nothing_searched(s) { (12.0f32, 5.0f32, 32.0f32) } else { (10.0f32, 4.0f32, 24.0f32) }
     let (top, foot) = match a {
-        .Queue => (6.0f32, 10.0f32)
+        .Some(.Queue) => (6.0f32, 10.0f32)
         // Lilt cuts the thumb off along the panel's round corners. Nothing here cuts round, so it ends before them.
-        .Tags => (5.0f32, 5.0f32)
+        .Some(.Tags) => (5.0f32, 5.0f32)
         _ => (2.0f32, 2.0f32)
     }
     let run = std.num.max(view - top - foot, least + 1.0)
     let long = std.num.max(run * view / (view + p.most), least)
     let at = (run - long) * clamp01(y / p.most)
     let hot = v.hover_within(v.scope_id().child("bar").child("bar-track"))
-    let fill = if a is .Now { pale(c, if held { 0.54 } else if hot { 0.38 } else { 0.2 }) } else {
+    let fill = if a is .Some(.Now) { pale(c, if held { 0.54 } else if hot { 0.38 } else { 0.2 }) } else {
         let ground = match a {
-            .Side => side_ground(s, c)
-            .Queue | .Read | .Tags => c.card
-            _ => c.bg
+            .Some(.Side) => side_ground(s, c)
+            .Some(.Queue) | .Some(.Read) | .Some(.Tags) => c.card
+            .Some(_) => c.bg
+            .None => raised(c)
         }
         let (ink, deep): (ui.Color, f32) = if held { (c.text, if c.is_dark { 0.58 } else { 0.6 }) }
             else { (c.sage(11), if !hot { 0.24 } else if c.is_dark { 0.44 } else { 0.46 }) }
@@ -244,13 +247,13 @@ priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32,
             v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
                 let up = e.y - e.rect.y
                 match e.kind {
-                    .Start => if up >= at && up <= at + long { .Some(.Pane(a, .Grip(.Some(up - at)))) }
-                        else { .Some(.Pane(a, .To(p.y + if up < at { 0.0 - 0.9 * view } else { 0.9 * view }))) }
+                    .Start => .Some(send(if up >= at && up <= at + long { .Grip(.Some(up - at)) }
+                        else { .To(p.y + if up < at { 0.0 - 0.9 * view } else { 0.9 * view }) }))
                     .Move => match p.grip {
-                        .Some(g) => .Some(.Pane(a, .To((up - g) / (run - long) * p.most)))
+                        .Some(g) => .Some(send(.To((up - g) / (run - long) * p.most)))
                         .None => .None
                     }
-                    _ => .Some(.Pane(a, .Grip(.None)))
+                    _ => .Some(send(.Grip(.None)))
                 }
             })
             v.describe(0u8, t(s.lang, "滚动条", "Scroll bar"))
@@ -259,7 +262,7 @@ priv fn scrollbar(s: State, mut v: ui.View<Msg>, c: Palette, a: Area, view: f32,
         }
         v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
             match e.kind {
-                .Wheel { dx: _, dy, precise } => .Send(wheel(a, dy, precise))
+                .Wheel { dx: _, dy, precise } => .Send(send(turned_by(dy, precise)))
                 _ => past(e)
             }
         })
