@@ -212,6 +212,35 @@ test "a file that says it plays at 0 Hz is an error, not a crash" {
     }
 }
 
+test "a file that is cut short ends where its sound ends, whatever length it says, at its own rate and at another" {
+    provide { playback.Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("playback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["tone.mp3", "tone.flac", "tone.wav"] {
+            let (path, song) = (std.path.join(t.path(), name), std.sys.Fs.read(fixture(name))?)
+            std.sys.Fs.write(path, song[0..song.len() / 2].to_vec())?
+            for rate in [44100u32, 48000] {
+                let e = Engine.offline(rate)?
+                let s = Sound.open(e, path)?
+                s.play()?
+                let _ = heard(e, rate.to_u64() * 3 / 10 / 512)?
+                assert !s.at_end()
+                let _ = heard(e, rate.to_u64() * 3 / 10 / 512)?
+                assert s.at_end()
+                s.close()
+                // A place in the part that is missing is the end too. A FLAC decoder refuses it, and the song plays on where it was.
+                let far = Sound.open(e, path)?
+                far.play()?
+                far.seek_ms(900)?
+                let _ = heard(e, 4)?
+                assert if name == "tone.flac" { far.position_ms() < 100 } else { far.at_end() }
+                far.close()
+                e.close()
+            }
+        }
+    }
+}
+
 test "a song at another rate keeps its length" {
     provide { playback.Native } {
         let e = Engine.offline(48000)?

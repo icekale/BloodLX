@@ -296,7 +296,7 @@ static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma
             uint64_t n = s->out_pos;
             there = bl_pb_fill(s, n, n);
             if (!there) break;
-            if (s->out_len == 0 && s->eof && n >= s->buf_start + s->buf_len) break;
+            if (s->eof && n >= s->buf_start + s->buf_len) break;
             float l = 0.0f, r = 0.0f;
             if (n >= s->buf_start && n < s->buf_start + s->buf_len) {
                 const float *f = s->buf + (n - s->buf_start) * BL_PB_CHANNELS;
@@ -312,7 +312,7 @@ static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma
             int64_t hi = i0 + BL_PB_TAPS;
             there = bl_pb_fill(s, lo < 0 ? 0 : (uint64_t)lo, hi < 0 ? 0 : (uint64_t)hi);
             if (!there) break;
-            if (s->out_len == 0 && s->eof && i0 >= (int64_t)(s->buf_start + s->buf_len)) break;
+            if (s->eof && i0 >= (int64_t)(s->buf_start + s->buf_len)) break;
             /* Pick the two nearest phases of the kernel and blend them by how far between they fall. */
             double f = x - (double)i0;
             double pos = f * BL_PB_PHASES;
