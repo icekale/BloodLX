@@ -126,6 +126,26 @@ pub fn text_of(b: [u8]) -> str needs { tray.Native } {
     }
 }
 
+/// Text from a place that says nothing, or a wrong thing, on how it is written.
+priv fn bare_text(b: [u8]) -> str needs { tray.Native } { if by_chance(b) { tray.from_gbk(b) ?? text_of(b) } else { text_of(b) } }
+
+/// Whether a few characters of GBK are good UTF-8 by chance, as 苔 is a mark under a letter, 路 a dot and 小 a Russian letter. Each then is a pair
+/// that both can hold. What makes a name as UTF-8 is an accent beside a plain letter, or more than two letters of one writing.
+priv fn by_chance(b: [u8]) -> bool {
+    let (pairs, least, most, beside) = (0u64, 0xFFu8, 0u8, false)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] < 128u8 { i += 1; continue }
+        if i + 1 == b.len() || b[i] < 0xC2u8 || b[i] > 0xDFu8 || b[i + 1] < 0xA1u8 || b[i + 1] > 0xBFu8 { return false }
+        beside = beside || i > 0 && std.text.is_ascii_alpha(b[i - 1]) || i + 2 < b.len() && std.text.is_ascii_alpha(b[i + 2])
+        least = std.num.min(least, b[i])
+        most = std.num.max(most, b[i])
+        pairs += 1
+        i += 2
+    }
+    pairs > 0 && !(beside && most <= 0xC6u8) && !(pairs > 2 && most - least <= 3u8)
+}
+
 /// Whether the bytes above 127 can be the accents of a western text: a letter, a blank or nothing comes behind each. Behind the first byte of a
 /// Chinese character mostly another one above 127 comes.
 /// shortcut: two accents in a row, as in "Größe", are taken for a Chinese character, as Lilt takes every accent; upgrade when such a name turns up.
@@ -327,8 +347,14 @@ priv fn id3_values(b: [u8]) -> Vec<str> needs { tray.Native } {
     out
 }
 
-/// The text of a frame, whose first byte says how it is written: 1 and 2 are UTF-16, 0 is Latin-1, which many files say of GBK, and 3 is UTF-8.
-priv fn id3_text(kind: u8, b: [u8]) -> str needs { tray.Native } { if kind == 1u8 || kind == 2u8 { utf16_text(b) } else { text_of(b) } }
+/// The text of a frame, whose first byte says how it is written: 1 and 2 are UTF-16, 3 is UTF-8, and 0 is Latin-1, which many files say of GBK.
+priv fn id3_text(kind: u8, b: [u8]) -> str needs { tray.Native } {
+    match kind {
+        1 | 2 => utf16_text(b)
+        3 => text_of(b)
+        _ => bare_text(b)
+    }
+}
 
 /// Behind the text that starts at `at` and ends with a zero, of two bytes when it is UTF-16. None when it does not end.
 priv fn behind_text(b: [u8], at: u64, kind: u8) -> Option<u64> {
@@ -522,9 +548,9 @@ priv fn chunks(mut s: Pieces, fd: std.os.Fd, all: Span, kind: Chunks, mut f: Fou
             "LIST" if kind == .Wav && len >= 4 => {
                 if name_at(s.cut(fd, at, 4), 0, 4) == "INFO" { chunks(mut s, fd, Span { at: at + 4, len: len - 4 }, .Names, mut f) }
             }
-            "INAM" | "NAME" => f.spare.title = name_line(text_of(s.cut(fd, at, std.num.min(len, NAME_MAX))))
-            "IART" | "AUTH" => f.spare.singer = name_line(text_of(s.cut(fd, at, std.num.min(len, NAME_MAX))))
-            "IPRD" | "IALB" => f.spare.album = name_line(text_of(s.cut(fd, at, std.num.min(len, NAME_MAX))))
+            "INAM" | "NAME" => f.spare.title = name_line(bare_text(s.cut(fd, at, std.num.min(len, NAME_MAX))))
+            "IART" | "AUTH" => f.spare.singer = name_line(bare_text(s.cut(fd, at, std.num.min(len, NAME_MAX))))
+            "IPRD" | "IALB" => f.spare.album = name_line(bare_text(s.cut(fd, at, std.num.min(len, NAME_MAX))))
             "id3 " | "ID3 " => { let _ = id3v2(mut s, fd, at, at + len, mut f) }
             _ => {}
         }
@@ -688,7 +714,7 @@ priv fn frames_of_sound(mut s: Pieces, fd: std.os.Fd, from: u64, mut f: Found) n
 }
 
 /// A name of the old tag, which fills its place up with zeros or blanks.
-priv fn old_name(b: [u8]) -> str needs { tray.Native } { name_line(text_of(b[..b.find_byte(0, b.len(), 0u8)])) }
+priv fn old_name(b: [u8]) -> str needs { tray.Native } { name_line(bare_text(b[..b.find_byte(0, b.len(), 0u8)])) }
 
 /// The length of the sound between `from` and `end`: by the count in its first frame; else by its size when one rate goes all through it, as four
 /// looks tell; else by its frames, all of them.
