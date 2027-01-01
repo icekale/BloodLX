@@ -1,22 +1,48 @@
-/// The page of the charts: the first four with their first songs, and all the others as small cards. It looks as Lilt's does
-/// (https://github.com/Amamiya23/Lilt, AGPL-3.0; see NOTICE): its internal/app/ui_pages.go and ui_skeleton.go.
+/// The page of the charts: the first four as large cards with their first songs, and under them all the others by their groups, a line each. Each shows the
+/// cover of its first song, since QQ Music's own pictures of them only say their names once more.
 namespace bloodlx
 
-/// Where the two grids of the charts stand: `top` and `below` points down the page.
-@derive(Copy)
-priv struct BoardsPlan {
-    big: Grid
-    top: f32
-    small: Grid
-    below: f32
+/// A part of the page: its title ("" for the first four), its charts by their places in the list, and where its grid stands, `y` points down the page.
+pub struct BoardPart {
+    pub title: str
+    pub at: Vec<u64>
+    grid: Grid
+    y: f32
 }
 
-/// The plan for `n` charts in a page `w` points wide between its margins.
-priv fn boards_plan(w: f32, n: u64) -> BoardsPlan {
-    let big = Grid { w, cols: board_columns(w), n: std.num.min(n, 4), down: 20.0 }
-    let small = Grid { w, cols: card_columns(w, CHART_MIN), n: n - big.n }
-    let top = PAGE_TOP + HEADING_H
-    BoardsPlan { big, top, small, below: top + big.rows().to_f32() * (BOARD_H + big.down) - big.down + SECTION_H }
+/// The charts as the page shows them `w` points wide. The groups keep the order they come in; what the first four leave of theirs is a special chart.
+priv fn board_parts(list: Vec<lxsdk.Board>, w: f32, lang: Lang) -> Vec<BoardPart> {
+    let parts: Vec<BoardPart> = []
+    for i in 0..list.len() {
+        let group = if !list[i].group.is_empty() && list[i].group == list[0].group { "特色榜" } else { list[i].group.clone() }
+        let title = if i < 4 { "" } else { part_title(group, lang) }
+        let k: u64 = 0
+        while k < parts.len() && parts[k].title != title { k += 1 }
+        if k == parts.len() { parts.push(BoardPart { title, at: Vec.new(), grid: Grid { w, cols: 1, n: 0 }, y: 0.0 }) }
+        parts[k].at.push(i)
+    }
+    let y = PAGE_TOP + HEADING_H
+    for k in 0..parts.len() {
+        let n = parts[k].at.len()
+        let (grid, high) = if k == 0 { (Grid { w, cols: board_columns(w), n, across: 16.0, down: 16.0 }, BOARD_H) }
+            else { (Grid { w, cols: card_columns(w, CHART_MIN), n, across: 16.0, down: 4.0 }, TILE_H) }
+        if k > 0 { y += SECTION_H }
+        parts[k].grid = grid
+        parts[k].y = y
+        y += grid.rows().to_f32() * (high + grid.down) - grid.down
+    }
+    parts
+}
+
+/// The title over the charts of a group of QQ Music's. LX's own list, which stands in for QQ's answer, has no groups.
+priv fn part_title(group: str, lang: Lang) -> str {
+    match group {
+        "" => t(lang, "全部榜单", "All charts")
+        "特色榜" => t(lang, group, "By style")
+        "地区榜" => t(lang, group, "By region")
+        "全球榜" => t(lang, group, "Worldwide")
+        _ => group.clone()
+    }
 }
 
 /// The page 「排行榜」.
@@ -32,41 +58,28 @@ pub fn charts_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             return
         }
         v.col("charts", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 48.0) }) { mut v =>
-            heading(mut v, c, t(s.lang, "每日更新", "Updated daily"), Page.Charts.title(s.lang), "")
+            heading(mut v, c, t(s.lang, "QQ 音乐", "QQ Music"), Page.Charts.title(s.lang), "")
             if boards.list.is_empty() {
                 let x = SIDEBAR_W + 1.0 + PAGE_PAD
                 boards_bones(mut v, c, "boards", x, w)
-                section_title(mut v, c, "all", all_charts(s.lang)) { mut _v => {} }
-                let cols = card_columns(w, CHART_MIN)
-                cards_bones(mut v, c, "others", x, Grid { w, cols, n: 2 * cols }, true)
+                shelf_bones(mut v, c, "others", x, w, card_columns(w, CHART_MIN), LINE_ART)
                 return
             }
-            let plan = boards_plan(w, boards.list.len())
-            card_grid(mut v, "boards", plan.big, y - plan.top, view, |mut _v, _i, _side| BOARD_H) { mut v, i, side =>
-                board_card(s, mut v, c, "card", boards.list[i], side)
-            }
-            if plan.small.n > 0 {
-                section_title(mut v, c, "all", all_charts(s.lang)) { mut _v => {} }
-                card_grid(
-                    mut v, "others", plan.small, y - plan.below, view, |mut v, i, side| list_card_h(mut v, head_of_board(boards.list[i + 4]), side)
-                ) { mut v, i, side =>
-                    list_card(s, mut v, c, "card", head_of_board(boards.list[i + 4]), side, false)
+            let parts = board_parts(boards.list, w, s.lang)
+            for k in 0..parts.len() {
+                let part = parts[k]
+                if k > 0 { section_title(mut v, c, "title-$k", part.title) { mut _v => {} } }
+                card_grid(mut v, "part-$k", part.grid, y - part.y, view, |mut _v, _i, _side| if k == 0 { BOARD_H } else { TILE_H }) { mut v, i, side =>
+                    let board = boards.list[part.at[i]]
+                    if k == 0 { board_card(s, mut v, c, "card", board, side) } else { board_line(s, mut v, c, "card", board, side) }
                 }
             }
         }
     }
 }
 
-priv fn all_charts(lang: Lang) -> str { t(lang, "全部榜单", "All charts") }
-
-/// The covers the page 「排行榜」 shows in a window of `win` points (covers_shown).
-pub fn charts_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
-    let heads: Vec<Head> = []
-    for b in s.net.boards.list { heads.push(head_of_board(b)) }
-    if heads.is_empty() { return }
-    let y = s.panes[Area.Page.ix()].y
-    let plan = boards_plan(win.w - SIDEBAR_W - 1.0 - 2.0 * PAGE_PAD, heads.len())
-    // The first four stand at the page's top, and are few: they stay loaded.
-    for i in 0..plan.big.n { out.push(Wanted { img: heads[i].pic.clone(), size: .Card }) }
-    grid_wants(mut out, heads[plan.big.n..], plan.small, y - plan.below, win.h - STRIP_H - BAR_H)
+/// The covers the page 「排行榜」 shows (covers_shown).
+/// shortcut: those of all charts, wherever the page is scrolled to, as QQ Music has 28; upgrade when they are hundreds.
+pub fn charts_wants(mut out: Vec<Wanted>, s: State) {
+    for b in s.net.boards.list { out.push(Wanted { img: b.img.clone(), size: .Card }) }
 }

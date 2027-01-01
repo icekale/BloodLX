@@ -2762,15 +2762,17 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     async boards() {
       try {
         const { group } = await ask("musicToplist.ToplistInfoServer", "GetAll", {}, { timeout: 8e3 });
-        const list = group.flatMap((g) => g.toplist).filter((t) => t?.topId && t.title).map((t) => ({
+        const list = group.flatMap((g) => (g?.toplist ?? []).filter((t) => t?.topId && t.title).map((t) => ({
           bangid: t.topId,
           name: t.title,
-          img: t.headPicUrl,
+          group: g.groupName,
+          // The cover of its first song: the chart's own picture is its name once more.
+          img: t.topAlbumURL?.replace("300x300", "500x500") || t.headPicUrl,
           update: t.updateTips,
           play_count: t.listenNum,
           desc: t.intro?.replace(/<br>/g, "\n"),
           songs: each(t.song, (s) => ({ name: s.title, singer: s.singerName }))
-        }));
+        })));
         if (list.length) return { list };
       } catch {
       }

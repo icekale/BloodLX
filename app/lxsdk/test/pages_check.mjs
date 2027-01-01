@@ -28,9 +28,9 @@ const failed = (error) => ({ ok: false, error });
 const page = (value) => ({ ok: true, value });
 
 // The charts, and LX's own list when QQ has none or does not answer.
-const chart = { topId: 62, title: '飙升榜', headPicUrl: 'http://y.gtimg.cn/a.jpg', updateTips: '每日更新', listenNum: 18633712, intro: '更新频率：<br>每日更新', song: [{ title: '谈日夜', singerName: '张惠妹' }] };
+const chart = { topId: 62, title: '飙升榜', headPicUrl: 'http://y.gtimg.cn/a.jpg', topAlbumURL: 'https://y.gtimg.cn/music/photo_new/T002R300x300M000a_1.jpg', updateTips: '每日更新', listenNum: 18633712, intro: '更新频率：<br>每日更新', song: [{ title: '谈日夜', singerName: '张惠妹' }] };
 const charts = (group) => ({ GetAll: { req: { code: 0, data: { group } } } });
-assert.deepEqual(await call(charts([{ toplist: [chart, null, { topId: 1 }] }]), 'tx.pages', 'boards'), page({ list: [{ bangid: 62, name: '飙升榜', img: 'http://y.gtimg.cn/a.jpg', update: '每日更新', play_count: 18633712, desc: '更新频率：\n每日更新', songs: [{ name: '谈日夜', singer: '张惠妹' }] }] }));
+assert.deepEqual(await call(charts([{ groupName: '巅峰榜', toplist: [chart, null, { topId: 1 }] }, null]), 'tx.pages', 'boards'), page({ list: [{ bangid: 62, name: '飙升榜', group: '巅峰榜', img: 'https://y.gtimg.cn/music/photo_new/T002R500x500M000a_1.jpg', update: '每日更新', play_count: 18633712, desc: '更新频率：\n每日更新', songs: [{ name: '谈日夜', singer: '张惠妹' }] }] }));
 for (const broken of [{}, charts(null), charts([]), { GetAll: { req: { code: 2001 } } }]) {
   const { value } = await call(broken, 'tx.pages', 'boards');
   assert.equal(value.list.length, 25);
