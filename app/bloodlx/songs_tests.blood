@@ -218,6 +218,56 @@ test "a clip or a notice in place of the song is not played or kept, however it 
     }
 }
 
+@tag("sdk-engine")
+test "with 320k and 128k off an MP3 is not played or kept, however it comes, and why is said, while a WAV plays" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/a"
+        let tone = std.sys.Fs.read("app/playback/testdata/tone.mp3")?
+        let mp3: Vec<u8> = Vec.new()
+        // Its header says one second still.
+        while mp3.len() < 400_000 { mp3.push_bytes(tone) }
+        let (aac, wav) = (std.sys.Fs.read("app/aac/testdata/enc48m.m4a")?, six_seconds()?)
+        // The start of the MP3 tells it. The AAC file has few bits a second and is looked at when it is whole, as is any file where no song is kept.
+        for (kind, sent, low, keeps, plays) in [("mp3", 300_000u64, "flac24bit", true, false), ("aac", aac.len(), "flac24bit", true, false), ("mp3", mp3.len(), "flac24bit", false, false), ("mp3", mp3.len(), "320k", true, true), ("wav", wav.len(), "flac24bit", true, true)] {
+            let bytes = if kind == "mp3" { mp3[0..mp3.len()] } else if kind == "aac" { aac[0..aac.len()] } else { wav[0..wav.len()] }
+            let song = lxsdk.Song { interval: "0:01", ..platform_song("a") }
+            let s = State { songs_dir: if keeps { open_songs(t.path()) } else { "" }, play_qualitys: ["flac", low.clone()], queue: Queue { tracks: [track_of_song(song)], at: .Some(0) } }
+            s.out = .Some(playback.Engine.offline(44100)?)
+            s.replay = .Some(0)
+            s.play_hit = .Some(song.clone())
+            s.job = 9
+            assert !fetch_link(mut s, url) && s.job == 10 && s.stream is .Some(_) == keeps
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            answers(peer, bytes.len())?
+            std.sys.Net.send(peer, bytes[0..sent])?
+            assert runs(mut s, |s| s.job == 0 && s.stream is .None) && s.playing == plays
+            if !plays { assert s.problem.starts_with("播放失败（核对）：只取到有损的文件") && s.queue.tracks[0].path.is_empty() }
+            if keeps { assert std.sys.Fs.exists(kept_file(s, track_of_song(song)))? == plays }
+            finish(mut s)
+        }
+    }
+}
+
+test "an MP3 that was kept or fetched is asked for again once 320k and 128k are off, and one from the user's own server plays" {
+    provide { std.sys.Host, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = State { songs_dir: open_songs(t.path()), play_qualitys: ["flac"] }
+        let a = track_of_song(platform_song("a"))
+        let (kept, mp3) = (kept_file(s, a), "app/playback/testdata/tone.mp3")
+        std.sys.Fs.write(kept, std.sys.Fs.read(mp3)?)?
+        for path in ["", kept.clone(), mp3.clone()] { assert song_file(s, Track { path: path.clone(), ..a.clone() }) == "" }
+        for path in ["app/playback/testdata/tone.flac", "app/playback/testdata/tone.wav"] { assert song_file(s, Track { path: path.clone(), ..a.clone() }) == path }
+        assert song_file(s, Track { path: mp3.clone(), ..track_of_song(dav_song("a")) }) == mp3
+        for q in ["128k", "320k"] { assert song_file(State { play_qualitys: ["flac", q.clone()], ..s.clone() }, Track { path: mp3.clone(), ..a.clone() }) == mp3 }
+    }
+}
+
 test "a file is a piece of its song when it is under three quarters of the length its platform says, and 5sing and the user's own server say none" {
     provide { std.sys.Host, playback.Native } {
         // One second, and half a second of AAC in 5 KB.
