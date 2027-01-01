@@ -40,8 +40,7 @@ for (const broken of [{}, charts(null), charts([]), { GetAll: { req: { code: 200
 // The songs of a chart. In every list of songs an entry without a file is left out, and the others stay.
 const song = { mid: '001n4C3p1yv0FU', id: 97771, title: '以父之名', singer: [{ name: '周杰伦' }], album: { mid: '000MkMni19ClKG', name: '叶惠美' }, interval: 342, file: { size_128mp3: 1 } };
 const odd = { mid: '1', title: '没有文件' };
-const period = '<i class="play_cover__btn c_tx_link js_icon_play" data-listkey="top_62" data-listname="飙升榜" data-tid="top/62" data-date="2026-12-31" title="播放">播放</i>';
-const ranked = await call({ 'top.html': period, GetDetail: { code: 0, toplist: { data: { songInfoList: [song, null, odd] } } } }, 'tx.leaderboard', 'getList', '62', 1);
+const ranked = await call({ '"topid":62,"num":300': { req: { code: 0, data: { data: { title: '飙升榜' }, songInfoList: [song, null, odd] } } } }, 'tx.pages', 'board', '62');
 assert.deepEqual(ranked.value?.list.map((s) => s.songmid), ['001n4C3p1yv0FU']);
 
 // An album: its info from one answer and its songs from another. One that QQ refuses says so.
@@ -62,10 +61,11 @@ for (const [first, asked] of [[true, 1], [false, 0]]) {
 assert.deepEqual(await call({ get_radio_track: { req: { code: 1000, data: { tracks: [] } } } }, 'tx.pages', 'radio', 99, true), failed('QQ音乐没有给出结果（1000）。'));
 
 // The second page of a search and of an artist: the numbers that ask for it are the key of the answer.
-const second = (type) => `t=${type}&p=2&n=30&w=${encodeURIComponent('张惠妹')}&`;
+const second = (type) => `"ct":19,"cv":0,"format":"json","uin":0},"req":{"module":"music.search.SearchCgiService","method":"DoSearchForQQMusicDesktop","param":{"grp":1,"num_per_page":30,"page_num":2,"query":"张惠妹","search_type":${type}}`;
+const hits = (body) => ({ req: { code: 0, data: { body } } });
 const amei = { mid: '003JGrNQ3RjelA', name: '张惠妹', img: 'https://y.gtimg.cn/music/photo_new/T001R500x500M000003JGrNQ3RjelA.jpg', song_count: 686, album_count: 59 };
 const hit = { singerMID: '003JGrNQ3RjelA', singerName: '张惠妹', songNum: 686, albumNum: 59 };
-assert.deepEqual(await call({ [second(9)]: { code: 0, data: { singer: { list: [hit, null] } } } }, 'tx.pages', 'artists', '张惠妹', 2), page({ list: [amei] }));
+assert.deepEqual(await call({ [second(1)]: hits({ singer: { list: [hit, null] } }) }, 'tx.pages', 'artists', '张惠妹', 2), page({ list: [amei] }));
 const about = { singer_info: { name: '张惠妹' }, singer_brief: '张惠妹（A Mei）', total_song: 686, total_album: 59, songlist: [song, odd] };
 const artist = await call({ '"sort":2,"sin":30,"num":30': { req: { code: 0, data: about } } }, 'tx.pages', 'artist', '003JGrNQ3RjelA', true, 2);
 assert.deepEqual([artist.value.info, artist.value.list.length], [{ ...amei, desc: '张惠妹（A Mei）' }, 1]);
@@ -75,7 +75,7 @@ assert.deepEqual(await call({ '"begin":30,"num":30': { req: { code: 0, data: { a
 // An album of a search has all its singers, of which its singerName is the first.
 const duet = { albumMID: '000SZnEN36HVRI', albumName: '叶惠美', singerName: '夜未央', singer_list: [{ name: '夜未央' }, { name: '小可' }], publicTime: '2019-12-26', song_count: 10 };
 const cover = 'https://y.gtimg.cn/music/photo_new/T002R500x500M000000SZnEN36HVRI.jpg';
-assert.deepEqual(await call({ [second(8)]: { code: 0, data: { album: { list: [duet] } } } }, 'tx.pages', 'albums', '张惠妹', 2), page({ list: [{ mid: '000SZnEN36HVRI', name: '叶惠美', img: cover, singer: '夜未央、小可', date: '2019-12-26', song_count: 10 }] }));
+assert.deepEqual(await call({ [second(2)]: hits({ album: { list: [duet] } }) }, 'tx.pages', 'albums', '张惠妹', 2), page({ list: [{ mid: '000SZnEN36HVRI', name: '叶惠美', img: cover, singer: '夜未央、小可', date: '2019-12-26', song_count: 10 }] }));
 
 // The second page of a tag's playlists, of the recommended ones and of a search: a card has its number of songs, and none needs an author or a
 // picture. What QQ leaves out is empty, not the word undefined.

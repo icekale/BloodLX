@@ -33,7 +33,7 @@ const replaced = {
 // suggestions of every platform.
 const modules = {
   kw: { musicSearch: path.join(sdkRoot, 'kw/musicSearch.js'), lyric: path.join(sdkRoot, 'kw/lyric.js'), pic: path.join(sdkRoot, 'kw/pic.js') },
-  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), leaderboard: path.join(sdkRoot, 'tx/leaderboard.js'), songList: path.join(sdkRoot, 'tx/songList.js'), pages: shim('qq.js') },
+  tx: { musicSearch: path.join(sdkRoot, 'tx/musicSearch.js'), lyric: path.join(sdkRoot, 'tx/lyric.js'), pic: path.join(sdkRoot, 'tx/index.js'), songList: path.join(sdkRoot, 'tx/songList.js'), pages: shim('qq.js') },
   kg: { musicSearch: path.join(sdkRoot, 'kg/musicSearch.js'), lyric: path.join(sdkRoot, 'kg/lyric.js'), pic: path.join(sdkRoot, 'kg/pic.js') },
   mg: { musicSearch: path.join(sdkRoot, 'mg/musicSearch.js'), lyric: path.join(sdkRoot, 'mg/lyric.js'), pic: path.join(sdkRoot, 'mg/pic.js') },
   wy: { musicSearch: path.join(here, 'wy-search.js') },
@@ -121,7 +121,7 @@ await esbuild.build({
 // Hand fixes to LX's code, each line matched once (the build fails if one is not there). QQ's song lists (commit 3ba492f): a list with
 // no creator or cover must not throw, which LX's source does not check, nor a search that found none, whose answer has no data; an id or a
 // play count that is missing is empty, where LX writes undefined; a category's lists keep their number of songs, which LX drops; and an
-// emoji in the name of an open list comes as &#128293;, which LX leaves so. QQ's songs in a list or a chart: one without a file or an album
+// emoji in the name of an open list comes as &#128293;, which LX leaves so. QQ's songs in a list: one without a file or an album
 // is left out, where LX throws for all of them. Kugou's search: its code 149 is a page past the 480 songs it gives of a search, which has no
 // songs, where LX tries again and then fails. Kuwo's and Kugou's searches: the address of a song's cover stands in the answer (Kuwo: the
 // singer's picture for a song without an album), where LX leaves it out and asks for it song by song. Migu's cover and words of a song by its
@@ -144,7 +144,6 @@ const lxFixes = [
   ['list: body.data.list.map((item) => {', 'list: (body.data?.list || []).map((item) => {'],
   ['total: body.data.sum,', 'total: body.data?.sum,'],
   ['filterListDetail(rawList) {\n      return rawList.map(', 'filterListDetail(rawList) {\n      return rawList.filter((s) => s?.file && s.album).map('],
-  ['filterData(rawList) {\n      return rawList.map(', 'filterData(rawList) {\n      return rawList.filter((s) => s?.file && s.album).map('],
   ['if (!result || result.error_code !== 0) return', 'if (!result || result.error_code !== 0 && result.error_code !== 149) return'],
   ['lrc: null,\n          img: null,', 'lrc: null,\n          img: info.web_albumpic_short ? `https://img4.kuwo.cn/star/albumcover/${info.web_albumpic_short}` : info.web_artistpic_short ? `https://img4.kuwo.cn/star/starheads/${info.web_artistpic_short}` : null,'],
   ['img: null,\n        lrc: null,', 'img: rawData.Image?.replace("{size}", "480") ?? null,\n        lrc: null,'],
