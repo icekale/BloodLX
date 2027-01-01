@@ -198,23 +198,27 @@ test "a source without Kuwo has no self-test, says so, and counts as ready" {
     }
 }
 
-test "a self-test's file must decode: one that does not fails at decode, and the song's file passes" {
-    provide { playback.Native } {
+test "a self-test's file must decode and be as long as the song: one that does not fails at decode, a notice fails the check, and the song's file passes" {
+    provide { playback.Native, lxsdk.Native } {
         provide { std.sys.Host } {
             let t = std.r#test.TempDir.with_prefix("bloodlx-check")?
             defer std.r#test.TempDir.close_quiet(move t)
             let bad = std.path.join(t.path(), "bad.mp3")
             std.sys.write_text(bad.clone(), "not audio")?
+            // The song is 4:29 long, and a FLAC says its length in its head: 11,862,900 samples here.
+            let (whole, flac) = (std.path.join(t.path(), "whole.flac"), std.sys.Fs.read("app/playback/testdata/tone.flac")?)
+            for (i, b) in [(23u64, 181u8), (24, 3), (25, 116)] { flac[i] = b }
+            std.sys.Fs.write(whole, flac)?
             let s = State { sources: [Source { path: "a.js", name: "甲" }], checking: true, play_from: "a.js", job: 10 }
             assert check_decoded(mut s, bad)
             assert s.source_note == "自检失败（解码）：下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。" && s.sources[0].last_error == s.source_note && !s.checking
             s.checking = true
             s.play_from = "a.js"
             assert check_decoded(mut s, "app/playback/testdata/tone.wav")
-            assert s.source_note == "自检通过：这个音源能取到歌曲，文件能解码。" && s.sources[0].last_error.is_empty()
+            assert s.source_note.starts_with("自检失败（核对）：取到的只有一小段") && s.sources[0].last_error == s.source_note && !s.checking
             s.checking = true
             s.play_from = "a.js"
-            assert check_decoded(mut s, "app/aac/testdata/sine441.m4a")
+            assert check_decoded(mut s, whole)
             assert s.source_note == "自检通过：这个音源能取到歌曲，文件能解码。" && s.sources[0].last_error.is_empty()
         }
     }
