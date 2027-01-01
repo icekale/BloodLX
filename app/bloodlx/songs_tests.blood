@@ -183,7 +183,7 @@ test "a clip, and a copy of a song whose length is not known, play once and are 
 
 @tag("sdk-engine")
 test "of the songs that are not kept the files of the last five stay" {
-    provide { std.sys.Host, lxsdk.Native } {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
         let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
         defer std.r#test.TempDir.close_quiet(move t)
         let s = State {}
@@ -224,6 +224,26 @@ test "a song whose download breaks off plays what is there, goes on there with a
 }
 
 @tag("sdk-engine")
+test "a song started again after its download broke off has its link asked for once more, and does not stand still as if it played" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (at, song) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}", six_seconds()?)
+        let s = streaming(t.path(), "$at/a.wav")?
+        serve(door, "HTTP/1.1 200 OK\r\nContent-Length: ${song.len()}\r\n\r\n", song[0..300_000])?
+        serve(door, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", song[0..0])?
+        while !(s.stream is .Some(st) && st.get.state() is .Failed(_)) { let _ = runs(mut s, |_| true) }
+        // It still plays what has come.
+        assert s.playing && s.streams
+        update(mut s, .PlayAt(0))
+        assert !s.playing && s.replay_wait == .Some(0) && s.queue.tracks[0].path == ""
+        finish(mut s)
+    }
+}
+
+@tag("sdk-engine")
 test "a song that is left takes its download with it, before it plays and after, and so does the end of the app" {
     provide { std.sys.Host, playback.Native, lxsdk.Native } {
         let t = std.r#test.TempDir.with_prefix("bloodlx songs")?
@@ -236,6 +256,8 @@ test "a song that is left takes its download with it, before it plays and after,
         defer std.sys.Net.close_quiet(move first)
         answers(first, song.len())?
         update(mut s, .PlayAt(2))
+        // The window's loop does so right after the press, before it asks how far the download is.
+        tend_stream(mut s)
         assert s.playing && runs(mut s, |s| s.stream is .None) && s.job == 0 && s.queue.tracks[0].path == ""
 
         s.queue.at = .Some(0)
@@ -247,6 +269,16 @@ test "a song that is left takes its download with it, before it plays and after,
         assert runs(mut s, |s| s.streams)
         update(mut s, .PlayAt(2))
         assert s.playing && !s.streams && runs(mut s, |s| s.stream is .None)
+
+        // One that is whole by then stays as one that is not kept.
+        s.queue.at = .Some(0)
+        come_from(mut s, "$at/a.wav")
+        serve(door, "HTTP/1.1 200 OK\r\nContent-Length: ${song.len()}\r\n\r\n", song)?
+        while s.stream is .Some(st) && !(st.get.state() is .Whole) { playback.sleep_ms(5) }
+        update(mut s, .PlayAt(2))
+        assert runs(mut s, |s| s.stream is .None) && s.job == 0
+        while lxsdk.songs_run() { playback.sleep_ms(5) }
+        assert s.playing && s.fetched.len() == 1 && std.sys.Fs.list(t.path())?.len() == 1
 
         update(mut s, .PlayAt(0))
         assert s.replay_wait == .Some(0) && s.queue.tracks[0].path == ""

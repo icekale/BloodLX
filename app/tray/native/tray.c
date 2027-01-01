@@ -282,6 +282,11 @@ uint32_t bl_tray_add(uint32_t en) {
     return tray_icon_add() ? 1u : 0u;
 }
 
+/* 1 while the window is hidden or minimized. */
+uint32_t bl_tray_away(void) {
+    return main_hwnd && (!IsWindowVisible(main_hwnd) || IsIconic(main_hwnd)) ? 1u : 0u;
+}
+
 /* 1 when the system has Mica: build 22621, Windows 11 22H2, and later. GetVersion would name an older system than there is. */
 uint32_t bl_tray_glass(void) {
     LONG (WINAPI *version)(OSVERSIONINFOW *) = (LONG (WINAPI *)(OSVERSIONINFOW *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
@@ -352,6 +357,10 @@ uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
 
 uint32_t bl_tray_add(uint32_t en) {
     (void)en;
+    return 0u;
+}
+
+uint32_t bl_tray_away(void) {
     return 0u;
 }
 

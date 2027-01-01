@@ -349,6 +349,41 @@ test "a source script cannot read a file of this computer, by address or as a he
 
 priv fn rsa_path() -> str { "app/lxsdk/testdata/rsa.js" }
 
+// The fixture takes 16 MB again and again when its song has no name.
+@tag("sdk-engine")
+test "a script that takes ever more memory fails before the computer has none left" {
+    provide { Native } {
+        let song = counter_song()
+        song.name = ""
+        assert begin_resolve("app/lxsdk/testdata/ask.js", song, "128k")
+        match wait_text() {
+            .Failed { message } => assert message.contains("out of memory")
+            _ => assert false
+        }
+    }
+}
+
+// curl takes a time of 0 for no limit at all, and a script may ask for less than a second. Its exit 63 is a file that is too large, 28 a time that is over.
+@tag("sdk-engine")
+test "a source's server that never answers, or answers without end, holds the questions after it for a moment only" {
+    provide { std.sys.Host, Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let song = counter_song()
+        song.name = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/"
+        for (answer, want) in [("HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", "curl exit 63"), ("", "curl exit 28")] {
+            assert begin_resolve("app/lxsdk/testdata/ask.js", song.clone(), "128k")
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            if !answer.is_empty() { std.sys.Net.send(peer, std.bytes.of_str(answer))? }
+            match wait_text() {
+                .Text { text } => std.test.assert_eq_str("link answer", text, want)
+                _ => assert false
+            }
+        }
+    }
+}
+
 // Raw RSA with a 1024-bit test key and no padding gives the bytes OpenSSL's `pkeyutl -pkeyopt rsa_padding_mode:none` gives.
 @tag("sdk-engine")
 test "the host's RSA with no padding gives the same bytes as OpenSSL" {

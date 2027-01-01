@@ -11,6 +11,8 @@
 #define _DEFAULT_SOURCE /* pread, which plain C17 hides */
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_ENCODING
+/* On a computer without a sound output miniaudio would take its Null device, and the songs would play into nothing without a word. */
+#define MA_NO_NULL
 #include "miniaudio.h"
 
 #include <math.h>
@@ -238,8 +240,10 @@ static int bl_pb_src_ready(bl_pb_source *s) {
     return 0;
 }
 
-/* Makes input frames [lo, hi] available, dropping those before lo, and reads on until hi is in or the file ends. 0 when the song has to wait for them. */
+/* Makes input frames [lo, hi] available: reads on until hi is in or the file ends, which drops those before lo. 0 when the song has to wait for them. */
 static int bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
+    /* It is called for every output frame, and the move below is slow on Windows: done each time, it took a tenth of a core while a song played. */
+    if (s->eof || s->buf_start + s->buf_len > hi) return 1;
     if (lo > s->buf_start) {
         uint64_t drop = lo - s->buf_start;
         if (drop > s->buf_len) drop = s->buf_len;
@@ -258,6 +262,8 @@ static int bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
             bl_pb_src_later(s, s->grow.whole);
             continue;
         }
+        /* A file of floats can hold any: one that is no number would stay in the equalizer for good, and silence every song after this one. */
+        for (float *v = s->buf + s->buf_len * BL_PB_CHANNELS, *end = v + got * BL_PB_CHANNELS; v < end; v++) if (!(fabsf(*v) < 1e6f)) *v = 0.0f;
         s->buf_len += got;
         if (r != MA_SUCCESS || got == 0) s->eof = 1;
     }
@@ -428,6 +434,11 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
         }
     } else {
         r = ma_decoder_init_file(path, &cfg, &s->decoder);
+    }
+    /* A damaged FLAC file can say 0 Hz, and the lengths below are divided by the rate. */
+    if (r == MA_SUCCESS && s->decoder.outputSampleRate == 0) {
+        ma_decoder_uninit(&s->decoder);
+        r = MA_INVALID_FILE;
     }
     if (r != MA_SUCCESS) {
         bl_pb_source_drop(s);
@@ -714,7 +725,7 @@ int32_t bl_pb_exclusive_error(void) { return bl_pb_exclusive_last; }
 /* device = 1 opens the computer's sound output. exclusive = 1 asks for exclusive mode at `rate` in `format`; the
  * device may refuse, and then the output is shared at the device's own rate and flags bit 1 is set.
  * flags bit 0 = exclusive in use. device = 0 renders only when asked (`engine_read`), at `rate`. */
-/* Test only: while on, every open of a sound output fails, so a caller's failure path can be checked on any machine. */
+/* Test only: while on, every open of a sound output fails and every engine has stopped, so a caller's failure path can be checked on any machine. */
 static int bl_pb_fail_device = 0;
 void bl_pb_test_fail_device(uint32_t on) { bl_pb_fail_device = on != 0; }
 
@@ -830,6 +841,13 @@ uint32_t bl_pb_engine_exclusive(uint64_t h) { return bl_pb_engine_of(h)->exclusi
 uint32_t bl_pb_engine_format(uint64_t h) {
     bl_pb_engine *e = bl_pb_engine_of(h);
     return e->has_device ? bl_pb_code_of(e->format) : 0;
+}
+
+/* Whether the device no longer asks for sound. One whose output was pulled out or got another format stays so for good; while miniaudio takes a shared
+ * one to another output, it lasts a moment. */
+uint32_t bl_pb_engine_stopped(uint64_t h) {
+    bl_pb_engine *e = bl_pb_engine_of(h);
+    return bl_pb_fail_device || (e->has_device && !ma_device_is_started(&e->device)) ? 1 : 0;
 }
 
 int32_t bl_pb_engine_volume(uint64_t h, float v) { return ma_engine_set_volume(&bl_pb_engine_of(h)->engine, v); }
