@@ -423,6 +423,12 @@ static int run_curl(char **argv, char *out, size_t cap, const char *dir, _Atomic
     wchar_t wide[MAX_PATH];
     char cwd[2 * MAX_PATH];
     if (dir && !(MultiByteToWideChar(CP_UTF8, 0, dir, -1, wide, MAX_PATH) && WideCharToMultiByte(CP_ACP, 0, wide, -1, cwd, sizeof cwd, NULL, NULL))) return -1;
+    /* Windows' own curl, by its full path. Found by its name alone, one that lies in the folder of the song this app was opened with would
+     * run in its place. A Windows that has none of its own still finds the user's. */
+    char own[MAX_PATH + 16];
+    UINT sys = GetSystemDirectoryA(own, MAX_PATH);
+    strcpy(own + (sys < MAX_PATH ? sys : 0), "\\curl.exe");
+    BOOL has_own = sys > 0 && sys < MAX_PATH && GetFileAttributesA(own) != INVALID_FILE_ATTRIBUTES;
     size_t len = 0;
     for (char **p = argv; *p; p++) len += quote_arg(NULL, *p) + 1;
     char *cmd = malloc(len + 1);
@@ -455,7 +461,8 @@ static int run_curl(char **argv, char *out, size_t cap, const char *dir, _Atomic
     BOOL ok = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
     if (ok) {
         ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &wr, sizeof wr, NULL, NULL) &&
-             CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, dir ? cwd : NULL, &si.StartupInfo, &pi);
+             CreateProcessA(has_own ? own : NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, dir ? cwd : NULL,
+                            &si.StartupInfo, &pi);
         DeleteProcThreadAttributeList(si.lpAttributeList);
     }
     free(si.lpAttributeList);
