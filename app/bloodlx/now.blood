@@ -28,7 +28,7 @@ pub struct Now {
     /// and its cover slides in.
     pub song: str = ""
     pub fresh: bool = false
-    /// The queue is to scroll until the song that plays is in sight.
+    /// The queue is to scroll until the song that plays is in sight, or stands at the top as the queue opens (learn).
     pub reveal: bool = false
     /// The volume before it was muted.
     pub loud: f32 = 0.0
@@ -82,8 +82,6 @@ pub enum NowMsg {
     /// The pointer is on a progress bar at this share of the song, or has left it.
     Peek(Option<f32>)
     Pane(NowPane)
-    /// The pane of the queue, scrolled to a place, of so many points it can go.
-    Songs(f32, f32)
     /// The lyrics scroll by so many points from where they are, of so many they can go.
     Browse(f32, f32, f32)
     /// The lyrics go with the song again.
@@ -114,11 +112,7 @@ pub enum NowMsg {
 pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
     match msg {
         .Peek(r) => s.now.peek = r
-        .Pane(p) => show_pane(mut s, p)
-        .Songs(y, most) => {
-            show_pane(mut s, .Queue)
-            s.panes[Area.Now.ix()] = Pane { y, most, visit: s.panes[Area.Now.ix()].visit + 1 }
-        }
+        .Pane(p) => show_pane(mut s, p, false)
         .Browse(by, y, most) => s.now.browse = .Some(std.num.clamp((s.now.browse ?? y) + by, 0.0, most))
         .Follow => s.now.browse = .None
         .Pop(open) => s.now.show_pop(open)
@@ -205,25 +199,22 @@ pub fn step_dir(from: u64, to: u64, n: u64) -> f32 {
 pub fn toggle_now(mut s: State) {
     s.now_open = !s.now_open && s.queue.at is .Some(_)
     s.pop = .None
-    // While the page goes, the wall stays where it lies.
-    if s.now_open { s.now.new_wall() }
-    let pane = s.now.pane
-    show_pane(mut s, pane)
+    let (pane, opens) = (s.now.pane, s.now_open)
+    show_pane(mut s, pane, opens)
 }
 
-priv fn show_pane(mut s: State, pane: NowPane) {
-    if pane != s.now.pane { s.now.new_wall() }
+/// Shows a pane, from its start as the page opens with it (`opens`) or when it was not there: the wall and the queue then lie where the song that plays is.
+/// While the page goes they stay as they are.
+priv fn show_pane(mut s: State, pane: NowPane, opens: bool) {
+    if opens || pane != s.now.pane {
+        s.now.new_wall()
+        s.now.reveal = true
+        s.panes[Area.Now.ix()] = Pane { visit: s.panes[Area.Now.ix()].visit + 1 }
+    }
     s.now.pane = pane
     if pane is .Lyrics | .Stage { s.now.on_stage = pane is .Stage }
     s.now.show_pop(false)
     s.now.peek = .None
-}
-
-/// What the tab of a pane sends in a window `w` by `h` points large: the queue opens with the song that plays at its top.
-pub fn pane_msg(s: State, w: f32, h: f32, p: NowPane) -> Msg {
-    if !(p is .Queue) { return .Now(.Pane(p)) }
-    let (y, most) = songs_span(s, h - NOW_BODY, now_places(w, h).head())
-    .Now(.Songs(y, most))
 }
 
 /// Whether the song that plays is still on its way, and whether it plays or will as soon as it is there: then its button shows a pause.

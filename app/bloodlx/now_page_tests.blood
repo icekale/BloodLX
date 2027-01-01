@@ -76,7 +76,40 @@ test "the tabs and Ctrl+1 to 4 show the panes, and the queue opens with the song
             send(mut w, mut s, ui.Input.Key { key: .Char { ch: digits[i] }, mods: ui.Mods { cmd: true } })
             assert s.now.pane == NOW_PANES[i]
         }
+        settle_page(mut w, mut sh, mut s)
         assert s.panes[Area.Now.ix()].y == 20.0 * QUEUE_PITCH
+    }
+}
+
+test "opened on the queue the page shows the song that plays at the top each time, and a list that was scrolled stays while the page goes" {
+    provide { playback.Native, ui.WindowHost } {
+        let s = page_state(.Queue, 40)
+        s.now_open = false
+        for song in [20u64, 30] {
+            s.queue.at = .Some(song)
+            toggle_now(mut s)
+            now_tick(mut s, 0, 1_000)
+            let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+            let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+            settle_page(mut w, mut sh, mut s)
+            assert s.panes[Area.Now.ix()].y == song.to_f32() * QUEUE_PITCH
+            // The tab that is shown already moves nothing, nor does closing.
+            update(mut s, .Pane(.Now, .By(-100.0)))
+            let y = s.panes[Area.Now.ix()].y
+            assert y < song.to_f32() * QUEUE_PITCH
+            update(mut s, .Now(.Pane(.Queue)))
+            toggle_now(mut s)
+            now_tick(mut s, 0, 2_000)
+            settle_page(mut w, mut sh, mut s)
+            assert s.panes[Area.Now.ix()].y == y && !s.now_open
+        }
+        // The last song cannot stand at the top.
+        s.queue.at = .Some(39)
+        toggle_now(mut s)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        assert s.panes[Area.Now.ix()].y == s.panes[Area.Now.ix()].most
     }
 }
 
@@ -231,16 +264,8 @@ test "the lyric size's slider runs over whole points, and each size stands where
 }
 
 test "the queue scrolls no further than its ends and only as far as a song needs, and its rows go dim where more follow" {
-    let s = page_state(.Queue, 40)
-    s.queue.at = .Some(39)
-    // 40 rows and 40 points of foot, under 50 points of head, in a pane of 700.
-    assert songs_span(s, 700.0, 50.0) == (1788.0f32, 1788.0f32)
-    s.queue.at = .Some(0)
-    assert songs_span(s, 700.0, 50.0).0 == 0.0
     // A pane whose head is lower than 48 leaves that much over the song.
-    s.queue.at = .Some(10)
-    assert songs_span(s, 700.0, 16.0).0 == 568.0
-    assert songs_span(page_state(.Queue, 2), 700.0, 50.0) == (0.0f32, 0.0f32)
+    assert songs_top(10, 50.0) == 600.0 && songs_top(10, 16.0) == 568.0 && songs_top(0, 16.0) == 0.0
     // Row 10 lies from 650 to 708.
     assert songs_reveal(0.0, 10, 700.0, 50.0) == 8.0 && songs_reveal(700.0, 10, 700.0, 50.0) == 650.0 && songs_reveal(300.0, 10, 700.0, 50.0) == 300.0
     assert songs_row_at(3, 49.0, 50.0) == .None && songs_row_at(3, 50.0, 50.0) == .Some(0) && songs_row_at(3, 108.5, 50.0) == .None
