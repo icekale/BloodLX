@@ -1,22 +1,20 @@
 namespace bloodlx
 
-/// The loved songs of an LX backup (a .lxmc file: gzip of JSON, with the list "love" under `playList`), as tracks. None when the file is not
-/// such a backup, or its love list has no song array. A song keeps its platform, id, name, singer and album; a local or unknown source is left out.
-/// shortcut: a song keeps no link data (hash, song id, lyric addresses) and no length, so a kg, tx or mg song may not replay from its ids; upgrade when imported songs get that data from a search.
-/// shortcut: the id is LX's id after its first underscore, which may differ from the id a search gives for a kg song; upgrade when kg search ids are checked.
+/// The loved songs of an LX backup (a .lxmc file: gzip of JSON, with the list "love" among its lists), as tracks. None when the file is not
+/// such a backup, or its love list has no song array. A local or unknown source is left out.
 /// shortcut: the whole file is read into memory with no size limit (the output is capped at 64 MiB); upgrade with a file size check if backups grow.
 pub fn lxmc_loved(path: str) -> Option<Vec<Track>> needs { std.sys.Fs } {
     let doc = match lxmc_doc(path) {
         .Some(d) => d
         .None => return .None
     }
-    let lists = match list_of(doc, "playList") {
+    let lists = match lists_in(doc) {
         .Some(l) => l
         .None => return .None
     }
     let out: Vec<Track> = Vec.new()
     let found = false
-    for item in items_of(lists) {
+    for item in lists {
         if lxsdk.text_of(item.clone(), "id") == "love" {
             match list_of(item, "list") {
                 .Some(songs) => {
@@ -37,22 +35,23 @@ pub fn lxmc_loved(path: str) -> Option<Vec<Track>> needs { std.sys.Fs } {
     if found { .Some(out) } else { .None }
 }
 
-/// The user lists of an LX backup, as named lists of tracks: every list under `playList` except LX's own "love" (loved songs, see lxmc_loved)
-/// and "temp" (its temporary play list). A list with no name is left out. None when the file is not such a backup.
-/// shortcut: a list keeps only the songs lx_track keeps, so its songs replay only where a search gives them back; upgrade with the link data.
-pub fn lxmc_lists(path: str) -> Option<Vec<UserList>> needs { std.sys.Fs } {
+/// The user lists of an LX backup, as named lists of tracks: every list except LX's own "love" (loved songs, see lxmc_loved) and "temp" (its
+/// temporary play list). A list with no name is left out, and so is LX's "default" while it has no songs. None when the file is not such a backup.
+pub fn lxmc_lists(path: str, lang: Lang) -> Option<Vec<UserList>> needs { std.sys.Fs } {
     let doc = match lxmc_doc(path) {
         .Some(d) => d
         .None => return .None
     }
-    let lists = match list_of(doc, "playList") {
+    let lists = match lists_in(doc) {
         .Some(l) => l
         .None => return .None
     }
     let out: Vec<UserList> = Vec.new()
-    for item in items_of(lists) {
+    for item in lists {
         let id = lxsdk.text_of(item.clone(), "id")
         let name = lxsdk.text_of(item.clone(), "name")
+        // What LX shows by this name.
+        if name == "list__name_default" { name = t(lang, "试听列表", "Default") }
         if id != "love" && id != "temp" && !name.is_empty() {
             match list_of(item, "list") {
                 .Some(songs) => {
@@ -63,7 +62,7 @@ pub fn lxmc_lists(path: str) -> Option<Vec<UserList>> needs { std.sys.Fs } {
                             .None => {}
                         }
                     }
-                    out.push(UserList { name: name, tracks: tracks })
+                    if id != "default" || !tracks.is_empty() { out.push(UserList { name: name, tracks: tracks }) }
                 }
                 .None => {}
             }
@@ -85,6 +84,16 @@ priv fn lxmc_doc(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     }
     match try std.json.decode_value_bytes(json, 64) {
         .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+/// The lists of an LX backup: of everything, or of LX's two exports of lists, which has them all under `data`, or the only one. None without any.
+priv fn lists_in(doc: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if list_of(doc, "playList") is .Some(all) { return .Some(items_of(all)) }
+    if list_of(doc, "data") is .Some(all) { return .Some(items_of(all)) }
+    match try doc.get("data") {
+        .Ok(one) => if list_of(one, "list") is .Some(_) { .Some([one]) } else { .None }
         .Err(_) => .None
     }
 }
@@ -114,22 +123,27 @@ priv fn items_of(list: std.json.Value) -> Vec<std.json.Value> {
     out
 }
 
-/// A song of an LX list as a track, with the id BloodLX gives a search song (platform:songmid). None for a local or unknown source, or a song
-/// without a name or id.
+/// A song of an LX list as a track, as a search would give it (track_of_song). None for a local or unknown source, or a song without a name or id.
 priv fn lx_track(v: std.json.Value) -> Option<Track> {
     let source = lxsdk.text_of(v.clone(), "source")
     let known = source == "kw" || source == "kg" || source == "mg" || source == "tx" || source == "wy"
     let name = lxsdk.text_of(v.clone(), "name")
     if !known || name.is_empty() { return .None }
-    let id = lxsdk.text_of(v.clone(), "id")
-    let mid = match try id.find("_") {
-        .Ok(at) => id[at + 1..id.len()].clone()
-        .Err(_) => return .None
+    let meta = v.get("meta") ?? std.json.Value.Null
+    // LX's own id of a song of Kugou has the hash of its file behind the one of the song.
+    let mid = lxsdk.text_of(meta, "songId")
+    if mid.is_empty() {
+        let id = lxsdk.text_of(v.clone(), "id")
+        mid = match try id.find("_") {
+            .Ok(at) => id[at + 1..id.len()].clone()
+            .Err(_) => ""
+        }
     }
     if mid.is_empty() { return .None }
-    let album = match try v.get("meta") {
-        .Ok(m) => lxsdk.text_of(m, "albumName")
-        .Err(_) => ""
-    }
-    .Some(Track { id: "${source}:${mid}", name: name, singer: lxsdk.text_of(v.clone(), "singer"), album: album, source: source, path: "" })
+    .Some(Track {
+        id: "${source}:${mid}", name: name, singer: lxsdk.text_of(v.clone(), "singer"), album: lxsdk.text_of(meta, "albumName"),
+        interval_ms: interval_ms_of(lxsdk.text_of(v.clone(), "interval")), source: source, hash: lxsdk.text_of(meta, "hash"),
+        song_id: lxsdk.text_of(meta, "id"), copyright_id: lxsdk.text_of(meta, "copyrightId"), album_id: lxsdk.text_of(meta, "albumId"),
+        img: lxsdk.text_of(meta, "picUrl"),
+    })
 }
