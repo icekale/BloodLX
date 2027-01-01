@@ -169,8 +169,8 @@ static const char *SHIM =
 #define JS_TLS _Thread_local
 #endif
 
-/* A line of requests: one runs on it at a time. What a play waits for goes on the first one, and the words and the cover of its song on the second,
- * so that they come while a source still looks for its link.
+/* A line of requests: one runs on it at a time. What a play waits for goes on the first one, the words and the cover of its song on the second, and what
+ * a page shows on the third, so that they come while a source still looks for its link.
  * shortcut: an answer over 8 MB of text is cut off, so a picture over 4 MB as hex shows none; upgrade when pictures stream to the app. */
 struct line {
     _Atomic int stop; /* set by lx_job_stop: the request is no longer wanted, so its script and its curl end. Cleared when it has ended. */
@@ -179,7 +179,7 @@ struct line {
     char *answer;     /* the answer, until the next start */
     char out[8 << 20];
 };
-static struct line lines[2];
+static struct line lines[3];
 /* The line of the request this thread runs. */
 static JS_TLS struct line *here = &lines[0];
 #define g_out (here->out)

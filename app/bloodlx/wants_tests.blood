@@ -276,7 +276,42 @@ test "the hero card waits for both charts, takes one alone when the other failed
 
 @tag("sdk-engine")
 @timeout(ms: 60000)
-test "a question makes way for a song to play and is asked again after it, and one nobody waits for any more is dropped" {
+test "a page is asked for while a source still looks for the link of a song, and neither ends the other" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+        let s = State { page: .Remote, webdav: Webdav { url: "$at/m/" }, job: 9, play_from: "a.js" }
+        assert lxsdk.begin_fetch("$at/link")
+        let link = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move link)
+        need(mut s)
+        begin_next(mut s)
+        assert s.net.asking == .Some(.Folder("/m/")) && s.job == 9
+        let asked = std.sys.Net.accept(door)?
+        std.sys.Net.close_quiet(move asked)
+        for _ in 0..500 {
+            let _ = poll_reply(mut s)
+            if s.net.asking is .None { break }
+            playback.sleep_ms(10)
+        }
+        assert s.net.asking is .None && s.job == 9
+        // And the other way round: what the play waits for ends, and the page's question goes on.
+        s.net.rest = 0
+        ask(mut s, .Folder("/m/"))
+        assert begin_want(mut s)
+        lxsdk.stop()
+        for _ in 0..500 { if lxsdk.poll_text() is .Pending { playback.sleep_ms(10) } else { break } }
+        s.job = 0
+        assert !poll_reply(mut s) && s.net.asking == .Some(.Folder("/m/"))
+        tidy_up(mut s)
+        assert !(lxsdk.poll_text(lxsdk.PAGES) is .Pending)
+    }
+}
+
+@tag("sdk-engine")
+@timeout(ms: 60000)
+test "a question goes on beside a song to play, and one nobody waits for any more is dropped" {
     provide { std.sys.Host } {
         provide { playback.Native } {
             provide { lxsdk.Native } {
@@ -285,29 +320,22 @@ test "a question makes way for a song to play and is asked again after it, and o
                 defer std.sys.Net.close_quiet(move door)
                 let s = State { page: .Remote, webdav: Webdav { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}/m/" } }
                 need(mut s)
-                assert begin_want(mut s) && s.job == 12 && s.net.asking == .Some(.Folder("/m/"))
+                assert begin_want(mut s) && s.job == 0 && s.net.asking == .Some(.Folder("/m/"))
                 // The same question is not put in line a second time while it is on its way.
                 ask(mut s, .Folder("/m/"))
                 assert s.net.wants.is_empty()
                 s.queue = Queue { tracks: [track_of_song(dav_song("a"))] }
                 update(mut s, .PlayAt(0))
-                assert !begin_replay(mut s) && s.net.halted
-                for _ in 0..500 {
-                    if poll_reply(mut s) { break }
-                    playback.sleep_ms(10)
-                }
-                assert s.job == 0 && !s.net.halted && s.net.wants == [Want.Folder("/m/")] && s.remote.load == .Coming
                 assert begin_replay(mut s) && s.job == 10
                 leave_play(mut s)
                 assert !begin_replay(mut s)
                 for _ in 0..500 {
-                    if poll_reply(mut s) { break }
+                    let _ = poll_reply(mut s)
+                    if s.job == 0 { break }
                     playback.sleep_ms(10)
                 }
-                assert s.job == 0
+                assert s.job == 0 && !s.net.halted && s.net.asking == .Some(.Folder("/m/")) && s.remote.load == .Coming
                 // Another folder is chosen: the first one is not asked for again.
-                open_folder(mut s, "/m/b/")
-                assert begin_want(mut s) && s.net.asking == .Some(.Folder("/m/b/")) && s.net.wants.is_empty()
                 open_folder(mut s, "/m/c/")
                 assert !begin_want(mut s) && s.net.halted
                 for _ in 0..500 {
@@ -324,7 +352,7 @@ test "a question makes way for a song to play and is asked again after it, and o
                     if poll_reply(mut s) { break }
                     playback.sleep_ms(10)
                 }
-                assert s.job == 0 && begin_want(mut s) && s.net.asking == .Some(.Folder("/n/"))
+                assert begin_want(mut s) && s.net.asking == .Some(.Folder("/n/"))
                 tidy_up(mut s)
             }
         }
@@ -342,8 +370,8 @@ test "a question that fails is asked once more after a pause, and then the page 
                 need(mut s)
                 let asked: u64 = 0
                 for _ in 0..1500 {
-                    if s.job == 0 && s.remote.load is .Failed(_) { break }
-                    if s.job == 0 && begin_want(mut s) { asked += 1 }
+                    if s.remote.load is .Failed(_) { break }
+                    if begin_want(mut s) { asked += 1 }
                     let _ = poll_reply(mut s)
                     playback.sleep_ms(5)
                 }
@@ -382,7 +410,7 @@ test "a server that does not answer keeps no other page waiting, and its folder 
                     if poll_reply(mut s) { break }
                     playback.sleep_ms(10)
                 }
-                assert s.job == 0 && s.remote.load == .Coming
+                assert s.net.asking is .None && s.remote.load == .Coming
                 let n = s.net.wants.len()
                 assert n > 1 && s.net.wants[n - 1] == .Folder("/m/")
                 tidy_up(mut s)
