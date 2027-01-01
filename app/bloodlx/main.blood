@@ -215,7 +215,7 @@ pub struct State {
     pub playing: bool = false
     /// The loved songs, in the order they were loved.
     pub loved: Vec<Track> = Vec.new()
-    /// The songs played, the latest first, at most 100, each once; kept across runs.
+    /// The songs played, the latest first, at most 200, each once; kept across runs.
     pub recent: Vec<Track> = Vec.new()
     /// The lists the user made, the newest first, and the one the list page shows.
     pub mine: Vec<UserList> = Vec.new()
@@ -223,7 +223,7 @@ pub struct State {
     /// The WebDAV server from the config, and its folder that the page 网盘 shows.
     pub webdav: Webdav = Webdav {}
     pub remote: Remote = Remote {}
-    /// 0 to 1. Shown; dragging it is not wired yet.
+    /// 0 to 1.
     pub volume: f32 = 0.8
     /// The output, opened for the first song. Closed when the mode changes, and reopened for the next song.
     pub out: Option<playback.Engine> = .None
@@ -249,13 +249,13 @@ pub struct State {
     pub play_qualitys: Vec<str> = ["flac24bit", "flac", "320k"]
     /// The page a start opens: 0 the home page, 1 the local music, 2 the page last open.
     pub start_page: u64 = 0
-    /// Whether a song that will not play is followed by the next one, with a note on the status line.
+    /// Whether a song that will not play is followed by the next one, with a note in the player bar.
     pub next_on_error: bool = false
     /// The songs that would not play since the last one the user chose or that ended; skip_failed stops after one round of the queue.
     pub skips: u64 = 0
     /// Whether a lyric line shows its translation under it, on the lyric tab and the stage.
     pub show_translation: bool = true
-    /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set by the slider on the play page.
+    /// The lyric's size in points, LYRIC_MIN to LYRIC_MAX, set on the play page and in the settings.
     pub lyric_size: u64 = LYRIC_SIZE
     /// Whether the colours behind the play page move, and whether the progress is drawn as a wave; else it is a plain bar.
     pub flow: bool = true
@@ -872,9 +872,8 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
             v.key(.Up, plain, .VolumeBy(0.05))
             v.key(.Down, plain, .VolumeBy(-0.05))
         }
-        let vp = v.vp()
         let digits: [u32; 4] = ['1', '2', '3', '4']
-        for i in 0u64..4 { v.key(.Char { ch: digits[i] }, cmd, pane_msg(s, vp.w, vp.h, NOW_PANES[i])) }
+        for i in 0u64..4 { v.key(.Char { ch: digits[i] }, cmd, .Now(.Pane(NOW_PANES[i]))) }
     } else {
         // The list of an open popover scrolls in place of the page, and so do words that are open in full and longer than their panel.
         let a = match s.pop {
@@ -940,6 +939,12 @@ priv fn route(
     on: |mut State, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) -> bool needs { ui.WindowHost } {
     let menu = s.layers.menu is .Some(_)
+    // No ring shows in a window without the keyboard, and its menu goes, as Windows' own do.
+    if e.kind == ui.engine.EV_BLUR || e.kind == ui.engine.EV_FOCUS {
+        s.layers.away = e.kind == ui.engine.EV_BLUR
+        if s.layers.away && menu { shut(mut s) }
+        w.invalidate()
+    }
     let down = e.kind == ui.engine.EV_DOWN
     if down && !menu && beside_pop(s, w, e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) {
         s.pop = .None
@@ -1376,7 +1381,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
         .Now(.Swipe(by, side, at)) => {
             update(mut st, .Now(.Swipe(by, side, at)))
             // The last push of two fingers lets the cover go.
-            c.after(std.time.millis(SWIPE_REST.to_i64() / 1000000), .Now(.Drop(side, at + SWIPE_REST)))
+            c.after(std.time.millis(SWIPE_REST), .Now(.Rest(side, at)))
         }
         .MoveRow(from, to) => {
             // The keyboard stays on the song it moves.
@@ -1487,6 +1492,14 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         s.prefs.held = false
         news = true
     }
+    // An open menu goes when the window changes its size, as Windows' own do.
+    if scene.vp() != s.layers.win {
+        if s.layers.win.w > 0.0 && s.layers.menu is .Some(_) {
+            shut(mut s)
+            news = true
+        }
+        s.layers.win = scene.vp()
+    }
     let ring = s.ring
     let came = ring != was && !ring.is_none()
     let at = scene.rect_of(ring)
@@ -1505,6 +1518,7 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         let list = a.id().child("list").child("body")
         let .Some(body) = scene.rect_of(list) else { continue }
         let p = s.panes[a.ix()]
+        let opens = p.most < 0.0
         let most = std.num.max(body.h - view.h, 0.0)
         let head = match scene.rect_of(list.child("head")) {
             .Some(h) => h.y + h.h - body.y
@@ -1539,12 +1553,14 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         }
         if a is .Now && s.now.reveal && s.queue.at is .Some(i) && scene.rect_of(now_id()) is .Some(r) {
             s.now.reveal = false
-            p.take(.To(songs_reveal(p.y, i, view.h, now_places(r.w, r.h).head())))
+            let top = now_places(r.w, r.h).head()
+            p.take(.To(if opens { songs_top(i, top) } else { songs_reveal(p.y, i, view.h, top) }))
+            if opens { p.visit += 1 }
             news = true
         }
         s.panes[a.ix()] = p
     }
-    let bare = is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
+    let bare = s.layers.away || is_row(s, ring) || own_look(s, scene, ring) || !wants_ring(scene, ring) || s.now_open && !now_ringed(ring)
     let ring_at = if bare { Option<ui.Rect>.None } else { at }
     if ring_at != s.ring_at || ring_in != s.ring_in {
         s.ring_at = ring_at
