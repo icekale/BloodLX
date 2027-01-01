@@ -123,9 +123,10 @@ await esbuild.build({
 // play count that is missing is empty, where LX writes undefined; a category's lists keep their number of songs, which LX drops; and an
 // emoji in the name of an open list comes as &#128293;, which LX leaves so. QQ's songs in a list or a chart: one without a file or an album
 // is left out, where LX throws for all of them. Kugou's search: its code 149 is a page past the 480 songs it gives of a search, which has no
-// songs, where LX tries again and then fails. Migu's cover and words of a song by its id: LX hands Promise.all a promise for a list, which
-// always fails. QQ's search: its code 2001 comes in bursts, so a try that fails waits one second more than the
-// last before the next, where LX tries at once.
+// songs, where LX tries again and then fails. Kuwo's and Kugou's searches: the address of a song's cover stands in the answer (Kuwo: the
+// singer's picture for a song without an album), where LX leaves it out and asks for it song by song. Migu's cover and words of a song by its
+// id: LX hands Promise.all a promise for a list, which always fails. QQ's search: its code 2001 comes in bursts, so a try that fails waits
+// one second more than the last before the next, where LX tries at once.
 // shortcut: five retries span about 15 s, upgrade when a burst is measured to outlast them.
 const lxFixes = [
   ['await Promise.all(createGetMusicInfosTask(copyrightIds)).then(', 'await createGetMusicInfosTask(copyrightIds).then('],
@@ -145,6 +146,8 @@ const lxFixes = [
   ['filterListDetail(rawList) {\n      return rawList.map(', 'filterListDetail(rawList) {\n      return rawList.filter((s) => s?.file && s.album).map('],
   ['filterData(rawList) {\n      return rawList.map(', 'filterData(rawList) {\n      return rawList.filter((s) => s?.file && s.album).map('],
   ['if (!result || result.error_code !== 0) return', 'if (!result || result.error_code !== 0 && result.error_code !== 149) return'],
+  ['lrc: null,\n          img: null,', 'lrc: null,\n          img: info.web_albumpic_short ? `https://img4.kuwo.cn/star/albumcover/${info.web_albumpic_short}` : info.web_artistpic_short ? `https://img4.kuwo.cn/star/starheads/${info.web_artistpic_short}` : null,'],
+  ['img: null,\n        lrc: null,', 'img: rawData.Image?.replace("{size}", "480") ?? null,\n        lrc: null,'],
 ];
 // esbuild names each LX file in a comment by its path from this folder, which differs from checkout to checkout.
 let bundle = fs.readFileSync(path.join(resources, 'lx-sdk.js'), 'utf8').replaceAll(`// ${path.relative(here, lx)}/`, '// lx-music/');
