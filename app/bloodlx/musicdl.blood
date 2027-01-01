@@ -52,8 +52,7 @@ pub fn kuwo_link_of(body: str, rid: str, quality: str) -> str {
         .Ok(d) => d
         .Err(_) => return ""
     }
-    let bitrate: Option<u64> = try std.num.parse_u64(lxsdk.text_of(data, "bitrate"))
-    if lxsdk.text_of(data, "rid") != rid || !kuwo_gives(quality, bitrate ?? 0u64, lxsdk.text_of(data, "format")) { return "" }
+    if lxsdk.text_of(data, "rid") != rid || !kuwo_gives(quality, number_in(data, "bitrate"), lxsdk.text_of(data, "format")) { return "" }
     lxsdk.text_of(data, "url")
 }
 
@@ -146,6 +145,12 @@ priv fn site_text(s: str) -> str {
     xml_text(s.replace("<em class=\"keyword\">", "").replace("</em>", "")).trim()
 }
 
+/// A whole number in an answer of the net; 0 when it is none, or one that no song has: counting on with that would end the program.
+priv fn number_in(v: std.json.Value, key: str) -> u64 {
+    let n: Option<u64> = try std.num.parse_u64(lxsdk.text_of(v, key))
+    if (n ?? 0) > 1_000_000_000_000 { 0 } else { n ?? 0 }
+}
+
 /// The songs of a search answer `body` from 5sing or JOOX, as search hits of that platform. A 5sing hit's songmid is "songid|kind",
 /// which its link needs; a JOOX hit's is its id. A song with no id is left out.
 /// shortcut: 5sing's length is its size over 320 kbps, as music-lib has it, upgrade when its answer has one. That answer has no cover either.
@@ -160,8 +165,7 @@ pub fn site_songs(platform: str, body: str) -> Vec<lxsdk.Song> {
             let id = lxsdk.text_of(item, "songId")
             let kind = lxsdk.text_of(item, "typeEname")
             if !is_digits(id) || kind.is_empty() { continue }
-            let size: Option<u64> = try std.num.parse_u64(lxsdk.text_of(item, "songSize"))
-            let secs = (size ?? 0u64) * 8u64 / 320000u64
+            let secs = number_in(item, "songSize") * 8u64 / 320000u64
             out.push(lxsdk.Song { platform: "fs", songmid: "$id|$kind", name: site_text(lxsdk.text_of(item, "songName")), singer: site_text(lxsdk.text_of(item, "singer")), album: "", interval: format_interval(secs * 1000u64), tiers: "", hash: "", song_id: id, copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
         }
     } else if platform == "jx" {
@@ -176,9 +180,8 @@ pub fn site_songs(platform: str, body: str) -> Vec<lxsdk.Song> {
                         let name = site_text(lxsdk.text_of(a, "name"))
                         singer = if singer.is_empty() { name } else { "$singer / $name" }
                     }
-                    let secs: Option<u64> = try std.num.parse_u64(lxsdk.text_of(info, "play_duration"))
                     let pics = items(info, "images")
-                    out.push(lxsdk.Song { platform: "jx", songmid: id, name: site_text(lxsdk.text_of(info, "name")), singer: singer, album: site_text(lxsdk.text_of(info, "album_name")), interval: format_interval((secs ?? 0u64) * 1000u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", img: if pics.is_empty() { "" } else { lxsdk.text_of(pics[0], "url") } })
+                    out.push(lxsdk.Song { platform: "jx", songmid: id, name: site_text(lxsdk.text_of(info, "name")), singer: singer, album: site_text(lxsdk.text_of(info, "album_name")), interval: format_interval(number_in(info, "play_duration") * 1000u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "", img: if pics.is_empty() { "" } else { lxsdk.text_of(pics[0], "url") } })
                 }
             }
         }
@@ -292,8 +295,7 @@ fn soda_track_song(tr: std.json.Value) -> Option<lxsdk.Song> {
         .Ok(a) => lxsdk.text_of(a, "name")
         .Err(_) => ""
     }
-    let ms: Option<u64> = try std.num.parse_u64(lxsdk.text_of(tr, "duration"))
-    .Some(lxsdk.Song { platform: "qs", songmid: id, name: lxsdk.text_of(tr, "name"), singer: singer, album: album, interval: format_interval(ms ?? 0u64), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
+    .Some(lxsdk.Song { platform: "qs", songmid: id, name: lxsdk.text_of(tr, "name"), singer: singer, album: album, interval: format_interval(number_in(tr, "duration")), tiers: "", hash: "", song_id: "", copyright_id: "", lrc_url: "", mrc_url: "", trc_url: "" })
 }
 
 /// The song of Soda's page answer `body`, as a hit. None when the answer has no track.
@@ -381,11 +383,9 @@ pub fn soda_plain_link(body: str, full_ms: u64) -> str {
     let best = ""
     for p in items(data, "PlayInfoList") {
         let url = lxsdk.text_of(p, "MainPlayUrl")
-        let rate: Option<u64> = try std.num.parse_u64(lxsdk.text_of(p, "Bitrate"))
-        let size: Option<u64> = try std.num.parse_u64(lxsdk.text_of(p, "Size"))
-        let bps = rate ?? 0u64
+        let bps = number_in(p, "Bitrate")
         if url.is_empty() || bps == 0 || !lxsdk.text_of(p, "EncryptionMethod").is_empty() || !lxsdk.text_of(p, "PlayAuth").is_empty() { continue }
-        let secs = (size ?? 0u64) * 8u64 / bps
+        let secs = number_in(p, "Size") * 8u64 / bps
         if (secs + 5u64) * 1000u64 < full_ms { continue }
         if bps > best_rate {
             best_rate = bps
