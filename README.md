@@ -20,7 +20,7 @@ LX Music（[lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)）的
 - **界面**：外观照 [Lilt](https://github.com/Amamiya23/Lilt) 做，中文和英文，浅色和深色主题。Windows 上有托盘图标和媒体键，关闭窗口会收进托盘，从托盘菜单退出；设置里可以改成直接退出。
 - **独占输出**（仅 Windows，设置里打开）：每首歌按自己的采样率和位深独占输出；设备不接受时用共享输出，并在设置里说明。还没有在真实声卡上测过。
 
-设置和音源记录保存在 `Bloodlx` 文件夹里（Windows 在 `%APPDATA%`，其它系统在 `~/.config`）。文件损坏读不了时，原文件改名为 `config.json.broken-1`（或 `sources.json.broken-1`）留在原处，不会被覆盖。
+设置和音源记录保存在 `Bloodlx` 文件夹里（Windows 在 `%APPDATA%`，其它系统在 `~/.config`）。文件损坏读不了时，原文件改名为 `config.json.broken-1`（或 `sources.json.broken-1`）留在原处，不会被覆盖；连改名也不行时（例如被别的程序占用），这次运行的更改不保存，原文件不动。哪一种都在播放栏里说。
 
 安装包没有签名：Windows 可能提示“Windows 已保护你的电脑”，点“更多信息”›“仍要运行”；如果提示缺少 `VCRUNTIME140.dll`，先装微软的 [Visual C++ 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)；macOS 第一次打开会被拦下，在“系统设置 › 隐私与安全性”里点“仍要打开”。
 
