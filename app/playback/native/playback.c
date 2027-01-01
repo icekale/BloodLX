@@ -100,8 +100,8 @@ static int bl_pb_growing_has(bl_pb_growing *g, uint64_t upto) {
     return g->here >= g->whole || g->here >= upto;
 }
 
-static ma_result bl_pb_growing_read(ma_decoder *d, void *out, size_t n, size_t *read) {
-    bl_pb_growing *g = (bl_pb_growing *)d->pUserData;
+/* Reads the next `n` bytes, or as many as are there, and returns how many. */
+static size_t bl_pb_growing_get(bl_pb_growing *g, void *out, size_t n) {
     size_t done = 0;
     while (done < n) {
 #ifdef _WIN32
@@ -118,6 +118,12 @@ static ma_result bl_pb_growing_read(ma_decoder *d, void *out, size_t n, size_t *
         done += (size_t)got;
         g->pos += (uint64_t)got;
     }
+    return done;
+}
+
+static ma_result bl_pb_growing_read(ma_decoder *d, void *out, size_t n, size_t *read) {
+    bl_pb_growing *g = (bl_pb_growing *)d->pUserData;
+    size_t done = bl_pb_growing_get(g, out, n);
     if (done < n && !bl_pb_growing_has(g, g->pos + (n - done))) g->dry = 1;
     *read = done;
     return done == 0 && n > 0 ? MA_AT_END : MA_SUCCESS;
@@ -1003,52 +1009,53 @@ int32_t bl_pb_dec_read(uint64_t h, float *out, size_t n, uint64_t *got) {
 
 /* ---- files: what a song needs before it plays ----------------------------- */
 
-/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_format_of. */
-int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, uint32_t *format) {
+/* Opens the file at `path` as it is now. miniaudio's own ways to open one fail on Windows while the file is still being downloaded. */
+static ma_result bl_pb_file_open(bl_pb_growing *g, const uint8_t *path, size_t path_len) {
     if (path_len == 0) return MA_INVALID_ARGS;
     char *p = bl_pb_cpath(path, path_len);
     if (p == NULL) return MA_OUT_OF_MEMORY;
-    ma_decoder d;
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_unknown, 0, 0);
-    ma_result r = ma_decoder_init_file(p, &cfg, &d);
+    memset(g, 0, sizeof *g);
+    ma_result r = bl_pb_growing_open(g, p, UINT64_MAX);
     free(p);
-    if (r != MA_SUCCESS) return r;
-    *rate = d.outputSampleRate;
-    *format = bl_pb_code_of(d.outputFormat);
-    ma_decoder_uninit(&d);
-    return MA_SUCCESS;
+    if (r == MA_SUCCESS) bl_pb_growing_has(g, UINT64_MAX);
+    return r;
 }
 
-/* The size in bytes of the file at `path`. ma_fopen takes UTF-8 paths on Windows too. */
-int32_t bl_pb_file_size(const uint8_t *path, size_t path_len, uint64_t *size) {
-    if (path_len == 0) return MA_INVALID_ARGS;
-    char *p = bl_pb_cpath(path, path_len);
-    if (p == NULL) return MA_OUT_OF_MEMORY;
-    FILE *f = NULL;
-    ma_result r = ma_fopen(&f, p, "rb");
-    free(p);
+/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_format_of. */
+int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, uint32_t *format) {
+    bl_pb_growing g;
+    ma_result r = bl_pb_file_open(&g, path, path_len);
     if (r != MA_SUCCESS) return r;
-    long n = -1;
-    if (fseek(f, 0, SEEK_END) == 0) n = ftell(f);
-    fclose(f);
-    if (n < 0) return MA_IO_ERROR;
-    *size = (uint64_t)n;
+    ma_decoder d;
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_unknown, 0, 0);
+    r = ma_decoder_init(bl_pb_growing_read, bl_pb_growing_seek, &g, &cfg, &d);
+    if (r == MA_SUCCESS) {
+        *rate = d.outputSampleRate;
+        *format = bl_pb_code_of(d.outputFormat);
+        ma_decoder_uninit(&d);
+    }
+    bl_pb_growing_close(&g);
+    return r;
+}
+
+/* The size in bytes of the file at `path`. */
+int32_t bl_pb_file_size(const uint8_t *path, size_t path_len, uint64_t *size) {
+    bl_pb_growing g;
+    ma_result r = bl_pb_file_open(&g, path, path_len);
+    if (r != MA_SUCCESS) return r;
+    bl_pb_growing_close(&g);
+    *size = g.here;
     return MA_SUCCESS;
 }
 
 /* Reads the start of the file at `path` into `out`, up to its `cap` bytes; `got` is how many were read. */
 int32_t bl_pb_file_read(const uint8_t *path, size_t path_len, uint8_t *out, size_t cap, uint64_t *got) {
-    if (path_len == 0) return MA_INVALID_ARGS;
-    char *p = bl_pb_cpath(path, path_len);
-    if (p == NULL) return MA_OUT_OF_MEMORY;
-    FILE *f = NULL;
-    ma_result r = ma_fopen(&f, p, "rb");
-    free(p);
+    bl_pb_growing g;
+    ma_result r = bl_pb_file_open(&g, path, path_len);
     if (r != MA_SUCCESS) return r;
-    size_t n = fread(out, 1, cap, f);
-    int bad = ferror(f);
-    fclose(f);
-    if (bad) return MA_IO_ERROR;
+    size_t n = bl_pb_growing_get(&g, out, cap);
+    bl_pb_growing_close(&g);
+    if (n < cap && n < g.here) return MA_IO_ERROR;
     *got = (uint64_t)n;
     return MA_SUCCESS;
 }
