@@ -218,7 +218,7 @@ priv fn track_row(s: State, mut v: ui.View<Msg>, c: Palette, cols: Columns, tr: 
         }
         v.col("words", ui.Box { w: .Fixed { pt: cols.name }, h: .Hug, gap: 3.0 }) { mut v =>
             words(mut v, "name", tr.name.clone(), 14.0, ui.FACE_MEDIUM, if live { c.live } else { c.text })
-            quality_line(mut v, tr, 12.5, cols.name, c.muted, c.text, c.hover, s.lang)
+            quality_line(s, mut v, tr, 12.5, cols.name, c.muted, c.text, c.sage(10))
         }
         if cols.album > 0.0 {
             v.row("album", ui.Box { w: .Fixed { pt: cols.album }, h: .Hug }) { mut v =>
@@ -313,45 +313,56 @@ pub fn singers_line(tr: Track, lang: Lang) -> str {
     if tr.source == "webdav" { Page.Remote.title(lang) } else { t(lang, "本地文件", "Local file") }
 }
 
-/// The line under a song's name in a list, `w` points long: its best quality on a label of the colour `plate`, and its singers (singer_links).
-priv fn quality_line(mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, rest: ui.Color, lit: ui.Color, plate: ui.Color, lang: Lang) {
-    v.row("by", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-        let wide = quality_tag(mut v, tr, rest, plate, lang)
-        singer_links(mut v, tr, size, w - wide, rest, lit, lang)
+/// How wide the singers of a song are on one line.
+pub fn singers_width(mut v: ui.View<Msg>, tr: Track, size: f32, lang: Lang) -> f32 {
+    // Each name stands for itself, as its link is drawn.
+    let face = font(size, ui.FACE_REGULAR)
+    if !is_platform(tr.source) { return v.measure_text(singers_line(tr, lang), face) }
+    let wide: f32 = 0.0
+    for name in singers_of(tr) { wide += v.measure_text(name, face) + if wide > 0.0 { v.measure_text(", ", face) } else { 0.0 } }
+    wide
+}
+
+/// The line under a song's name in a list, `w` points long: its singers, each a link (singer_links), and its quality.
+priv fn quality_line(s: State, mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, rest: ui.Color, lit: ui.Color, faint: ui.Color) {
+    with_quality(s, mut v, tr, size, w, faint) { mut v, room => singer_links(mut v, tr, size, room, rest, lit, s.lang) }
+}
+
+/// A line `w` points long with what `singers` draws of a song, and behind it the song's quality in small letters of the colour `faint`. Where there is
+/// no room for both, the singers are cut short.
+pub fn with_quality(s: State, mut v: ui.View<Msg>, tr: Track, size: f32, w: f32, faint: ui.Color, singers: |mut ui.View<Msg>, f32| -> ()) {
+    let best = best_quality(known_tiers(s, tr))
+    let face = font(10.5, ui.FACE_REGULAR)
+    let names = std.f32.ceil(singers_width(mut v, tr, size, s.lang))
+    let gap = if best.is_empty() || names == 0.0 { 0.0 } else { 8.0 }
+    let wide = if best.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(best, face)) + 1.0 }
+    let room = std.num.min(names, w - wide - gap)
+    v.row("by", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap, align: .Center }) { mut v =>
+        v.row("who", ui.Box { w: .Fixed { pt: room }, h: .Hug }) { mut v => singers(mut v, room) }
+        if !best.is_empty() { v.text_box("best", best, .Fixed { pt: wide }, .Fixed { pt: 14.0 }, v.style(ui.Style { font: face, color: .Some(faint) })) }
     }
 }
 
-/// The small label with the best quality of a song, in the row it stands in. Gives its width with the gap behind it, 0 where no quality is known.
-pub fn quality_tag(mut v: ui.View<Msg>, tr: Track, ink: ui.Color, plate: ui.Color, lang: Lang) -> f32 {
-    let best = best_quality(known_tiers(tr), lang)
-    if best.is_empty() { return 0.0 }
-    let face = font(9.5, ui.FACE_SEMIBOLD)
-    let wide = std.f32.ceil(v.measure_text(best, face)) + 10.0
-    v.row("best", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(plate), radius: 4.0 }) }) { mut v =>
-        v.text("words", best, v.style(ui.Style { font: face, color: .Some(ink) }))
-    }
-    v.spacer("best-gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
-    wide + 6.0
-}
-
-/// The qualities of a song. A server's list says only the file's name, so until the song has been played (learn_tier) its ending has to do: a format
-/// that keeps all of the sound, or else the format's name.
-priv fn known_tiers(tr: Track) -> str {
+/// The qualities of a song: of a fetched one that was played what its file said (learn_tier), else what its platform says it has. A server's list says
+/// only the file's name, so until then its ending has to do: a format that keeps all of the sound, or else the format's name.
+priv fn known_tiers(s: State, tr: Track) -> str {
+    if (try s.heard.get(tr.id)) is .Ok(tier) { return tier }
     if !tr.tiers.is_empty() || tr.source != "webdav" { return tr.tiers.clone() }
     let ext = std.text.lower(extension_of(tr.id))
     if ext == "flac" || ext == "wav" || ext == "aiff" || ext == "aif" { "flac" } else { std.text.upper(ext) }
 }
 
 /// The quality of a file as a platform names it: "flac24bit", "flac", "320k"; "" when it is not known. As on the play page, Hi-Res takes more than
-/// 48 kHz as well.
+/// 48 kHz as well: a file of 24 bits at less is "24bit", which no platform says.
 pub fn tier_of(q: playback.Quality) -> str {
-    if q.bits >= 24 && q.rate > 48_000 { "flac24bit" } else if q.bits >= 16 { "flac" } else if q.kbps > 0 { "${q.kbps}k" } else { "" }
+    if q.bits >= 24 { if q.rate > 48_000 { "flac24bit" } else { "24bit" } } else if q.bits >= 16 { "flac" } else if q.kbps > 0 { "${q.kbps}k" } else { "" }
 }
 
-/// What the best of the qualities `tiers` is called; "" when there is none, as of 5sing's and JOOX's songs.
-priv fn best_quality(tiers: str, l: Lang) -> str {
+/// What a list says of a song with the qualities `tiers`: the best of them, but "" for plain lossless. Most songs are that, so it would tell none
+/// from another.
+priv fn best_quality(tiers: str) -> str {
     let all = tiers.split(" ")
-    if all.contains("flac24bit") { "Hi-Res" } else if all.contains("flac") { t(l, "无损", "Lossless") } else { all[all.len() - 1].clone() }
+    if all.contains("flac24bit") { "Hi-Res" } else if all.contains("flac") { "" } else { all[all.len() - 1].clone() }
 }
 
 /// The singers of a song, each a link to its page, on a line of `w` points. Where the next has no room to begin in, the rest is cut as one with the
