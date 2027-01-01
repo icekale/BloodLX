@@ -394,6 +394,11 @@ uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
     return 0u;
 }
 
+/* pkg/ui reads this variable when it opens its window. */
+void bl_tray_grey_letters(void) {
+    SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "0");
+}
+
 /* Shows the icon in the notification area and takes over the window's messages. 1 when the icon is shown, 0 when it is not; the close button then closes the window as usual. */
 uint32_t bl_tray_add(uint32_t en) {
     english = en != 0u;
@@ -524,6 +529,8 @@ uint32_t bl_tray_hand_over(const uint8_t *bytes, size_t len) {
     (void)len;
     return 0u;
 }
+
+void bl_tray_grey_letters(void) {}
 
 uint32_t bl_tray_add(uint32_t en) {
     (void)en;
