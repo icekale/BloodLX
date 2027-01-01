@@ -1,0 +1,370 @@
+/// The reader of tags, on small files made here byte by byte.
+namespace bloodlx
+
+priv fn put(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// `n` in `width` bytes, the high one first.
+priv fn big(n: u64, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..width { out.push((n >> (width - 1 - i) * 8 & 255).to_u8()) }
+    out
+}
+
+/// `n` in `width` bytes, the low one first.
+priv fn little(n: u64, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..width { out.push((n >> i * 8 & 255).to_u8()) }
+    out
+}
+
+/// `n` as ID3 has it, with 7 bits in each of 4 bytes.
+priv fn sizes7(n: u64) -> Vec<u8> { big((n & 0xFE00000) << 3 | (n & 0x1FC000) << 2 | (n & 0x3F80) << 1 | n & 0x7F, 4) }
+
+priv fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
+
+priv fn utf(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// UTF-16 with its mark in front, the low byte first.
+priv fn wide(s: str) -> Vec<u8> {
+    let out: Vec<u8> = [0xFFu8, 0xFEu8]
+    for u in std.utf16.utf8_to_utf16(s) { out.push_bytes(little(u.to_u64(), 2)) }
+    out
+}
+
+/// A tag of ID3v2.`version` with these frames, each with its name and what is in it.
+priv fn id3_tag(version: u64, frames: [(str, Vec<u8>)]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for (name, b) in frames {
+        body.push_bytes(utf(name))
+        body.push_bytes(if version == 2 { big(b.len(), 3) } else if version == 3 { big(b.len(), 4) } else { sizes7(b.len()) })
+        if version > 2 { body.push_bytes([0u8, 0u8]) }
+        body.push_bytes(b)
+    }
+    put([utf("ID3"), [version.to_u8(), 0u8, 0u8], sizes7(body.len()), body])
+}
+
+/// The names, the words and two pictures, the front cover last, as frames of ID3v2.4.
+priv fn id3_song() -> Vec<u8> {
+    id3_tag(4, [
+        ("TIT2", put([[3u8], utf("夜曲")])), ("TPE1", put([[3u8], utf("甲\0乙")])), ("TPE2", put([[3u8], utf("别人")])), ("TALB", put([[3u8], utf("专辑")])),
+        ("USLT", put([[3u8], utf("zho"), [0u8], utf("[00:01.00]词")])),
+        ("APIC", put([[0u8], utf("image/jpeg"), [0u8, 4u8, 0u8], utf("back")])),
+        ("APIC", put([[0u8], utf("image/png"), [0u8, 3u8], utf("front"), [0u8], utf("PIC")])),
+    ])
+}
+
+/// `n` frames of MP3 with 128 kbit/s and 44,100 samples a second.
+priv fn mp3_frames(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        out.push_bytes([0xFFu8, 0xFBu8, 0x90u8, 0u8])
+        out.push_bytes(zeros(413))
+    }
+    out
+}
+
+priv fn flac_block(kind: u64, body: Vec<u8>) -> Vec<u8> { put([big(kind, 1), big(body.len(), 3), body.clone()]) }
+
+/// The picture of a FLAC file.
+priv fn flac_pic(kind: u64, mime: str, pic: str) -> Vec<u8> {
+    put([big(kind, 4), big(mime.len(), 4), utf(mime), big(2, 4), utf("ab"), zeros(16), big(pic.len(), 4), utf(pic)])
+}
+
+priv fn comment_list(lines: [str]) -> Vec<u8> {
+    let out = put([little(3, 4), utf("abc"), little(lines.len(), 4)])
+    for l in lines { out.push_bytes(put([little(l.len(), 4), utf(l)])) }
+    out
+}
+
+/// The names and the words, as FLAC and Ogg have them.
+priv fn song_lines() -> Vec<str> { ["title=夜曲", "ARTIST=甲", "Artist=乙", "ALBUMARTIST=别人", "ALBUM=专辑", "LYRICS=[00:01.00]词"] }
+
+/// A page of an Ogg file that holds `body`, whose last packet goes on on the next page when `open`.
+priv fn ogg_leaf(stream: u64, samples: u64, body: Vec<u8>, open: bool) -> Vec<u8> {
+    let sizes: Vec<u8> = Vec.filled(body.len() / 255, 255u8)
+    if !open { sizes.push((body.len() % 255).to_u8()) }
+    put([utf("OggS"), [0u8, 0u8], little(samples, 8), little(stream, 4), zeros(8), big(sizes.len(), 1), sizes, body.clone()])
+}
+
+/// An Ogg file: a page with `head`, the comments on two pages with a page of another stream in between, and the last page.
+priv fn ogg_song(head: Vec<u8>, front: str, samples: u64) -> Vec<u8> {
+    let lines: Vec<str> = ["COMMENT=${"a".repeat(300)}"]
+    lines.append_move(song_lines())
+    lines.push("METADATA_BLOCK_PICTURE=${std.enc.base64_str(flac_pic(3, "image/png", "PIC"), .Standard)}")
+    let packet = put([utf(front), comment_list(lines)])
+    put([
+        ogg_leaf(7, 0, head, false), ogg_leaf(7, 0xFFFFFFFFFFFFFFFF, packet[..255].to_vec(), true), ogg_leaf(9, 5, utf("other"), false),
+        ogg_leaf(7, 0, packet[255..].to_vec(), false), ogg_leaf(7, samples, utf("sound"), false), ogg_leaf(9, 5, utf("other"), false),
+    ])
+}
+
+/// A box, whose name has one byte for each character.
+priv fn atom(name: str, body: Vec<u8>) -> Vec<u8> {
+    let out = big(body.len() + 8, 4)
+    for c in name.chars() { out.push(c.to_u8()) }
+    out.push_bytes(body)
+    out
+}
+
+/// A box with a value of `kind`: 1 is UTF-8, 13 a picture.
+priv fn item(name: str, kind: u64, value: Vec<u8>) -> Vec<u8> { atom(name, atom("data", put([big(kind, 4), big(0, 4), value.clone()]))) }
+
+/// An M4A file whose moov stands behind the sound, with a length of `units`, of which 1000 make a second.
+priv fn m4a_song(units: u64) -> Vec<u8> {
+    let items = put([
+        item("©nam", 1, utf("夜曲")), item("©ART", 1, utf("甲/乙")), item("aART", 1, utf("别人")), item("©alb", 1, utf("专辑")),
+        item("©lyr", 1, utf("[00:01.00]词")), item("covr", 13, utf("PIC")),
+    ])
+    put([
+        atom("ftyp", utf("M4A 0000")), put([big(1, 4), utf("mdat"), big(21, 8), utf("sound")]),
+        atom("moov", put([
+            atom("mvhd", put([zeros(12), big(1000, 4), big(units, 4), zeros(80)])),
+            atom("udta", atom("meta", put([zeros(4), atom("hdlr", zeros(25)), atom("ilst", items)]))),
+        ])),
+    ])
+}
+
+/// A chunk of a WAV file, or of an AIFF file when `aiff`.
+priv fn chunk(name: str, body: Vec<u8>, aiff: bool) -> Vec<u8> {
+    put([utf(name), if aiff { big(body.len(), 4) } else { little(body.len(), 4) }, body.clone(), zeros(body.len() % 2)])
+}
+
+/// The head of a WAV file with 8000 samples a second, of 4 bytes each.
+priv fn wav_head() -> Vec<u8> { chunk("fmt ", put([little(1, 2), little(2, 2), little(8000, 4), little(32000, 4), little(4, 2), little(16, 2)]), false) }
+
+priv fn riff(chunks: Vec<u8>) -> Vec<u8> { put([utf("RIFF"), little(chunks.len() + 4, 4), utf("WAVE"), chunks.clone()]) }
+
+/// A file of each kind the player knows, all with the same names, words and picture, and the length of each.
+priv fn songs_of_each_kind() -> Vec<(str, Vec<u8>, u64)> {
+    let opus = put([utf("OpusHead"), [1u8, 2u8], little(312, 2), little(44100, 4), [0u8, 0u8, 0u8]])
+    let vorbis = put([[1u8], utf("vorbis"), zeros(4), [2u8], little(44100, 4), zeros(14)])
+    // 44,100 as a number with 80 bits.
+    let common = put([big(2, 2), big(88200, 4), big(16, 2), big(0x400E, 2), big(0xAC44, 2), zeros(6)])
+    let info = put([zeros(10), big(44100 << 12 | 1 << 9 | 15 << 4, 4), big(132300, 4), zeros(16)])
+    [
+        ("mp3", put([id3_song(), mp3_frames(2)]), 52),
+        ("flac", put([
+            utf("fLaC"), flac_block(0, info), flac_block(4, comment_list(song_lines())), flac_block(6, flac_pic(4, "image/jpeg", "back")),
+            flac_block(128 + 6, flac_pic(3, "image/png", "PIC")), utf("sound"),
+        ]), 3000),
+        ("vorbis", ogg_song(vorbis, "\u{3}vorbis", 88200), 2000),
+        ("opus", ogg_song(opus, "OpusTags", 48312), 1000),
+        ("m4a", m4a_song(1500), 1500),
+        ("wav", riff(put([wav_head(), chunk("data", zeros(64), false), chunk("id3 ", id3_song(), false)])), 2),
+        ("aiff", put([utf("FORM"), zeros(4), utf("AIFF"), chunk("COMM", common, true), chunk("ID3 ", id3_song(), true)]), 2000),
+        // Three frames of AAC with 7 bytes and nothing in them, at 48,000.
+        ("aac", put([id3_song(), [0xFFu8, 0xF1u8, 0x4Cu8, 0x80u8, 0u8, 0xFFu8, 0xFCu8], [0xFFu8, 0xF1u8, 0x4Cu8, 0x80u8, 0u8, 0xFFu8, 0xFCu8],
+            [0xFFu8, 0xF1u8, 0x4Cu8, 0x80u8, 0u8, 0xFFu8, 0xFCu8]]), 64),
+    ]
+}
+
+/// What the reader finds in a file of these bytes. `path` is where the file may be written.
+priv fn tags_in(path: str, bytes: Vec<u8>, want: TagWant) -> Tags needs { std.sys.Fs, tray.Native } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes)?
+    read_tags(path, want) ?? Tags { title: "no file" }
+}
+
+/// The names and the length on one line.
+priv fn names_said(t: Tags) -> str { "${t.title} | ${t.singer} | ${t.album} | ${t.ms}" }
+
+test "a file of each kind says its names, its length, its words and its picture, each when it is asked for" {
+    provide { std.sys.Host, tray.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlx-tags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a")
+        for (kind, bytes, ms) in songs_of_each_kind() {
+            let t = tags_in(path, bytes.clone(), .Length)?
+            assert "$kind: ${names_said(t)}" == "$kind: 夜曲 | 甲、乙 | 专辑 | $ms"
+            assert t.picture && t.pic.is_empty() && t.words.is_empty()
+            let w = tags_in(path, bytes.clone(), .Words)?
+            assert !w.picture && "$kind: ${w.title} ${w.words}" == "$kind: 夜曲 [00:01.00]词"
+            let p = tags_in(path, bytes.clone(), .Picture)?
+            assert p.picture && "$kind: ${std.text.from_utf8_lossy(p.pic)}" == "$kind: PIC"
+        }
+        assert read_tags(std.path.join(dir.path(), "none"), .Length) is .None && read_tags(dir.path(), .Length) is .None
+    }
+}
+
+test "a file cut off anywhere, or with any byte of it wrong, is read without harm" {
+    provide { std.sys.Host, tray.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlx-broken")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a")
+        for (_, bytes, _) in songs_of_each_kind() {
+            std.sys.Fs.write(path, bytes.clone())?
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            for back in 0..bytes.len() {
+                let i = bytes.len() - 1 - back
+                for wrong in [0u8, 0x7Fu8, 0xFFu8] {
+                    let _ = std.sys.Fs.write_at(fd, i, [wrong])?
+                    for want in [TagWant.Length, .Picture, .Words] { assert read_tags(path, want) is .Some(t) && t.pic.len() <= bytes.len() }
+                }
+                let _ = std.sys.Fs.write_at(fd, i, [bytes[i]])?
+            }
+            for back in 0..bytes.len() {
+                std.sys.Fs.truncate(fd, bytes.len() - 1 - back)?
+                for want in [TagWant.Length, .Picture, .Words] { assert read_tags(path, want) is .Some(_) }
+            }
+        }
+    }
+}
+
+test "singers are split at / 、 ; and ；, each named once, but AC/DC is one" {
+    assert std.text.join(split_singers(["AC/DC", "甲 / 乙、丙；丁", "乙;ac/dc 2", ""]), "|") == "AC/DC|甲|乙|丙|丁|ac|dc 2"
+}
+
+test "text without a word on how it is written is read by its mark, as UTF-8, as GBK, or as western letters" {
+    provide { tray.Native } {
+        let gbk: Vec<u8> = [0xB2u8, 0xE2u8, 0xCAu8, 0xD4u8, 0xB8u8, 0xE8u8, 0xCAu8, 0xD6u8]
+        let high_first: Vec<u8> = [0xFEu8, 0xFFu8, 0x6Du8, 0x4Bu8]
+        assert text_of(utf("测试")) == "测试" && text_of(put([[0xEFu8, 0xBBu8, 0xBFu8], utf("测试")])) == "测试"
+        assert text_of(wide("测试 a")) == "\u{FEFF}测试 a" && text_of(high_first) == "\u{FEFF}测"
+        assert text_of(gbk) == "测试歌手"
+        // The old tag cuts a long name, here in the middle of its last character.
+        assert text_of(gbk[..7].to_vec()) == "测试歌"
+        assert text_of([0x42u8, 0x6Au8, 0xF6u8, 0x72u8, 0x6Bu8, 0x20u8, 0xE9u8]) == "Björk é"
+        assert text_of([]) == "" && tray.from_gbk([0xFFu8, 0xFFu8]) is .None
+        assert name_line("\u{FEFF} a\tb\n\0") == "a b" && name_line("好".repeat(500)).len() == 600
+        assert clean_words("\u{FEFF}[00:01.00]a\n[00:02.00]b\0\n") == "[00:01.00]a\n[00:02.00]b"
+    }
+}
+
+test "the older kinds of ID3 are read too, and the front cover wins over another picture" {
+    provide { std.sys.Host, tray.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlx-id3")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.mp3")
+        let gbk: Vec<u8> = [0xB2u8, 0xE2u8, 0xCAu8, 0xD4u8]
+        // Version 2.2 with GBK under the name of Latin-1, and pictures.
+        let old = id3_tag(2, [
+            ("TT2", put([[0u8], gbk.clone()])), ("TP1", put([[0u8], utf("A/B")])), ("TAL", put([[1u8], wide("专辑")])), ("TLE", put([[0u8], utf("1234")])),
+            ("PIC", put([[0u8], utf("JPG"), [4u8, 0u8], utf("back")])), ("PIC", put([[0u8], utf("PNG"), [3u8, 0u8], utf("front")])),
+        ])
+        let t = tags_in(path, put([old.clone(), mp3_frames(3)]), .Length)?
+        assert names_said(t) == "测试 | A、B | 专辑 | 1234"
+        assert tags_in(path, old, .Picture)?.pic == utf("front")
+        // Version 2.3, all of it with a zero behind each FF, with more about the tag in front; "-->" is an address, no picture.
+        let frames = id3_tag(3, [
+            ("TIT2", put([[1u8], wide("光陰")])), ("TPE2", put([[1u8], wide("罗大佑")])),
+            ("USLT", put([[1u8], utf("zho"), wide("x"), [0u8, 0u8], wide("[00:01.00]词")])),
+            ("APIC", put([[0u8], utf("-->"), [0u8, 3u8, 0u8], utf("http://a")])), ("TALB", put([[0u8], utf("a".repeat(200))])),
+        ])
+        let body = put([big(6, 4), zeros(6), frames[10..].to_vec()])
+        let marked: Vec<u8> = []
+        for b in body {
+            marked.push(b)
+            if b == 0xFFu8 { marked.push(0u8) }
+        }
+        let whole = put([utf("ID3"), [3u8, 0u8, 0xC0u8], sizes7(marked.len()), marked])
+        let t = tags_in(path, whole.clone(), .Words)?
+        assert "${names_said(t)} | ${t.words}" == "光陰 | 罗大佑 | ${"a".repeat(200)} | 0 | [00:01.00]词"
+        assert !tags_in(path, whole, .Picture)?.picture
+        // Two tags in a row, the second with frames that have a length in front, a zero behind each FF, or are packed or encrypted.
+        let flagged = put([
+            utf("TIT2"), sizes7(10), [0u8, 3u8], sizes7(5), [1u8, 0xFFu8, 0u8, 0xFEu8, 0x4Bu8, 0x6Du8],
+            utf("TPE1"), sizes7(3), [0u8, 4u8], [3u8, 65u8, 65u8],
+        ])
+        let first = id3_tag(4, [("TALB", put([[3u8], utf("b".repeat(200))])), ("TPE1", put([[3u8], utf("甲")]))])
+        let two = put([first, utf("ID3"), [4u8, 0u8, 0u8], sizes7(flagged.len()), flagged])
+        assert names_said(tags_in(path, put([two, mp3_frames(1)]), .Length)?) == "测 | 甲 | ${"b".repeat(200)} | 26"
+        // A flag for a whole tag of version 2.4 is one for each frame, whose size counts the zeros; and a program that set it and put none there.
+        let all = put([
+            utf("TIT2"), sizes7(6), [0u8, 0u8], [1u8, 0xFFu8, 0u8, 0xFEu8, 0x4Bu8, 0x6Du8],
+            utf("APIC"), sizes7(18), [0u8, 0u8, 0u8], utf("image/png"), [0u8, 3u8, 0u8], [0xFFu8, 0xE0u8, 0xFFu8, 0u8, 1u8],
+            utf("TPE1"), sizes7(3), [0u8, 0u8], [3u8, 65u8, 65u8],
+        ])
+        let t = tags_in(path, put([utf("ID3"), [4u8, 0u8, 0x80u8], sizes7(all.len()), all]), .Picture)?
+        assert names_said(t) == "测 | AA |  | 0"
+        assert t.pic == [0xFFu8, 0xE0u8, 0xFFu8, 0u8, 1u8]
+        // The tag of 128 bytes at the end says what the one in front does not.
+        let last = put([utf("TAG"), gbk, zeros(26), utf("Old Singer"), zeros(20), utf("Old Album"), zeros(21), zeros(35)])
+        assert names_said(tags_in(path, put([mp3_frames(10), last.clone()]), .Length)?) == "测试 | Old Singer | Old Album | 261"
+        assert names_said(tags_in(path, put([id3_song(), mp3_frames(10), last]), .Length)?) == "夜曲 | 甲、乙 | 专辑 | 261"
+    }
+}
+
+test "the length of an MP3 comes from the count in its first frame, else from its size, else from all its frames" {
+    provide { std.sys.Host, tray.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlx-length")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.mp3")
+        let head: Vec<u8> = [0xFFu8, 0xFBu8, 0x90u8, 0u8]
+        for (mark, front, ms) in [("Xing", big(1, 4), 2612u64), ("Info", big(3, 4), 2612), ("VBRI", zeros(10), 2612), ("Xing", big(2, 4), 104)] {
+            let first = put([head.clone(), zeros(32), utf(mark), front.clone(), big(100, 4)])
+            let song = put([first, zeros(417 - first.len()), mp3_frames(3)])
+            assert "$mark ${tags_in(path, song, .Length)?.ms}" == "$mark $ms"
+        }
+        // One rate all through: 60 frames, whose number comes from the size. The two tags behind them are no sound.
+        let ape = put([utf("APETAGEX"), big(0, 4), little(5000, 4), zeros(4), little(0x80000000, 4), zeros(8)])
+        let tags = put([zeros(4968 + 32), ape, utf("TAG"), zeros(125)])
+        assert tags_in(path, put([mp3_frames(60), tags]), .Length)?.ms == 1567
+        // Frames with 32 kbit/s from the middle on, and some bytes between two frames: each one is counted.
+        let small = put([[0xFFu8, 0xFBu8, 0x10u8, 0u8], zeros(100)])
+        let mixed = put([mp3_frames(40), utf("lost")])
+        for _ in 0..360 { mixed.push_bytes(small) }
+        assert tags_in(path, mixed, .Length)?.ms == 10448
+    }
+}
+
+test "the chunk with the names of a WAV file may be GBK, and an ID3 tag beside it wins" {
+    provide { std.sys.Host, tray.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlx-wav")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.wav")
+        let names = put([
+            utf("INFO"), chunk("INAM", utf("List\0"), false), chunk("IART", [0xB2u8, 0xE2u8, 0xCAu8, 0xD4u8], false), chunk("IPRD", utf("List album"), false),
+        ])
+        let parts = put([wav_head(), chunk("LIST", names, false), chunk("data", zeros(32000), false)])
+        assert names_said(tags_in(path, riff(parts.clone()), .Length)?) == "List | 测试 | List album | 1000"
+        let tag = id3_tag(3, [("TIT2", put([[0u8], utf("Tag")]))])
+        assert names_said(tags_in(path, riff(put([parts, chunk("id3 ", tag, false)])), .Length)?) == "Tag | 测试 | List album | 1000"
+        // A recording that was not ended says 0, and one that was cut more than there is.
+        for said in [0u64, 0xFFFFFFFF] {
+            let open = put([wav_head(), utf("data"), little(said, 4), zeros(16000)])
+            assert tags_in(path, riff(open), .Length)?.ms == 500
+        }
+    }
+}
+
+test "an M4A file that gives no length for all of it says that of its track, or counts the frames in its pieces" {
+    provide { std.sys.Host, tray.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlx-m4a")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.m4a")
+        for (whole, track, ms) in [(0u64, 96000u64, 2000u64), (0xFFFFFFFF, 48000, 1000), (0, 0, 64)] {
+            let clock = put([zeros(12), big(48000, 4)])
+            let moov = put([
+                atom("mvhd", put([clock.clone(), big(whole, 4), zeros(12)])),
+                atom("trak", atom("mdia", atom("mdhd", put([clock, big(track, 4), zeros(12)])))),
+            ])
+            let song = put([atom("ftyp", utf("M4A ")), atom("moov", moov)])
+            // Two pieces, with one and two frames of 1024 samples.
+            for n in [1u64, 2] {
+                let head = put([atom("tfhd", zeros(8)), atom("trun", put([zeros(4), big(n, 4)]))])
+                song.push_bytes(put([atom("moof", atom("traf", head)), atom("mdat", utf("sound"))]))
+            }
+            assert tags_in(path, song, .Length)?.ms == ms
+        }
+    }
+}
+
+test "the length the reader gives is the one the player counts" {
+    provide { std.sys.Host, tray.Native, playback.Native } {
+        let e = playback.Engine.offline(48000)?
+        defer e.close()
+        let (sounds, aac) = ("app/playback/testdata", "app/aac/testdata")
+        for name in ["$sounds/sine62.wav", "$sounds/tone.flac", "$sounds/tone.mp3", "$sounds/tone.wav", "$aac/enc48.adts", "$aac/enc48m.m4a", "$aac/frag48.m4a",
+            "$aac/sine441.m4a", "$aac/sine48.adts", "$aac/sine_frag.m4a", "$aac/stereo48.m4a"] {
+            let sound = playback.Sound.open(e, name)?
+            let played = sound.length_ms()
+            sound.close()
+            let ms = (read_tags(name, .Length) ?? Tags {}).ms
+            assert "$name $ms" == "$name ${if std.num.max(ms, played) - std.num.min(ms, played) <= 45 { ms } else { played }}"
+        }
+    }
+}

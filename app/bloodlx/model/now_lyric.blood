@@ -1,4 +1,4 @@
-/// The lyric of the song that plays: its .lrc file beside it, and the line on screen at a time.
+/// The lyric of the song that plays: the words in its file, those in the .lrc file beside it, or those found online.
 namespace bloodlx
 
 /// The lyric file of a song: the same folder and name with .lrc. A dot in a folder name is not an extension.
@@ -13,28 +13,36 @@ pub fn lrc_path(path: str) -> str {
     "${folder}${name}.lrc"
 }
 
-/// The lines of a song's lyric file; .None when there is no file or it cannot be read. An empty file still counts: its lyric wins over
-/// the online one.
-/// shortcut: only UTF-8 is read, so a GBK file gives way to the online lyric, upgrade when Blood's std can decode GBK.
-pub fn read_lrc(path: str) -> Option<Vec<LrcLine>> needs { std.sys.Fs } {
+/// The lines of a song's lyric file, whatever it is written in; .None when there is no file or it cannot be read. An empty file still counts: its
+/// lyric wins over the online one.
+pub fn read_lrc(path: str) -> Option<Vec<LrcLine>> needs { std.sys.Fs, tray.Native } {
     if path.is_empty() { return .None }
-    let text: Option<str> = try std.sys.Fs.read_text(lrc_path(path))
-    match text {
-        .Some(t) => .Some(online_lines(t, "", word_times_in(t)))
-        .None => .None
+    match try std.sys.Fs.read_regular_bounded(lrc_path(path), WORDS_MAX) {
+        .Ok(bytes) => .Some(timed_lines(clean_words(text_of(bytes))))
+        .Err(_) => .None
     }
 }
 
-/// Loads the lyric when the song changes; the window calls it after each message, where the file system is provided.
-/// A song with no readable .lrc takes the online lyric already found for it, if any; begin_online in search.blood finds the rest.
-pub fn refresh_lyric(mut s: State) needs { std.sys.Fs } {
+priv fn timed_lines(words: str) -> Vec<LrcLine> { online_lines(words, "", word_times_in(words)) }
+
+/// Loads the lyric when the song changes; the window calls it after each message, where the file system is provided. The words in the song's file
+/// come first, then those beside it, as in Lilt, then the online lyric already found for it, if any; begin_online in search.blood finds the rest.
+/// shortcut: words without times in a file count for none, as the pages go along with the song, upgrade when someone wants to read them.
+pub fn refresh_lyric(mut s: State) needs { std.sys.Fs, std.sys.Env, tray.Native } {
     let (key, file) = match s.queue.current() {
         .Some(t) => (song_key(t), if is_fetched(t.source) { "" } else { t.path.clone() })
         .None => ("", "")
     }
     if key != s.lrc_key {
         s.lrc_key = key.clone()
-        let own = read_lrc(file)
+        let own: Option<Vec<LrcLine>> = .None
+        if read_tags(file, .Words) is .Some(tags) {
+            let inside = timed_lines(tags.words)
+            if !inside.is_empty() { own = .Some(inside) }
+            // The names come along: a file opened just now is not read yet, and what is looked up online for it goes by them.
+            take_tags(mut s, [(file.clone(), .Some(tags))])
+        }
+        if own is .None { own = read_lrc(file) }
         s.lrc_local = own is .Some(_)
         s.lrc = match own {
             .Some(lines) => lines
@@ -46,15 +54,14 @@ pub fn refresh_lyric(mut s: State) needs { std.sys.Fs } {
     }
 }
 
-/// Keeps a song's online lyric for the session, and shows it when the song is still the one on screen with no .lrc beside it.
+/// Keeps a song's online lyric for the session, and shows it when the song is still the one on screen with no words of its own.
 /// A lyric that arrives after the song changed is kept for its own song and does not show on the new one.
 pub fn show_online_lyric(mut s: State, key: str, move o: OnlineLyric) {
     if key == s.lrc_key && !s.lrc_local { s.lrc = o.lines.clone() }
     s.online.insert(key.clone(), o)
 }
 
-/// Why the song on screen has no lyric, for the lyric tab and the stage: "" when a .lrc beside it has none, as before online
-/// lyrics, or when nothing is playing.
+/// Why the song on screen has no lyric, for the lyric tab and the stage: "" when a .lrc beside it has none, or when nothing is playing.
 pub fn no_lyric_reason(s: State) -> str {
     if s.lrc_local || s.lrc_key.is_empty() { return "" }
     match s.online.lookup(s.lrc_key.clone()) {
