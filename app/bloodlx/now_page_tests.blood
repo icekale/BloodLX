@@ -579,8 +579,61 @@ test "the wall opens with the song that plays in its middle, brings one there th
         assert s.now.wall.at is .None
         update(mut s, .Now(.Pane(.Wall)))
         update(mut s, .Now(.Wall(.To(p.high))))
-        for _i in 0u64..2 { toggle_now(mut s) }
+        // It stays where it lies while the page goes.
+        toggle_now(mut s)
+        assert !s.now_open && s.now.wall.at == .Some(p.high)
+        toggle_now(mut s)
         assert s.now_open && s.now.wall.at is .None
+    }
+}
+
+/// How many rows of the wall are blurred until none is left to do.
+priv fn blur_rows(mut s: State) -> u64 needs { ui.WindowHost } {
+    let n = 0u64
+    while wall_step(mut s, 0, test_win()) { n += 1 }
+    n
+}
+
+test "the rows of the wall in sight are blurred one after the other, and a row anew only when its covers change" {
+    provide { playback.Native, ui.WindowHost } {
+        let s = page_state(.Wall, 0)
+        s.queue = Queue { tracks: pictured(0, 100), at: .Some(0) }
+        s.queue.tracks[3].source = "jx"
+        let p = wall_in(s, WINDOW_W, WINDOW_H)
+        let (_, foot, _, _) = p.sight(wall_rest(s, p))
+        assert blur_rows(mut s) == foot && s.now.soft.len() == foot
+        for r in 0..foot { assert s.now.soft[r].row == r && s.now.soft[r].of.len() == p.cols }
+        // Two for each picture and one for a song that can play: none has come yet, and nobody offers the fourth.
+        assert s.now.soft[0].of[0..4] == [1u32, 1, 1, 0]
+        let _ = pics_want(mut s.pics, covers_shown(s, test_win()), 0)
+        hold(mut s.pics, Wanted { img: "p1", size: .Tile }, 7, 1)
+        assert blur_rows(mut s) == 1 && s.now.soft[0].of[0..4] == [1u32, 15, 1, 0]
+        // Moved to its last row it wants the rows there. The first ones stay for the way back, and it is as they were when it is shown the next time.
+        s.now.wall.at = .Some(p.low)
+        let (top, end, _, _) = p.sight(p.low)
+        assert blur_rows(mut s) == end - std.num.max(top, foot) && s.now.soft.len() == end
+        s.now.wall.at = .Some(p.high)
+        assert blur_rows(mut s) == 0
+        for pane in [NowPane.Queue, .Wall] { update(mut s, .Now(.Pane(pane))) }
+        assert blur_rows(mut s) == foot
+        update(mut s, .Now(.Pane(.Queue)))
+        assert blur_rows(mut s) == 0
+    }
+}
+
+test "a blurred row has the covers' colours, in the clear pixels of the gaps too, and is empty where a cover is missing" {
+    let pics = Pics {}
+    let _ = pics.few.insert(5, image.Image { w: 1, h: 1, pixels: [200, 100, 0, 255] })
+    let _ = pics.few.insert(6, image.Image { w: 1, h: 1, pixels: [0, 100, 200, 255] })
+    // The second song cannot play, and the third has no cover.
+    let row = soft_row(pics, [11, 12, 3])
+    assert row.w == 28 && row.h == 10 && row.pixels.len() == 4 * 280
+    for (x, y, want) in [
+        (1u64, 1u64, [200u8, 100, 0, 255]), (8, 8, [200, 100, 0, 255]), (0, 5, [200, 100, 0, 0]), (5, 9, [200, 100, 0, 0])
+        (9, 5, [143, 100, 57, 0]), (10, 5, [0, 100, 200, 102]), (22, 5, [0, 0, 0, 0])
+    ] {
+        let at = 4 * (28 * y + x)
+        assert row.pixels[at..at + 4] == want
     }
 }
 
