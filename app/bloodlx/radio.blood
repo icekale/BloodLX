@@ -1,0 +1,103 @@
+/// The page 「电台」, QQ Music's public radio stations as cards by their groups, and how a radio goes on: near its end more of its songs are fetched.
+/// The cards are those of the playlists; a press plays the station, as it has no page of its own.
+namespace bloodlx
+
+/// The group `k` of the stations in a page `w` points wide between its margins.
+priv fn radio_grid(s: State, k: u64, w: f32) -> Grid { Grid { w, cols: card_columns(w, LIST_MIN), n: s.net.radios.list[k].radios.len() } }
+
+/// The page 「电台」.
+pub fn radio_page(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let (w, view) = page_room(v.vp())
+    let groups = s.net.radios.list.view_of()
+    scroll_area(s, mut v, c, .Page, view, |_y| Option<u64>.None, |_i, _x, _y| Option<Msg>.None) { mut v, y =>
+        if groups.is_empty() && !s.net.radios.awaited() {
+            v.col("alone", ui.Box { w: .Fill, h: .Fixed { pt: view }, justify: .Center }) { mut v =>
+                failed_here(s, mut v, c, t(s.lang, "电台加载失败", "Couldn't load the radio stations"), .Again)
+            }
+            return
+        }
+        v.col("radio", ui.Box { w: .Fill, h: .Hug, pad: sides(PAGE_PAD, PAGE_TOP, PAGE_PAD, 48.0) }) { mut v =>
+            heading(mut v, c, t(s.lang, "QQ 音乐", "QQ Music"), Page.Radio.title(s.lang), "")
+            if groups.is_empty() {
+                let cols = card_columns(w, LIST_MIN)
+                return cards_bones(mut v, c, "bones", PAGE_X, Grid { w, cols, n: 3 * cols }, false)
+            }
+            radio_groups(s, mut v, c, w, y, view)
+        }
+    }
+}
+
+/// The groups of stations, each under its name; `y` and `view` as in card_grid, from the page's top.
+priv fn radio_groups(s: State, mut v: ui.View<Msg>, c: Palette, w: f32, y: f32, view: f32) {
+    let top = PAGE_TOP + HEADING_H
+    for k in 0..s.net.radios.list.len() {
+        let (radios, g) = (s.net.radios.list[k].radios.view_of(), radio_grid(s, k, w))
+        section_title(mut v, c, "title-$k", s.net.radios.list[k].name) { mut _v => }
+        top += SECTION_H
+        card_grid(mut v, "group-$k", g, y - top, view, |mut v, i, side| list_card_h(mut v, head_of_radio(radios[i]), side)) { mut v, i, side =>
+            list_card(s, mut v, c, "card", head_of_radio(radios[i]), side, s.queue.radio == radios[i].id)
+        }
+        let side = g.side()
+        top += grid_tall(g, |i: u64| -> f32 { list_card_h(mut v, head_of_radio(radios[i]), side) })
+    }
+}
+
+/// The covers the page 「电台」 shows in a window of `win` points (covers_shown).
+pub fn radio_wants(mut out: Vec<Wanted>, s: State, win: ui.Size) {
+    let (w, view) = page_room(win)
+    let y = s.panes[Area.Page.ix()].y
+    let top = PAGE_TOP + HEADING_H
+    for k in 0..s.net.radios.list.len() {
+        let g = radio_grid(s, k, w)
+        let heads: Vec<Head> = []
+        for r in s.net.radios.list[k].radios { heads.push(head_of_radio(r)) }
+        top += SECTION_H
+        grid_wants(mut out, heads, g, y - top, view)
+        top += grid_tall(g, |i: u64| -> f32 { guessed_h(heads[i], g.side()) })
+    }
+}
+
+// ---- How a radio goes on ----
+
+/// How many answers in a row may bring no new song: then no more are asked for until another song starts, or the user wants the next one.
+priv const RADIO_TRIES: u64 = 3
+
+/// Asks for more songs of the radio that plays, while no more than one is left behind the one playing.
+pub fn need_radio(mut s: State) {
+    if (s.playing || s.net.radio_waits) && s.queue.runs_out() && s.net.radio_dry < RADIO_TRIES { ask(mut s, .Refill(s.queue.radio.clone())) }
+}
+
+/// The next song of the radio is wanted and not here: it plays as soon as it comes.
+pub fn wait_radio(mut s: State) {
+    if s.net.radio_waits { return }
+    s.net.radio_waits = true
+    s.net.radio_dry = 0
+}
+
+/// Nobody waits for the radio's next song any more, as another one starts or the music is paused. Not for start_track, which starts the same song
+/// again once its link is here.
+pub fn end_wait(mut s: State) {
+    s.net.radio_waits = false
+    s.net.radio_dry = 0
+}
+
+/// More songs of the radio are here (Want.Refill).
+pub fn radio_came(mut s: State, songs: Vec<Track>) needs { playback.Native } {
+    if s.queue.add(songs) == 0 { return radio_dried(mut s, "") }
+    s.config_dirty = true
+    let waits = s.net.radio_waits
+    end_wait(mut s)
+    if !waits { return }
+    // Not start_current: a card pressed in the meantime still plays once its songs are here.
+    leave_play(mut s)
+    s.queue.next(false)
+    start_or_skip(mut s)
+}
+
+/// No new song of the radio came: the answer had none, or there was none for the reason `why`.
+pub fn radio_dried(mut s: State, why: str) {
+    s.net.radio_dry = if why.is_empty() { s.net.radio_dry + 1 } else { RADIO_TRIES }
+    if !s.net.radio_waits || s.net.radio_dry < RADIO_TRIES { return }
+    s.net.radio_waits = false
+    say_failed(mut s, if why.is_empty() { t(s.lang, "电台暂时没有更多歌曲。", "The radio has no more songs right now.") } else { t(s.lang, "电台读取失败：$why", "Couldn't load more of the radio: $why") })
+}

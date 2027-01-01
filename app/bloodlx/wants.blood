@@ -84,6 +84,9 @@ pub enum Want {
     /// What is searched most, and what is suggested for the letters typed.
     Hot
     Tips(str)
+    /// The radio stations, and more songs of the one that plays, by its id.
+    Radios
+    Refill(str)
     /// The entries of a folder on the WebDAV server.
     Folder(str)
 }
@@ -119,6 +122,10 @@ pub struct Net {
     /// How many polls until the length of the page is known again, after an answer made it longer (learn).
     pub grown: u64 = 0
     pub boards: Paged<lxsdk.Board> = Paged {}
+    pub radios: Paged<lxsdk.RadioGroup> = Paged {}
+    /// Whether the radio's next song plays as soon as it comes, and how many answers in a row brought none (radio.blood).
+    pub radio_waits: bool = false
+    pub radio_dry: u64 = 0
     /// The songs of the hero card, the charts still to come for it, and the songs of those that came.
     pub daily: Paged<Track> = Paged {}
     pub daily_left: u64 = 0
@@ -177,6 +184,10 @@ pub fn need(mut s: State) {
         .Charts => if s.net.boards.load == .None {
             s.net.boards.load = .Coming
             ask(mut s, .Boards)
+        }
+        .Radio => if s.net.radios.load == .None {
+            s.net.radios.load = .Coming
+            ask(mut s, .Radios)
         }
         .Search => need_found(mut s)
         .Square => {
@@ -270,6 +281,7 @@ pub fn page_waits(s: State) -> bool {
     match s.page {
         .Home => s.net.daily.awaited() || s.net.heard.awaited() || s.net.newest.awaited() || s.net.picks.awaited()
         .Charts => s.net.boards.awaited()
+        .Radio => s.net.radios.awaited()
         .Search => match s.find_tab {
             .Songs => f.songs.awaited()
             .Artists => f.artists.awaited()
@@ -292,6 +304,7 @@ pub fn again(mut s: State, on: Page) {
             s.net.picks.retry()
         }
         .Charts => s.net.boards.retry()
+        .Radio => s.net.radios.retry()
         .Search => {
             s.net.hot.retry()
             s.net.find.songs.retry()
@@ -412,7 +425,8 @@ priv fn useful(s: State, w: Want) -> bool {
     let find = s.net.find
     let shelf = s.shelf
     match w {
-        .Boards | .Daily(_) | .Picks(_) | .Tags | .Hot => true
+        .Boards | .Daily(_) | .Picks(_) | .Tags | .Hot | .Radios => true
+        .Refill(id) => id == s.queue.radio
         .Square(tag, page) => tag == s.net.tag && s.net.square.lacks(page)
         .Shelf(kind, id, page) => shelf.head.kind == kind && shelf.head.id == id && shelf.songs.lacks(page)
         .Newest(id, page) => shelf.head.kind == .Artist && shelf.head.id == id && shelf.newest.lacks(page)
@@ -474,6 +488,8 @@ priv fn start_want(s: State, w: Want) -> bool needs { lxsdk.Native } {
         .Lists(words, page) => lxsdk.begin_list_search(words.clone(), page)
         .Hot => lxsdk.begin_hot_words("tx")
         .Tips(typed) => lxsdk.begin_suggestions("tx", typed.clone())
+        .Radios => lxsdk.begin_radios()
+        .Refill(id) => lxsdk.begin_radio(id.clone(), false)
         .Folder(path) => lxsdk.begin_webdav(url_of(s.webdav.clone(), path.clone()))
     }
 }
@@ -484,6 +500,7 @@ priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native
         .Board => lxsdk.begin_board(id.clone())
         .Album => lxsdk.begin_album(id.clone())
         .Artist => lxsdk.begin_artist(id.clone(), false, page)
+        .Radio => lxsdk.begin_radio(id.clone(), true)
         // These have their own question (Want.Daily).
         .Daily => false
     }
@@ -533,7 +550,7 @@ priv struct ShelfGot {
 
 priv fn poll_shelf(kind: Kind) -> lxsdk.Answer<ShelfGot> needs { lxsdk.Native } {
     match kind {
-        .Board => match lxsdk.poll_board_songs() {
+        .Board | .Radio => match lxsdk.poll_board_songs() {
             .Pending => .Pending
             .Songs { list } => .Ready { value: ShelfGot { songs: tracks_of_songs(list) } }
             .Failed { message } => .Failed { message }
@@ -638,12 +655,15 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Ready { value } => if keep { take_songs(mut s.shelf.newest, value.songs.clone(), page) }
             .Failed { message } => why = .Some(message)
         }
-        .Play(kind, _) => match poll_shelf(kind) {
+        .Play(kind, id) => match poll_shelf(kind) {
             .Pending => return false
             .Ready { value } => if keep {
                 let name = play_name(mut s)
                 if value.songs.is_empty() {
                     say_failed(mut s, t(s.lang, "「$name」没有歌。", "$name has no songs."))
+                } else if kind is .Radio {
+                    s.queue.tune(id, value.songs.clone())
+                    start_current(mut s)
                 } else {
                     play_list(mut s, value.songs.clone())
                 }
@@ -708,6 +728,20 @@ pub fn poll_want(mut s: State) -> bool needs { lxsdk.Native, playback.Native, st
             .Pending => return false
             .Ready { value } => if keep { tips_here(mut s, value, typed) }
             .Failed { message } => why = .Some(message)
+        }
+        .Radios => match lxsdk.poll_radios() {
+            .Pending => return false
+            .Ready { value } => if keep {
+                s.net.radios.take(value.clone(), 1)
+                s.net.radios.ended = true
+            }
+            .Failed { message } => why = .Some(message)
+        }
+        .Refill(_) => match lxsdk.poll_board_songs() {
+            .Pending => return false
+            .Songs { list } => if keep { radio_came(mut s, tracks_of_songs(list)) }
+            .Failed { message } => why = .Some(message)
+            _ => why = .Some("")
         }
         .Folder(path) => match lxsdk.poll_text() {
             .Pending => return false
@@ -786,6 +820,8 @@ priv fn failed(mut s: State, w: Want, why: str) {
         .Albums(_, _) => s.net.find.albums.load = raw
         .Lists(_, _) => s.net.find.lists.load = raw
         .Hot => s.net.hot.load = bad
+        .Radios => s.net.radios.load = bad
+        .Refill(_) => radio_dried(mut s, said)
         // Without suggestions the field works as before. They are not asked for again until something else is typed.
         .Tips(typed) => tips_here(mut s, Vec.new(), typed)
         .Folder(_) => folder_failed(mut s, why)

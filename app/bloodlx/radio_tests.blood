@@ -1,0 +1,209 @@
+namespace bloodlx
+
+/// The page of the radio stations in two groups: 7 and 30 of them, each with a picture of its own.
+priv fn on_air() -> State {
+    let groups: Vec<lxsdk.RadioGroup> = []
+    for (name, from, to) in [("热门", 0u64, 7u64), ("心情", 7, 37)] {
+        let radios: Vec<lxsdk.Radio> = []
+        for i in from..to { radios.push(lxsdk.Radio { id: "r$i", name: if i % 3 == 0 { "每天都要听的那些老歌电台第 $i 号" } else { "R$i" }, img: "p$i", play_count: "34272" }) }
+        groups.push(lxsdk.RadioGroup { name: name.clone(), radios })
+    }
+    let s = State { page: .Radio, lang: .En }
+    s.net.radios.take(groups, 1)
+    s
+}
+
+/// The card of station `i` in the window of WINDOW_W points.
+priv fn radio_id(i: u64) -> ui.Id {
+    let cols = card_columns(page_w(WINDOW_W), LIST_MIN)
+    let (group, at) = if i < 7 { ("group-0", i) } else { ("group-1", i - 7) }
+    Area.Page.id().child("list").child("body").child("radio").child(group).child("row").index(at / cols).child("cell").index(at).child("card")
+}
+
+test "the page of the radios asks for the cover of each card that shows, wherever it is scrolled to" {
+    for y in [0.0f32, 300.0, 900.0, 1600.0] {
+        let s = on_air()
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        s.panes[0].y = y
+        lay_out(mut w, mut sh, s)
+        let wants = covers_shown(s, ui.Size { w: WINDOW_W, h: WINDOW_H })
+        let seen: u64 = 0
+        for i in 0u64..37 {
+            let .Some(at) = w.rect_of(radio_id(i)) else { continue }
+            if at.y + at.h <= STRIP_H || at.y >= WINDOW_H - BAR_H { continue }
+            seen += 1
+            assert wants.contains(Wanted { img: "p$i", size: .Card })
+        }
+        assert seen >= 4 && wants.len() < 37
+    }
+}
+
+test "a press on a radio plays it once its songs are here, and on the one that plays stops it" {
+    provide { playback.Native } {
+        let s = on_air()
+        s.out = .Some(playback.Engine.offline(48000)?)
+        s.queue.start(many_songs(2), 0)
+        start_current(mut s)
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, radio_id(1))
+        // Until then the song before goes on, and no page opens.
+        assert s.net.wants == [Want.Play(.Radio, "r1")] && s.playing && s.queue.radio.is_empty() && s.page == .Radio
+        s.queue.tune("r1", many_songs(5))
+        start_current(mut s)
+        settle_page(mut w, mut sh, mut s)
+        s.net.wants = []
+        click_id(mut w, mut s, radio_id(1))
+        assert !s.playing && s.net.wants.is_empty() && s.queue.radio == "r1"
+        finish(mut s)
+    }
+}
+
+test "radios that did not come are asked for again by the page's one button" {
+    provide { playback.Native } {
+        let s = State { page: .Radio }
+        for _ in 0..2 { need(mut s) }
+        assert s.net.wants == [Want.Radios] && page_waits(s)
+        failed(mut s, .Radios, "x")
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, Area.Page.id().child("list").child("body").child("alone").child("failed").child("again"))
+        s.net.wants = []
+        need(mut s)
+        assert s.net.radios.load == .Coming && s.net.wants == [Want.Radios]
+    }
+}
+
+/// Songs numbered `from` up to `to`, which play.
+priv fn aired(from: u64, to: u64) -> Vec<Track> { many_songs(to).slice(from, to) }
+
+/// The radio r1 playing song `at` of three.
+priv fn tuned(at: u64) -> State needs { playback.Native } fails { playback.Error } {
+    let s = State { out: .Some(playback.Engine.offline(48000)?) }
+    s.queue.tune("r1", aired(0, 3))
+    s.queue.play_at(at)
+    start_current(mut s)
+    s
+}
+
+test "near its end a radio that plays asks for more songs, once, and another queue has no use for them" {
+    provide { playback.Native } {
+        let s = tuned(0)?
+        need_radio(mut s)
+        assert s.net.wants.is_empty()
+        update(mut s, .Next)
+        // The radio of the last run, which does not play yet, fetches nothing.
+        s.playing = false
+        need_radio(mut s)
+        assert s.net.wants.is_empty()
+        s.playing = true
+        for _ in 0..2 { need_radio(mut s) }
+        assert s.net.wants == [Want.Refill("r1")] && useful(s, .Refill("r1"))
+        radio_came(mut s, aired(2, 6))
+        assert s.queue.tracks.len() == 6 && s.queue.at == .Some(1) && s.config_dirty
+        s.net.wants = []
+        need_radio(mut s)
+        assert s.net.wants.is_empty()
+        play_list(mut s, many_songs(1))
+        need_radio(mut s)
+        assert s.net.wants.is_empty() && !useful(s, .Refill("r1"))
+        finish(mut s)
+    }
+}
+
+test "the song after a radio's last one plays as soon as it comes, and until then the one skipped goes on" {
+    provide { playback.Native } {
+        for ended in [false, true] {
+            let s = tuned(2)?
+            if ended { advance(mut s) } else { update(mut s, .Next) }
+            assert s.playing != ended && s.queue.at == .Some(2) && s.net.radio_waits && s.problem.is_empty()
+            need_radio(mut s)
+            assert s.net.wants == [Want.Refill("r1")]
+            // The song skipped starts again when its link comes.
+            if !ended {
+                start_or_skip(mut s)
+                assert s.net.radio_waits && s.queue.at == .Some(2)
+            }
+            // A station pressed in the meantime still plays once its songs are here.
+            play_head(mut s, Head { kind: .Radio, id: "r2", name: "R" })
+            radio_came(mut s, aired(3, 5))
+            assert s.playing && s.queue.at == .Some(3) && !s.net.radio_waits && useful(s, .Play(.Radio, "r2"))
+            finish(mut s)
+        }
+    }
+}
+
+test "a pause, a song picked and one put in behind the last end the waiting for a radio's next song" {
+    provide { playback.Native } {
+        for how in 0..3 {
+            let s = tuned(2)?
+            update(mut s, .Next)
+            assert s.net.radio_waits
+            match how {
+                0 => update(mut s, .Toggle)
+                1 => update(mut s, .PlayAt(2))
+                _ => {
+                    s.queue.add(aired(3, 4))
+                    advance(mut s)
+                }
+            }
+            let at = s.queue.at
+            radio_came(mut s, aired(4, 6))
+            assert !s.net.radio_waits && s.queue.at == at && s.playing == (how != 0)
+            finish(mut s)
+        }
+    }
+}
+
+test "a radio with nothing new is asked three times and one that fails once, and then it says so if somebody waits" {
+    provide { playback.Native } {
+        let s = tuned(2)?
+        for _ in 0..3 {
+            s.net.wants = []
+            need_radio(mut s)
+            assert s.net.wants.len() == 1
+            radio_came(mut s, aired(0, 3))
+        }
+        s.net.wants = []
+        need_radio(mut s)
+        assert s.net.wants.is_empty() && s.layers.toasts.is_empty() && s.playing
+        // Who wants the next song has it asked for anew.
+        update(mut s, .Next)
+        need_radio(mut s)
+        assert s.net.wants.len() == 1 && s.layers.toasts.len() == 1
+        failed(mut s, .Refill("r1"), "curl exit 6")
+        assert !s.net.radio_waits && s.playing && s.layers.toasts[1].words == "电台读取失败：连不上服务器，请检查网络"
+        s.net.wants = []
+        need_radio(mut s)
+        assert s.net.wants.is_empty()
+        finish(mut s)
+    }
+}
+
+test "the songs of a radio that will not play are passed over, and more are fetched for ten of them at the most" {
+    provide { playback.Native } {
+        let s = tuned(2)?
+        let more = 0u64
+        while skip_failed(mut s) || s.net.radio_waits {
+            if s.net.radio_waits {
+                more += 1
+                s.net.radio_waits = false
+                let n = s.queue.tracks.len()
+                s.queue.add(aired(n, n + 3))
+                s.queue.next(false)
+            }
+        }
+        assert s.skips == RADIO_SKIPS && more == 3
+        // A song the user picks starts the count anew, and without the move on it stays at once.
+        update(mut s, .PlayAt(0))
+        assert s.skips == 0
+        s.next_on_error = false
+        assert !skip_failed(mut s) && s.queue.at == .Some(0)
+        finish(mut s)
+    }
+}
