@@ -35,6 +35,8 @@ public static IntPtr Find(uint want, string cls) {
 $env:APPDATA = $App
 $env:TEMP = $env:TMP = "$App\tmp"
 [void](New-Item -ItemType Directory -Force "$App\tmp")
+# A start of another build asks the copy that runs to end.
+if (Get-Process BloodLX -ErrorAction SilentlyContinue) { 'BloodLX is running, and this start would close it'; exit 3 }
 $p = Start-Process -FilePath $Exe -PassThru
 $h = [IntPtr]::Zero
 for ($i = 0; $i -lt 60 -and $h -eq [IntPtr]::Zero; $i++) {
