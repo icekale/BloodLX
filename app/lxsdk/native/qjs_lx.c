@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,7 @@
 extern char **environ;
 #endif
 
-/* shortcut: lx.request runs curl on the job thread with the script's timeout (20 s by default) as --max-time; the host keeps
+/* shortcut: lx.request runs curl on the job thread with the script's timeout (20 s by default, 60 s at most) as --max-time; the host keeps
  * no cookie jar and sets no proxy of its own. upgrade to libcurl or WinHTTP before a platform needs cookies or a proxy setting. */
 /* shortcut: utils.crypto has MD5, AES, random bytes and RSA with no padding only; PKCS1 padding throws, upgrade when a source needs it.
  * lx.utils.zlib.deflate writes stored blocks: a valid zlib stream that inflate reads, but not compressed, so its bytes differ
@@ -789,10 +790,11 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     const char *method = JS_ToCString(ctx, argv[1]);
     const char *headers = JS_ToCString(ctx, argv[2]);
     const char *body = JS_ToCString(ctx, argv[3]);
-    int64_t ms = 20000;
-    JS_ToInt64(ctx, &ms, argv[4]);
+    /* Nothing else is asked while this runs, so a script gets a minute at most, as in LX. To curl a time of 0 would be no limit at all. */
+    double ms = 0;
+    JS_ToFloat64(ctx, &ms, argv[4]);
     char secs[32];
-    snprintf(secs, sizeof secs, "%lld", (long long)((ms + 999) / 1000));
+    snprintf(secs, sizeof secs, "%d", !(ms > 0) ? 20 : ms > 60000 ? 60 : (int)ceil(ms / 1000));
 
     char tmpl[512], hdr[512];
     int made_body = make_temp(tmpl, sizeof tmpl) == 0;
@@ -809,6 +811,8 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     argvc[n++] = "-L";
     argvc[n++] = "--max-time";
     argvc[n++] = secs;
+    argvc[n++] = "--max-filesize"; /* 64 MB: the whole answer is read into memory */
+    argvc[n++] = "67108864";
     /* HEAD must be sent with -I: with -X HEAD curl keeps waiting for a body that never comes. */
     if (method && strcmp(method, "HEAD") == 0) {
         argvc[n++] = "-I";
@@ -903,6 +907,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
 
 static JSContext *new_host(JSRuntime **rt_out) {
     JSRuntime *rt = JS_NewRuntime();
+    JS_SetMemoryLimit(rt, 512u << 20); /* a script that takes ever more would else take the memory of the whole computer */
     JS_SetInterruptHandler(rt, js_interrupted, NULL);
     JSContext *ctx = JS_NewContext(rt);
     JSValue g = JS_GetGlobalObject(ctx);

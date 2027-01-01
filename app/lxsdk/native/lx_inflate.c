@@ -42,6 +42,7 @@ static int getbits(st_t *s, int need) {
 
 static int put(st_t *s, uint8_t c) {
     if (s->outlen == s->outcap) {
+        if (s->outcap >= 64u << 20) return -1; /* a few KB can unfold to gigabytes */
         size_t nc = s->outcap * 2 + 64;
         uint8_t *p = realloc(s->out, nc);
         if (!p) return -1;

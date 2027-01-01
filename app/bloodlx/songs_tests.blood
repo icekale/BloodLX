@@ -224,6 +224,26 @@ test "a song whose download breaks off plays what is there, goes on there with a
 }
 
 @tag("sdk-engine")
+test "a song started again after its download broke off has its link asked for once more, and does not stand still as if it played" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (at, song) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}", six_seconds()?)
+        let s = streaming(t.path(), "$at/a.wav")?
+        serve(door, "HTTP/1.1 200 OK\r\nContent-Length: ${song.len()}\r\n\r\n", song[0..300_000])?
+        serve(door, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", song[0..0])?
+        while !(s.stream is .Some(st) && st.get.state() is .Failed(_)) { let _ = runs(mut s, |_| true) }
+        // It still plays what has come.
+        assert s.playing && s.streams
+        update(mut s, .PlayAt(0))
+        assert !s.playing && s.replay_wait == .Some(0) && s.queue.tracks[0].path == ""
+        finish(mut s)
+    }
+}
+
+@tag("sdk-engine")
 test "a song that is left takes its download with it, before it plays and after, and so does the end of the app" {
     provide { std.sys.Host, playback.Native, lxsdk.Native } {
         let t = std.r#test.TempDir.with_prefix("bloodlx songs")?
