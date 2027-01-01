@@ -1,6 +1,6 @@
-/// The settings: one long page of cards, a card for each group. The page and its first groups follow Lilt (https://github.com/Amamiya23/Lilt,
-/// AGPL-3.0; see NOTICE): its internal/app/ui_settings.go, and cache_directory.go for the folders. The equalizer, the sources, the WebDAV
-/// server and the keys are BloodLX's own, built from the same parts (fields.blood).
+/// The settings: cards, one for each group, on a few tabs so that nothing lies far down. The cards follow Lilt (https://github.com/Amamiya23/Lilt,
+/// AGPL-3.0; see NOTICE): its internal/app/ui_settings.go, and cache_directory.go for the folders. The tabs, the equalizer, the sources, the
+/// WebDAV server and the keys are BloodLX's own, built from the same parts (fields.blood).
 namespace bloodlx
 
 /// What the settings page and the controls of fields.blood remember while the window is open. Nothing of it is saved.
@@ -12,16 +12,28 @@ pub struct Prefs {
     pub list: Choices = Choices {}
     /// The field of the WebDAV password, with the password in it. Its dots are what the window draws (dots_of).
     pub secret: ui.TextField = ui.TextField {}
-    /// The group the page is to go to, by its key, as soon as it is known where it lies.
-    pub to_group: str = ""
+    pub tab: SettingsTab = .General
     /// Whether this system has a dialog to choose a folder in, asked at start. Without one a path is typed.
     pub dialogs: bool = false
     /// The names of the system's fonts, asked for when the page first shows.
     pub fonts: Option<Vec<str>> = Option.None
 }
 
+/// What the settings page shows, in the order of its tabs.
+@derive(Copy, Eq)
+pub enum SettingsTab {
+    General
+    Playback
+    Equalizer
+    Sources
+    Storage
+    Keys
+}
+
 @derive(Eq)
 pub enum PrefsMsg {
+    /// Opens the settings at this tab, from whatever page.
+    Tab(SettingsTab)
     /// The pointer came to a part of a control, and holds it down or not. No control: it left.
     Over(ui.Id, u64, bool)
     /// A select's list opens; its light moves; it scrolls; a choice is taken; it shuts. The flag says that a key did it.
@@ -40,7 +52,9 @@ pub enum PrefsMsg {
     /// What the sidebar stands on: 0 the system's material, 1 acrylic, 2 a plain ground.
     Side(u64)
     Wave(bool)
-    /// The quality of new downloads, one of quality_at; "" goes with the preferred ones.
+    /// The quality the next songs are asked for at, one of quality_at.
+    PlayQuality(str)
+    /// The quality of new downloads, one of quality_at; "" goes with the one that plays.
     DownloadQuality(str)
     Fades(bool)
     /// The font of the lyrics, "" for the app's own.
@@ -69,10 +83,15 @@ impl std.Eq for Typed {
 pub const SITE: str = "https://github.com/icekale/BloodLX"
 
 /// The version in package.blood, which the code cannot read.
-priv const VERSION: str = "0.1.1"
+priv const VERSION: str = "0.1.2"
 
 pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
     match msg {
+        .Tab(tab) => {
+            let there = s.prefs.tab == tab
+            s.prefs.tab = tab
+            go_to(mut s, .Settings, there)
+        }
         .Over(id, part, held) => {
             s.prefs.hot = id
             s.prefs.part = part
@@ -112,6 +131,7 @@ pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
             s.solid = i == 2
         }
         .Wave(on) => s.wave = on
+        .PlayQuality(q) => s.play_qualitys = quality_order(q)
         .DownloadQuality(q) => s.download_quality = q.clone()
         .Fades(on) => s.fades = on
         .LyricFont(name) => s.lyric_font = name.clone()
@@ -161,18 +181,6 @@ priv fn shut_list(mut s: State, by_key: bool) {
 /// The room that `learn` leaves between a control Tab has come to and the page's edge: a bit more than the longest way from one control of the
 /// settings to the next, as Tab goes only to what shows.
 pub const REVEAL: f32 = 164.0
-
-/// Brings the group that was asked for to the top of the page, once it is known where it lies. True when it did.
-pub fn find_group(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    if s.prefs.to_group.is_empty() { return false }
-    let .Some(r) = scene.rect_of(groups_id().child(s.prefs.to_group)) else { return false }
-    let .Some(body) = scene.rect_of(Area.Page.id().child("list").child("body")) else { return false }
-    s.prefs.to_group = ""
-    let p = s.panes[Area.Page.ix()]
-    p.take(.To(r.y - body.y))
-    s.panes[Area.Page.ix()] = p
-    true
-}
 
 // ---- The password ----
 
@@ -228,26 +236,42 @@ pub fn settings_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.col("column", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 8.0 }) { mut v =>
                 v.text_box("title", Page.title(.Settings, s.lang), .Fill, .Fixed { pt: 40.0 }, v.style(inked(30.0, ui.FACE_BOLD, c.title)))
                 v.describe_heading()
-                v.spacer("title-gap", .Fill, .Fixed { pt: 10.0 })
-                look_settings(s, mut v, c)
-                play_settings(s, mut v, c)
-                eq_settings(s, mut v, c)
-                lyric_settings(s, mut v, c)
-                source_settings(s, mut v, c)
-                storage_settings(s, mut v, c)
-                webdav_settings(s, mut v, c)
-                about_settings(s, mut v, c)
-                // Last, as Tab finds nothing in it: further up it would be too high to reach what comes after it (REVEAL).
-                key_settings(s, mut v, c)
+                let tabs: [SettingsTab] = [.General, .Playback, .Equalizer, .Sources, .Storage, .Keys]
+                let l = s.lang
+                let labels: Vec<str> = [
+                    t(l, "常规", "General"), t(l, "播放", "Playback"), t(l, "均衡器", "Equalizer"), t(l, "音源", "Sources")
+                    t(l, "存储", "Storage"), t(l, "快捷键", "Shortcuts")
+                ]
+                let on = 0u64
+                for i in 0..tabs.len() { if tabs[i] == s.prefs.tab { on = i } }
+                segments(s, mut v, c, "tabs", labels, on, |i: u64| -> Msg { .Prefs(.Tab(tabs[i])) })
+                v.spacer("title-gap", .Fill, .Fixed { pt: 2.0 })
+                match s.prefs.tab {
+                    .General => {
+                        look_settings(s, mut v, c)
+                        about_settings(s, mut v, c)
+                    }
+                    .Playback => {
+                        play_settings(s, mut v, c)
+                        lyric_settings(s, mut v, c)
+                    }
+                    .Equalizer => eq_settings(s, mut v, c)
+                    .Sources => source_settings(s, mut v, c)
+                    .Storage => {
+                        storage_settings(s, mut v, c)
+                        webdav_settings(s, mut v, c)
+                    }
+                    .Keys => key_settings(s, mut v, c)
+                }
             }
         }
     }
 }
 
-/// A group of settings: its quiet title over its card, whose rows `body` draws.
+/// A group of settings: its quiet title, none for "", over its card, whose rows `body` draws.
 priv fn group(mut v: ui.View<Msg>, c: Palette, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-        group_title(mut v, c, "title", title)
+        if !title.is_empty() { group_title(mut v, c, "title", title) }
         card(mut v, c, "card") { mut v => body(mut v) }
     }
 }
@@ -308,10 +332,12 @@ priv fn look_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             let side = t(s.lang, "侧边栏材质", "Sidebar material")
             setting(mut v, c, "side", side, "") { mut v =>
                 let solid = t(s.lang, "纯色", "Solid")
-                let names: Vec<str> = if std.os.target() is .MacOs { [t(s.lang, "系统材质", "System"), solid] } else { ["Mica", t(s.lang, "亚克力", "Acrylic"), solid] }
-                let last = names.len() - 1
-                let on: u64 = if s.solid { last } else if s.acrylic && last == 2 { 1 } else { 0 }
-                segments(s, mut v, c, "pick", names, on, |i: u64| -> Msg { .Prefs(.Side(if i == last { 2 } else { i })) })
+                let mac = std.os.target() is .MacOs
+                let names: Vec<str> = if mac { [t(s.lang, "系统材质", "System"), solid] } else { [t(s.lang, "亚克力", "Acrylic"), "Mica", solid] }
+                // The choices as Side counts them.
+                let sides: Vec<u64> = if mac { [0, 2] } else { [1, 0, 2] }
+                let on: u64 = if s.solid { sides.len() - 1 } else if mac || s.acrylic { 0 } else { 1 }
+                segments(s, mut v, c, "pick", names, on, |i: u64| -> Msg { .Prefs(.Side(sides[i])) })
             }
             v.describe_label(side)
         }
@@ -347,30 +373,20 @@ priv fn quality_label(i: u64, l: Lang) -> str {
 
 priv fn play_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     group(mut v, c, "play", t(s.lang, "播放与音质", "Playback and quality")) { mut v =>
-        let order = t(s.lang, "从上往下，播放音源有的第一个；一个都没有就不能播放", "The first one from the top that the source has is played; without any of them it cannot play")
-        setting(mut v, c, "quality", t(s.lang, "优先音质", "Preferred quality"), order) { _v => }
-        inset(mut v, c, "qualities") { mut v =>
-            let rows = quality_rows(s.play_qualitys)
-            for k in 0u64..rows.len() {
-                let i = rows[k]
-                let name = quality_label(i, s.lang)
-                let on = has_quality(s.play_qualitys, quality_at(i))
-                // Its switch and the keyboard go with it as it changes its place.
-                v.row("quality-$i", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 4.0, align: .Center }) { mut v =>
-                    place(mut v, c, k, on)
-                    words(mut v, "name", name, 13.0, ui.FACE_REGULAR, if on { c.text } else { c.muted })
-                    let up: Option<Msg> = if on && k > 0 { .Some(.QualityUp(i)) } else { .None }
-                    let down: Option<Msg> = if on && k + 1 < s.play_qualitys.len() { .Some(.QualityDown(i)) } else { .None }
-                    movers(s, mut v, c, name, up, down)
-                    v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
-                    toggle(s, mut v, "switch", t(s.lang, "优先 $name", "Prefer $name"), on, .ToggleQuality(i))
-                }
+        let play = t(s.lang, "播放音质", "Playback quality")
+        setting(mut v, c, "quality", play, t(s.lang, "下一首生效；音源没有时换相近的", "From the next song on; the nearest one where a source lacks it")) { mut v =>
+            let names: Vec<str> = []
+            let on: u64 = 0
+            for i in 0u64..4 {
+                names.push(quality_label(i, s.lang))
+                if quality_at(i) == s.play_qualitys[0] { on = i }
             }
+            select(s, mut v, c, "pick", play, names, on, |i: u64| -> Msg { .Prefs(.PlayQuality(quality_at(i))) })
         }
         rule(mut v, c, "rule-download")
         let saved = t(s.lang, "下载音质", "Download quality")
         setting(mut v, c, "download", saved, t(s.lang, "新下载生效", "For new downloads")) { mut v =>
-            let names: Vec<str> = [t(s.lang, "跟随优先音质", "Same as preferred")]
+            let names: Vec<str> = [t(s.lang, "跟随播放音质", "Same as playback")]
             let on: u64 = 0
             for i in 0u64..4 {
                 names.push(quality_label(i, s.lang))
@@ -406,7 +422,7 @@ priv fn eq_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let names = ["31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"]
     let flat = true
     for db in s.eq { if db != 0.0 { flat = false } }
-    group(mut v, c, "eq", t(s.lang, "均衡器", "Equalizer")) { mut v =>
+    group(mut v, c, "eq", "") { mut v =>
         let reach = t(s.lang, "每段 −12 到 +12 dB，在中间不改变声音", "From −12 to +12 dB; in the middle a band changes nothing")
         setting(mut v, c, "head", t(s.lang, "10 段均衡器", "10-band equalizer"), reach) { mut v =>
             if !flat { button(s, mut v, c, "reset", t(s.lang, "全部归零", "Reset all"), false, .ResetEq) }
@@ -470,7 +486,7 @@ priv fn lyric_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
 // ---- The sources ----
 
 priv fn source_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
-    group(mut v, c, "sources", t(s.lang, "音源", "Sources")) { mut v =>
+    group(mut v, c, "sources", "") { mut v =>
         let what = t(s.lang, "音源脚本或 LX 备份；备份只导入收藏和歌单", "A source script, or an LX backup, of which only the liked songs and playlists are taken")
         setting(mut v, c, "import", t(s.lang, "导入音源", "Import a source"), what) { _v => }
         v.col("importing", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: sides(0.0, 0.0, 0.0, 14.0) }) { mut v =>
@@ -708,7 +724,7 @@ priv fn key_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
         (t(s.lang, "播放一首歌，打开它的菜单", "Play a song, open its menu"), first.clone(), ["Enter", "M"])
         (t(s.lang, "在歌单里上移、下移一首歌", "Move a song up, down in a playlist"), first, [alt, "+", "↑", "↓"])
     ]
-    group(mut v, c, "keys", t(s.lang, "快捷键", "Keyboard shortcuts")) { mut v =>
+    group(mut v, c, "keys", "") { mut v =>
         for i in 0u64..rows.len() { key_row(mut v, c, i, rows[i].0, rows[i].1, rows[i].2) }
     }
 }
@@ -740,7 +756,7 @@ priv fn about_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             switch_row(s, mut v, c, "tray", hides, "", s.to_tray, .Prefs(.ToTray(!s.to_tray)))
             rule(mut v, c, "rule-version")
         }
-        setting(mut v, c, "version", t(s.lang, "当前版本 $VERSION", "Version $VERSION"), t(s.lang, "BloodLX 不会自己更新", "BloodLX does not update itself")) { mut v =>
+        setting(mut v, c, "version", t(s.lang, "当前版本 $VERSION", "Version $VERSION"), t(s.lang, "不会自己更新。开源，AGPL-3.0 许可证", "Does not update itself. Open source, AGPL-3.0 licence")) { mut v =>
             link_button(s, mut v, c, "releases", t(s.lang, "查看新版本", "New versions"), .Prefs(.OpenSite("/releases")))
         }
         rule(mut v, c, "rule-reports")
@@ -749,9 +765,5 @@ priv fn about_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             link_button(s, mut v, c, "issues", "GitHub", .Prefs(.OpenSite("/issues")))
         }
         v.describe_label(reports)
-        rule(mut v, c, "rule-licence")
-        setting(mut v, c, "licence", t(s.lang, "许可证", "Licence"), "") { mut v =>
-            v.text("name", "AGPL-3.0", v.style(inked(13.0, ui.FACE_REGULAR, c.muted)))
-        }
     }
 }
