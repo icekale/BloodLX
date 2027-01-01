@@ -1,0 +1,192 @@
+namespace bloodlx
+
+priv fn kw(n: str) -> Track { Track { id: "kw:$n", name: "歌\"$n\"", singer: "S", source: "kw", hash: "h$n", interval_ms: 1000 } }
+priv fn disk(n: str) -> Track { Track { id: "local:/m/$n", name: n.clone(), path: "/m/$n" } }
+priv fn ids(list: [Track]) -> str { std.text.join([tr.id.clone() for tr in list], " ") }
+
+priv fn with_songs_here() -> State {
+    let s = State {}
+    s.loved = [kw("1"), disk("a.mp3"), Track { id: "webdav:/dav/b.flac", name: "b", source: "webdav", path: "/tmp/b" }]
+    s.mine = [UserList { name: "跑步", tracks: [kw("2"), kw("3")] }, UserList { name: "只在本机", tracks: [disk("c.mp3")] }, UserList { name: "空" }]
+    s.webdav = Webdav { url: "http://h/dav/", user: "me", password: "geheim" }
+    s
+}
+
+test "a copy holds the liked songs and the playlists that play on any computer, and neither the login nor a path of this one" {
+    let s = with_songs_here()
+    let text = cloud_copy(s, 1_798_000_000)
+    for no in ["geheim", "/m/", "/tmp/b", "只在本机", "webdav\":"] { assert !text.contains(no) }
+    let .Some(doc) = cloud_read(text) else { assert false; return }
+    let new = State {}
+    assert cloud_merge(mut new, doc) == (CloudGot { songs: 4, lists: 2 }) && new.config_dirty
+    assert ids(new.loved) == "kw:1 webdav:/dav/b.flac" && new.loved[0] == kw("1")
+    assert new.mine.len() == 2 && new.mine[0].name == "跑步" && ids(new.mine[0].tracks) == "kw:2 kw:3" && new.mine[1].name == "空"
+    // A second time there is nothing to add.
+    new.config_dirty = false
+    assert cloud_merge(mut new, doc) == (CloudGot {}) && !new.config_dirty && new.mine.len() == 2
+}
+
+test "what is here stays as it is when a copy is brought back, and a playlist takes what it lacks from the one of its name" {
+    let s = with_songs_here()
+    let old = State { loved: [kw("9"), kw("1")], mine: [UserList { name: "跑步", tracks: [kw("3"), kw("4")] }, UserList { name: "跑步", tracks: [kw("5")] }, UserList { name: "新" }], ..State {} }
+    let .Some(doc) = cloud_read(cloud_copy(old, 1)) else { assert false; return }
+    assert cloud_merge(mut s, doc) == (CloudGot { songs: 3, lists: 2 })
+    assert ids(s.loved) == "kw:1 local:/m/a.mp3 webdav:/dav/b.flac kw:9"
+    assert [l.name.clone() for l in s.mine] == ["跑步", "只在本机", "空", "跑步", "新"]
+    assert ids(s.mine[0].tracks) == "kw:2 kw:3 kw:4" && ids(s.mine[3].tracks) == "kw:5"
+}
+
+test "a text that is no copy, or a part of one, is not taken, and songs in one that BloodLX does not write are left out" {
+    let text = cloud_copy(with_songs_here(), 1)
+    for bad in ["", "{}", "<html></html>", "{\"app\":\"bloodlx\"}", text[0..text.len() - 1].clone()] { assert cloud_read(bad) is .None }
+    assert cloud_read(text) is .Some(doc) && !cloud_later(doc)
+    assert cloud_read(text.replace("\"form\":1", "\"form\":2")) is .Some(later) && cloud_later(later)
+    let .Some(odd) = cloud_read("{\"app\":\"bloodlx\",\"form\":1,\"loved\":[{\"id\":\"local:/etc/x\",\"name\":\"x\",\"source\":\"local\",\"path\":\"/etc/x\"},{\"id\":\"\",\"name\":\"n\",\"source\":\"kw\"},{\"id\":\"kw:7\",\"source\":\"kw\"},3],\"lists\":[{\"tracks\":[]},4]}") else { assert false; return }
+    let s = State {}
+    assert cloud_merge(mut s, odd) == (CloudGot {}) && s.loved.is_empty() && s.mine.is_empty()
+}
+
+priv fn root_at(url: str, dir: str) -> str { cloud_root(Webdav { url: url.clone(), dir: dir.clone() }) ?? "none" }
+
+test "the copy goes into the folder of the address, or the one typed on the same server" {
+    assert root_at("https://h/dav/", "") == "/dav" && root_at("https://h", "") == "" && root_at("https://h/dav", " 备份/ ") == "/dav/备份"
+    assert root_at("https://h/dav", "/other/") == "/other" && root_at("https://h", "a") == "/a"
+    assert root_at("https://h:5/dav", "https://H:5/x/") == "/x" && root_at("https://h:5/dav", "https://h/x") == "none" && root_at("https://h/dav", "http://evil/x") == "none"
+}
+
+/// Takes one request with all of its body, answers it, and hangs up. Returns what was asked.
+priv fn serve_one(door: std.os.Fd, status: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move peer)
+    let asked = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv(peer, mut asked)? == 0 { break }
+        let text = asked.to_str() ?? ""
+        let .Ok(head) = try text.find("\r\n\r\n") else { continue }
+        let want: u64 = 0
+        for line in text[0..head].lines() {
+            if std.text.lower(line).starts_with("content-length:") {
+                let n: Option<u64> = try std.num.parse_u64(line[15..line.len()].trim())
+                want = n ?? 0
+            }
+        }
+        if text.len() >= head + 4 + want { break }
+    }
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))?
+    asked.to_str() ?? ""
+}
+
+/// Goes on until the request on its way was answered.
+priv fn until_answered(mut s: State, dir: str) needs { lxsdk.Native, std.sys.Fs, std.sys.Clock } { while s.cloud.sent { let _ = cloud_tick(mut s, dir) } }
+
+priv fn last_words(s: State) -> str { if s.layers.toasts.is_empty() { "" } else { s.layers.toasts[s.layers.toasts.len() - 1].words.clone() } }
+
+// The requests share the one place a running request has.
+@tag("sdk-engine")
+test "a copy is written where there is none, one that is there is asked about first, and it comes back on another computer" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-cloud")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/dav/"
+        let dir = t.path().clone()
+        provide { lxsdk.Native, playback.Native } {
+            let s = with_songs_here()
+            s.webdav.url = url.clone()
+            update(mut s, .Cloud(.Save))
+            // A second press does not begin anew, and what is typed meanwhile is for the next time.
+            update(mut s, .Cloud(.Load))
+            s.webdav.url = "http://127.0.0.1:1/"
+            assert cloud_tick(mut s, dir) && s.cloud.sent
+            assert serve_one(door, "404 Not Found", "")?.starts_with("GET /dav/.bloodlx/backup.json ")
+            until_answered(mut s, dir)
+            let _ = cloud_tick(mut s, dir)
+            assert serve_one(door, "405 Method Not Allowed", "")?.starts_with("MKCOL /dav/.bloodlx/ ")
+            until_answered(mut s, dir)
+            let _ = cloud_tick(mut s, dir)
+            let put = serve_one(door, "201 Created", "")?
+            until_answered(mut s, dir)
+            assert put.starts_with("PUT /dav/.bloodlx/backup.json ") && !cloud_busy(s)
+            assert last_words(s) == "已备份到网盘：我喜欢 2 首、歌单 2 个"
+            let .Ok(head) = try put.find("\r\n\r\n") else { assert false; return }
+            let copy = put[head + 4..put.len()].clone()
+
+            // Now there is one: nothing is written until the user says so, and No leaves it.
+            s.webdav.url = url.clone()
+            for yes in [false, true] {
+                update(mut s, .Cloud(.Save))
+                // Another question that is open is not taken away.
+                open_question(mut s, .NewList)
+                let _ = cloud_tick(mut s, dir)
+                let _ = serve_one(door, "200 OK", copy)?
+                until_answered(mut s, dir)
+                let _ = cloud_tick(mut s, dir)
+                assert s.layers.dialog.what is .NewList
+                shut(mut s)
+                let _ = cloud_tick(mut s, dir)
+                assert s.layers.dialog.open && s.layers.dialog.what is .OverCloud && s.layers.dialog.words.contains("我喜欢 2 首、歌单 2 个")
+                if !yes {
+                    update(mut s, .Layer(.Shut))
+                    assert !cloud_busy(s) && !cloud_tick(mut s, dir)
+                }
+            }
+            update(mut s, .Layer(.Yes))
+            let _ = cloud_tick(mut s, dir)
+            assert serve_one(door, "204 No Content", "")?.starts_with("PUT /dav/.bloodlx/backup.json ")
+            until_answered(mut s, dir)
+            assert !cloud_busy(s)
+
+            let new = State { webdav: Webdav { url: url.clone() }, ..State {} }
+            update(mut new, .Cloud(.Load))
+            let _ = cloud_tick(mut new, dir)
+            let _ = serve_one(door, "200 OK", copy)?
+            until_answered(mut new, dir)
+            assert !cloud_busy(new) && new.loved.len() == 2 && new.mine.len() == 2 && last_words(new) == "已从网盘恢复：新加 4 首歌曲、2 个歌单"
+
+            // What fails changes nothing here, and says why.
+            for (status, body, why) in [("404 Not Found", "", "没有备份"), ("401 Unauthorized", "", "账号和密码"), ("200 OK", "<html>", "读不了")] {
+                update(mut new, .Cloud(.Load))
+                let _ = cloud_tick(mut new, dir)
+                let _ = serve_one(door, status, body)?
+                until_answered(mut new, dir)
+                assert !cloud_busy(new) && new.loved.len() == 2 && last_words(new).contains(why)
+            }
+            assert std.sys.Fs.list(dir)?.is_empty()
+        }
+    }
+}
+
+test "nothing is asked of a server without an address, of another one, or for nothing to keep" {
+    provide { playback.Native } {
+        let s = with_songs_here()
+        s.webdav.url = ""
+        update(mut s, .Cloud(.Save))
+        assert !cloud_busy(s)
+        s.webdav = Webdav { url: "http://h/", dir: "http://other/x" }
+        update(mut s, .Cloud(.Load))
+        assert !cloud_busy(s) && last_words(s).contains("上面那个服务器")
+        let none = State { webdav: Webdav { url: "http://h/" }, loved: [disk("a.mp3")], ..State {} }
+        update(mut none, .Cloud(.Save))
+        assert !cloud_busy(none) && last_words(none).contains("没有可以备份")
+    }
+}
+
+test "the buttons of the copy can be pressed once there is a server, and not while one of them is at work" {
+    provide { playback.Native } {
+        for (url, step) in [("", CloudStep.None), ("http://h/dav", .None), ("http://h/dav", .Get)] {
+            let s = State { page: .Settings, lang: .En, webdav: Webdav { url: url.clone() }, cloud: Cloud { step } }
+            s.prefs.tab = .Remote
+            let w = ui.Scene<Msg>.new(WINDOW_W, WINDOW_H)
+            w.prefer(ui.MotionPref.Instant)
+            redraw(mut w, mut s)
+            for (path, msg) in [("cloud/card/save/go", CloudMsg.Save), ("cloud/card/load/go", .Load)] {
+                let .Some(r) = w.rect_of(node_at(path)) else { assert false; return }
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+                let sent = sends(mut w, s, [ui.Input.Down { x, y }, ui.Input.Up { x, y }])
+                assert (sent == .Cloud(msg.clone())) == (!url.is_empty() && step == .None)
+            }
+            assert drawn(w).contains("Restoring…") == (step == .Get)
+        }
+    }
+}

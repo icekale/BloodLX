@@ -1644,3 +1644,86 @@ void lx_song_end(uint64_t song) {
 /* How many downloads have not ended yet. A program that closes before they have leaves their curl running, and the file it reads its address from,
  * with the login of the user's server in it. */
 int32_t lx_songs_on(void) { return songs_on; }
+
+/* ---- a small file of the user's server, beside all of these -------------------
+ * A file is read from a WebDAV server or written there, or a folder is made or listed on it. The material goes through a file and never through argv, which
+ * Windows keeps to 32767 characters and everybody on the computer can read. */
+enum { DAV_GET, DAV_PUT, DAV_MKCOL, DAV_LIST };
+static _Atomic int dav_busy; /* a request is running */
+static _Atomic int dav_stop; /* nobody wants it any more */
+static _Atomic int dav_said; /* what the last one came to, as lx_dav_poll says it */
+
+static void dav_run(struct job *j) {
+    const char *name = j->b + strlen(j->b) + 1;
+    char cfg[512], sink[512], code[64] = "";
+    int rc = -1, reads = j->op == DAV_GET || j->op == DAV_LIST;
+    if (make_temp(sink, sizeof sink) == 0) {
+        if (url_config(cfg, sizeof cfg, j->b, strlen(j->b) + 1) == 0) {
+            char *argv[32] = {"curl", "-gsS", "--connect-timeout", "10", "--speed-time", "20", "--max-time", "300", "-w", "%{http_code}", "-K", cfg, "-o",
+                              reads ? (char *)name : sink};
+            int n = 14;
+            if (reads) {
+                argv[n++] = "-L";
+                argv[n++] = "--max-filesize";
+                argv[n++] = "67108864";
+                if (j->op == DAV_LIST) {
+                    argv[n++] = "-X";
+                    argv[n++] = "PROPFIND";
+                    argv[n++] = "-H";
+                    argv[n++] = "Depth: 1";
+                }
+            } else if (j->op == DAV_PUT) {
+                /* No -L: after some redirects curl would write an empty file. And no wait for a "100 Continue", which some servers never send. */
+                argv[n++] = "-T";
+                argv[n++] = (char *)name;
+                argv[n++] = "-H";
+                argv[n++] = "Expect:";
+                argv[n++] = "-H";
+                argv[n++] = "Content-Type: application/json";
+            } else {
+                argv[n++] = "-X";
+                argv[n++] = "MKCOL";
+            }
+            argv[n] = NULL;
+            rc = run_curl(argv, code, sizeof code, j->a, &dav_stop);
+            lx_remove(cfg);
+        }
+        lx_remove(sink);
+    }
+    int status = atoi(code);
+    if (rc != 0 && reads) remove_in(j->a, name);
+    dav_said = rc > 0 ? -rc : rc == 0 && status > 0 ? status : -1000;
+    dav_busy = 0;
+}
+
+/* Starts a request; `what` is `address NUL file name NUL`, the name in ASCII, of a file in the folder dir, as in lx_pics_start: the answer is
+ * written to it (DAV_GET, DAV_LIST), or it is sent (DAV_PUT). Returns 0 when it started, -1 when one is still running or it could not start. */
+int32_t lx_dav_start(int32_t op, const char *dir, const uint8_t *what, size_t len) {
+    if (dav_busy) return -1;
+    struct job *j = calloc(1, sizeof *j);
+    if (!j) return -1;
+    j->run = dav_run;
+    j->op = op;
+    j->a = strdup(dir);
+    j->b = malloc(len + 2);
+    if (!j->a || !j->b) {
+        job_free(j);
+        return -1;
+    }
+    memcpy(j->b, what, len);
+    j->b[len] = j->b[len + 1] = 0;
+    dav_stop = 0;
+    dav_busy = 1;
+    if (job_thread(j) != 0) {
+        dav_busy = 0;
+        job_free(j);
+        return -1;
+    }
+    return 0;
+}
+
+/* 0 while it runs, then the server's HTTP status, or what went wrong below 0: curl's exit code, or 1000 for anything else. */
+int32_t lx_dav_poll(void) { return dav_busy ? 0 : dav_said; }
+
+/* Ends the request running now, if any, and returns at once: poll says when it has ended. */
+void lx_dav_stop(void) { dav_stop = 1; }

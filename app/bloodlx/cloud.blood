@@ -1,0 +1,311 @@
+/// The liked songs and the user's playlists, kept on the WebDAV server: a copy is written there, and brought back on any computer. The copy is one JSON
+/// file in the folder CLOUD_DIR, which the page 网盘 does not list. It never holds the settings, where the server's login is, nor songs of this computer's disk.
+namespace bloodlx
+
+/// The folder made on the server, and the copy in it. Files of later versions go beside it.
+const CLOUD_DIR: str = ".bloodlx"
+const CLOUD_FILE: str = "backup.json"
+
+/// The form of the copy this version writes, and the newest it reads.
+const CLOUD_FORM: i64 = 1
+
+/// The files a request reads into and sends from, in the folder of the settings.
+const CLOUD_IN: str = "cloud-in.json"
+const CLOUD_OUT: str = "cloud-out.json"
+
+@derive(Eq)
+pub enum CloudMsg {
+    /// The folder on the server was typed.
+    Dir(str)
+    /// Writes the copy, or asks first when there is one; writes it over that one; brings it back.
+    Save
+    Replace
+    Load
+    /// The sync is turned on or off; a round begins now (sync.blood).
+    Auto(bool)
+    Now
+}
+
+/// What is done on the server now.
+@derive(Copy, Eq)
+pub enum CloudStep {
+    None
+    /// Before a copy is written: whether there is one already.
+    Look
+    /// There is one, and the user is asked about it as soon as no other question is open.
+    Ask
+    /// The folder is made, and then the copy is written.
+    Make
+    Put
+    /// The copy is read, to bring it back.
+    Get
+}
+
+pub struct Cloud {
+    pub step: CloudStep = .None
+    /// Whether the request of this step is on its way.
+    pub sent: bool = false
+    /// The server and the folder on it as they were when this began: the fields of the settings may be typed in meanwhile.
+    pub to: Webdav = Webdav {}
+    pub root: str = ""
+    /// What is said of the copy that is there, in the question about it.
+    pub found: str = ""
+}
+
+/// How many songs and playlists came in from a copy.
+@derive(Copy, Eq)
+pub struct CloudGot {
+    pub songs: u64 = 0
+    pub lists: u64 = 0
+}
+
+/// Whether something is done on the server now.
+pub fn cloud_busy(s: State) -> bool { s.cloud.step != .None }
+
+/// The folder on the server the copy's own folder is made in, without a "/" at its end. What is typed is a path from the top of the server when it begins
+/// with "/", else a folder in the address's own; "" is that one. A whole address must be of the same server, else None: the login is for that one alone.
+pub fn cloud_root(w: Webdav) -> Option<str> {
+    let typed = w.dir.trim().clone()
+    let base = trim_slash(root_of(w.url))
+    if typed.is_empty() { return .Some(base) }
+    let low = lower_ascii(typed)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        if lower_ascii(after_last(host_of(typed), 64)) != lower_ascii(after_last(host_of(w.url), 64)) { return .None }
+        return .Some(trim_slash(root_of(typed)))
+    }
+    .Some(trim_slash(if typed.starts_with("/") { typed } else { "$base/$typed" }))
+}
+
+/// The songs of `list` that another computer can play as well. A file on this computer's disk is none of them.
+priv fn portable(list: [Track]) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    for tr in list { if is_fetched(tr.source) && !tr.id.is_empty() { out.push(tr.clone()) } }
+    out
+}
+
+/// The playlists as the copy holds them. One with nothing but songs of this computer is left out; one that is empty keeps its name.
+priv fn portable_lists(lists: [UserList]) -> Vec<UserList> {
+    let out: Vec<UserList> = Vec.new()
+    for l in lists {
+        let songs = portable(l.tracks)
+        if l.tracks.is_empty() || !songs.is_empty() { out.push(UserList { name: l.name.clone(), tracks: songs }) }
+    }
+    out
+}
+
+/// The copy of the liked songs and the playlists, made at `at`, in seconds since 1970.
+pub fn cloud_copy(s: State, at: u64) -> str {
+    "{\"app\":\"bloodlx\",\"form\":$CLOUD_FORM,\"at\":$at,\"loved\":[${tracks_json(portable(s.loved))}],\"lists\":[${lists_json(portable_lists(s.mine))}]}"
+}
+
+/// A copy as it was read. None when the text is no such copy, or only a part of one.
+pub fn cloud_read(text: str) -> Option<std.json.Value> {
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(text), 64)
+    let .Some(doc) = read else { return .None }
+    if lxsdk.text_of(doc, "app") == "bloodlx" && int_of(doc, "form") is .Some(_) { .Some(doc) } else { .None }
+}
+
+/// Whether a copy was written by a later version, in a form this one does not know.
+pub fn cloud_later(doc: std.json.Value) -> bool { (int_of(doc, "form") ?? 0) > CLOUD_FORM }
+
+/// Adds what a copy has and this computer lacks; nothing here is taken out or moved. A playlist goes into the one of its name, and the second of a name
+/// into the second here.
+pub fn cloud_merge(mut s: State, doc: std.json.Value) -> CloudGot {
+    let got = CloudGot {}
+    got.songs = add_missing(mut s.loved, tracks_of(doc, "loved"))
+    let taken: Set<u64> = Set.new()
+    for l in lists_of(doc) {
+        let at = s.mine.len()
+        for i in 0..s.mine.len() { if at == s.mine.len() && !taken.contains(i) && s.mine[i].name == l.name { at = i } }
+        if at == s.mine.len() {
+            if l.name.is_empty() { continue }
+            s.mine.push(UserList { name: l.name.clone() })
+            got.lists += 1
+        }
+        let _ = taken.insert(at)
+        got.songs += add_missing(mut s.mine[at].tracks, l.tracks)
+    }
+    if got != (CloudGot {}) { s.config_dirty = true }
+    count_marks(mut s)
+    got
+}
+
+/// Puts the songs of `from` that `list` lacks at its end, each once, and says how many. The copy lies where others may write: a song of this computer's
+/// disk in it is none that BloodLX wrote.
+priv fn add_missing(mut list: Vec<Track>, from: [Track]) -> u64 {
+    let have: Set<str> = Set.new()
+    for tr in list { let _ = have.insert(tr.id.clone()) }
+    let n: u64 = 0
+    for tr in portable(from) {
+        if tr.name.is_empty() || !have.insert(tr.id.clone()) { continue }
+        list.push(tr.clone())
+        n += 1
+    }
+    n
+}
+
+/// What a copy, or this computer, has to keep, in words.
+priv fn cloud_sum(songs: u64, lists: u64, l: Lang) -> str {
+    t(l, "我喜欢 $songs 首、歌单 $lists 个", "${songs_of(songs, .En)} liked, ${if lists == 1 { "1 playlist" } else { "$lists playlists" }}")
+}
+
+/// What this computer would write.
+priv fn own_sum(s: State) -> str { cloud_sum(portable(s.loved).len(), portable_lists(s.mine).len(), s.lang) }
+
+/// What the question says of the copy that is there.
+priv fn found_words(text: str, l: Lang) -> str needs { std.sys.Clock } {
+    let .Some(doc) = cloud_read(text) else { return t(l, "网盘里有一份读不了的备份。", "There is a copy on the server that can't be read.") }
+    if cloud_later(doc) { return t(l, "网盘里有一份更新版本的 BloodLX 写的备份。", "There is a copy on the server from a later version of BloodLX.") }
+    let sum = cloud_sum(tracks_of(doc, "loved").len(), lists_of(doc).len(), l)
+    let day = when_words(time_of(doc, "at") ?? 0)
+    if day.is_empty() { t(l, "网盘里已有一份备份：$sum。", "The server has a copy: $sum.") } else { t(l, "网盘里已有 $day 的备份：$sum。", "The server has a copy from $day: $sum.") }
+}
+
+/// The day and the time of `secs`, in seconds since 1970, by this computer's clock; "" for none.
+pub fn when_words(secs: u64) -> str needs { std.sys.Clock } {
+    if secs == 0 || secs > 10_000_000_000 { return "" }
+    let told = try std.time.local(std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000 })
+    let .Ok(at) = told else { return "" }
+    "${at.date.year}-${two(at.date.month.to_u64())}-${two(at.date.day.to_u64())} ${two(at.time.hour.to_u64())}:${two(at.time.minute.to_u64())}"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Why the server did not do what it was asked, in words.
+priv fn cloud_why(code: u64, l: Lang) -> str {
+    if code >= 300 && code < 400 { return t(l, "服务器要求换一个地址，请在设置里填最终的地址（例如 https 开头的）", "The server points to another address. Enter that one in the settings, such as the one with https") }
+    if code == 404 || code == 409 { return t(l, "服务器上没有这个同步文件夹", "The server has no such backup folder") }
+    if code == 405 || code == 501 { return t(l, "服务器不支持写入", "The server does not take files") }
+    if code == 507 { return t(l, "服务器的空间不够了", "The server is out of space") }
+    server_words("WebDAV HTTP $code", l)
+}
+
+priv fn cloud_failed(mut s: State, why: str) {
+    let saving = s.cloud.step != .Get
+    s.cloud = Cloud {}
+    say_failed(mut s, if saving { t(s.lang, "没有备份成：$why", "Not backed up: $why") } else { t(s.lang, "没有恢复成：$why", "Not restored: $why") })
+}
+
+pub fn take_cloud(mut s: State, msg: CloudMsg) {
+    match msg {
+        .Dir(d) => {
+            s.webdav.dir = d.clone()
+            sync_anew(mut s)
+        }
+        .Save => if portable(s.loved).is_empty() && portable_lists(s.mine).is_empty() {
+            say_failed(mut s, t(s.lang, "没有可以备份的歌曲。电脑里的本地歌曲不备份。", "Nothing to back up. Songs on this computer's disk are not."))
+        } else { cloud_begin(mut s, .Look) }
+        // The question held the server and the folder it was about.
+        .Replace => if s.cloud.step == .None && !s.cloud.root.is_empty() { s.cloud.step = .Put }
+        .Load => cloud_begin(mut s, .Get)
+        .Auto(on) => {
+            s.webdav.sync = on
+            s.sync.soon = on
+            s.sync.why = ""
+        }
+        .Now => if !sync_busy(s) {
+            s.sync.soon = true
+            s.sync.loud = true
+        }
+    }
+}
+
+priv fn cloud_begin(mut s: State, step: CloudStep) {
+    if cloud_busy(s) || !configured(s.webdav) { return }
+    let .Some(root) = cloud_root(s.webdav) else {
+        return say_failed(mut s, t(s.lang, "同步文件夹要在上面那个服务器上。", "The backup folder must be on the server above."))
+    }
+    s.cloud = Cloud { step, to: s.webdav.clone(), root: "$root/$CLOUD_DIR" }
+}
+
+/// Goes on with what is done on the server: sends the next request, or takes the answer. `dir` is the folder of the settings. True when that changed what shows.
+pub fn cloud_tick(mut s: State, dir: str) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Clock } {
+    let step = s.cloud.step
+    if step == .None { return false }
+    if step == .Ask {
+        if s.layers.dialog.open { return false }
+        s.cloud.step = .None
+        open_question(mut s, .OverCloud)
+        return true
+    }
+    if !s.cloud.sent {
+        // One request to the server runs at a time.
+        if sync_asks(s) { return false }
+        cloud_send(mut s, dir)
+        return true
+    }
+    let code: u64 = match lxsdk.poll_dav() {
+        .Pending => return false
+        .Failed { message } => {
+            cloud_clean(dir)
+            cloud_failed(mut s, server_words(message, s.lang))
+            return true
+        }
+        .Status { code } => code
+    }
+    s.cloud.sent = false
+    let good = code >= 200 && code < 300
+    let text = ""
+    if good && (step == .Look || step == .Get) {
+        let body: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, CLOUD_IN))
+        text = body ?? ""
+    }
+    cloud_clean(dir)
+    match step {
+        .Look => if good {
+            s.cloud.found = found_words(text, s.lang)
+            s.cloud.step = .Ask
+        } else if code == 404 || code == 409 { s.cloud.step = .Make } else { cloud_failed(mut s, cloud_why(code, s.lang)) }
+        // 405: the folder is there.
+        .Make => if good || code == 405 { s.cloud.step = .Put } else { cloud_failed(mut s, cloud_why(code, s.lang)) }
+        .Put => if good {
+            s.cloud = Cloud {}
+            say(mut s, t(s.lang, "已备份到网盘：${own_sum(s)}", "Backed up: ${own_sum(s)}"))
+        } else { cloud_failed(mut s, cloud_why(code, s.lang)) }
+        .Get => if good { cloud_came(mut s, text) } else {
+            cloud_failed(mut s, if code == 404 || code == 409 { t(s.lang, "网盘里没有备份", "The server has no copy") } else { cloud_why(code, s.lang) })
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn cloud_send(mut s: State, dir: str) needs { lxsdk.Native, std.sys.Fs, std.sys.Clock } {
+    let (to, file) = (s.cloud.to.clone(), "${s.cloud.root}/$CLOUD_FILE")
+    let went = match s.cloud.step {
+        .Make => lxsdk.begin_dav(.MakeFolder, url_of(to, "${s.cloud.root}/"), dir, CLOUD_IN)
+        .Put => write_json(std.path.join(dir, CLOUD_OUT), cloud_copy(s, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())) && lxsdk.begin_dav(.Put, url_of(to, file), dir, CLOUD_OUT)
+        _ => lxsdk.begin_dav(.Get, url_of(to, file), dir, CLOUD_IN)
+    }
+    if went {
+        s.cloud.sent = true
+    } else {
+        cloud_clean(dir)
+        cloud_failed(mut s, t(s.lang, "请求没有开始，请检查地址后再试", "The request did not start. Check the address and try again"))
+    }
+}
+
+/// A copy was read to bring it back.
+priv fn cloud_came(mut s: State, text: str) {
+    let .Some(doc) = cloud_read(text) else { return cloud_failed(mut s, t(s.lang, "网盘里的备份读不了", "The copy on the server can't be read")) }
+    if cloud_later(doc) { return cloud_failed(mut s, t(s.lang, "这份备份来自更新的版本，请先更新 BloodLX", "The copy is from a later version. Update BloodLX first")) }
+    s.cloud = Cloud {}
+    let got = cloud_merge(mut s, doc)
+    let lists = if got.lists == 1 { "1 playlist" } else { "${got.lists} playlists" }
+    say(mut s, if got == (CloudGot {}) { t(s.lang, "备份里的歌曲和歌单这里都有了。", "Everything in the copy is here already.") }
+        else { t(s.lang, "已从网盘恢复：新加 ${got.songs} 首歌曲、${got.lists} 个歌单", "Restored: ${songs_of(got.songs, .En)} and $lists added") })
+}
+
+/// Deletes the files of the last request.
+priv fn cloud_clean(dir: str) needs { std.sys.Fs } {
+    for name in [CLOUD_IN, CLOUD_OUT] { let _ = try std.sys.Fs.remove(std.path.join(dir, name)) }
+}
+
+/// Ends the request on its way as the app closes: its curl would go on alone, and leave the file it read its address from, with the login in it.
+pub fn cloud_end(mut s: State, dir: str) needs { lxsdk.Native, playback.Native, std.sys.Fs } {
+    if !s.cloud.sent { return }
+    lxsdk.stop_dav()
+    for _ in 0..100 { if lxsdk.poll_dav() is .Pending { playback.sleep_ms(10) } }
+    cloud_clean(dir)
+    s.cloud = Cloud {}
+}

@@ -1,0 +1,469 @@
+/// The liked songs and the playlists kept the same on all of the user's computers, by way of the WebDAV server. Each computer writes one file there, its
+/// ledger (ledger.blood), and reads those of the others: no two write the same file, so a server needs no locks and no conditions. A round lists the
+/// files, reads those that changed, makes the lists here as all of them together say, and writes its own when that changed.
+namespace bloodlx
+
+/// The folders the ledgers lie in, each made when it is missing, in the folder CLOUD_DIR.
+const SYNC_DIRS: [str; 3] = ["", "/v1", "/v1/devices"]
+
+/// The form of the ledger this version writes, and the newest it reads.
+const SYNC_FORM: i64 = 1
+
+/// How long after a start, after a change and after a round the next one begins, in ns.
+const SYNC_START: u64 = 5_000_000_000
+const SYNC_REST: u64 = 30_000_000_000
+const SYNC_EVERY: u64 = 900_000_000_000
+
+/// A ledger is written anew after 30 days without a change, in milliseconds, and one that is older than 170 days is not read: whoever wrote it is gone, and
+/// what was taken out since is forgotten soon after (GONE_KEPT).
+const SYNC_RENEW: u64 = 2_592_000_000
+const SYNC_OLD: u64 = 14_688_000_000
+
+/// How many lists from before something was taken out are kept in the folder of the settings.
+const SYNC_SNAPS: u64 = 5
+
+/// What a round does now.
+@derive(Copy, Eq)
+pub enum SyncStep {
+    None
+    /// Lists the ledgers; makes the folder with this number; reads the next ledger.
+    List
+    Make(u64)
+    Get
+    /// All is read, and waits for a moment when no question or menu is open and no songs are ticked: those go by the places of the lists.
+    Settle
+    /// The user is asked whether many songs are to go.
+    Ask
+    /// Writes this computer's ledger.
+    Put
+}
+
+/// A file on the server, and what its content is known by: another one, another tag. "" when the server tells nothing.
+@derive(Eq)
+pub struct DavFile {
+    pub name: str
+    pub tag: str
+}
+
+pub struct Sync {
+    // Kept in sync.json.
+    pub ledger: Ledger = Ledger {}
+    /// The server and folder the ledger belongs to (sync_key), and whether this computer's lists have joined those there.
+    pub server: str = ""
+    pub joined: bool = false
+    /// Whether the ledger has something its file on the server lacks.
+    pub dirty: bool = false
+    /// The tag of this computer's file there, "" until it was listed once; when it was written, in milliseconds since 1970, which tells it from
+    /// what somebody else wrote in its place.
+    pub own_tag: str = ""
+    pub sent_at: u64 = 0
+    /// The tags of the files that were read.
+    pub seen: Vec<DavFile> = Vec.new()
+    /// The number of the next list kept from before (SYNC_SNAPS), and when the last round ended that changed something, in seconds.
+    pub snap: u64 = 0
+    pub done: u64 = 0
+
+    // The round that runs.
+    pub step: SyncStep = .None
+    pub sent: bool = false
+    pub to: Webdav = Webdav {}
+    pub root: str = ""
+    /// The files to read, and how many of them were; what they said, and their tags.
+    pub files: Vec<DavFile> = Vec.new()
+    pub at: u64 = 0
+    pub came: Ledger = Ledger {}
+    pub got: Vec<DavFile> = Vec.new()
+    /// Whether the user wants the songs to go that the question is about.
+    pub drop: bool = false
+    /// Whether the user asked for this round, and is told how it ends.
+    pub loud: bool = false
+
+    /// When the next round begins; whether that is now, or soon, as something changed; whether sync.json lacks something.
+    pub due: Option<u64> = .None
+    pub soon: bool = false
+    pub poke: bool = false
+    pub unsaved: bool = false
+    /// Why the last round failed, and when one went well, in words.
+    pub why: str = ""
+    pub told: str = ""
+}
+
+pub fn sync_busy(s: State) -> bool { s.sync.step != .None }
+
+/// The server's address, login or folder was typed in: a round begins once that has rested for a moment.
+pub fn sync_anew(mut s: State) {
+    s.sync.due = .None
+    s.sync.poke = true
+    s.sync.why = ""
+}
+
+/// Whether a round has the one request to the server that can run at a time.
+pub fn sync_asks(s: State) -> bool { !(s.sync.step is .None || s.sync.step is .Settle || s.sync.step is .Ask) }
+
+/// What a server, a user of it and a folder are known by.
+priv fn sync_key(w: Webdav, root: str) -> str { "${w.user} ${lower_ascii(after_last(host_of(w.url), 64))}$root" }
+
+priv fn sync_file(dir: str) -> str { std.path.join(dir, "sync.json") }
+
+// ---- The file on this computer ----
+
+/// Writes what is kept across runs. It goes to the disk after config.json, never before: a song that came and is only in the ledger would look like one
+/// that the user took out.
+pub fn save_sync(path: str, s: State) -> bool needs { std.sys.Fs } {
+    let y = s.sync
+    let seen: Vec<str> = Vec.new()
+    for f in y.seen { seen.push("{\"name\":${lxsdk.json_string(f.name)},\"tag\":${lxsdk.json_string(f.tag)}}") }
+    write_json(path, "{\"form\":$SYNC_FORM,\"device\":${lxsdk.json_string(y.ledger.device)},\"clock\":${y.ledger.clock},\"server\":${lxsdk.json_string(y.server)},\"joined\":${y.joined},\"dirty\":${y.dirty},\"own_tag\":${lxsdk.json_string(y.own_tag)},\"sent_at\":${y.sent_at},\"snap\":${y.snap},\"done\":${y.done},\"seen\":[${std.text.join(seen, ",")}],\"books\":[${books_json(y.ledger.books)}]}")
+}
+
+/// Reads it. Without one, or with one that cannot be read, the next round joins anew. So it does when the settings were not read: the lists are empty
+/// then, and not because the user emptied them.
+pub fn load_sync(path: str, mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let body: Option<str> = try std.sys.Fs.read_text(path)
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(std.bytes.of_str(body ?? ""), 64)
+    let .Some(doc) = read else { return }
+    if int_of(doc, "form") != .Some(SYNC_FORM) { return }
+    s.sync.ledger = Ledger { device: lxsdk.text_of(doc, "device"), clock: time_of(doc, "clock") ?? 0, books: books_of(doc) }
+    s.sync.server = lxsdk.text_of(doc, "server")
+    s.sync.joined = s.config_read && !s.sync.ledger.device.is_empty() && (bool_of(doc, "joined") ?? false)
+    s.sync.dirty = bool_of(doc, "dirty") ?? true
+    s.sync.own_tag = lxsdk.text_of(doc, "own_tag")
+    s.sync.sent_at = time_of(doc, "sent_at") ?? 0
+    s.sync.snap = time_of(doc, "snap") ?? 0
+    s.sync.done = time_of(doc, "done") ?? 0
+    s.sync.told = when_words(s.sync.done)
+    for x in items(doc, "seen") { s.sync.seen.push(DavFile { name: lxsdk.text_of(x, "name"), tag: lxsdk.text_of(x, "tag") }) }
+}
+
+/// Writes down what changed in the lists, before the settings are saved.
+pub fn sync_note(mut s: State) needs { std.sys.Clock } {
+    if !s.webdav.sync || !s.sync.joined || s.config_off { return }
+    let l = std.mem.replace(mut s.sync.ledger, Ledger {})
+    let changed = stamp(mut s, mut l, wall_ms(), false)
+    s.sync.ledger = l
+    if !changed { return }
+    s.sync.dirty = true
+    s.sync.poke = true
+    s.sync.unsaved = true
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64() }
+
+// ---- The files on the server ----
+
+/// The files of a folder's PROPFIND answer with their tags: what the server calls their content, when they changed and how long they are.
+pub fn dav_files(xml: str) -> Vec<DavFile> {
+    let out: Vec<DavFile> = Vec.new()
+    let (href, tag) = ("", "")
+    for piece in "$xml<response>".split("<") {
+        let name = local_name(piece)
+        if name == "response" {
+            if !href.is_empty() && !href.ends_with("/") { out.push(DavFile { name: name_of(href), tag: tag.trim().clone() }) }
+            href = ""
+            tag = ""
+        } else if name == "href" && href.is_empty() {
+            href = server_path(xml_text(text_after(piece)))
+        } else if name == "getetag" || name == "getlastmodified" || name == "getcontentlength" { tag = "$tag ${text_after(piece)}" }
+    }
+    out
+}
+
+/// Whether a file is a ledger, by its name: one that BloodLX gives, as it goes into an address.
+priv fn is_ledger(name: str) -> bool {
+    if !name.ends_with(".json") || name.len() < 6 { return false }
+    for i in 0..name.len() - 5 { if !is_unreserved(name.byte(i)) || name.byte(i) == 46 { return false } }
+    true
+}
+
+/// This computer's ledger as the others read it, written at `at`, in milliseconds since 1970.
+pub fn sync_copy(s: State, at: u64) -> str { "{\"app\":\"bloodlx\",\"form\":$SYNC_FORM,\"at\":$at,\"books\":[${books_json(s.sync.ledger.books)}]}" }
+
+// ---- A round ----
+
+/// Ends the round that runs, which failed.
+priv fn sync_failed(mut s: State, why: str, now: u64) {
+    if s.sync.loud { say_failed(mut s, t(s.lang, "没有同步成：$why", "Not synced: $why")) }
+    s.sync.why = why.clone()
+    sync_over(mut s, now)
+}
+
+priv fn sync_over(mut s: State, now: u64) {
+    s.sync.step = .None
+    s.sync.sent = false
+    s.sync.files = Vec.new()
+    s.sync.got = Vec.new()
+    s.sync.came = Ledger {}
+    s.sync.loud = false
+    s.sync.due = .Some(now + SYNC_EVERY)
+}
+
+/// Goes on with the sync: begins a round when it is time, sends its next request, or takes the answer. `dir` is the folder of the settings, `now` the
+/// window's clock. True when that changed what shows.
+pub fn sync_tick(mut s: State, dir: str, now: u64) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let on = s.webdav.sync && configured(s.webdav)
+    match s.sync.step {
+        .None => {
+            if !on {
+                s.sync.due = .None
+                s.sync.soon = false
+                return false
+            }
+            let due = s.sync.due ?? now + SYNC_START
+            // A change does not put off the round that an earlier one asked for.
+            if s.sync.poke { due = std.num.min(due, now + SYNC_REST) }
+            if s.sync.soon { due = now }
+            s.sync.poke = false
+            s.sync.due = .Some(due)
+            if now < due || cloud_busy(s) { return false }
+            s.sync.soon = false
+            sync_begin(mut s, now)
+            return true
+        }
+        .Settle => {
+            if !on {
+                sync_over(mut s, now)
+                return true
+            }
+            if s.layers.dialog.open || s.layers.menu is .Some(_) || s.marks.on { return false }
+            sync_settle(mut s, dir, now, false)
+            return true
+        }
+        .Ask => {
+            // Whatever shuts the question but its own button keeps the songs.
+            if s.layers.dialog.open { return false }
+            if !on { sync_over(mut s, now) } else { sync_settle(mut s, dir, now, true) }
+            return true
+        }
+        _ => {}
+    }
+    if !s.sync.sent {
+        // One request to the server runs at a time.
+        if s.cloud.sent { return false }
+        if !on { sync_over(mut s, now) } else { sync_send(mut s, dir, now) }
+        return true
+    }
+    let code: u64 = match lxsdk.poll_dav() {
+        .Pending => return false
+        .Failed { message } => {
+            if s.sync.step == .Put { s.sync.dirty = true }
+            cloud_clean(dir)
+            sync_failed(mut s, server_words(message, s.lang), now)
+            return true
+        }
+        .Status { code } => code
+    }
+    s.sync.sent = false
+    let text = ""
+    if code >= 200 && code < 300 && (s.sync.step is .List || s.sync.step is .Get) {
+        let body: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, CLOUD_IN))
+        text = body ?? ""
+    }
+    cloud_clean(dir)
+    sync_answer(mut s, dir, now, code, text)
+    true
+}
+
+priv fn sync_begin(mut s: State, now: u64) needs { std.sys.Random } {
+    let .Some(root) = cloud_root(s.webdav) else { return sync_failed(mut s, t(s.lang, "同步文件夹要在上面那个服务器上", "the backup folder must be on the server above"), now) }
+    if s.config_off { return sync_failed(mut s, t(s.lang, "设置文件读不了，这次不同步", "the settings could not be read, so nothing is synced this time"), now) }
+    if s.sync.ledger.device.is_empty() {
+        let .Ok(bytes) = try std.sys.Random.bytes(8) else { return sync_failed(mut s, t(s.lang, "系统没有给出随机数", "the system gave no random number"), now) }
+        s.sync.ledger.device = std.enc.hex_str(bytes)
+    }
+    s.sync.to = s.webdav.clone()
+    s.sync.root = "$root/$CLOUD_DIR"
+    s.sync.at = 0
+    s.sync.drop = false
+    s.sync.step = .List
+}
+
+priv fn sync_send(mut s: State, dir: str, now: u64) needs { lxsdk.Native, std.sys.Fs, std.sys.Clock } {
+    let (to, folder) = (s.sync.to.clone(), "${s.sync.root}${SYNC_DIRS[2]}/")
+    let went = match s.sync.step {
+        .Make(k) => lxsdk.begin_dav(.MakeFolder, url_of(to, "${s.sync.root}${SYNC_DIRS[k]}/"), dir, CLOUD_IN)
+        .Get => lxsdk.begin_dav(.Get, url_of(to, "$folder${s.sync.files[s.sync.at].name}"), dir, CLOUD_IN)
+        .Put => sync_put(mut s, dir)
+        _ => lxsdk.begin_dav(.List, url_of(to, folder), dir, CLOUD_IN)
+    }
+    if went {
+        s.sync.sent = true
+        return
+    }
+    if s.sync.step == .Put { s.sync.dirty = true }
+    cloud_clean(dir)
+    sync_failed(mut s, t(s.lang, "请求没有开始，请检查地址", "the request did not start. Check the address"), now)
+}
+
+/// Sends this computer's ledger. What changes from here on is for the next time.
+priv fn sync_put(mut s: State, dir: str) -> bool needs { lxsdk.Native, std.sys.Fs, std.sys.Clock } {
+    s.sync.sent_at = wall_ms()
+    s.sync.dirty = false
+    write_json(std.path.join(dir, CLOUD_OUT), sync_copy(s, s.sync.sent_at))
+        && lxsdk.begin_dav(.Put, url_of(s.sync.to, "${s.sync.root}${SYNC_DIRS[2]}/${s.sync.ledger.device}.json"), dir, CLOUD_OUT)
+}
+
+priv fn sync_answer(mut s: State, dir: str, now: u64, code: u64, text: str) needs { lxsdk.Native, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let good = code >= 200 && code < 300
+    match s.sync.step {
+        .List => if good {
+            if !is_listing(text) { return sync_failed(mut s, t(s.lang, "服务器返回的不是文件列表", "the server did not return a file list"), now) }
+            sync_enter(mut s)
+            sync_sort(mut s, dav_files(text))
+        } else if code == 404 || code == 409 { s.sync.step = .Make(0) } else { sync_failed(mut s, cloud_why(code, s.lang), now) }
+        .Make(k) => if !good && code != 405 { sync_failed(mut s, cloud_why(code, s.lang), now) } else if k + 1 < SYNC_DIRS.len() { s.sync.step = .Make(k + 1) } else {
+            sync_enter(mut s)
+            sync_sort(mut s, [])
+        }
+        // One that is gone since it was listed is no harm.
+        .Get => if !good && code != 404 { sync_failed(mut s, cloud_why(code, s.lang), now) } else {
+            if good && !sync_read(mut s, text) { return sync_failed(mut s, t(s.lang, "另一台电脑的 BloodLX 版本更新，请先更新这里的", "another computer has a later version of BloodLX. Update this one first"), now) }
+            s.sync.at += 1
+            if s.sync.at >= s.sync.files.len() { s.sync.step = .Settle }
+        }
+        .Put => if good {
+            s.sync.own_tag = ""
+            sync_done(mut s, dir, now, true)
+        } else {
+            s.sync.dirty = true
+            sync_failed(mut s, cloud_why(code, s.lang), now)
+        }
+        _ => {}
+    }
+}
+
+/// The server has answered. When it is not the one of the last time, or another folder on it, the ledger begins anew and this computer joins there.
+priv fn sync_enter(mut s: State) {
+    let key = sync_key(s.sync.to, s.sync.root)
+    if s.sync.server == key { return }
+    s.sync.server = key
+    s.sync.joined = false
+    s.sync.ledger.books = Vec.new()
+    s.sync.own_tag = ""
+    s.sync.seen = Vec.new()
+}
+
+/// Picks the files to read out of those that are there.
+priv fn sync_sort(mut s: State, there: [DavFile]) {
+    let own = "${s.sync.ledger.device}.json"
+    let mine = false
+    s.sync.files = Vec.new()
+    for f in there {
+        if !is_ledger(f.name) { continue }
+        if f.name == own {
+            mine = true
+            if s.sync.own_tag.is_empty() { s.sync.own_tag = f.tag.clone() }
+            // Somebody else wrote it, or the server tells of it in other words: what it says decides (sync_read).
+            if s.sync.own_tag == f.tag { continue }
+        } else if !f.tag.is_empty() && s.sync.seen.contains(f) { continue }
+        s.sync.files.push(f.clone())
+    }
+    if !mine { s.sync.dirty = true }
+    s.sync.step = if s.sync.files.is_empty() { .Settle } else { .Get }
+}
+
+/// Takes the ledger that was read. One that cannot be read, as it is being written just now, is read again the next time. False when a later version wrote it.
+priv fn sync_read(mut s: State, text: str) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let f = s.sync.files[s.sync.at].clone()
+    let .Some(doc) = cloud_read(text) else { return true }
+    if (int_of(doc, "form") ?? 0) > SYNC_FORM { return false }
+    let at = time_of(doc, "at") ?? 0
+    if f.name == "${s.sync.ledger.device}.json" {
+        if at == s.sync.sent_at {
+            s.sync.own_tag = f.tag
+            return true
+        }
+        // The folder of the settings was copied to another computer, and both have this name: this one takes another.
+        if (try std.sys.Random.bytes(8)) is .Ok(bytes) {
+            s.sync.ledger.device = std.enc.hex_str(bytes)
+            s.sync.own_tag = ""
+            s.sync.dirty = true
+        }
+    }
+    s.sync.got.push(f)
+    if at + SYNC_OLD >= wall_ms() { let _ = merge_books(mut s.sync.came, books_of(doc)) }
+    true
+}
+
+/// Makes the lists as all ledgers together say, and keeps that. When many songs would go the user is asked first; `asked` says that this was done.
+priv fn sync_settle(mut s: State, dir: str, now: u64, asked: bool) needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Clock } {
+    let (at, first) = (wall_ms(), !s.sync.joined)
+    let l = s.sync.ledger.clone()
+    let changed = !first && stamp(mut s, mut l, at, false)
+    if merge_books(mut l, s.sync.came.books) { changed = true }
+    if first || (asked && !s.sync.drop) { if stamp(mut s, mut l, at, true) { changed = true } }
+    let (lost, all) = to_lose(s, l)
+    if !asked && lost >= 20 && lost * 2 >= all {
+        s.sync.step = .Ask
+        return open_question(mut s, .SyncDrop(lost))
+    }
+    forget_gone(mut l, at)
+    // shortcut: no page brings these back; the file is a copy as 备份 writes it, so one put in its place on the server can be restored. upgrade when somebody needs one.
+    if lost > 0 {
+        let _ = write_json(std.path.join(dir, "sync-old-${s.sync.snap % SYNC_SNAPS}.json"), cloud_copy(s, at / 1000))
+        s.sync.snap += 1
+    }
+    let moved = apply_ledger(mut s, l)
+    s.sync.ledger = l
+    s.sync.joined = true
+    for f in s.sync.got {
+        s.sync.seen.retain(|x| x.name != f.name)
+        s.sync.seen.push(f.clone())
+    }
+    if changed { s.sync.dirty = true }
+    if changed || moved || first || !s.sync.got.is_empty() {
+        s.sync.unsaved = true
+        if !sync_save(mut s, dir) { return sync_failed(mut s, t(s.lang, "设置没有保存下来", "the settings could not be saved"), now) }
+    }
+    if s.sync.dirty || s.sync.sent_at + SYNC_RENEW < at { s.sync.step = .Put } else { sync_done(mut s, dir, now, false) }
+}
+
+/// Saves the settings, and then the ledger (save_sync).
+priv fn sync_save(mut s: State, dir: str) -> bool needs { std.sys.Fs } {
+    if !save_config(std.path.join(dir, "config.json"), s) {
+        s.config_dirty = true
+        return false
+    }
+    if s.sync.unsaved && save_sync(sync_file(dir), s) { s.sync.unsaved = false }
+    true
+}
+
+priv fn sync_done(mut s: State, dir: str, now: u64, sent: bool) needs { std.sys.Fs, std.sys.Clock } {
+    s.sync.done = wall_ms() / 1000
+    s.sync.told = when_words(s.sync.done)
+    s.sync.why = ""
+    if sent {
+        s.sync.unsaved = true
+        let _ = sync_save(mut s, dir)
+    }
+    if s.sync.loud { say(mut s, t(s.lang, "已同步", "Synced")) }
+    sync_over(mut s, now)
+}
+
+/// Ends the round on its way as the app closes, and writes this computer's ledger when it has something new: that needs nothing read before. The window is gone
+/// by now, so it takes three seconds at most. What does not get there is sent after the next start.
+pub fn sync_end(mut s: State, dir: str) needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Clock } {
+    if s.sync.sent {
+        if s.sync.step == .Put { s.sync.dirty = true }
+        lxsdk.stop_dav()
+        for _ in 0..100 { if lxsdk.poll_dav() is .Pending { playback.sleep_ms(10) } }
+        cloud_clean(dir)
+        s.sync.sent = false
+    }
+    let .Some(root) = cloud_root(s.webdav) else { return }
+    s.sync.to = s.webdav.clone()
+    s.sync.root = "$root/$CLOUD_DIR"
+    if !s.webdav.sync || !configured(s.webdav) || !s.sync.joined || !s.sync.dirty || s.config_off || s.sync.server != sync_key(s.sync.to, s.sync.root) { return }
+    let sent = false
+    if sync_put(mut s, dir) {
+        for _ in 0..300 { if lxsdk.poll_dav() is .Pending { playback.sleep_ms(10) } }
+        if lxsdk.poll_dav() is .Status { code } { sent = code >= 200 && code < 300 } else {
+            lxsdk.stop_dav()
+            for _ in 0..100 { if lxsdk.poll_dav() is .Pending { playback.sleep_ms(10) } }
+        }
+    }
+    cloud_clean(dir)
+    s.sync.dirty = !sent
+    if sent { s.sync.own_tag = "" }
+    s.sync.unsaved = true
+    let _ = sync_save(mut s, dir)
+}
