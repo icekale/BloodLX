@@ -239,20 +239,25 @@ pub fn read_again(mut s: State) {
 }
 
 /// Puts on the songs of these files what the files say: their names, singers, album and length, in every list. As in Lilt, a file without a title has the
-/// names its own name tells, and a picture inside comes before one found online. A song of a platform keeps the names it has there.
+/// names its own name tells, and a picture inside comes before one found online. What was found online by other names may be of another song: it goes, and
+/// is looked for anew. A song of a platform keeps the names it has there.
 pub fn take_tags(mut s: State, read: [(str, Option<Tags>)]) needs { std.sys.Env } {
     let at: Map<str, u64> = Map.new()
     for i in 0..read.len() { let _ = at.insert(read[i].0.clone(), i) }
     let downloads = download_folder(s.download_dir)
-    let changed = false
+    let changed: Vec<str> = Vec.new()
     every_list(mut s, |mut list: Vec<Track>| -> () {
         for i in 0..list.len() {
             if is_fetched(list[i].source) { continue }
             let .Ok(k) = try at.get(list[i].path) else { continue }
-            if read[k].1 is .Some(tags) && put_tags(mut list[i], tags, downloads) { changed = true }
+            if read[k].1 is .Some(tags) && put_tags(mut list[i], tags, downloads) { changed.push(song_key(list[i])) }
         }
     })
-    if changed && s.local.rescanned is .Some(_) { s.local.rescanned = .Some(true) }
+    if !changed.is_empty() && s.local.rescanned is .Some(_) { s.local.rescanned = .Some(true) }
+    for key in changed {
+        let _ = s.online.remove(key)
+        let _ = s.cover_looked.remove(key)
+    }
 }
 
 /// True when the song now says something else. Its length doesn't count: the player has changed it by some milliseconds when the song was played.
@@ -267,7 +272,7 @@ priv fn put_tags(mut tr: Track, tags: Tags, downloads: str) -> bool {
         tr.name = named.name
         if tr.singer.is_empty() { tr.singer = named.singer }
     }
-    if tags.picture { tr.img = "" }
+    if tags.picture || tr.name != was.name || tr.singer != was.singer { tr.img = "" }
     let changed = tr != was
     if tags.ms > 0 { tr.interval_ms = tags.ms }
     changed
