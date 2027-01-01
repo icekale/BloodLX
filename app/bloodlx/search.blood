@@ -10,7 +10,7 @@ pub fn platform_id_at(i: u64) -> str {
 priv fn lookup_platform(s: State) -> str { if has_extras(s.platform_id) { s.platform_id.clone() } else { "kw" } }
 
 /// Asks for the words of the song on screen, when it has none of its own (refresh_lyric) and no online lyric is known for it yet: by its id where its
-/// platform has words, else by a search for its names, whose matching song poll_online then asks for its words. False when nothing started, and the
+/// platform has words, else by a search for its names, whose matching song words_came then asks for its words. False when nothing started, and the
 /// next message tries again.
 pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     let key = s.lrc_key.clone()
@@ -30,13 +30,20 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     if !began { return false }
     s.job = if own { 4 } else { 3 }
     s.job_platform = platform
-    s.online_job = key
+    s.extras_for = track
     true
+}
+
+/// A song starts: what a request that failed left out is asked for anew, as the net may be there again. Within one play it is not, which would be a
+/// request after the other while the net is away.
+pub fn ask_again(mut s: State, key: str) {
+    if !s.extras_failed.remove(key) { return }
+    if s.online.lookup(key) is .Some(o) && o.lines.is_empty() { let _ = s.online.remove(key) }
+    let _ = s.cover_looked.remove(key)
 }
 
 /// The song that plays, when its cover is to be looked for online: it has none that can be shown (cover_of), and was not looked for in this run.
 /// A WebDAV song's name stays on the server.
-/// shortcut: a failed request counts as looked for, so the song is not tried again before the next run, upgrade when retries back off.
 priv fn coverless(s: State) -> Option<Track> {
     let .Some(tr) = s.queue.current() else { return .None }
     let (key, img) = (song_key(tr), cover_of(tr))
@@ -58,7 +65,7 @@ pub fn begin_online_cover(mut s: State) -> bool needs { lxsdk.Native } {
     if !began { return false }
     s.job = if own { 6 } else { 5 }
     s.job_platform = platform
-    s.cover_job = song_key(tr)
+    s.extras_for = tr
     true
 }
 
@@ -70,26 +77,27 @@ pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
     if s.job == 12 { return poll_want(mut s) }
     if s.net.halted { return drop_stopped(mut s) }
     if s.job >= 8 { return poll_sources(mut s) }
-    if s.job >= 5 { return poll_cover(mut s) }
-    poll_online(mut s)
+    if s.job == 6 { return poll_cover(mut s) }
+    let reply = lxsdk.poll(s.job_platform)
+    if s.job == 5 { covers_came(mut s, reply) } else { words_came(mut s, reply) }
 }
 
 /// The reply to the background request for a song's online lyric. The first hit that matches the song has its lyric asked for
 /// next, and that lyric is kept for the song the search was for; it shows when that song is still on screen. True when there is
 /// nothing left to wait for.
-priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
-    let key = s.online_job.clone()
-    match lxsdk.poll(s.job_platform) {
+priv fn words_came(mut s: State, reply: lxsdk.Reply) -> bool needs { lxsdk.Native } {
+    // It may be for a song that is no longer in the queue.
+    let key = song_key(s.extras_for)
+    match reply {
         .Pending => return false
         .Songs { list } => {
-            let hit: Option<u64> = if track_at(s.queue.tracks, key) is .Some(tr) { first_match(tr, list) } else { .None }
-            match hit {
+            match first_match(s.extras_for, list) {
                 .Some(i) => {
                     if lxsdk.begin_lyric(list[i].clone()) {
                         s.job = 4
                         return false
                     }
-                    // shortcut: a lyric request that cannot start is kept as no lyric for the session, as a failed one is; upgrade when retries back off.
+                    let _ = s.extras_failed.insert(key.clone())
                     show_online_lyric(mut s, key.clone(), OnlineLyric { lines: Vec.new(), note: t(s.lang, "在线歌词没有开始取。", "The online lyric did not start.") })
                 }
                 .None => show_online_lyric(mut s, key.clone(), OnlineLyric { lines: Vec.new(), note: t(s.lang, "${platform_label(s.job_platform.clone(), s.lang)}没有找到同名同歌手的歌曲。", "No song with the same name and singer was found on ${platform_label(s.job_platform.clone(), s.lang)}.") })
@@ -101,8 +109,9 @@ priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
             show_online_lyric(mut s, key.clone(), OnlineLyric { lines: lines, note: note })
         }
         .Failed { message } => {
-            // shortcut: a failed request is kept as no lyric for the session, so the song is not tried again; upgrade when retries back off.
-            let note = if s.job == 3 { t(s.lang, "在线搜索失败：${message}", "Online search failed: ${message}") } else { t(s.lang, "在线歌词失败：${message}", "Online lyric failed: ${message}") }
+            let _ = s.extras_failed.insert(key.clone())
+            let why = net_words(message, s.lang)
+            let note = if s.job == 3 { t(s.lang, "在线搜索失败：$why", "Online search failed: $why") } else { t(s.lang, "在线歌词失败：$why", "Online lyric failed: $why") }
             show_online_lyric(mut s, key.clone(), OnlineLyric { lines: Vec.new(), note: note })
         }
     }
@@ -110,32 +119,38 @@ priv fn poll_online(mut s: State) -> bool needs { lxsdk.Native } {
     true
 }
 
-/// The reply to the request for a cover's address: the hits of the search (job 5), or the address (job 6). True when there is nothing left to wait for.
-priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
-    let key = s.cover_job.clone()
+/// The hits of the search for a cover (job 5): the first that matches the song has its address, or is asked for it next. True when there is nothing left
+/// to wait for.
+priv fn covers_came(mut s: State, reply: lxsdk.Reply) -> bool needs { lxsdk.Native } {
     let img = ""
-    if s.job == 5 {
-        match lxsdk.poll(s.job_platform) {
-            .Pending => return false
-            .Songs { list } => if track_at(s.queue.tracks, key) is .Some(tr) && first_match(tr, list) is .Some(i) {
-                img = list[i].img.clone()
-                // Not every platform's hits bring it.
-                if img.is_empty() && lxsdk.begin_picture(list[i].clone()) {
-                    s.job = 6
-                    return false
-                }
+    match reply {
+        .Pending => return false
+        .Songs { list } => if first_match(s.extras_for, list) is .Some(i) {
+            img = list[i].img.clone()
+            // Not every platform's hits bring it.
+            if img.is_empty() && lxsdk.begin_picture(list[i].clone()) {
+                s.job = 6
+                return false
             }
-            _ => {}
         }
-    } else {
-        match lxsdk.poll_text() {
-            .Pending => return false
-            .Text { text } => img = text
-            .Failed { message } => {}
-        }
+        .Lyrics { lyric } => {}
+        .Failed { message } => { let _ = s.extras_failed.insert(song_key(s.extras_for)) }
     }
     s.job = 0
-    keep_cover(mut s, key, img)
+    keep_cover(mut s, song_key(s.extras_for), img)
+    true
+}
+
+/// The reply to the request for the address of a cover (job 6). True when there is nothing left to wait for.
+priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
+    let img = ""
+    match lxsdk.poll_text() {
+        .Pending => return false
+        .Text { text } => img = text
+        .Failed { message } => { let _ = s.extras_failed.insert(song_key(s.extras_for)) }
+    }
+    s.job = 0
+    keep_cover(mut s, song_key(s.extras_for), img)
     true
 }
 
