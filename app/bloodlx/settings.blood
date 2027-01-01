@@ -35,11 +35,14 @@ pub enum PrefsMsg {
     /// Something was typed in the password's field.
     Secret(Typed)
     ToggleFlow
-    /// The sidebar's plain ground, in place of the system's material.
-    Solid(bool)
+    /// What the sidebar stands on: 0 the system's material, 1 acrylic, 2 a plain ground.
+    Side(u64)
     Wave(bool)
     /// The quality of new downloads, one of quality_at; "" goes with the preferred ones.
     DownloadQuality(str)
+    Fades(bool)
+    /// Closing the window hides it in the tray, or ends the app.
+    ToTray(bool)
     PickDownloadDir
     /// No music folder any more: the local page shows only the files opened.
     DropMusicDir
@@ -98,9 +101,14 @@ pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
             s.prefs.secret = f
         }
         .ToggleFlow => s.flow = !s.flow
-        .Solid(on) => s.solid = on
+        .Side(i) => {
+            s.acrylic = i == 1
+            s.solid = i == 2
+        }
         .Wave(on) => s.wave = on
         .DownloadQuality(q) => s.download_quality = q.clone()
+        .Fades(on) => s.fades = on
+        .ToTray(on) => s.to_tray = on
         .DropMusicDir => {
             s.music_dir = ""
             set_library(mut s, Vec.new())
@@ -287,8 +295,11 @@ priv fn look_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             rule(mut v, c, "rule-side")
             let side = t(s.lang, "侧边栏材质", "Sidebar material")
             setting(mut v, c, "side", side, "") { mut v =>
-                let sheer = if std.os.target() is .MacOs { t(s.lang, "系统材质", "System") } else { "Mica" }
-                segments(s, mut v, c, "pick", [sheer, t(s.lang, "纯色", "Solid")], if s.solid { 1 } else { 0 }, |i: u64| -> Msg { .Prefs(.Solid(i == 1)) })
+                let solid = t(s.lang, "纯色", "Solid")
+                let names: Vec<str> = if std.os.target() is .MacOs { [t(s.lang, "系统材质", "System"), solid] } else { ["Mica", t(s.lang, "亚克力", "Acrylic"), solid] }
+                let last = names.len() - 1
+                let on: u64 = if s.solid { last } else if s.acrylic { 1 } else { 0 }
+                segments(s, mut v, c, "pick", names, on, |i: u64| -> Msg { .Prefs(.Side(if i == last { 2 } else { i })) })
             }
             v.describe(0u8, side)
         }
@@ -355,6 +366,8 @@ priv fn play_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             }
             select(s, mut v, c, "pick", saved, names, on, |i: u64| -> Msg { .Prefs(.DownloadQuality(if i == 0 { "" } else { quality_at(i - 1) })) })
         }
+        rule(mut v, c, "rule-fade")
+        switch_row(s, mut v, c, "fade", t(s.lang, "播放操作淡入淡出", "Fade on play and pause"), "", s.fades, .Prefs(.Fades(!s.fades)))
         rule(mut v, c, "rule-exclusive")
         // Only Windows has it.
         if std.os.target() is .Windows {
@@ -681,6 +694,12 @@ priv fn key_row(mut v: ui.View<Msg>, c: Palette, i: u64, label: str, about: str,
 
 priv fn about_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     group(mut v, c, "about", t(s.lang, "应用与更新", "App and updates")) { mut v =>
+        // Without the icon a hidden window has no way back, so closing it always ends the app.
+        if s.tray {
+            let hides = t(s.lang, "关闭主窗口时最小化到托盘", "Hide in the tray when the window is closed")
+            switch_row(s, mut v, c, "tray", hides, "", s.to_tray, .Prefs(.ToTray(!s.to_tray)))
+            rule(mut v, c, "rule-version")
+        }
         setting(mut v, c, "version", t(s.lang, "当前版本 $VERSION", "Version $VERSION"), t(s.lang, "BloodLX 不会自己更新", "BloodLX does not update itself")) { mut v =>
             link_button(s, mut v, c, "releases", t(s.lang, "查看新版本", "New versions"), .Prefs(.OpenSite("/releases")))
         }

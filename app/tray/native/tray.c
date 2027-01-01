@@ -16,6 +16,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,7 +39,9 @@
 
 static BOOL english = FALSE;
 static BOOL added = FALSE;
+static BOOL hides = TRUE;
 static BOOL quitting = FALSE;
+static BOOL acrylic = FALSE;
 static HWND main_hwnd = NULL;
 static WNDPROC prev_proc = NULL;
 static UINT taskbar_created = 0u;
@@ -159,6 +162,12 @@ static void edge_move(HWND hwnd) {
     SetWindowPos(hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+/* Mica takes on the colours of the desktop picture, acrylic blurs whatever lies behind the window. */
+static void lay_material(HWND hwnd) {
+    int kind = acrylic ? DWMSBT_TRANSIENTWINDOW : DWMSBT_MAINWINDOW;
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind, sizeof kind);
+}
+
 static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCHITTEST) {
         /* The window has no title bar, but the toolkit still calls its top strip one, and a press there would never reach the app. The app
@@ -189,8 +198,8 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         /* The shell restarted and took the icon with it. */
         (void)tray_icon_add();
     }
-    if (msg == WM_CLOSE && added && !quitting) {
-        /* The close button hides the window; the icon brings it back, and the music plays on.
+    if (msg == WM_CLOSE && added && hides && !quitting) {
+        /* The close button hides the window, unless the settings say that it ends the app; the icon brings it back, and the music plays on.
          * shortcut: "added" means the shell took the icon, not that the user keeps it visible; a hidden icon is still one click away in the overflow, upgrade with a check on its visibility. */
         ShowWindow(hwnd, SW_HIDE);
         return 0;
@@ -225,7 +234,10 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             default: break;
         }
     }
-    return CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
+    LRESULT answer = CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
+    /* The toolkit knows Mica only, and lays it again in these three. */
+    if (acrylic && (msg == WM_NCACTIVATE || msg == WM_ACTIVATE || msg == WM_SETTINGCHANGE)) lay_material(hwnd);
+    return answer;
 }
 
 /* Called at start. With another copy open, shows its window, gives it these paths (UTF-8, each with a 0 byte after it) and answers 1: this
@@ -274,6 +286,12 @@ uint32_t bl_tray_glass(void) {
     return version && version(&v) == 0 && v.dwBuildNumber >= 22621u ? 1u : 0u;
 }
 
+/* Lays acrylic behind the window in place of Mica, or Mica again. */
+void bl_tray_set_acrylic(uint32_t on) {
+    acrylic = on != 0u;
+    if (main_hwnd) lay_material(main_hwnd);
+}
+
 /* The left button went down on a place that moves the window: moves it with the pointer, as a press on a title bar does, and the second press
  * of a double click fills the screen or goes back. The presses are counted here, as the toolkit starts over when the system moves the window. */
 void bl_tray_drag(void) {
@@ -307,6 +325,10 @@ void bl_tray_set_english(uint32_t en) {
     english = en != 0u;
 }
 
+void bl_tray_set_hides(uint32_t on) {
+    hides = on != 0u;
+}
+
 uint64_t bl_tray_paths_len(void) {
     return paths_len;
 }
@@ -334,12 +356,20 @@ uint32_t bl_tray_glass(void) {
     return 0u;
 }
 
+void bl_tray_set_acrylic(uint32_t on) {
+    (void)on;
+}
+
 void bl_tray_drag(void) {}
 
 void bl_tray_remove(void) {}
 
 void bl_tray_set_english(uint32_t en) {
     (void)en;
+}
+
+void bl_tray_set_hides(uint32_t on) {
+    (void)on;
 }
 
 uint64_t bl_tray_paths_len(void) {

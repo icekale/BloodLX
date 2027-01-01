@@ -792,7 +792,14 @@ test "the sidebar's material is a choice where the system has one, and the plain
     let w = settings_window(mut s, WINDOW_W, WHOLE_H)
     assert w.a11y.speak(node_at("look/card/side")).contains("Sidebar material")
     assert w.a11y.speak(node_at("look/card/side/pick")).contains("Mica, checked") && see_through(s)
-    s.solid = true
+    provide { playback.Native } {
+        update(mut s, .Prefs(.Side(1)))
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        assert w.a11y.speak(node_at("look/card/side/pick")).contains("Acrylic, checked") && see_through(s)
+        update(mut s, .Prefs(.Side(2)))
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        assert w.a11y.speak(node_at("look/card/side/pick")).contains("Solid, checked") && !s.acrylic
+    }
     assert !see_through(s) && side_ground(s, c) == c.gray(3)
 }
 
@@ -812,14 +819,45 @@ test "the quality of downloads goes with the preferred ones until one is chosen"
     }
 }
 
+test "the fade of pausing and playing on has a switch below the download quality, on until it is turned off" {
+    provide { playback.Native } {
+        let s = all_settings()
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        let above: f32 = 0.0
+        for row in ["download", "fade", "next"] {
+            let .Some(r) = w.rect_of(node_at("play/card/$row")) else { assert false; return }
+            assert r.y > above
+            above = r.y
+        }
+        assert w.a11y.speak(node_at("play/card/fade/switch")).contains("Fade on play and pause, on")
+        press_at(mut w, mut s, node_at("play/card/fade/switch"), 18.0, 10.0)
+        assert !s.fades && w.a11y.speak(node_at("play/card/fade/switch")).contains("Fade on play and pause, off")
+    }
+}
+
+test "closing the window to the tray is a choice where there is an icon to come back by" {
+    provide { playback.Native } {
+        let s = all_settings()
+        let bare = settings_window(mut s, WINDOW_W, WHOLE_H)
+        assert bare.rect_of(node_at("about/card/version")) is .Some(_) && bare.rect_of(node_at("about/card/tray")) is .None
+        let s = State { tray: true, ..all_settings() }
+        let w = settings_window(mut s, WINDOW_W, WHOLE_H)
+        for on in ["on", "off", "on"] {
+            assert w.a11y.speak(node_at("about/card/tray/switch")).contains("Hide in the tray when the window is closed, $on") && s.to_tray == (on == "on")
+            press_at(mut w, mut s, node_at("about/card/tray/switch"), 18.0, 10.0)
+        }
+        assert !s.to_tray && saves_config(.Prefs(.ToTray(true)))
+    }
+}
+
 test "the settings only this page has are set and saved" {
     provide { playback.Native } {
         let s = State { flow: true, wave: false, ..all_settings() }
-        for msg in [Msg.Prefs(.ToggleFlow), .Prefs(.Wave(true)), .Prefs(.Solid(true)), .Prefs(.DownloadQuality("flac")), .Prefs(.DropMusicDir)] {
+        for msg in [Msg.Prefs(.ToggleFlow), .Prefs(.Wave(true)), .Prefs(.Side(2)), .Prefs(.DownloadQuality("flac")), .Prefs(.Fades(false)), .Prefs(.DropMusicDir)] {
             assert saves_config(msg)
             update(mut s, msg.clone())
         }
-        assert !s.flow && s.wave && s.solid && s.download_quality == "flac" && s.music_dir == ""
+        assert !s.flow && s.wave && s.solid && s.download_quality == "flac" && !s.fades && s.music_dir == ""
         update(mut s, .Prefs(.ClearCovers))
         assert s.pics.wipe && !saves_config(.Prefs(.ClearCovers))
         // Moving over a control or opening a list is nothing to save.
