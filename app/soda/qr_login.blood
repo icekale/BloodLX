@@ -108,17 +108,20 @@ pub fn qr_create(c: Client, device: QrDevice) -> (QrCodeInfo, QrLoginState) need
     passport.device_id = device.device_id.clone()
     passport.install_id = device.install_id.clone()
     let extra: Vec<(str, str)> = [("next", API), ("need_logo", "false"), ("need_short_url", "false"), ("is_new_login", "1")].to_vec()
-    let trace = uuid4_of("${seed}:trace")[0..16].clone()
+    let trace = uuid4_of("${seed}:trace")[0..8].clone()
     let (reply, next_pass) = passport_roundtrip(c, passport, "GET", "/passport/web/get_qrcode/", extra, "", trace, [])?
     passport = next_pass
     if reply.status < 200 || reply.status >= 300 { fail Error.Http { message: "get_qrcode HTTP ${reply.status}" } }
     let v = parse_json(reply.body)?
     passport.jar = merge_passport_body_cookies(passport.jar, v)
-    let code = passport_code(v)
-    if code != 0 { fail Error.Api { code, message: passport_message(v) } }
     let data = field(v, "data")
     let token = scalar_str(data, "token")
-    if token.is_empty() { fail Error.Http { message: "get_qrcode response missing token" } }
+    let code = passport_code(v)
+    if code != 0 || text(v, "message") != "success" || token.is_empty() {
+        let desc = passport_message(v)
+        let msg = if !desc.is_empty() { desc } else { "汽水二维码生成失败（版本或参数被拒，code=$code）" }
+        fail Error.Api { code: if code != 0 { code } else { -1 }, message: msg }
+    }
     let qiu = scalar_str(data, "qrcode_index_url")
     let web_url = scalar_str(data, "web_url")
     let alt = app_scan_login_url(token)
@@ -155,9 +158,9 @@ pub fn qr_poll_at(c: Client, state: QrLoginState, t: i64) -> (LoginReply, QrLogi
     let form: Vec<(str, str)> = [
         ("next", API), ("token", state.token.clone()), ("need_logo", "false"),
         ("need_short_url", "false"), ("is_new_login", "1"),
-        ("is_frontier", if state.is_frontier { "1" } else { "0" }),
+        ("is_frontier", if state.is_frontier { "true" } else { "false" }),
     ].to_vec()
-    let trace = uuid4_of("${state.token}:${t}")[0..16].clone()
+    let trace = uuid4_of("${state.token}:${t}")[0..8].clone()
     let (reply, next_pass) = passport_roundtrip(c, mut_st.passport.clone(), "POST", "/passport/web/check_qrconnect/", [], form_encode(form), trace, [])?
     mut_st.passport = next_pass
     if reply.status < 200 || reply.status >= 300 {
