@@ -247,8 +247,8 @@ pub struct State {
     pub lang: Lang = .Zh
     /// The qualities checked in the settings, in the order a play tries them: a play takes the first one that its source offers.
     pub play_qualitys: Vec<str> = ["flac24bit", "flac", "320k"]
-    /// The page a start opens: 0 the recommended, 1 the local music, 2 the page last open.
-    pub start_page: u64 = 1
+    /// The page a start opens: 0 the home page, 1 the local music, 2 the page last open.
+    pub start_page: u64 = 0
     /// Whether a song that will not play is followed by the next one, with a note on the status line.
     pub next_on_error: bool = false
     /// The songs that would not play since the last one the user chose or that ended; skip_failed stops after one round of the queue.
@@ -465,13 +465,19 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .Pop(.None) => shut_pop(mut s)
         .Pop(p) => {
             s.pop = p
-            s.layers.opener = s.layers.focused
-            // The list of all tags opens at its top.
-            if p == .Tags { s.panes[Area.Tags.ix()] = Pane { visit: s.panes[Area.Tags.ix()].visit + 1 } }
+            // The arrows move the volume at once. The list of all tags opens at its top, and Tab goes from it to its first one.
+            if p is .Volume { give_focus(mut s, p.id().child("panel").child("volume-slider")) }
+            if p is .Tags {
+                s.panes[Area.Tags.ix()] = Pane { visit: s.panes[Area.Tags.ix()].visit + 1 }
+                if s.net.tags.load is .Here {
+                    let list = Area.Tags.id().child("list").child("body")
+                    give_focus(mut s, list)
+                    s.layers.quiet = list
+                }
+            }
         }
         .ShowQueue(y, most) => {
             s.pop = .Queue
-            s.layers.opener = s.layers.focused
             s.panes[Area.Queue.ix()] = Pane { y: std.num.clamp(y, 0.0, most), most, visit: s.panes[Area.Queue.ix()].visit + 1 }
         }
         .Hint(words, x, y, w, h, keyed) => s.hint = Hint { words: words.clone(), at: ui.Rect { x, y, w, h }, keyed, shown: s.hint.shown || s.hint.warm, run: s.hint.run + 1 }
@@ -868,8 +874,12 @@ priv fn shortcuts(mut v: ui.View<Msg>, s: State) {
         let digits: [u32; 4] = ['1', '2', '3', '4']
         for i in 0u64..4 { v.key(.Char { ch: digits[i] }, cmd, pane_msg(s, vp.w, vp.h, NOW_PANES[i])) }
     } else {
-        // Words that are open in full and longer than their panel scroll in place of the page.
-        let a = if s.reading.open && s.panes[Area.Read.ix()].most > 0.5 { Area.Read } else { Area.Page }
+        // The list of an open popover scrolls in place of the page, and so do words that are open in full and longer than their panel.
+        let a = match s.pop {
+            .Queue => Area.Queue
+            .Tags => Area.Tags
+            _ => if s.reading.open && s.panes[Area.Read.ix()].most > 0.5 { Area.Read } else { Area.Page }
+        }
         let p = s.panes[a.ix()]
         let screen = std.num.max(p.view - 40.0, p.view / 2.0)
         v.key(.Up, plain, .Pane(a, .By(-40.0)))
@@ -907,8 +917,19 @@ fn left_out(e: ui.engine.HostEvent) -> bool {
     }
 }
 
-/// Hands an event of the system to what stands in the window. As on Windows, the press that closes a menu counts for what lies
-/// under the menu too: a right press on another song opens that song's menu at once.
+/// Whether the place `x`, `y` in the window lies beside the open popover, and not on the button it opened from either.
+fn beside_pop(s: State, w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    if s.pop is .None || s.layers.dialog.open { return false }
+    let .Some(box) = w.rect_of(s.pop.id()) else { return false }
+    let on_button = match w.rect_of(s.pop.button()) {
+        .Some(b) => b.contains(x, y)
+        .None => false
+    }
+    !box.contains(x, y) && !on_button
+}
+
+/// Hands an event of the system to what stands in the window. As in Lilt, the press that closes a menu or a popover counts for what lies
+/// beside it too: a right press on another song opens that song's menu at once.
 priv fn route(
     mut sh: ui.Window,
     e: ui.engine.HostEvent,
@@ -917,10 +938,15 @@ priv fn route(
     on: |mut State, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) -> bool needs { ui.WindowHost } {
     let menu = s.layers.menu is .Some(_)
+    let down = e.kind == ui.engine.EV_DOWN
+    if down && !menu && beside_pop(s, w, e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) {
+        s.pop = .None
+        w.invalidate()
+    }
     let open = sh.route_event_with(e, mut w, mut s, draw, on)
-    if !(menu && s.layers.menu is .None && e.kind == ui.engine.EV_DOWN) { return open }
+    if !(down && menu && s.layers.menu is .None) { return open }
     let _ = w.step_host_with(s, mut sh, draw)
-    open && sh.route_event_with(e, mut w, mut s, draw, on)
+    open && route(mut sh, e, mut w, mut s, on)
 }
 
 /// Moves the song to `ms`; one that is not loaded yet starts there (start_or_skip).
@@ -1156,9 +1182,9 @@ priv fn recent_add(list: Vec<Track>, t: Track) -> Vec<Track> {
     out
 }
 
-/// The songs given on the command line as a folder, or none.
+/// The songs given on the command line as a folder, on the page that shows them, or the home page with none.
 pub fn start_state(dir: str) -> State needs { std.sys.Fs } {
-    if dir.is_empty() { return State {} }
+    if dir.is_empty() { return State { page: .Home } }
     let tracks = scan(dir) ?? []
     State { library: tracks.clone(), queue: Queue { tracks } }
 }
@@ -1502,7 +1528,8 @@ pub fn learn(mut s: State, scene: ui.Scene<Msg>) -> bool {
         // The queue goes along with the song that plays, as far as it must.
         if a is .Queue && s.queue_row != s.queue.at {
             s.queue_row = s.queue.at
-            if s.queue.at is .Some(i) { p.take(.To(songs_reveal(p.y, i, view.h, 4.0))) }
+            // It keeps 4 points free above that row, and 8 below it.
+            if s.queue.at is .Some(i) { p.take(.To(songs_reveal(p.y, i, view.h - 12.0, 0.0))) }
             news = true
         }
         if a is .Now && s.now.reveal && s.queue.at is .Some(i) && scene.rect_of(now_id()) is .Some(r) {
@@ -1617,6 +1644,7 @@ pub fn main() -> u8 {
                             let _ = sh.present(mut scene, kind, more)
                             wanted = covers_shown(s, scene.vp())
                             if now_shown(mut s, scene.vp()) { scene.invalidate() }
+                            if wall_step(mut s, host, scene.vp()) { scene.invalidate() }
                             if frost_step(mut s, scene, host) { scene.invalidate() }
                         }
                         moving = more
