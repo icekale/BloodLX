@@ -263,6 +263,10 @@ test "a full window drops covers the page does not show, for one it does" {
             pics_take(mut p, got, 0, host)
             assert picture_of(p, row(6).img, .Row).is_none() && pics_ask(mut p, next, false).is_empty()
             assert !picture_of(p, row(4).img, .Row).is_none() && !picture_of(p, row(5).img, .Row).is_none()
+
+            // What the folder takes comes without a question for a cover being open.
+            let _ = got.try_send(PicGot { key: row(6), pic: .None, used: .Some(12) })
+            assert pics_open(p) == 0 && pics_take(mut p, got, 0, host) && p.used == .Some(12)
         }
     }
 }
@@ -379,7 +383,7 @@ test "the thread gives a cover cut to its middle square and as small as it is sh
         provide { std.tasks.PoolTasks } {
             scope {
                 let thread = fork {
-                    provide { std.sys.Host, tray.Native } { pics_work(dir, asks, got) }
+                    provide { std.sys.Host, tray.Native } { pics_work(dir, 256, asks, got) }
                 }
                 defer thread.join_ok()
                 defer asks.close()
@@ -494,7 +498,7 @@ test "the thread leaves its open questions when the window has closed" {
         defer got.release()
         let _ = asks.try_send(PicAsk { key: row(1), file: "none.pic" })
         asks.close()
-        pics_work(t.path(), asks, got)
+        pics_work(t.path(), 256, asks, got)
         assert got.len() == 0
     }
 }
@@ -526,7 +530,7 @@ test "the folder of covers loses its oldest covers when it is too large, and no 
     }
 }
 
-test "the thread empties the folder when it is asked to, between the questions before and after, and leaves what is not ours" {
+test "the thread empties the folder when it is asked to, between the questions before and after, says so, and leaves what is not ours" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlx-pics-wipe")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -540,13 +544,53 @@ test "the thread empties the folder when it is asked to, between the questions b
         provide { std.tasks.PoolTasks } {
             scope {
                 let thread = fork {
-                    provide { std.sys.Host, tray.Native } { pics_work(dir, asks, got) }
+                    provide { std.sys.Host, tray.Native } { pics_work(dir, 256, asks, got) }
                 }
                 defer thread.join_ok()
                 defer asks.close()
-                assert got.recv()?.key == row(1) && got.recv()?.key == row(3)
+                assert got.recv()?.key == row(1) && got.recv()?.used == .Some(0) && got.recv()?.key == row(3)
                 let left = std.sys.Fs.list(dir)?
                 assert left.len() == 1 && left[0].name == "mine.jpg"
+            }
+        }
+    }
+}
+
+/// Puts `n` covers of 100 MB each, with nothing in them, into the folder `dir`.
+priv fn big_covers(dir: str, name: str, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0u64..n {
+        let file = std.sys.Fs.open(std.path.join(dir, pic_file("$name$i")), .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.truncate(file, 100 * 1024 * 1024)?
+    }
+}
+
+test "the thread keeps the folder to the limit it is told last, at once and later, and says each time what it takes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-pics-limit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        big_covers(dir, "a", 4)?
+        let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
+        defer asks.release()
+        let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
+        defer got.release()
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let thread = fork {
+                    provide { std.sys.Host, tray.Native } { pics_work(dir, 2048, asks, got) }
+                }
+                defer thread.join_ok()
+                defer asks.close()
+                // It stays 64 MB below its limit, for the covers that come until the next count, and is brought down to three quarters of that.
+                for (mb, left) in [(512u64, 400u64), (256, 100)] {
+                    let p = Pics { tidy: .Some(mb) }
+                    pics_tell(mut p, asks)
+                    assert p.tidy is .None && got.recv()?.used == .Some(left * 1024 * 1024)
+                }
+                // Two seconds later it counts by itself.
+                big_covers(dir, "b", 2)?
+                assert got.recv()?.used == .Some(100 * 1024 * 1024)
             }
         }
     }
@@ -557,12 +601,7 @@ test "the thread keeps the folder small, once nothing was asked of it for two se
         let t = std.r#test.TempDir.with_prefix("bloodlx-pics-rest")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
-        // 200 MB in all, with nothing in them.
-        for n in 0u64..2 {
-            let file = std.sys.Fs.open(std.path.join(dir, pic_file("$n")), .CreateNew)?
-            defer std.sys.Fs.close_quiet(move file)
-            std.sys.Fs.truncate(file, 100 * 1024 * 1024)?
-        }
+        big_covers(dir, "a", 2)?
         let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
         defer asks.release()
         let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
@@ -570,7 +609,7 @@ test "the thread keeps the folder small, once nothing was asked of it for two se
         provide { std.tasks.PoolTasks } {
             scope {
                 let thread = fork {
-                    provide { std.sys.Host, tray.Native } { pics_work(dir, asks, got) }
+                    provide { std.sys.Host, tray.Native } { pics_work(dir, 256, asks, got) }
                 }
                 defer thread.join_ok()
                 defer asks.close()
