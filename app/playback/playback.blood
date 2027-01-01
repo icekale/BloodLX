@@ -140,28 +140,84 @@ priv fn is_aac(name: Vec<u8>) -> bool needs { Native } {
     ftyp || adts
 }
 
-/// The bits of a sample in the song at `path` when its file keeps all of the sound it was made from (FLAC, WAV or AIFF, told by its first
-/// bytes), 0 for any other file.
-/// shortcut: a FLAC file with an ID3 tag before its first byte counts as one that has lost sound, upgrade when such files turn up.
-pub fn lossless_bits(path: str) -> u32 needs { Native } {
-    let head: [u8; 36] = [0; 36]
-    let got: u64 = 0
-    if Native.file_read(std.bytes.of_str(path), mut head, mut got) != 0 { return 0 }
-    kept_bits(head[0..got])
+/// What the file of a song is made of, as its bytes say, whatever its name or the one who gave it says.
+@derive(Eq)
+pub struct Quality {
+    /// "FLAC", "WAV", "AIFF", "AAC" or "MP3"; "" for any other file.
+    pub kind: str = ""
+    /// The bits of a sample and the samples a second, when the file keeps all of the sound it was made from, else 0.
+    pub bits: u32 = 0
+    pub rate: u32 = 0
+    /// How many thousand bits a second of sound takes, in a file that has lost some of it; 0 when that is not known.
+    pub kbps: u32 = 0
 }
 
-/// `lossless_bits` of a file that starts with `head`. The first chunk of a WAV or AIFF file says the bits; another chunk there means 16.
-priv fn kept_bits(head: [u8]) -> u32 {
-    if head.len() < 36 { return 0 }
-    let bits = if tag_at(head, 0, "fLaC") {
-        ((head[20] & 1).to_u32() << 4 | (head[21] >> 4).to_u32()) + 1
+/// The quality of the song at `path`, which lasts `length_ms`. A file that is still being downloaded will have `whole` bytes, else that is 0.
+pub fn quality_of(path: str, whole: u64, length_ms: u64) -> Quality needs { Native } {
+    let name: Vec<u8> = std.bytes.of_str(path)
+    let size = if whole > 0 { whole } else { file_len(path) }
+    let head = head_of(name, 36)
+    let skip: u64 = 0
+    if head.len() == 36 && head[0..3] == std.bytes.of_str("ID3") {
+        // The tag, often with a picture in it, says its length in seven bits a byte.
+        for i in 6u64..10 { skip = skip << 7 | (head[i] & 127).to_u64() }
+        skip = std.num.min(skip + 10, size)
+        let more = head_of(name, std.num.min(skip + 36, size))
+        head = more[std.num.min(skip, more.len())..more.len()].to_vec()
+    }
+    let kept = kept_sound(head)
+    if !kept.kind.is_empty() || head.len() < 36 { return kept }
+    let (kind, sound) = if is_aac(name) { ("AAC", aac_bytes(name) ?? 0) } else if head[0] == 255 && head[1] >= 224 { ("MP3", size - skip) } else { return Quality {} }
+    Quality { kind, kbps: if length_ms == 0 { 0 } else { near_rate((sound * 8 / length_ms).to_u32()) } }
+}
+
+/// The first bytes of the file at `name`, at most `n`.
+priv fn head_of(name: Vec<u8>, n: u64) -> Vec<u8> needs { Native } {
+    let head: Vec<u8> = Vec.filled(n, 0)
+    let got: u64 = 0
+    if Native.file_read(name, mut head, mut got) != 0 { return [] }
+    head[0..got].to_vec()
+}
+
+/// How many bytes of an AAC file are sound: an M4A has them in its `mdat` boxes, beside a picture and the tables.
+priv fn aac_bytes(name: Vec<u8>) -> u64 needs { Native } fails { Error } {
+    let data = file_bytes(name)?
+    if data.len() < 8 || !tag_at(data, 4, "ftyp") { return data.len() }
+    let (sound, at): (u64, u64) = (0, 0)
+    while at + 8 <= data.len() {
+        let size: u64 = 0
+        for i in at..at + 4 { size = size << 8 | data[i].to_u64() }
+        // 0 is the rest of the file, and 1 a size of more than 4 GB, which no song has.
+        if size < 8 { size = data.len() - at }
+        if tag_at(data, at + 4, "mdat") { sound += std.num.min(size, data.len() - at) }
+        at += size
+    }
+    sound
+}
+
+/// The usual rate that `kbps` is next to, as the average of a song made at 320 comes out at 319 or 321; else `kbps` itself.
+priv fn near_rate(kbps: u32) -> u32 {
+    for usual in [32u32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] {
+        if (if kbps > usual { kbps - usual } else { usual - kbps }) * 25 <= usual { return usual }
+    }
+    kbps
+}
+
+/// The quality of a file that starts with `head` and keeps all of the sound (FLAC, WAV or AIFF); no kind for any other. The first chunk of a WAV or
+/// AIFF file says the bits and the rate; another chunk there means 16 bits at a rate that is not known.
+priv fn kept_sound(head: [u8]) -> Quality {
+    if head.len() < 36 { return Quality {} }
+    let (kind, bits, rate) = if tag_at(head, 0, "fLaC") {
+        ("FLAC", ((head[20] & 1).to_u32() << 4 | (head[21] >> 4).to_u32()) + 1, head[18].to_u32() << 12 | head[19].to_u32() << 4 | (head[20] >> 4).to_u32())
     } else if tag_at(head, 0, "RIFF") && tag_at(head, 8, "WAVE") {
-        if tag_at(head, 12, "fmt ") { head[34].to_u32() } else { 16 }
+        if tag_at(head, 12, "fmt ") { ("WAV", head[34].to_u32(), head[26].to_u32() << 16 | head[25].to_u32() << 8 | head[24].to_u32()) } else { ("WAV", 16u32, 0u32) }
     } else if tag_at(head, 0, "FORM") && tag_at(head, 8, "AIFF") {
-        if tag_at(head, 12, "COMM") { head[27].to_u32() } else { 16 }
-    } else { 0 }
+        // Its rate is a float of 80 bits: where its point stands, then its digits.
+        let (point, digits) = (head[28].to_u32() << 8 | head[29].to_u32(), head[30].to_u32() << 24 | head[31].to_u32() << 16 | head[32].to_u32() << 8 | head[33].to_u32())
+        if tag_at(head, 12, "COMM") { ("AIFF", head[27].to_u32(), if point >= 16_383 && point <= 16_414 { digits >> (16_414 - point) } else { 0 }) } else { ("AIFF", 16u32, 0u32) }
+    } else { return Quality {} }
     // Fewer bits are those of ADPCM and the like, which lose sound.
-    if bits < 16 { 0 } else { bits }
+    if bits < 16 { Quality {} } else { Quality { kind, bits, rate } }
 }
 
 priv fn tag_at(head: [u8], i: u64, tag: str) -> bool { head[i..i + 4] == std.bytes.of_str(tag) }

@@ -306,7 +306,7 @@ test "a file that is still being written to can be measured and read, and plays"
         std.sys.Fs.write(path, song[0..300_000].to_vec())?
         let curl = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move curl)
-        assert file_len(path) == 300_000 && file_info(path)?.rate == 44100 && lossless_bits(path) == 16
+        assert file_len(path) == 300_000 && file_info(path)?.rate == 44100 && quality_of(path, song.len(), 6000).bits == 16
         let e = Engine.offline(44100)?
         let s = Sound.open_growing(e, path, song.len())?
         s.close()
@@ -433,30 +433,72 @@ test "file_info reads the rate and the format of a file" {
     }
 }
 
-test "a file without loss is known by its first bytes, whatever its name, with the bits of its samples" {
-    provide { playback.Native } {
-        assert lossless_bits(fixture("tone.flac")) == 16 && lossless_bits(fixture("tone.wav")) == 16
-        assert lossless_bits(fixture("tone.mp3")) == 0 && lossless_bits(fixture("missing.flac")) == 0 && lossless_bits("") == 0
+test "the quality of a file is read from its bytes, whatever its name: bits and rate without loss, else the bits a second" {
+    provide { playback.Native, std.sys.Host } {
+        assert quality_of(fixture("tone.flac"), 0, 1000) == Quality { kind: "FLAC", bits: 16, rate: 44_100 }
+        assert quality_of(fixture("tone.wav"), 0, 1000) == Quality { kind: "WAV", bits: 16, rate: 44_100 }
+        assert quality_of("app/aac/testdata/enc48m.m4a", 0, 0) == Quality { kind: "AAC" }
+        assert quality_of(fixture("missing.flac"), 0, 1000) == Quality {} && quality_of("", 0, 1000) == Quality {}
+        let t = std.r#test.TempDir.with_prefix("playback-quality")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // An MP3 of 1 second with 40 kB of sound, behind a tag that says 300 bytes; still coming, only its start is there.
+        let sound: Vec<u8> = Vec.filled(40_100, 0)
+        sound[0] = 255
+        sound[1] = 251
+        let tagged = starting("ID3")
+        tagged[8] = 2
+        tagged[9] = 34
+        while tagged.len() < 300 { tagged.push(7) }
+        let file = std.path.join(t.path(), "a.flac")
+        std.sys.Fs.write(file, sound)?
+        assert quality_of(file, 0, 1000) == Quality { kind: "MP3", kbps: 320 }
+        std.sys.Fs.write(file, both(tagged, sound))?
+        assert quality_of(file, 0, 1000) == Quality { kind: "MP3", kbps: 320 } && quality_of(file, 24_300, 1000) == Quality { kind: "MP3", kbps: 192 }
+        // A FLAC behind such a tag is one, and a tag that says more than there is hides what comes.
+        std.sys.Fs.write(file, both(tagged, std.sys.Fs.read(fixture("tone.flac"))?))?
+        assert quality_of(file, 0, 1000).kind == "FLAC"
+        tagged[6] = 127
+        std.sys.Fs.write(file, tagged)?
+        assert quality_of(file, 0, 1000) == Quality {}
+        // Only the sound of an M4A counts, not its picture.
+        let m4a: Vec<u8> = [0, 0, 0, 16]
+        for part in ["ftypM4A 0000", "\u{0}\u{0}\u{0}\u{30}udta", "0123456789012345678901234567890123456789", "\u{0}\u{0}\u{0}\u{0}mdat", "01234567"] { m4a.append_cloned(std.bytes.of_str(part)) }
+        std.sys.Fs.write(file, m4a)?
+        assert aac_bytes(std.bytes.of_str(file))? == 16 && quality_of(file, 0, 1) == Quality { kind: "AAC", kbps: 128 }
     }
+    for (kbps, near) in [(319u32, 320u32), (133, 128), (134, 134), (245, 245), (262, 256), (0, 0)] { assert near_rate(kbps) == near }
     // The start of a FLAC file of 24 bits at 96 kHz: the block that describes the song starts at byte 8, the rate at byte 18.
     let flac = starting("fLaC")
     flac[18] = 23
     flac[19] = 112
     flac[20] = 3
     flac[21] = 112
-    assert kept_bits(flac) == 24
+    assert kept_sound(flac) == Quality { kind: "FLAC", bits: 24, rate: 96_000 }
     // A WAV file of 24 bits, an ADPCM one, which has lost sound, and an AIFF file of 24 bits.
     let wav = starting("RIFF....WAVEfmt ")
+    wav[24] = 128
+    wav[25] = 187
     wav[34] = 24
-    assert kept_bits(wav) == 24
+    assert kept_sound(wav) == Quality { kind: "WAV", bits: 24, rate: 48_000 }
     wav[34] = 4
-    assert kept_bits(wav) == 0
+    assert kept_sound(wav) == Quality {}
     let aiff = starting("FORM....AIFFCOMM")
     aiff[27] = 24
-    assert kept_bits(aiff) == 24
+    assert kept_sound(aiff) == Quality { kind: "AIFF", bits: 24 }
+    aiff[28] = 64
+    aiff[29] = 14
+    aiff[30] = 172
+    aiff[31] = 68
+    assert kept_sound(aiff).rate == 44_100
     // A WAV file whose first chunk is another one says nothing about its bits here: 16 are the least it has.
-    assert kept_bits(starting("RIFF....WAVEJUNK")) == 16
-    assert kept_bits(flac[0..12]) == 0 && kept_bits(flac[0..0]) == 0
+    assert kept_sound(starting("RIFF....WAVEJUNK")) == Quality { kind: "WAV", bits: 16 }
+    assert kept_sound(flac[0..12]) == Quality {} && kept_sound(flac[0..0]) == Quality {}
+}
+
+priv fn both(a: [u8], b: Vec<u8>) -> Vec<u8> {
+    let all = a.to_vec()
+    all.append_cloned(b)
+    all
 }
 
 /// 36 bytes, the first of them those of `words`.
