@@ -25,6 +25,8 @@ pub struct Local {
     /// The files whose tags are to be read, and how many the thread was asked for and has not answered yet (tags_tick).
     pub unread: Vec<str> = Vec.new()
     pub reading: u64 = 0
+    /// The user had the folder read again: whether a song has come, gone or changed so far. It is told once all files are read.
+    pub rescanned: Option<bool> = .None
     /// How many songs of the library have been measured so far, and their bytes.
     pub sized: u64 = 0
     pub bytes: u64 = 0
@@ -154,8 +156,7 @@ pub fn rescan(mut s: State, picked: bool) needs { std.sys.Fs } {
     s.lrc_key = ""
     let n = 0u64
     for tr in s.library { if !was.contains(tr.id) { n += 1 } }
-    let same = n == 0 && s.library.len() == was.len()
-    say(mut s, if picked || same { imported(n, s.lang) } else { t(s.lang, "本地音乐已更新", "Local music updated") })
+    if picked { say(mut s, imported(n, s.lang)) } else { s.local.rescanned = .Some(n > 0 || s.library.len() != was.len()) }
 }
 
 /// Empties the music on this computer: the files opened are forgotten, and the music folder is not read any more. No file is deleted.
@@ -243,16 +244,20 @@ pub fn take_tags(mut s: State, read: [(str, Option<Tags>)]) needs { std.sys.Env 
     let at: Map<str, u64> = Map.new()
     for i in 0..read.len() { let _ = at.insert(read[i].0.clone(), i) }
     let downloads = download_folder(s.download_dir)
+    let changed = false
     every_list(mut s, |mut list: Vec<Track>| -> () {
         for i in 0..list.len() {
             if is_fetched(list[i].source) { continue }
             let .Ok(k) = try at.get(list[i].path) else { continue }
-            if read[k].1 is .Some(tags) { put_tags(mut list[i], tags, downloads) }
+            if read[k].1 is .Some(tags) && put_tags(mut list[i], tags, downloads) { changed = true }
         }
     })
+    if changed && s.local.rescanned is .Some(_) { s.local.rescanned = .Some(true) }
 }
 
-priv fn put_tags(mut tr: Track, tags: Tags, downloads: str) {
+/// True when the song now says something else. Its length doesn't count: the player has changed it by some milliseconds when the song was played.
+priv fn put_tags(mut tr: Track, tags: Tags, downloads: str) -> bool {
+    let was = tr.clone()
     tr.name = tags.title.clone()
     tr.singer = tags.singer.clone()
     tr.album = tags.album.clone()
@@ -262,8 +267,10 @@ priv fn put_tags(mut tr: Track, tags: Tags, downloads: str) {
         tr.name = named.name
         if tr.singer.is_empty() { tr.singer = named.singer }
     }
-    if tags.ms > 0 { tr.interval_ms = tags.ms }
     if tags.picture { tr.img = "" }
+    let changed = tr != was
+    if tags.ms > 0 { tr.interval_ms = tags.ms }
+    changed
 }
 
 /// The thread that reads the files, until `asks` is closed. The list that came last goes first, as its songs are on screen. The answers go out in parts,
@@ -302,6 +309,10 @@ pub fn tags_tick(mut s: State, asks: std.sync.Channel<Vec<str>>, got: std.sync.C
         s.local.reading -= read.len()
         take_tags(mut s, read)
         came = true
+    }
+    if s.local.rescanned is .Some(changed) {
+        s.local.rescanned = .None
+        say(mut s, if changed { t(s.lang, "本地音乐已更新", "Local music updated") } else { imported(0, s.lang) })
     }
     came
 }
@@ -371,7 +382,10 @@ priv fn local_head(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
         v.col("title-at", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
             words(mut v, "title", Page.Local.title(l), 30.0, ui.FACE_BOLD, c.title)
-            words(mut v, "below", local_line(s), 13.0, ui.FACE_REGULAR, c.muted)
+            v.row("below", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("much", local_line(s), .Hug, .Fixed { pt: 17.29 }, v.style(inked(13.0, ui.FACE_REGULAR, c.muted)))
+                if s.local.tab is .Files && s.local.reading > 0 { words(mut v, "scanning", t(l, "正在扫描…", "Scanning…"), 12.0, ui.FACE_REGULAR, c.faint) }
+            }
         }
         segments(s, mut v, c, "tabs", labels, on, |i: u64| -> Msg { .Local(.Tab(tabs[i])) })
     }
