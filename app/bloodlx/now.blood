@@ -28,7 +28,7 @@ pub struct Now {
     /// and its cover slides in.
     pub song: str = ""
     pub fresh: bool = false
-    /// The queue is to scroll until the song that plays is in sight.
+    /// The queue is to scroll until the song that plays is in sight, or stands at the top as the queue opens (learn).
     pub reveal: bool = false
     /// The volume before it was muted.
     pub loud: f32 = 0.0
@@ -82,8 +82,6 @@ pub enum NowMsg {
     /// The pointer is on a progress bar at this share of the song, or has left it.
     Peek(Option<f32>)
     Pane(NowPane)
-    /// The pane of the queue, scrolled to a place, of so many points it can go.
-    Songs(f32, f32)
     /// The lyrics scroll by so many points from where they are, of so many they can go.
     Browse(f32, f32, f32)
     /// The lyrics go with the song again.
@@ -103,8 +101,9 @@ pub enum NowMsg {
     Hold(NowPart, f32, u64)
     Move(f32, u64)
     Drop(f32, u64)
-    /// Two fingers push a cover of that width aside by so many points at that time.
+    /// Two fingers push a cover of that width aside by so many points at that time, and have not moved since then.
     Swipe(f32, f32, u64)
+    Rest(f32, u64)
     /// The pointer is over the cover, at these shares of its side.
     Light(f32, f32)
     Wall(WallMsg)
@@ -113,11 +112,7 @@ pub enum NowMsg {
 pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
     match msg {
         .Peek(r) => s.now.peek = r
-        .Pane(p) => show_pane(mut s, p)
-        .Songs(y, most) => {
-            show_pane(mut s, .Queue)
-            s.panes[Area.Now.ix()] = Pane { y, most, visit: s.panes[Area.Now.ix()].visit + 1 }
-        }
+        .Pane(p) => show_pane(mut s, p, false)
         .Browse(by, y, most) => s.now.browse = .Some(std.num.clamp((s.now.browse ?? y) + by, 0.0, most))
         .Follow => s.now.browse = .None
         .Pop(open) => s.now.show_pop(open)
@@ -134,12 +129,14 @@ pub fn update_now(mut s: State, move msg: NowMsg) needs { playback.Native } {
             s.now.loud = was
         }
         .Hold(part, at, now) => s.now.held = .Some(Held { part, from: at, at_ns: now })
-        .Move(at, now) => if s.now.held is .Some(h) { s.now.held = .Some(h.moved(at - h.from, now)) }
+        // Windows tells where the pointer is with each push of two fingers.
+        .Move(at, now) => if s.now.held is .Some(h) && !h.swipe { s.now.held = .Some(h.moved(at - h.from, now)) }
         .Drop(size, now) => drop_held(mut s, size, now)
         .Swipe(by, _, now) => {
             let h = s.now.held ?? Held { part: .Cover, swipe: true }
             if h.swipe { s.now.held = .Some(Held { by: h.by + by, at_ns: now, ..h }) }
         }
+        .Rest(size, at) => if s.now.held is .Some(h) && h.swipe && h.at_ns == at { drop_held(mut s, size, at) }
         .Light(x, y) => s.now.light = [x, y]
         .Wall(m) => move_wall(mut s, m)
     }
@@ -152,8 +149,12 @@ pub fn Now.show_pop(mut n: Now, open: bool, mark: Option<u64> = .None, down: boo
     n.down = down
 }
 
-/// How long two fingers rest before the cover they push goes on by itself.
-pub const SWIPE_REST: u64 = 140_000_000
+/// How long two fingers rest before the cover they push goes on by itself, in ms.
+pub const SWIPE_REST: i64 = 140
+
+/// How long the pointer may rest and still throw what it lets go: the page, and the covers.
+priv const PULL_REST: u64 = 100_000_000
+pub const THROW_REST: u64 = 50_000_000
 
 /// What is held after the pointer has come `by` points at `now`. Its speed is that of the last 40 ms or so, as a mouse moves in uneven steps.
 pub fn Held.moved(h: Held, by: f32, now: u64) -> Held {
@@ -162,23 +163,20 @@ pub fn Held.moved(h: Held, by: f32, now: u64) -> Held {
     Held { by, speed: lerp(h.speed, (by - h.by) / took, std.num.min(took / 0.04, 1.0)), at_ns: now, ..h }
 }
 
-/// How fast it goes on when it is let go at `now`: not at all once the pointer has rested.
-pub fn Held.pace(h: Held, now: u64) -> f32 { if now - h.at_ns < 100_000_000 { std.num.clamp(h.speed, -8000.0, 8000.0) } else { 0.0 } }
+/// How fast it goes on when it is let go at `now`: not at all once the pointer has rested for `rest`.
+pub fn Held.pace(h: Held, now: u64, rest: u64) -> f32 { if now - h.at_ns < rest { std.num.clamp(h.speed, -8000.0, 8000.0) } else { 0.0 } }
 
 /// Lets go of what is held. The page closes when it was pulled down by a fifth of its height, or by a little and fast; the cover flies off to the
 /// next song or the one before when it is on its way out by two fifths of its width.
 priv fn drop_held(mut s: State, size: f32, now: u64) needs { playback.Native } {
     let .Some(h) = s.now.held else { return }
-    // Only the last push of two fingers counts.
-    if h.swipe && now != h.at_ns + SWIPE_REST { return }
     s.now.held = .None
     if now < h.at_ns { return }
-    let speed = h.pace(now)
     if h.part is .Page {
-        if h.by > 0.2 * size || h.by > 24.0 && speed > 700.0 { s.now_open = false }
+        if h.by > 0.2 * size || h.by > 24.0 && h.pace(now, PULL_REST) > 700.0 { s.now_open = false }
         return
     }
-    let (to, far) = if h.swipe { (h.by, 0.3 * size) } else { (h.by + 0.499 * speed, 0.4 * size) }
+    let (to, far) = if h.swipe { (h.by, 0.3 * size) } else { (h.by + 0.499 * h.pace(now, THROW_REST), 0.4 * size) }
     if std.f32.abs(to) <= far || std.f32.abs(h.by) < 3.0 { return }
     s.now.thrown = .Some(to)
     update(mut s, if to < 0.0 { .Next } else { .Prev })
@@ -201,25 +199,22 @@ pub fn step_dir(from: u64, to: u64, n: u64) -> f32 {
 pub fn toggle_now(mut s: State) {
     s.now_open = !s.now_open && s.queue.at is .Some(_)
     s.pop = .None
-    // While the page goes, the wall stays where it lies.
-    if s.now_open { s.now.new_wall() }
-    let pane = s.now.pane
-    show_pane(mut s, pane)
+    let (pane, opens) = (s.now.pane, s.now_open)
+    show_pane(mut s, pane, opens)
 }
 
-priv fn show_pane(mut s: State, pane: NowPane) {
-    if pane != s.now.pane { s.now.new_wall() }
+/// Shows a pane, from its start as the page opens with it (`opens`) or when it was not there: the wall and the queue then lie where the song that plays is.
+/// While the page goes they stay as they are.
+priv fn show_pane(mut s: State, pane: NowPane, opens: bool) {
+    if opens || pane != s.now.pane {
+        s.now.new_wall()
+        s.now.reveal = true
+        s.panes[Area.Now.ix()] = Pane { visit: s.panes[Area.Now.ix()].visit + 1 }
+    }
     s.now.pane = pane
     if pane is .Lyrics | .Stage { s.now.on_stage = pane is .Stage }
     s.now.show_pop(false)
     s.now.peek = .None
-}
-
-/// What the tab of a pane sends in a window `w` by `h` points large: the queue opens with the song that plays at its top.
-pub fn pane_msg(s: State, w: f32, h: f32, p: NowPane) -> Msg {
-    if !(p is .Queue) { return .Now(.Pane(p)) }
-    let (y, most) = songs_span(s, h - NOW_BODY, now_places(w, h).head())
-    .Now(.Songs(y, most))
 }
 
 /// Whether the song that plays is still on its way, and whether it plays or will as soon as it is there: then its button shows a pause.
@@ -313,6 +308,10 @@ pub fn now_tick(mut s: State, host: u64, now: u64) needs { ui.WindowHost } {
     let opens = s.now_open && !s.now.dark
     if s.now_open != s.now.dark {
         s.now.dark = s.now_open
+        // However the page was closed, nothing on it stays held, pointed at or open.
+        s.now.held = .None
+        s.now.peek = .None
+        s.now.show_pop(false)
         if host != 0 { let _ = ui.WindowHost.set_theme(host, if s.now_open || s.is_dark { 0u64 } else { 1u64 }) }
     }
     if !s.now_open { return }
