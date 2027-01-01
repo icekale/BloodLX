@@ -1,0 +1,142 @@
+/// Playback reporting: official PC `/luna/pc/action` play count, `/luna/pc/mcheck`
+/// and the unsigned Slardar/MCS batch events for progress and listening duration.
+namespace soda
+
+pub const ACTION_PATH: str = "/luna/pc/action"
+pub const MCHECK_PATH: str = "/luna/pc/mcheck"
+pub const MCS_URL: str = "https://mcs.zijieapi.com/v1/json"
+pub const APP_ID: str = "386088"
+pub const CALLER: str = "luna.desktop.client"
+
+@derive(Copy, Eq)
+pub enum PlayEndReason { Finished, Pause, Next, Previous, ChangeQueue, Seek }
+
+pub fn PlayEndReason.status(r: PlayEndReason) -> str {
+    match r {
+        .Finished => "finished"
+        .Pause => "pause"
+        .Next => "next"
+        .Previous => "previous"
+        .ChangeQueue => "change_queue"
+        .Seek => "shift"
+    }
+}
+
+pub struct PlayAction {
+    pub media_type: str = "track"
+    pub media_id: str = ""
+    pub scene_name: str = ""
+    pub queue_type: str = ""
+    pub sub_queue_type: str = ""
+    pub is_collected: bool = false
+    pub need_report_feed: bool = false
+    pub feed_request_id: str = ""
+    pub is_listen_video: bool = false
+}
+
+pub fn PlayAction.track(id: str) -> PlayAction { PlayAction { media_id: id.clone(), ..PlayAction {} } }
+
+pub fn play_action_body(action: PlayAction) -> str fails { Error } {
+    if action.media_id.trim().is_empty() { fail Error.Invalid { message: "soda report action requires media id" } }
+    let feed_id = if action.need_report_feed { action.feed_request_id.trim() } else { "" }
+    "{\"actions\":[{\"action_type\":\"play\",\"item_type\":${q(if action.media_type.trim().is_empty() { "track" } else { action.media_type.trim() })},\"item_id\":${q(action.media_id.trim())},\"scene_name\":${q(action.scene_name.trim())},\"queue_type\":${q(action.queue_type.trim())},\"sub_queue_type\":${q(action.sub_queue_type.trim())},\"is_collected\":${if action.is_collected { "true" } else { "false" }},\"need_report_feed\":${if action.need_report_feed { "true" } else { "false" }},\"feed_request_id\":${q(feed_id)},\"is_listen_video\":${if action.is_listen_video { "true" } else { "false" }}}]}"
+}
+
+pub fn report_play_action(c: Client, action: PlayAction) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    pc_post_json(c, ACTION_PATH, play_action_body(action)?)?
+}
+
+pub fn check_media(c: Client, media_id: str, media_type: str, duration_seconds: i64, scene_name: str, queue_type: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if media_id.trim().is_empty() { fail Error.Invalid { message: "soda mcheck requires media id" } }
+    let typ = if media_type.trim().is_empty() { "track" } else { media_type.trim() }
+    let dur = if duration_seconds > 0 { duration_seconds } else { 0 }
+    let body = "{\"media_list\":[{\"type\":${q(typ)},\"id\":${q(media_id.trim())},\"play_count\":{},\"attr\":{\"duration\":$dur}}],\"limited_free_param_map\":{},\"scene\":1,\"queue_type\":${q(queue_type.trim())},\"scene_name\":${q(scene_name.trim())}}"
+    pc_post_json(c, MCHECK_PATH, body)?
+}
+
+pub struct ApplogIdentity {
+    pub device_id: str = ""
+    pub user_id: str = ""
+    pub app_version: str = ""
+    pub channel: str = "official"
+    pub os_name: str = ""
+}
+
+pub fn applog_identity(c: Client) -> ApplogIdentity {
+    ApplogIdentity { device_id: c.app.device_id.clone(), os_name: if std.os.target() is .Windows { "windows" } else if std.os.target() is .MacOs { "mac" } else { "linux" }, ..ApplogIdentity {} }
+}
+
+priv fn group_type(media: MediaRef) -> str { if media.media_type == "ugc_clip" { "video" } else { "track" } }
+
+fn media_params_json(media: MediaRef) -> str {
+    "{\"group_type\":${q(group_type(media))},\"group_id\":${q(media.id.trim())},\"media_type\":${q(if media.media_type.is_empty() { "track" } else { media.media_type })}}"
+}
+
+fn applog_event_json(event: str, params_json: str) -> str needs { std.sys.Clock } {
+    "{\"event\":${q(event)},\"params\":${q(params_json)},\"time\":${now_ms() / 1000}}"
+}
+
+pub fn play_event(media: MediaRef) -> str needs { std.sys.Clock } {
+    applog_event_json(if group_type(media) == "video" { "video_play" } else { "audio_play" }, media_params_json(media))
+}
+
+pub fn progress_event(media: MediaRef, progress_seconds: f64, duration_seconds: f64) -> str needs { std.sys.Clock } {
+    let p = if progress_seconds > 0.0 { progress_seconds } else { 0.0 }
+    let d = if duration_seconds > 0.0 { duration_seconds } else { 0.0 }
+    let base = media_params_json(media)
+    let params = "${base[0..base.len() - 1].clone()},\"type\":\"progressed\",\"extra_data\":${q("$p")},\"duration\":$d}"
+    applog_event_json("player_metrics", params)
+}
+
+pub fn duration_event(media: MediaRef, played_ms: i64, duration_seconds: f64, reason: PlayEndReason, foreground_ms: i64, background_ms: i64, finished: bool) -> str needs { std.sys.Clock } {
+    let base = media_params_json(media)
+    let head = base[0..base.len() - 1].clone()
+    let pm = if played_ms > 0 { played_ms } else { 0 }
+    let total_ms = if duration_seconds > 0.0 { duration_seconds * 1000.0 } else { 1.0 }
+    let pct = std.num.clamp(pm.to_f64() / total_ms, 0.0, 1.0)
+    let prefix = if group_type(media) == "video" { "video" } else { "audio" }
+    if finished {
+        let params = "${head},\"duration\":$pm,\"duration_pct\":$pct,\"${prefix}_finish_status\":${q(reason.status())},\"foreground_dur\":$foreground_ms,\"background_dur\":$background_ms,\"is_lyrics_move\":0,\"is_progress_bar_move\":0}"
+        applog_event_json(if prefix == "video" { "video_finish" } else { "audio_finish" }, params)
+    } else {
+        let params = "${head},\"duration\":$pm,\"duration_pct\":$pct,\"${prefix}_over_status\":${q(reason.status())}}"
+        applog_event_json(if prefix == "video" { "video_over" } else { "audio_over" }, params)
+    }
+}
+
+pub fn finish_metric_event(media: MediaRef, played_ms: i64, duration_seconds: f64) -> str needs { std.sys.Clock } {
+    let base = media_params_json(media)
+    let head = base[0..base.len() - 1].clone()
+    let params = "${head},\"type\":\"finish\",\"engine_version\":\"v4\",\"cost\":$played_ms,\"duration\":$duration_seconds,\"extra_data\":\"\"}"
+    applog_event_json("player_metrics", params)
+}
+
+pub fn send_applog(events: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let body = "{\"ev_type\":\"batch\",\"list\":[${std.text.join(events.to_vec(), ",")}]}"
+    let hs: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }, Header { name: "X-SS-STUB", value: md5_upper(std.bytes.of_str(body)) }]
+    let r = http_call("POST", MCS_URL, hs, body, 20000)?
+    if r.status < 200 || r.status >= 300 { fail Error.Http { message: "applog HTTP ${r.status}" } }
+    if r.body.trim().is_empty() { return std.json.Value.Null }
+    parse_json(r.body)?
+}
+
+pub fn report_play_start(c: Client, media: MediaRef) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = c
+    send_applog([play_event(media)])?
+}
+
+pub fn report_play_progress(c: Client, media: MediaRef, progress_seconds: f64, duration_seconds: f64) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = c
+    send_applog([progress_event(media, progress_seconds, duration_seconds)])?
+}
+
+pub fn report_play_duration(c: Client, media: MediaRef, played_ms: i64, duration_seconds: f64, reason: PlayEndReason, foreground_ms: i64, background_ms: i64, finished: bool) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = c
+    let events: Vec<str> = Vec.new()
+    events.push(duration_event(media, played_ms, duration_seconds, reason, foreground_ms, background_ms, finished))
+    if !(reason == .Pause) {
+        events.push(duration_event(media, played_ms, duration_seconds, reason, foreground_ms, background_ms, true))
+        events.push(finish_metric_event(media, played_ms, duration_seconds))
+    }
+    send_applog(events)?
+}

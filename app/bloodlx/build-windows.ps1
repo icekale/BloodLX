@@ -4,6 +4,12 @@ Set-Location (Join-Path $PSScriptRoot '..\..')
 New-Item -ItemType Directory -Force out | Out-Null
 blood build --release bloodlx.main -o out\BloodLX.exe
 if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+# Copy only BloodLX's own .mjs scripts and README, never `security/` or official .js/.html assets.
+$signerDest = 'out\qishui-signer'
+New-Item -ItemType Directory -Force $signerDest | Out-Null
+Get-ChildItem tools\qishui-signer -Filter *.mjs -File | Copy-Item -Destination $signerDest -Force
+Copy-Item tools\qishui-signer\README.md $signerDest -Force
+if (Test-Path (Join-Path $signerDest 'security')) { throw 'refusing to package qishui-signer/security' }
 # A fresh Windows has no VCRUNTIME140.dll, and the app would not open there (see `libvcruntime` in package.blood).
 if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path out\BloodLX.exe).Path)) -match 'VCRUNTIME\d') { throw 'BloodLX.exe needs the VC++ runtime' }
 

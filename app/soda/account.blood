@@ -1,0 +1,118 @@
+/// Soda account/signer configuration (`<config>/Bloodlx/soda.json`) shared by the CLI helper
+/// and BloodLX. Environment variables override the file. Secrets are never logged.
+namespace soda
+
+pub fn config_file_path(base_dir: str) -> str { std.path.join(base_dir, "soda.json") }
+
+pub fn client_json(c: Client) -> str {
+    let a = c.app
+    "{\"cookie\":${q(c.cookie)},\"quality\":${q(c.quality)},\"signer_url\":${q(c.signer_url)},\"signer_token\":${q(c.signer_token)},\"command\":${q(c.command)},\"command_args\":${q(c.command_args)},\"command_timeout_ms\":${c.command_timeout_ms},\"http_timeout_ms\":${c.http_timeout_ms},\"browser_url\":${q(c.browser_url)},\"app\":{\"device_id\":${q(a.device_id)},\"iid\":${q(a.iid)},\"fp\":${q(a.fp)},\"x_helios\":${q(a.x_helios)},\"x_medusa\":${q(a.x_medusa)},\"user_agent\":${q(a.user_agent)}}}"
+}
+
+/// Parses JSON into Client, keeping `base` values for absent fields.
+pub fn client_of_json(raw: str, base: Client) -> Client fails { Error } {
+    let v = parse_json(raw)?
+    let a = field(v, "app")
+    let b = base
+    let app = AppCredentials {
+        device_id: text(a, "device_id"), iid: text(a, "iid"), fp: text(a, "fp"),
+        x_helios: text(a, "x_helios"), x_medusa: text(a, "x_medusa"), user_agent: text(a, "user_agent"),
+    }
+    Client {
+        cookie: if field(v, "cookie").is_null() { b.cookie } else { text(v, "cookie") },
+        quality: if field(v, "quality").is_null() { b.quality } else { text(v, "quality") },
+        signer_url: if field(v, "signer_url").is_null() { b.signer_url } else { text(v, "signer_url") },
+        signer_token: if field(v, "signer_token").is_null() { b.signer_token } else { text(v, "signer_token") },
+        command: if field(v, "command").is_null() { b.command } else { text(v, "command") },
+        command_args: if field(v, "command_args").is_null() { b.command_args } else { text(v, "command_args") },
+        command_timeout_ms: if field(v, "command_timeout_ms").is_null() { b.command_timeout_ms } else { integer(v, "command_timeout_ms") },
+        http_timeout_ms: if field(v, "http_timeout_ms").is_null() { b.http_timeout_ms } else { integer(v, "http_timeout_ms") },
+        browser_url: if field(v, "browser_url").is_null() { b.browser_url } else { text(v, "browser_url") },
+        app: if field(v, "app").is_null() { b.app } else { app },
+    }
+}
+
+fn env_override(current: Client) -> Client needs { std.sys.Env } {
+    let envc = client_from_env()
+    let a = current.app
+    let e = envc.app
+    Client {
+        cookie: if envc.cookie.is_empty() { current.cookie } else { envc.cookie },
+        quality: if envc.quality == "best" { current.quality } else { envc.quality },
+        signer_url: if envc.signer_url.is_empty() { current.signer_url } else { envc.signer_url },
+        signer_token: if envc.signer_token.is_empty() { current.signer_token } else { envc.signer_token },
+        command: if envc.command.is_empty() { current.command } else { envc.command },
+        command_args: if envc.command_args.is_empty() { current.command_args } else { envc.command_args },
+        command_timeout_ms: if envc.command_timeout_ms == 5000 { current.command_timeout_ms } else { envc.command_timeout_ms },
+        http_timeout_ms: current.http_timeout_ms,
+        browser_url: if envc.browser_url.is_empty() { current.browser_url } else { envc.browser_url },
+        app: AppCredentials {
+            device_id: if e.device_id.is_empty() { a.device_id } else { e.device_id },
+            iid: if e.iid.is_empty() { a.iid } else { e.iid },
+            fp: if e.fp.is_empty() { a.fp } else { e.fp },
+            x_helios: if e.x_helios.is_empty() { a.x_helios } else { e.x_helios },
+            x_medusa: if e.x_medusa.is_empty() { a.x_medusa } else { e.x_medusa },
+            user_agent: if e.user_agent.is_empty() { a.user_agent } else { e.user_agent },
+        },
+    }
+}
+
+/// Reads the config file only (no environment access): safe inside worker tasks.
+pub fn client_load_file(path: str) -> Client needs { std.sys.Fs } {
+    let base = Client {}
+    if path.trim().is_empty() { return base }
+    let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+    if raw.is_empty() { return base }
+    match try client_of_json(raw, base) {
+        .Ok(c) => c
+        .Err(_) => Client {}
+    }
+}
+
+/// Loads config file (missing/corrupt ignored) then overlays non-empty environment variables.
+pub fn client_load(path: str) -> Client needs { std.sys.Fs, std.sys.Env } {
+    env_override(client_load_file(path))
+}
+
+pub fn client_save(path: str, c: Client) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+    // soda.json holds the session cookie and signer token: write it with 0600, never 0644.
+    let af = match try std.sys.AtomicFile.create(path, 384u32) { // 0600
+        .Err(_) => return false
+        .Ok(f) => f
+    }
+    let wrote: Result<(), std.sys.IoError> = try { af.write_all(std.bytes.of_str("${client_json(c)}\n"))? }
+    match wrote {
+        .Err(_) => { af.abort(); return false }
+        .Ok(_) => match try af.commit() {
+            .Ok(_) => {}
+            .Err(_) => return false
+        }
+    }
+    if std.os.target() is .Windows { return true }
+    match try std.sys.Fs.open(path, .ReadWrite) {
+        .Err(_) => false
+        .Ok(fd) => {
+            let mode_ok: Result<(), std.sys.IoError> = try { std.sys.set_file_mode(fd, 384u32)? }
+            std.sys.Fs.close_quiet(move fd)
+            match mode_ok {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+pub fn update_cookie(path: str, cookie: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+    let base = Client {}
+    let cur = if raw.is_empty() { base } else {
+        match try client_of_json(raw, base) {
+            .Ok(c) => c
+            .Err(_) => Client {}
+        }
+    }
+    let next = Client { cookie: cookie.clone(), ..cur }
+    client_save(path, next)
+}

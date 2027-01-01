@@ -1,0 +1,292 @@
+/// Official Passport QR login: persistent QR device identity, isolated browser/HTTP session,
+/// 3-minute lifetime, >=2.5s poll interval, error_code=7 cooldown, scanned/confirmed states,
+/// redirect harvest with login-cookie confirmation, and 2046 second-verify signal.
+namespace soda
+
+pub const QR_TTL_MS: i64 = 180_000
+pub const QR_MIN_INTERVAL_MS: i64 = 2_500
+pub const QR_RATE_LIMIT_COOLDOWN_MS: i64 = 5_000
+
+pub struct QrDevice {
+    pub device_id: str = ""
+    pub install_id: str = ""
+}
+
+fn qr_digits(seed: str, count: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    let block: u64 = 0
+    while out.len() < count {
+        let d = std.crypto.sha256(std.bytes.of_str("${seed}:${block}"))
+        for i in 0..8 {
+            if out.len() < count {
+                let idx = (out.len() + i) % d.len()
+                let b = d[idx]
+                out.push(if out.len() == 0 { 49 + b % 9 } else { 48 + b % 10 })
+            }
+        }
+        block += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn new_qr_device(seed: str) -> QrDevice {
+    QrDevice { device_id: qr_digits("${seed}:device", 19), install_id: qr_digits("${seed}:iid", 19) }
+}
+
+pub fn qr_device_json(d: QrDevice) -> str {
+    "{\"device_id\":${q(d.device_id)},\"install_id\":${q(d.install_id)}}"
+}
+
+pub fn qr_device_of(raw: str) -> QrDevice fails { Error } {
+    let v = parse_json(raw)?
+    QrDevice { device_id: text(v, "device_id"), install_id: text(v, "install_id") }
+}
+
+pub fn load_qr_device(path: str, seed: str) -> QrDevice needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+    if !raw.is_empty() {
+        match try qr_device_of(raw) {
+            .Ok(d) => if !d.device_id.is_empty() { return d }
+            .Err(_) => {}
+        }
+    }
+    let d = new_qr_device(seed)
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(qr_device_json(d)))
+    d
+}
+
+pub struct QrCodeInfo {
+    pub token: str = ""
+    pub scan_url: str = ""
+    pub fallback_scan_url: str = ""
+    pub qr_image: str = ""
+    pub expires_at_ms: i64 = 0
+}
+
+pub struct QrLoginState {
+    pub passport: PassportState = PassportState {}
+    pub token: str = ""
+    pub is_frontier: bool = false
+    pub created_ms: i64 = 0
+    pub expires_at_ms: i64 = 0
+    pub last_check_ms: i64 = 0
+    pub cooldown_until_ms: i64 = 0
+    pub last_reply: LoginReply = LoginReply { status: .Waiting, message: "等待扫码" }
+}
+
+fn scalar_str(v: std.json.Value, key: str) -> str {
+    let x = field(v, key)
+    if x.is_str() { return x.as_str() ?? "" }
+    if x.as_u64() is .Some(n) { return "$n" }
+    if x.as_i64() is .Some(n) { return "$n" }
+    ""
+}
+
+pub fn app_scan_login_url(token: str) -> str {
+    "https://bff-pc.qishui.com/light/invoke/scan_login?token=${pct_encode(token)}&os=Windows&computer_name=BloodLX"
+}
+
+pub fn qr_image_data_url(qrcode: str) -> str {
+    let s = qrcode.trim()
+    if s.is_empty() { "" } else if s.starts_with("data:") || s.starts_with("https://") { s } else { "data:image/png;base64,$s" }
+}
+
+pub fn qr_should_poll(state: QrLoginState, now: i64) -> bool {
+    if now < state.cooldown_until_ms { return false }
+    if state.last_check_ms <= 0 { return true }
+    now - state.last_check_ms >= QR_MIN_INTERVAL_MS
+}
+
+fn qr_reply(st: QrLoginState, status: LoginStatus, message: str, cookie: str, extra: [(str, str)]) -> LoginReply {
+    LoginReply { status: status.clone(), message: message.clone(), cookie: cookie.clone(), extra: extra.to_vec() }
+}
+
+pub fn qr_create(c: Client, device: QrDevice) -> (QrCodeInfo, QrLoginState) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let t = now_ms()
+    let seed = "qr-${device.device_id}:${t}"
+    let passport = new_passport_state("", seed)
+    passport.device_id = device.device_id.clone()
+    passport.install_id = device.install_id.clone()
+    let extra: Vec<(str, str)> = [("next", API), ("need_logo", "false"), ("need_short_url", "false"), ("is_new_login", "1")].to_vec()
+    let trace = uuid4_of("${seed}:trace")[0..16].clone()
+    let (reply, next_pass) = passport_roundtrip(c, passport, "GET", "/passport/web/get_qrcode/", extra, "", trace, [])?
+    passport = next_pass
+    if reply.status < 200 || reply.status >= 300 { fail Error.Http { message: "get_qrcode HTTP ${reply.status}" } }
+    let v = parse_json(reply.body)?
+    passport.jar = merge_passport_body_cookies(passport.jar, v)
+    let code = passport_code(v)
+    if code != 0 { fail Error.Api { code, message: passport_message(v) } }
+    let data = field(v, "data")
+    let token = scalar_str(data, "token")
+    if token.is_empty() { fail Error.Http { message: "get_qrcode response missing token" } }
+    let qiu = scalar_str(data, "qrcode_index_url")
+    let web_url = scalar_str(data, "web_url")
+    let alt = app_scan_login_url(token)
+    let mut_url: str = "${web_url}"
+    if !qiu.is_empty() { mut_url = "${qiu}" }
+    if mut_url.is_empty() { mut_url = "${alt}" }
+    let expire_s = integer(data, "expire_time")
+    let expires = t + QR_TTL_MS
+    let state = QrLoginState {
+        passport, token: token.clone(), is_frontier: boolean(data, "is_frontier", false),
+        created_ms: t, expires_at_ms: expires,
+        last_reply: LoginReply { status: .Waiting, message: "等待扫码" },
+    }
+    (QrCodeInfo { token: token.clone(), scan_url: mut_url.clone(), fallback_scan_url: alt, qr_image: qr_image_data_url(scalar_str(data, "qrcode")), expires_at_ms: expires }, state)
+}
+
+pub fn qr_poll(c: Client, state: QrLoginState) -> (LoginReply, QrLoginState) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    return qr_poll_at(c, state, now_ms())?
+}
+
+pub fn qr_poll_at(c: Client, state: QrLoginState, t: i64) -> (LoginReply, QrLoginState) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if state.token.is_empty() { fail Error.Invalid { message: "QR login has no token" } }
+    if state.expires_at_ms > 0 && t >= state.expires_at_ms {
+        let expired = qr_reply(state, .Expired, "二维码已过期，请重新生成", "", [])
+        let mut_st = state.clone()
+        mut_st.last_reply = expired.clone()
+        return (expired, mut_st)
+    }
+    if !qr_should_poll(state, t) {
+        return (state.last_reply.clone(), state.clone())
+    }
+    let mut_st = state.clone()
+    mut_st.last_check_ms = t
+    let form: Vec<(str, str)> = [
+        ("next", API), ("token", state.token.clone()), ("need_logo", "false"),
+        ("need_short_url", "false"), ("is_new_login", "1"),
+        ("is_frontier", if state.is_frontier { "1" } else { "0" }),
+    ].to_vec()
+    let trace = uuid4_of("${state.token}:${t}")[0..16].clone()
+    let (reply, next_pass) = passport_roundtrip(c, mut_st.passport.clone(), "POST", "/passport/web/check_qrconnect/", [], form_encode(form), trace, [])?
+    mut_st.passport = next_pass
+    if reply.status < 200 || reply.status >= 300 {
+        let failed = qr_reply(mut_st, .Failed, "check_qrconnect HTTP ${reply.status}", "", [])
+        mut_st.last_reply = failed.clone()
+        return (failed, mut_st)
+    }
+    let v = parse_json(reply.body)?
+    mut_st.passport.jar = merge_passport_body_cookies(mut_st.passport.jar, v)
+    let code = passport_code(v)
+    let raw_status = std.text.ascii_lower_str(scalar_str(field(v, "data"), "status"))
+    let data = field(v, "data")
+    let desc = passport_message(v)
+
+    if code == 7 {
+        mut_st.cooldown_until_ms = t + QR_RATE_LIMIT_COOLDOWN_MS
+        let keep = mut_st.last_reply.clone()
+        keep.message = if desc.is_empty() { "访问太频繁，5 秒后自动重试" } else { desc }
+        keep.extra = [("rate_limited", "1"), ("cooldown_until_ms", "${mut_st.cooldown_until_ms}")]
+        mut_st.last_reply = keep.clone()
+        return (keep, mut_st)
+    }
+    if code == 2 || raw_status == "expired" || raw_status == "expire" || raw_status == "timeout" {
+        let expired = qr_reply(mut_st, .Expired, if desc.is_empty() { "二维码已过期" } else { desc }, "", [("error_code", "${code}")])
+        mut_st.last_reply = expired.clone()
+        return (expired, mut_st)
+    }
+
+    let confirmed = code == 0 && (raw_status == "3" || raw_status == "confirmed" || raw_status == "success" ||
+        boolean(data, "logged_in", false) || !scalar_str(data, "session_cookie").is_empty() || has_login_cookie(mut_st.passport.jar))
+    if confirmed {
+        let redirect = scalar_str(data, "redirect_url")
+        if !redirect.is_empty() && passport_host_allowed(redirect) {
+            match try passport_harvest_redirect(c, mut_st.passport.clone(), redirect) {
+                .Ok((harvested, _)) => mut_st.passport = harvested
+                .Err(_) => {}
+            }
+        }
+        mut_st.passport.jar = merge_passport_body_cookies(mut_st.passport.jar, v)
+        let jar = mut_st.passport.jar.clone()
+        if has_login_cookie(jar) {
+            let ok = qr_reply(mut_st, .Success, "登录成功", jar, [("confirm_time", "${t}")])
+            mut_st.last_reply = ok.clone()
+            return (ok, mut_st)
+        }
+        let missing = qr_reply(mut_st, .Failed, "扫码已确认，但未取得 sessionid（建议在 browser_url 本地 Chromium 会话下重试）", "", [("error_code", "${code}")])
+        mut_st.last_reply = missing.clone()
+        return (missing, mut_st)
+    }
+
+    let verify_code = integer(data, "error_code")
+    if code == 2046 || verify_code == 2046 || raw_status == "verify" || !scalar_str(data, "verify_params").is_empty() {
+        let verify = qr_reply(mut_st, .NeedVerify, if desc.is_empty() { "需要二次验证" } else { desc }, "", [
+            ("error_code", "2046"), ("encrypt_uid", scalar_str(data, "encrypt_uid")),
+            ("mobile", scalar_str(data, "mobile")), ("verify_params", scalar_str(data, "verify_params")),
+            ("biz_params", scalar_str(data, "biz_params")),
+        ])
+        mut_st.last_reply = verify.clone()
+        return (verify, mut_st)
+    }
+
+    if raw_status == "scanned" || raw_status == "2" {
+        let scanned = qr_reply(mut_st, .Scanned, if desc.is_empty() { "已扫码，请在手机上确认" } else { desc }, "", [])
+        mut_st.last_reply = scanned.clone()
+        return (scanned, mut_st)
+    }
+    if raw_status == "new" || raw_status == "0" || code == 0 || raw_status == "" {
+        let wait = qr_reply(mut_st, .Waiting, "等待扫码", "", [])
+        mut_st.last_reply = wait.clone()
+        return (wait, mut_st)
+    }
+    let failed = qr_reply(mut_st, .Failed, if desc.is_empty() { "扫码状态异常：$raw_status" } else { desc }, "", [("error_code", "${code}")])
+    mut_st.last_reply = failed.clone()
+    (failed, mut_st)
+}
+
+// ---------- CLI/IPC persistence shapes ----------
+
+pub fn login_status_key(s: LoginStatus) -> str {
+    match s {
+        .Waiting => "waiting"
+        .Scanned => "scanned"
+        .Success => "success"
+        .Expired => "expired"
+        .NeedVerify => "need_verify"
+        .Failed => "failed"
+    }
+}
+
+pub fn login_status_of(key: str) -> LoginStatus {
+    let k = std.text.ascii_lower_str(key.trim())
+    if k == "scanned" { .Scanned } else if k == "success" { .Success } else if k == "expired" { .Expired }
+    else if k == "need_verify" || k == "needverify" { .NeedVerify } else if k == "failed" { .Failed }
+    else { .Waiting }
+}
+
+pub fn extra_json(extra: [(str, str)]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for (k, v) in extra { parts.push("{\"k\":${q(k)},\"v\":${q(v)}}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn login_reply_json(r: LoginReply) -> str {
+    "{\"status\":${q(login_status_key(r.status))},\"message\":${q(r.message)},\"cookie\":${q(r.cookie)},\"extra\":${extra_json(r.extra)}}"
+}
+
+pub fn login_reply_of(v: std.json.Value) -> LoginReply {
+    let extra: Vec<(str, str)> = Vec.new()
+    for item in array(v, "extra") {
+        let k = scalar_str(item, "k")
+        let val = scalar_str(item, "v")
+        extra.push((k, val))
+    }
+    LoginReply { status: login_status_of(text(v, "status")), message: text(v, "message"), cookie: text(v, "cookie"), extra }
+}
+
+pub fn qr_state_json(s: QrLoginState) -> str {
+    let p = s.passport
+    "{\"passport\":{\"jar\":${q(p.jar)},\"device_id\":${q(p.device_id)},\"install_id\":${q(p.install_id)},\"ms_token\":${q(p.ms_token)},\"verify_portrait_id\":${q(p.verify_portrait_id)},\"session_key\":${q(p.session_key)}},\"token\":${q(s.token)},\"is_frontier\":${if s.is_frontier { "true" } else { "false" }},\"created_ms\":${s.created_ms},\"expires_at_ms\":${s.expires_at_ms},\"last_check_ms\":${s.last_check_ms},\"cooldown_until_ms\":${s.cooldown_until_ms},\"last_reply\":${login_reply_json(s.last_reply)}}"
+}
+
+pub fn qr_state_of(raw: str) -> QrLoginState fails { Error } {
+    let v = parse_json(raw)?
+    let pv = field(v, "passport")
+    let ps = PassportState { jar: text(pv, "jar"), device_id: text(pv, "device_id"), install_id: text(pv, "install_id"), ms_token: text(pv, "ms_token"), verify_portrait_id: text(pv, "verify_portrait_id"), session_key: text(pv, "session_key") }
+    QrLoginState {
+        passport: ps, token: text(v, "token"), is_frontier: boolean(v, "is_frontier", false),
+        created_ms: integer(v, "created_ms"), expires_at_ms: integer(v, "expires_at_ms"),
+        last_check_ms: integer(v, "last_check_ms"), cooldown_until_ms: integer(v, "cooldown_until_ms"),
+        last_reply: login_reply_of(field(v, "last_reply")),
+    }
+}

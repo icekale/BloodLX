@@ -1,0 +1,302 @@
+/// `soda-cli`: 纯 Blood 命令行工具（并提供可选的 stdin JSON `ipc` 批处理接口）访问 `soda` 包。
+/// BloodLX 自身直接在 std.tasks worker 线程里调用 `soda` 包，不依赖这个可执行文件。
+namespace soda_cli
+
+fn base_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODLX_SODA_CONFIG_DIR") {
+        .Some(d) => return d
+        .None => {}
+    }
+    match std.sys.Env.var("APPDATA") {
+        .Some(d) => return std.path.join(d, "Bloodlx")
+        .None => {}
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => return std.path.join(std.path.join(h, ".config"), "Bloodlx")
+        .None => {}
+    }
+    "."
+}
+
+fn config_path() -> str needs { std.sys.Env } { soda.config_file_path(base_dir()) }
+fn qr_state_path() -> str needs { std.sys.Env } { std.path.join(base_dir(), "soda-qr-state.json") }
+fn qr_device_path() -> str needs { std.sys.Env } { std.path.join(base_dir(), "soda-qr-device.json") }
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+}
+
+fn songs_json(songs: [soda.Song]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for s in songs {
+        parts.push("{\"id\":${soda.q(s.id)},\"name\":${soda.q(s.name)},\"artist\":${soda.q(s.artist)},\"album\":${soda.q(s.album)},\"duration_ms\":${s.duration_ms},\"cover\":${soda.q(s.cover)},\"is_vip\":${if s.is_vip { "true" } else { "false" }},\"tiers\":${soda.q(s.tiers)}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn stream_json(s: soda.StreamInfo) -> str {
+    "{\"url\":${soda.q(s.url)},\"play_auth\":${soda.q(s.play_auth)},\"format\":${soda.q(s.format)},\"quality\":${soda.q(s.quality)},\"bitrate\":${s.bitrate},\"size\":${s.size},\"duration\":${s.duration},\"is_preview\":${if s.is_preview { "true" } else { "false" }},\"note\":${soda.q(s.note)}}"
+}
+
+fn media_from(v: std.json.Value) -> Vec<soda.MediaRef> {
+    let out: Vec<soda.MediaRef> = Vec.new()
+    for item in soda.array(v, "media") {
+        let id = soda.text(item, "id")
+        if !id.is_empty() {
+            let typ = soda.text(item, "type")
+            out.push(soda.MediaRef { id, media_type: if typ.is_empty() { "track" } else { typ } })
+        }
+    }
+    if out.is_empty() {
+        for item in soda.array(v, "track_ids") {
+            if item.as_str() is .Some(id) { out.push(soda.MediaRef.track(id)) }
+        }
+    }
+    let one = soda.text(v, "track_id")
+    if out.is_empty() && !one.is_empty() { out.push(soda.MediaRef.track(one)) }
+    out
+}
+
+fn string_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in soda.array(v, key) { if item.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+fn api_wrap(v: std.json.Value) -> str {
+    "{\"ok\":${if soda.response_ok(v) { "true" } else { "false" }},\"response\":${v.encode()}}"
+}
+
+fn save_cookie_if_success(r: soda.LoginReply) needs { std.sys.Fs, std.sys.Env } {
+    if r.status is .Success && !r.cookie.is_empty() { let _ = soda.update_cookie(config_path(), r.cookie) }
+}
+
+fn ipc(req_text: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { soda.Error, std.sys.IoError } {
+    let req = soda.parse_json(req_text)?
+    let op = soda.text(req, "op")
+    if op == "ping" { return "{\"ok\":true,\"pong\":true}" }
+    let c = soda.client_load(config_path())
+    if soda.field(req, "quality").as_str() is .Some(q) { c.quality = q }
+    if soda.field(req, "cookie").as_str() is .Some(ck) && !ck.is_empty() { c.cookie = ck }
+    if op == "search" {
+        let page = u64_from(soda.integer(req, "page"), 1)
+        let count = u64_from(soda.integer(req, "page_size"), 20)
+        let songs = soda.search_songs(c, soda.text(req, "query"), page, count)?
+        return "{\"ok\":true,\"songs\":${songs_json(songs)}}"
+    }
+    if op == "download" || op == "resolve_info" {
+        let tid = soda.text(req, "track_id")
+        if op == "resolve_info" {
+            let info = soda.get_full_stream(c, tid)?
+            return "{\"ok\":true,\"stream\":${stream_json(info)}}"
+        }
+        let info = soda.get_full_stream(c, tid)?
+        let report = soda.download_stream(c, info, soda.text(req, "dest"))?
+        return "{\"ok\":true,\"path\":${soda.q(report.path)},\"bytes\":${report.bytes},\"stream\":${stream_json(info)}}"
+    }
+    if op == "password_login" {
+        let r = soda.password_login(c, soda.text(req, "account"), soda.text(req, "password"))?
+        save_cookie_if_success(r)
+        return "{\"ok\":true,\"result\":${soda.login_reply_json(r)}}"
+    }
+    if op == "qr_create" {
+        let dev = soda.load_qr_device(qr_device_path(), "bloodlx:${now_seed()}")
+        let (info, state) = soda.qr_create(c, dev)?
+        std.sys.Fs.write_atomic(qr_state_path(), std.bytes.of_str(soda.qr_state_json(state)))?
+        return "{\"ok\":true,\"qr\":{\"token\":${soda.q(info.token)},\"scan_url\":${soda.q(info.scan_url)},\"fallback_scan_url\":${soda.q(info.fallback_scan_url)},\"qr_image\":${soda.q(info.qr_image)},\"expires_at_ms\":${info.expires_at_ms}}}"
+    }
+    if op == "qr_poll" {
+        let raw = std.sys.Fs.read_text(qr_state_path()) catch { _ => "" }
+        if raw.is_empty() { return "{\"ok\":false,\"error\":\"还没有生成二维码，请先 qr_create。\"}" }
+        let state = soda.qr_state_of(raw)?
+        let (r, next_state) = soda.qr_poll_at(c, state, now_seed())?
+        save_cookie_if_success(r)
+        if r.status is .Success || r.status is .Expired {
+            if r.status is .Success { let _ = soda.browser_close_session(c, state.passport.session_key) }
+            let _ = try std.sys.Fs.remove(qr_state_path())
+        } else {
+            std.sys.Fs.write_atomic(qr_state_path(), std.bytes.of_str(soda.qr_state_json(next_state)))?
+        }
+        return "{\"ok\":true,\"result\":${soda.login_reply_json(r)}}"
+    }
+    if op == "qr_cancel" {
+        let raw = std.sys.Fs.read_text(qr_state_path()) catch { _ => "" }
+        if !raw.is_empty() {
+            match try soda.qr_state_of(raw) {
+                .Ok(st) => { let _ = soda.browser_close_session(c, st.passport.session_key) }
+                .Err(_) => {}
+            }
+        }
+        let _ = try std.sys.Fs.remove(qr_state_path())
+        return "{\"ok\":true}"
+    }
+    if op == "collect" {
+        return api_wrap(soda.collect_media(c, media_from(req))?)
+    }
+    if op == "uncollect" {
+        return api_wrap(soda.uncollect_media(c, media_from(req))?)
+    }
+    if op == "playlist_create" {
+        let id = soda.create_playlist_with_media(c, soda.text(req, "name"), boolean(req, "is_private", false), media_from(req))?
+        return "{\"ok\":true,\"playlist_id\":${soda.q(id)}}"
+    }
+    if op == "playlist_update" {
+        let update = soda.PlaylistUpdate {
+            name: soda.field(req, "name").as_str(), description: soda.field(req, "description").as_str(),
+            is_private: soda.field(req, "is_private").as_bool(), cover_uri: soda.field(req, "cover_uri").as_str(),
+        }
+        return api_wrap(soda.update_playlist_info(c, soda.text(req, "playlist_id"), update)?)
+    }
+    if op == "playlist_delete" {
+        return api_wrap(soda.delete_playlists(c, string_list(req, "playlist_ids"))?)
+    }
+    if op == "playlist_add" {
+        return api_wrap(soda.append_playlist_media(c, soda.text(req, "playlist_id"), media_from(req))?)
+    }
+    if op == "playlist_remove" {
+        return api_wrap(soda.delete_playlist_media(c, soda.text(req, "playlist_id"), media_from(req))?)
+    }
+    if op == "playlist_sort" {
+        return api_wrap(soda.sort_playlist_media(c, soda.text(req, "playlist_id"), media_from(req))?)
+    }
+    if op == "recently_played" {
+        let count = u64_from(soda.integer(req, "count"), 50)
+        return "{\"ok\":true,\"response\":${soda.recently_played_media(c, soda.text(req, "cursor"), count, "track", "")?.encode()}}"
+    }
+    if op == "append_recently_played" {
+        return api_wrap(soda.append_recently_played_media(c, media_from(req))?)
+    }
+    if op == "play_report" {
+        let media = media_from(req)
+        let _ = soda.append_recently_played_media(c, media)?
+        let action = soda.PlayAction { media_id: if media.is_empty() { "" } else { media[0].id.clone() } }
+        return api_wrap(soda.report_play_action(c, action)?)
+    }
+    fail soda.Error.Invalid { message: "unknown soda ipc op: $op" }
+}
+
+fn boolean(v: std.json.Value, key: str, fallback: bool) -> bool { soda.boolean(v, key, fallback) }
+fn now_seed() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+fn u64_from(n: i64, fallback: u64) -> u64 { if n > 0 { n.to_u64() } else { fallback } }
+
+fn fail_json(message: str) -> str { "{\"ok\":false,\"error\":${soda.q(message)}}" }
+
+fn run_human(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { soda.Error, std.sys.IoError } {
+    if args.is_empty() { return usage() }
+    let cmd = args[0].clone()
+    if cmd == "ipc" {
+        let raw = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?.into_vec()
+        return ipc(std.text.from_utf8_lossy(raw))?
+    }
+    let c = soda.client_load(config_path())
+    if cmd == "config" {
+        if args.len() >= 4 && args[1] == "set" {
+            let key = args[2].clone()
+            let val = args[3].clone()
+            if key == "cookie" { c.cookie = val } else if key == "signer_url" { c.signer_url = val } else if key == "signer_token" { c.signer_token = val }
+            else if key == "command" { c.command = val } else if key == "command_args" { c.command_args = val } else if key == "browser_url" { c.browser_url = val }
+            else if key == "quality" { c.quality = val } else if key == "device_id" { c.app.device_id = val } else if key == "iid" { c.app.iid = val }
+            else if key == "fp" { c.app.fp = val } else if key == "x_helios" { c.app.x_helios = val } else if key == "x_medusa" { c.app.x_medusa = val }
+            else if key == "user_agent" { c.app.user_agent = val }
+            else { return fail_json("unknown config key: $key") }
+            if !soda.client_save(config_path(), c) { return fail_json("写配置失败：${config_path()}") }
+        }
+        return "{\"ok\":true,\"path\":${soda.q(config_path())},\"config\":${soda.client_json(c)}}"
+    }
+    if cmd == "import-credentials" && args.len() >= 2 {
+        let raw = read_text(args[1].clone())?
+        c.app = soda.app_credentials_of(raw)?
+        if !soda.client_save(config_path(), c) { return fail_json("写配置失败") }
+        return "{\"ok\":true,\"config\":${soda.client_json(c)}}"
+    }
+    if cmd == "password-login" && args.len() >= 2 {
+        let pw_bytes = std.sys.Stdio.read_all_bytes(1024 * 1024)?.into_vec()
+        let r = soda.password_login(c, args[1].clone(), std.text.from_utf8_lossy(pw_bytes).trim())?
+        save_cookie_if_success(r)
+        return "{\"ok\":true,\"result\":${soda.login_reply_json(r)}}"
+    }
+    if cmd == "qr-create" { return ipc("{\"op\":\"qr_create\"}")? }
+    if cmd == "qr-poll" { return ipc("{\"op\":\"qr_poll\"}")? }
+    if cmd == "qr-login" {
+        let first = ipc("{\"op\":\"qr_create\"}")?
+        let v = soda.parse_json(first)?
+        let qr = soda.field(v, "qr")
+        if !boolean(v, "ok", false) { return first }
+        let image_url = soda.text(qr, "qr_image")
+        let base64 = if image_url.starts_with("data:image/png;base64,") { image_url[22..image_url.len()].clone() } else { "" }
+        let png_path = ""
+        if !base64.is_empty() {
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(base64), .Standard) catch { _ => [] }
+            if !bytes.is_empty() {
+                png_path = std.path.join(base_dir(), "qishui-login.png")
+                std.sys.Fs.make_dir_all(base_dir())?
+                std.sys.Fs.write_atomic(png_path, bytes)?
+            }
+        }
+        std.sys.Stdio.write_out("用汽水 App 扫码：${soda.text(qr, "scan_url")}\n二维码图片：${png_path}\n")?
+        let done = false
+        while !done {
+            std.time.sleep(std.time.millis(2600))
+            let ans = soda.parse_json(ipc("{\"op\":\"qr_poll\"}")?)?
+            let r = soda.login_reply_of(soda.field(ans, "result"))
+            std.sys.Stdio.write_out("${soda.login_status_key(r.status)}: ${r.message}\n")?
+            done = r.status is .Success || r.status is .Expired || r.status is .Failed || r.status is .NeedVerify
+        }
+        return "{\"ok\":true}"
+    }
+    if cmd == "search" && args.len() >= 2 {
+        let page = if args.len() >= 3 { u64_from(std.num.parse_i64(args[2]) ?? 1, 1) } else { 1 }
+        let songs = soda.search_songs(c, args[1].clone(), page, 20)?
+        return "{\"ok\":true,\"songs\":${songs_json(songs)}}"
+    }
+    if cmd == "download-url" && args.len() >= 3 {
+        let play_auth = if args.len() >= 4 { args[3].clone() } else { "" }
+        let info = soda.StreamInfo { url: args[1].clone(), play_auth, ..soda.StreamInfo {} }
+        let rep = soda.download_stream(c, info, args[2].clone())?
+        return "{\"ok\":true,\"path\":${soda.q(rep.path)},\"bytes\":${rep.bytes}}"
+    }
+    if (cmd == "download" || cmd == "resolve") && args.len() >= 2 {
+        let req = "{\"op\":\"${if cmd == "download" { "download" } else { "resolve_info" }}\",\"track_id\":${soda.q(args[1])}"
+        if args.len() >= 3 { req = "${req[0..req.len()].clone()},\"dest\":${soda.q(args[2])}" }
+        req = "${req}}"
+        return ipc(req)?
+    }
+    let generic = [
+        ("collect", "collect"), ("uncollect", "uncollect"), ("playlist-create", "playlist_create"),
+        ("playlist-update", "playlist_update"), ("playlist-delete", "playlist_delete"), ("playlist-add", "playlist_add"),
+        ("playlist-remove", "playlist_remove"), ("playlist-sort", "playlist_sort"), ("recent", "recently_played"),
+        ("report-play", "play_report"),
+    ]
+    for (key, op) in generic {
+        if cmd == key {
+            // Accept one JSON body argument or pass remaining string arguments as track_ids.
+            if args.len() == 2 && args[1].trim().starts_with("{") {
+                let tail = args[1][1..args[1].len()].clone()
+                return ipc("{\"op\":${soda.q(op)},${tail}")?
+            }
+            let ids: Vec<str> = Vec.new()
+            for i in 1..args.len() { ids.push(soda.q(args[i])) }
+            return ipc("{\"op\":${soda.q(op)},\"track_ids\":[${std.text.join(ids, ",")}]}")?
+        }
+    }
+    usage()
+}
+
+fn usage() -> str {
+    "{\"ok\":true,\"help\":\"soda-cli commands: config [set KEY VALUE], import-credentials FILE, password-login ACCOUNT (password on stdin), qr-login, search WORD, resolve ID [FILE], download ID FILE, download-url URL FILE [PLAY_AUTH], collect/uncollect ID, playlist-create/add/remove/sort/delete/update NAME_OR_JSON, recent, report-play ID, ipc\"}"
+}
+
+pub fn main() needs { std.sys.Host, std.sys.Stdio } fails { std.sys.IoError } {
+    {
+        let text = run_human(std.os.args()) catch {
+            soda.Error.Invalid { message } => fail_json(message)
+            soda.Error.Http { message } => fail_json(message)
+            soda.Error.Signer { message } => "{\"ok\":false,\"signer_error\":true,\"error\":${soda.q(message)}}"
+            soda.Error.Crypto { message } => fail_json("decrypt: ${message}")
+            soda.Error.Stopped { message } => fail_json(message)
+            soda.Error.Api { code, message } => "{\"ok\":false,\"code\":${code},\"error\":${soda.q(message)}}"
+            std.sys.IoError { .. } => fail_json("file I/O error")
+        }
+        std.sys.Stdio.write_out("${text}\n")?
+    }
+}

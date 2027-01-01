@@ -453,6 +453,13 @@ priv fn stands_aside(s: State, w: Want) -> bool { !useful(s, w) || (w is .Folder
 
 /// Starts the next question that somebody still waits for, when the SDK is free. True when one started.
 pub fn begin_want(mut s: State) -> bool needs { lxsdk.Native } {
+    if s.job == SODA_SEARCH_JOB {
+        if s.net.asking is .Some(w) && (s.net.halted || stands_aside(s, w)) && !s.net.wants.is_empty() {
+            s.net.halted = true
+            s.soda_search_cancel = s.soda_search_id
+        }
+        return false
+    }
     if s.job == 12 {
         if s.net.asking is .Some(w) && (s.net.halted || stands_aside(s, w)) && !s.net.wants.is_empty() {
             s.net.halted = true
@@ -463,11 +470,11 @@ pub fn begin_want(mut s: State) -> bool needs { lxsdk.Native } {
     if s.job != 0 || s.net.rest > 0 { return false }
     while s.net.wants.try_remove(0) is .Some(w) {
         if !useful(s, w) { continue }
-        if !start_want(s, w) {
+        if !start_want(mut s, w) {
             let _ = try s.net.wants.insert(0, w)
             return false
         }
-        s.job = 12
+        if s.job != SODA_SEARCH_JOB { s.job = 12 }
         s.net.asking = .Some(w)
         s.net.halted = false
         return true
@@ -476,7 +483,7 @@ pub fn begin_want(mut s: State) -> bool needs { lxsdk.Native } {
 }
 
 
-priv fn start_want(s: State, w: Want) -> bool needs { lxsdk.Native } {
+priv fn start_want(mut s: State, w: Want) -> bool needs { lxsdk.Native } {
     match w {
         .Boards => lxsdk.begin_boards()
         .Daily(id) => lxsdk.begin_board(id.clone())
@@ -488,7 +495,7 @@ priv fn start_want(s: State, w: Want) -> bool needs { lxsdk.Native } {
         .Newest(id, page) => lxsdk.begin_artist(id.clone(), true, page)
         .Works(id, page) => lxsdk.begin_artist_albums(id.clone(), page)
         .Named(kind, name, by) => if kind == .Artist { lxsdk.begin_artists(name.clone(), 1) } else { lxsdk.begin_albums("$name $by".trim().clone(), 1) }
-        .Songs(p, words, page) => begin_songs(p, words, page)
+        .Songs(p, words, page) => begin_songs(mut s, p, words, page)
         .Artists(words, page) => lxsdk.begin_artists(words.clone(), page)
         .Albums(words, page) => lxsdk.begin_albums(words.clone(), page)
         .Lists(words, page) => lxsdk.begin_list_search(words.clone(), page)
@@ -521,12 +528,17 @@ priv fn begin_shelf(kind: Kind, id: str, page: u64) -> bool needs { lxsdk.Native
 }
 
 /// The search for songs: 5sing's, JOOX's and Soda's own (musicdl.blood), else the SDK's.
-priv fn begin_songs(platform: str, words: str, page: u64) -> bool needs { lxsdk.Native } {
+priv fn begin_songs(mut s: State, platform: str, words: str, page: u64) -> bool needs { lxsdk.Native } {
     if platform == "qs" {
         let id = soda_track_id(words)
         if !id.is_empty() { return lxsdk.begin_fetch(soda_seo_request(id)) }
         let short = soda_short_url(words)
         if !short.is_empty() { return lxsdk.begin_fetch(short) }
+        // UI runtime with live std.tasks Soda workers runs signed/watchable search in-process.
+        // Keep field-free test States on the legacy lxsdk job-12 path.
+        // `s.soda_live` is set in main right after the worker scope starts.
+        if s.soda_live { return soda_bridge_begin_search(mut s, words, page) }
+
         return lxsdk.begin_fetch(soda_search_request(words))
     }
     if is_site_platform(platform) { return lxsdk.begin_fetch(site_search_request(platform, words)) }

@@ -1,0 +1,173 @@
+/// VIP/full-track stream resolution and download + play_auth/CENC decryption.
+namespace soda
+
+pub struct StreamAccessReport {
+    pub track_id: str = ""
+    pub best: Option<StreamInfo> = .None
+    pub is_preview: bool = true
+    pub signer_failed: bool = false
+    pub app_error: str = ""
+    pub hint: str = ""
+}
+
+pub struct DownloadReport {
+    pub path: str = ""
+    pub bytes: u64 = 0
+    pub stream: StreamInfo = StreamInfo {}
+}
+
+pub fn stream_seconds(info: StreamInfo) -> f64 {
+    if info.duration > 0.0 { return info.duration }
+    let kbps = normalize_bitrate(info.bitrate)
+    if info.size > 0 && kbps > 0 { return info.size.to_f64() * 8.0 / (kbps * 1000).to_f64() }
+    0.0
+}
+
+fn annotate_stream(info: StreamInfo, full_ms: u64, note: str) -> StreamInfo {
+    let mut_info = info
+    if stream_seconds(mut_info) <= 0.0 && full_ms > 0 { mut_info.duration = full_ms.to_f64() / 1000.0 }
+    let full_sec = if full_ms >= 1000 { (full_ms / 1000).to_i64() } else { full_ms.to_i64() }
+    mut_info.is_preview = is_preview_stream(mut_info, full_sec)
+    if !note.trim().is_empty() { mut_info.note = note.trim() }
+    else if mut_info.is_preview { mut_info.note = "试听片段" }
+    mut_info.clone()
+}
+
+fn preview_note(c: Client, last_err: str) -> str {
+    let base = if creds_complete(c.app) {
+        "试听片段：应用签名凭证可能已过期，或账号对该曲目没有整曲权益"
+    } else {
+        "试听片段：整曲需要应用签名（x-helios / x-medusa），请配置签名器或抓包凭证"
+    }
+    if last_err.is_empty() { base } else { "$base（App 端点：$last_err）" }
+}
+
+fn opt_annotate(opt: Option<StreamInfo>, full_ms: u64) -> Option<StreamInfo> {
+    match opt {
+        .Some(i) => .Some(annotate_stream(i, full_ms, ""))
+        .None => .None
+    }
+}
+
+pub fn get_download_info(c: Client, track_id: str) -> StreamInfo needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let tid = track_id.trim()
+    if tid.is_empty() { fail Error.Invalid { message: "track id is empty" } }
+    let can_pc = can_try_pc_track(c)
+    let web_res: Result<TrackPage, Error> = try fetch_web_page(c, tid)
+    let web_err = ""
+    let web = match web_res {
+        .Ok(w) => w
+        .Err(e) => {
+            if !can_pc { fail e.clone() }
+            web_err = err_text(e)
+            TrackPage {}
+        }
+    }
+    let full_ms = web.full_ms
+    let web_info = best_from_video_model_for(web.video_model, c.quality, full_ms)
+    let web_short = match web_info { .Some(i) => is_preview_stream(i, (full_ms / 1000).to_i64()), .None => true }
+    if (web_info.is_none() || web_short) && !web.player_info_url.is_empty() {
+        match fetch_player_info_stream(c, web.player_info_url, full_ms, c.quality) {
+            .Some(pi) => { web_short = pi.is_preview; web_info = .Some(pi) }
+            .None => {}
+        }
+    }
+    let web_lossless = match web_info { .Some(i) => is_lossless_stream(i), .None => false }
+    let should_pc = can_pc && (web.is_vip_track || web_short || web_info.is_none() || !web_lossless)
+    if web_info is .Some(i) {
+        if !web.is_vip_track && !web_short && quality_rank(i.quality, i.format, i.bitrate) >= 60 { should_pc = false }
+    }
+    let last_err = ""
+    if should_pc {
+        match try fetch_pc_track(c, tid) {
+            .Ok(pc) => {
+                let pms = if full_ms == 0 { pc.full_ms } else { full_ms }
+                if best_from_video_model_for(pc.video_model, c.quality, pms) is .Some(info) {
+                    let a = annotate_stream(info, pms, "")
+                    if !a.is_preview { return a }
+                    last_err = "soda pc track_v2 returned preview stream"
+                }
+                if !pc.player_info_url.is_empty() {
+                    match fetch_player_info_stream(c, pc.player_info_url, pms, c.quality) {
+                        .Some(info2) => {
+                            let a = annotate_stream(info2, pms, "")
+                            if !a.is_preview { return a }
+                            last_err = "soda pc track_v2 returned preview stream"
+                        }
+                        .None => {}
+                    }
+                } else if last_err.is_empty() { last_err = "soda pc track_v2 missing player info url" }
+            }
+            .Err(e) => {
+                if is_signer_error(e) { fail e.clone() }
+                last_err = err_text(e)
+            }
+        }
+    }
+    match web_info {
+        .Some(info) => {
+            let vip_preview = web.is_vip_track && info.is_preview
+            annotate_stream(info, full_ms, if vip_preview { preview_note(c, last_err) } else { "" })
+        }
+        .None => {
+            let fallback = if !last_err.is_empty() { last_err } else if !web_err.is_empty() { web_err } else { "player info url not found" }
+            fail Error.Http { message: fallback }
+        }
+    }
+}
+
+pub fn get_full_stream(c: Client, track_id: str) -> StreamInfo needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let info = get_download_info(c, track_id)?
+    if info.is_preview { fail Error.Http { message: info.note } }
+    info
+}
+
+pub fn check_stream_access(c: Client, track_id: str) -> StreamAccessReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let r: Result<StreamInfo, Error> = try get_download_info(c, track_id)
+    match r {
+        .Ok(info) => StreamAccessReport { track_id: track_id.clone(), is_preview: info.is_preview, best: .Some(info.clone()), hint: if info.is_preview { info.note } else { "整曲可用" }, signer_failed: false, app_error: "" }
+        .Err(e) => StreamAccessReport { track_id: track_id.clone(), is_preview: true, signer_failed: is_signer_error(e), app_error: err_text(e), hint: if is_signer_error(e) { "签名器调用失败" } else { err_text(e) } }
+    }
+}
+
+priv fn cleanup_download_parts(a: str, b: str, c: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(a)
+    let _ = try std.sys.Fs.remove(b)
+    let _ = try std.sys.Fs.remove(c)
+}
+
+fn file_len_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) { .Ok(st) => st.len, .Err(_) => 0 }
+}
+
+pub fn download_stream(c: Client, info: StreamInfo, dest: str) -> DownloadReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let cancel: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer cancel.release()
+    download_stream_watch(c, info, dest, cancel, 0, { _ => {} })?
+}
+
+pub fn download_stream_watch(c: Client, info: StreamInfo, dest: str, cancel: std.sync.Channel<u64>, watch_id: u64, on_progress: |u64| -> () from { on_progress }) -> DownloadReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if info.url.trim().is_empty() { fail Error.Invalid { message: "invalid download url" } }
+    let encrypted = !info.play_auth.trim().is_empty()
+    if encrypted { let _ = key_hex_from_play_auth(info.play_auth)? }
+    let hs: Vec<Header> = [Header { name: "User-Agent", value: USER_AGENT }]
+    if !encrypted {
+        let _ = download_file_watch(info.url, dest, hs, 209715200, cancel, watch_id, on_progress)?
+        return DownloadReport { path: dest.clone(), bytes: file_len_or_zero(dest), stream: info.clone() }
+    }
+    let enc = "${dest}.enc.part"
+    let tmp_dec = "${dest}.dec.tmp"
+    cleanup_download_parts(enc, tmp_dec, "${enc}.part")
+    defer cleanup_download_parts(enc, tmp_dec, "${enc}.part")
+    let _ = download_file_watch(info.url, enc, hs, 209715200, cancel, watch_id, on_progress)?
+    let _ = decrypt_audio_file_watch(enc, tmp_dec, info.play_auth, cancel, watch_id, on_progress)?
+    let _ = try std.sys.Fs.remove(dest)
+    std.sys.Fs.rename(tmp_dec, dest) catch {
+        _ => fail Error.Http { message: "cannot publish decrypted audio file" }
+    }
+    DownloadReport { path: dest.clone(), bytes: file_len_or_zero(dest), stream: info.clone() }
+}
+
+pub fn download_track(c: Client, track_id: str, dest: str) -> DownloadReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    download_stream(c, get_full_stream(c, track_id)?, dest)?
+}
