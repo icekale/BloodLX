@@ -1,0 +1,101 @@
+namespace lxsdk
+
+// A script whose links are `name` and the count of its requests since it was loaded.
+priv fn counting(name: str) -> str {
+    "var n = 0;\nlx.on(lx.EVENT_NAMES.request, function () { return 'http://127.0.0.1/$name' + ++n; });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });\n"
+}
+
+// A script that asks the server at `port` when it loads, and declares its platform with the answer, as real ones do. Its links take one more question.
+priv fn asking(port: u16) -> str {
+    "lx.on(lx.EVENT_NAMES.request, function () { return new Promise(function (ok) { lx.request('http://127.0.0.1:$port/song', {}, function (e, r, body) { ok(body); }); }); });\nlx.request('http://127.0.0.1:$port/load', {}, function (e, r, body) {\n  lx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: [body] } } });\n});\n"
+}
+
+priv fn says(peer: std.os.Fd, body: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+}
+
+// What the server is asked for next.
+priv fn question(peer: std.os.Fd) -> str needs { std.sys.Net } {
+    let asked = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(peer, mut asked)
+    asked.to_str() ?? ""
+}
+
+// The server sees the script load once: the request that gave up did not end that, and the next one is answered by the script it left loading.
+@tag("sdk-engine")
+test "a script loaded ahead goes on loading when a request gives up on it, and answers the next one without loading again" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk-ahead")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let file = std.path.join(t.path(), "ahead.js")
+        std.sys.write_text(file, asking(std.sys.Net.local_port(door)?))?
+        load_ahead(file)
+        let load = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move load)
+        assert question(load).starts_with("GET /load ") && !loading()
+        load_ahead(file)
+        assert begin_resolve(file, counter_song(), "128k")
+        for _ in 0..500 { if loading() { break } else { std.time.sleep(std.time.millis(10)) } }
+        assert loading()
+        let started = std.time.Timer.start()
+        stop()
+        assert wait_text() is .Failed(_) && started.elapsed_ms() < 1000 && !loading()
+        says(load, "128k")
+        assert begin_resolve(file, counter_song(), "128k")
+        let song = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move song)
+        assert question(song).starts_with("GET /song ")
+        says(song, "http://127.0.0.1/a")
+        match wait_text() {
+            .Text { text } => assert text == "http://127.0.0.1/a"
+            _ => assert false
+        }
+        // A link that is stopped halfway leaves its script in an unknown state: it is loaded again at once, and that ends with the app.
+        assert begin_resolve(file, counter_song(), "128k")
+        let halfway = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move halfway)
+        assert question(halfway).starts_with("GET /song ")
+        stop()
+        assert wait_text() is .Failed(_)
+        let again = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move again)
+        assert question(again).starts_with("GET /load ") && end_loading()
+        for _ in 0..100 { if end_loading() { std.time.sleep(std.time.millis(10)) } else { break } }
+        assert !end_loading()
+    }
+}
+
+@tag("sdk-engine")
+test "three scripts answer side by side from their own runs, and a fourth takes the place of the one used longest ago" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk-three")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for name in ["a", "b", "c", "d"] { std.sys.write_text(std.path.join(t.path(), "$name.js"), counting(name))? }
+        for link in ["a1", "b1", "c1", "a2", "b2", "c2", "d1", "b3", "a1", "b4", "d2"] {
+            assert_link(std.path.join(t.path(), "${link[0..1]}.js"), "http://127.0.0.1/$link")
+            // The one used longest ago is found by the clock, which some systems move on by 16 ms at a time.
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+}
+
+// The file of the old script is left as it was, so the answer shows which script runs.
+@tag("sdk-engine")
+test "a script that takes the place of another answers for it, and is not loaded again" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("lxsdk-moved")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "a.js")
+        std.sys.write_text(file, counting("old"))?
+        std.sys.write_text("$file.new", counting("new"))?
+        assert_link(file, "http://127.0.0.1/old1")
+        assert_link("$file.new", "http://127.0.0.1/new1")
+        script_moved("$file.new", file)
+        assert_link(file, "http://127.0.0.1/new2")
+        // A new one that nobody has loaded leaves only the file, which is read for the next link.
+        script_moved("$file.new", file)
+        assert_link(file, "http://127.0.0.1/old1")
+    }
+}

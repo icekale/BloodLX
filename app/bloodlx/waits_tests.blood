@@ -128,6 +128,49 @@ test "a song nothing gives says what each source said, and no source is blamed f
     }
 }
 
+@tag("sdk-engine")
+test "a source whose script still loads is left too, but the next song asks it again" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-waits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Nobody takes the call at this door, which the script makes as it loads.
+        let mute = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mute)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let loads = answering(t.path(), "loads", "mg", NOTHING)?
+        let text = std.sys.Fs.read_text(loads.path)?
+        std.sys.write_text(loads.path, "lx.request('http://127.0.0.1:${std.sys.Net.local_port(mute)?}/a', {}, function () {});\n$text")?
+        let s = waiting(std.path.join(t.path(), "songs"), "mg", [loads, answering(t.path(), "gives", "mg", "'http://127.0.0.1:${std.sys.Net.local_port(door)?}/a'")?])?
+        assert begin_replay(mut s) && s.play_from.ends_with("loads.js")
+        for _ in 0..500 { if lxsdk.loading() { break } else { playback.sleep_ms(10) } }
+        s.waits.until = 0
+        assert lxsdk.loading() && plays_on(mut s, [], |x| x.job == 10) && s.play_from.ends_with("gives.js")
+        let (head, wav) = wav_body()?
+        serve(door, head, wav)?
+        assert plays_on(mut s, [], |x| x.job == 0) && s.playing
+        s.replay_wait = .Some(1)
+        s.queue.at = .Some(1)
+        assert begin_replay(mut s) && s.play_from.ends_with("loads.js")
+        // Closing the app does not wait for the script's server.
+        finish(mut s)
+        let closing = std.perf.now_ns()
+        tidy_up(mut s)
+        assert !lxsdk.end_loading() && std.perf.now_ns() - closing < 2_000_000_000
+    }
+}
+
+test "the sources loaded at the start are the ones the songs of each platform ask first" {
+    let s = State { play_qualitys: ["320k"] }
+    for (path, platforms) in [("off", "kw"), ("a", "kw wy"), ("b", "wy mg"), ("c", "wy")] {
+        let offers: Vec<lxsdk.Offer> = Vec.new()
+        for platform in platforms.split(" ") { offers.push(lxsdk.Offer { platform: platform.clone(), qualitys: ["320k"] }) }
+        s.sources.push(Source { path: path.clone(), name: "", enabled: path != "off", offers })
+    }
+    assert first_sources(s) == ["a", "b"]
+    assert first_sources(State {}).is_empty()
+}
+
 test "a source that failed at two songs its platform gives rests there for ten minutes, and one song from it ends that" {
     let song = lxsdk.Song { platform: "wy", ..dav_song("a") }
     // The platform's own site gave the song after the source had said no.
@@ -147,6 +190,17 @@ test "a source that failed at two songs its platform gives rests there for ten m
     s.play_from = "a.js"
     song_came(mut s)
     assert passed_over(s, "wy").is_empty()
+}
+
+test "a source that gave a song at last is slow when it was ready all along, not when its script was still loading" {
+    for loads in [false, true] {
+        let s = State { job: 10, play_from: "a.js", play_hit: .Some(dav_song("a")) }
+        s.waits.last = true
+        s.waits.left = ["a.js"]
+        if loads { s.waits.loads = ["a.js"] }
+        song_came(mut s)
+        assert s.waits.slow.is_empty() == loads
+    }
 }
 
 test "a self-test, a download to the folder and the ways built in are not cut short" {
