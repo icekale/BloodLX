@@ -8,6 +8,7 @@
  * resamples it to the engine's rate with a windowed sinc, so the engine never converts a rate, whatever the device
  * runs at. Nothing runs on a background thread: the audio thread asks for the next frames, and they are decoded then.
  */
+#define _DEFAULT_SOURCE /* pread, which plain C17 hides */
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_ENCODING
 #include "miniaudio.h"
@@ -18,6 +19,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define BL_PB_CHANNELS 2
 #define BL_PB_PI 3.14159265358979323846
@@ -30,6 +36,106 @@
 #define BL_PB_RING 4096
 /* The cutoff sits a little below Nyquist, so the transition band fits in what is left. */
 #define BL_PB_PASS 0.97
+
+/* A song that is still being downloaded plays on while this many bytes past the place the decoder reads at have come: more than one pass of any
+ * decoder takes, as MP3 reads 64 KB at a time. */
+#define BL_PB_AHEAD (128 * 1024)
+/* Once it has run dry it waits for this many, so that a slow line does not stop it again at once. */
+#define BL_PB_REFILL (512 * 1024)
+
+/* ---- a file that is still being downloaded ---------------------------------- */
+
+/* The decoder is told nothing of how far the file has come: it would take the end of what is there for the end of the song. */
+typedef struct {
+#ifdef _WIN32
+    HANDLE file;
+#else
+    int file;
+#endif
+    uint64_t whole; /* the bytes the file will have; 0 when the song is no such file */
+    uint64_t here;  /* the bytes it had when last looked at */
+    uint64_t pos;   /* where the decoder reads next */
+    int dry;        /* a read asked for bytes that have not come */
+} bl_pb_growing;
+
+/* Opened so that the file may be written to, renamed and deleted meanwhile, which Windows else forbids. */
+static ma_result bl_pb_growing_open(bl_pb_growing *g, const char *path, uint64_t whole) {
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    wchar_t *w = (wchar_t *)malloc((size_t)(n + 1) * sizeof(wchar_t));
+    if (w == NULL) return MA_OUT_OF_MEMORY;
+    w[0] = 0;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n);
+    g->file = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    if (g->file == INVALID_HANDLE_VALUE) return MA_DOES_NOT_EXIST;
+#else
+    g->file = open(path, O_RDONLY | O_CLOEXEC);
+    if (g->file < 0) return MA_DOES_NOT_EXIST;
+#endif
+    g->whole = whole;
+    return MA_SUCCESS;
+}
+
+static void bl_pb_growing_close(bl_pb_growing *g) {
+    if (g->whole == 0) return;
+#ifdef _WIN32
+    CloseHandle(g->file);
+#else
+    close(g->file);
+#endif
+}
+
+/* Whether the first `upto` bytes have come, or the file is whole. */
+static int bl_pb_growing_has(bl_pb_growing *g, uint64_t upto) {
+    if (g->here < g->whole && g->here < upto) {
+#ifdef _WIN32
+        LARGE_INTEGER size;
+        if (GetFileSizeEx(g->file, &size)) g->here = (uint64_t)size.QuadPart;
+#else
+        struct stat st;
+        if (fstat(g->file, &st) == 0) g->here = (uint64_t)st.st_size;
+#endif
+    }
+    return g->here >= g->whole || g->here >= upto;
+}
+
+/* Reads the next `n` bytes, or as many as are there, and returns how many. */
+static size_t bl_pb_growing_get(bl_pb_growing *g, void *out, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+#ifdef _WIN32
+        OVERLAPPED at;
+        memset(&at, 0, sizeof at);
+        at.Offset = (DWORD)g->pos;
+        at.OffsetHigh = (DWORD)(g->pos >> 32);
+        DWORD got = 0;
+        if (!ReadFile(g->file, (char *)out + done, (DWORD)(n - done), &got, &at) || got == 0) break;
+#else
+        ssize_t got = pread(g->file, (char *)out + done, n - done, (off_t)g->pos);
+        if (got <= 0) break;
+#endif
+        done += (size_t)got;
+        g->pos += (uint64_t)got;
+    }
+    return done;
+}
+
+static ma_result bl_pb_growing_read(ma_decoder *d, void *out, size_t n, size_t *read) {
+    bl_pb_growing *g = (bl_pb_growing *)d->pUserData;
+    size_t done = bl_pb_growing_get(g, out, n);
+    if (done < n && !bl_pb_growing_has(g, g->pos + (n - done))) g->dry = 1;
+    *read = done;
+    return done == 0 && n > 0 ? MA_AT_END : MA_SUCCESS;
+}
+
+static ma_result bl_pb_growing_seek(ma_decoder *d, ma_int64 offset, ma_seek_origin origin) {
+    bl_pb_growing *g = (bl_pb_growing *)d->pUserData;
+    ma_int64 from = origin == ma_seek_origin_start ? 0 : (ma_int64)(origin == ma_seek_origin_end ? g->whole : g->pos);
+    if (from + offset < 0) return MA_BAD_SEEK;
+    g->pos = (uint64_t)(from + offset);
+    return MA_SUCCESS;
+}
 
 /* ---- the resampler --------------------------------------------------------- */
 
@@ -52,6 +158,11 @@ typedef struct {
     ma_data_source_base base; /* must stay first: miniaudio hands this struct back to us */
     ma_decoder decoder;
     void *mem;          /* the whole file, when the decoder reads it from memory (a WAV that Blood decoded); else NULL */
+    bl_pb_growing grow; /* the file, when it is still being downloaded; what follows belongs to such a song, and but for `waiting` to the audio thread */
+    _Atomic int waiting;    /* 1 while the song stands still because bytes are missing */
+    int moved;          /* the song was moved to out_pos and the decoder is not there yet: it goes once `moved_at` bytes are there */
+    uint64_t moved_at;
+    uint64_t guess_len; /* output frames the song has going by its first frame, for an MP3 that does not say; 0 when out_len is known */
     uint32_t in_rate;
     uint32_t out_rate;
     double step;        /* input frames per output frame */
@@ -75,8 +186,60 @@ typedef struct {
     uint32_t fade_len;
 } bl_pb_source;
 
-/* Makes input frames [lo, hi] available, dropping those before lo, and reads on until hi is in or the file ends. */
-static void bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
+/* Moves the decoder to the input frames that output frame `frame` is made from. */
+static ma_result bl_pb_src_go(bl_pb_source *s, uint64_t frame) {
+    uint64_t first = 0;
+    if (s->in_rate == s->out_rate) {
+        first = frame;
+    } else {
+        double x = (double)frame * s->step;
+        first = x > BL_PB_TAPS ? (uint64_t)floor(x) - BL_PB_TAPS : 0;
+    }
+    ma_result r = ma_decoder_seek_to_pcm_frame(&s->decoder, first);
+    if (r != MA_SUCCESS) return r;
+    s->out_pos = frame;
+    s->buf_start = first;
+    s->buf_len = 0;
+    s->eof = 0;
+    return MA_SUCCESS;
+}
+
+/* Has the song go on at out_pos once the first `bytes` of the file are there. */
+static void bl_pb_src_later(bl_pb_source *s, uint64_t bytes) {
+    s->moved = 1;
+    s->moved_at = bytes;
+    s->buf_start = 0;
+    s->buf_len = 0;
+    s->eof = 0;
+}
+
+/* Whether the decoder may read on, which it always may in a file that is whole. */
+static int bl_pb_src_ready(bl_pb_source *s) {
+    if (s->grow.whole == 0) return 1;
+    uint64_t upto = s->moved ? s->moved_at : s->grow.pos + (atomic_load(&s->waiting) ? BL_PB_REFILL : BL_PB_AHEAD);
+    if (bl_pb_growing_has(&s->grow, upto)) {
+        if (!s->moved) {
+            atomic_store(&s->waiting, 0);
+            return 1;
+        }
+        s->moved = 0;
+        /* To the start first: an MP3 decoder that has met an end reads on only from there. */
+        ma_result r = ma_decoder_seek_to_pcm_frame(&s->decoder, 0);
+        if (r == MA_SUCCESS) r = bl_pb_src_go(s, s->out_pos);
+        if (!s->grow.dry) {
+            atomic_store(&s->waiting, 0);
+            if (r != MA_SUCCESS) s->eof = 1;
+            return 1;
+        }
+        s->grow.dry = 0;
+        bl_pb_src_later(s, s->grow.whole);
+    }
+    atomic_store(&s->waiting, 1);
+    return 0;
+}
+
+/* Makes input frames [lo, hi] available, dropping those before lo, and reads on until hi is in or the file ends. 0 when the song has to wait for them. */
+static int bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
     if (lo > s->buf_start) {
         uint64_t drop = lo - s->buf_start;
         if (drop > s->buf_len) drop = s->buf_len;
@@ -85,23 +248,33 @@ static void bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
         s->buf_len -= drop;
     }
     while (!s->eof && s->buf_start + s->buf_len <= hi && s->buf_len < BL_PB_RING) {
+        if (!bl_pb_src_ready(s)) return 0;
         ma_uint64 got = 0;
         ma_result r = ma_decoder_read_pcm_frames(&s->decoder, s->buf + s->buf_len * BL_PB_CHANNELS,
                                                  BL_PB_RING - s->buf_len, &got);
+        if (s->grow.dry) {
+            /* It took the end of what is there for the song's: again, from here, in the whole file. */
+            s->grow.dry = 0;
+            bl_pb_src_later(s, s->grow.whole);
+            continue;
+        }
         s->buf_len += got;
         if (r != MA_SUCCESS || got == 0) s->eof = 1;
     }
+    return 1;
 }
 
-/* The song's next frames as the file has them. Fewer than `count` only at its end. */
+/* The song's next frames as the file has them, and silence while it waits for them. Fewer than `count` only at its end. */
 static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma_uint64 *read) {
     uint64_t done = 0;
+    int there = 1;
     while (done < count) {
         if (s->out_len != 0 && s->out_pos >= s->out_len) break;
         if (s->in_rate == s->out_rate) {
             /* The same rate: a straight copy, so the song is bit for bit the file. */
             uint64_t n = s->out_pos;
-            bl_pb_fill(s, n, n);
+            there = bl_pb_fill(s, n, n);
+            if (!there) break;
             if (s->out_len == 0 && s->eof && n >= s->buf_start + s->buf_len) break;
             float l = 0.0f, r = 0.0f;
             if (n >= s->buf_start && n < s->buf_start + s->buf_len) {
@@ -116,7 +289,8 @@ static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma
             int64_t i0 = (int64_t)floor(x);
             int64_t lo = i0 - BL_PB_TAPS + 1;
             int64_t hi = i0 + BL_PB_TAPS;
-            bl_pb_fill(s, lo < 0 ? 0 : (uint64_t)lo, hi < 0 ? 0 : (uint64_t)hi);
+            there = bl_pb_fill(s, lo < 0 ? 0 : (uint64_t)lo, hi < 0 ? 0 : (uint64_t)hi);
+            if (!there) break;
             if (s->out_len == 0 && s->eof && i0 >= (int64_t)(s->buf_start + s->buf_len)) break;
             /* Pick the two nearest phases of the kernel and blend them by how far between they fall. */
             double f = x - (double)i0;
@@ -143,6 +317,10 @@ static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma
         }
         done++;
         s->out_pos++;
+    }
+    if (!there) {
+        memset(o + done * 2, 0, (size_t)(count - done) * BL_PB_CHANNELS * sizeof(float));
+        done = count;
     }
     *read = done;
     return done == 0 ? MA_AT_END : MA_SUCCESS;
@@ -186,19 +364,11 @@ static ma_result bl_pb_src_read(ma_data_source *ds, void *out, ma_uint64 count, 
 
 static ma_result bl_pb_src_seek(ma_data_source *ds, ma_uint64 frame) {
     bl_pb_source *s = (bl_pb_source *)ds;
-    uint64_t first = 0;
-    if (s->in_rate == s->out_rate) {
-        first = frame;
-    } else {
-        double x = (double)frame * s->step;
-        first = x > BL_PB_TAPS ? (uint64_t)floor(x) - BL_PB_TAPS : 0;
-    }
-    ma_result r = ma_decoder_seek_to_pcm_frame(&s->decoder, first);
-    if (r != MA_SUCCESS) return r;
+    if (s->grow.whole == 0) return bl_pb_src_go(s, frame);
+    /* About where the frame is in the file: when the decoder needs bytes further on, the song waits for the whole file. */
+    uint64_t len = s->out_len != 0 ? s->out_len : s->guess_len;
     s->out_pos = frame;
-    s->buf_start = first;
-    s->buf_len = 0;
-    s->eof = 0;
+    bl_pb_src_later(s, frame < len ? (uint64_t)((double)s->grow.whole * frame / len) + BL_PB_REFILL : s->grow.whole);
     return MA_SUCCESS;
 }
 
@@ -222,17 +392,24 @@ static ma_result bl_pb_src_cursor(ma_data_source *ds, ma_uint64 *cursor) {
 
 static ma_result bl_pb_src_length(ma_data_source *ds, ma_uint64 *length) {
     bl_pb_source *s = (bl_pb_source *)ds;
-    *length = s->out_len;
-    return s->out_len == 0 ? MA_NOT_IMPLEMENTED : MA_SUCCESS;
+    *length = s->out_len != 0 ? s->out_len : s->guess_len;
+    return *length == 0 ? MA_NOT_IMPLEMENTED : MA_SUCCESS;
 }
 
 static ma_data_source_vtable bl_pb_source_vtable = {
     bl_pb_src_read, bl_pb_src_seek, bl_pb_src_format, bl_pb_src_cursor, bl_pb_src_length, NULL, 0,
 };
 
+/* Lets go of what the source reads from, behind the decoder. */
+static void bl_pb_source_drop(bl_pb_source *s) {
+    bl_pb_growing_close(&s->grow);
+    free(s->mem);
+}
+
 /* Opens `path`, or the `size` bytes of a whole file at `data` (copied) when `data` is not NULL, as a source at `out_rate`. Only
- * the first frames are read now; the rest is decoded as it is asked for. */
-static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint8_t *data, size_t size, uint32_t out_rate) {
+ * the first frames are read now; the rest is decoded as it is asked for. With `whole` the file at `path` is still being downloaded and will
+ * have that many bytes: MA_BUSY says that too few of them are there. */
+static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint8_t *data, size_t size, uint64_t whole, uint32_t out_rate) {
     memset(s, 0, sizeof *s);
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, BL_PB_CHANNELS, 0);
     ma_result r;
@@ -241,11 +418,19 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
         if (s->mem == NULL) return MA_OUT_OF_MEMORY;
         memcpy(s->mem, data, size);
         r = ma_decoder_init_memory(s->mem, size, &cfg, &s->decoder);
+    } else if (whole != 0) {
+        r = bl_pb_growing_open(&s->grow, path, whole);
+        if (r != MA_SUCCESS) return r;
+        r = ma_decoder_init(bl_pb_growing_read, bl_pb_growing_seek, &s->grow, &cfg, &s->decoder);
+        if (s->grow.dry) {
+            if (r == MA_SUCCESS) ma_decoder_uninit(&s->decoder);
+            r = MA_BUSY;
+        }
     } else {
         r = ma_decoder_init_file(path, &cfg, &s->decoder);
     }
     if (r != MA_SUCCESS) {
-        free(s->mem);
+        bl_pb_source_drop(s);
         return r;
     }
     ma_data_source_config base = ma_data_source_config_init();
@@ -253,7 +438,7 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
     r = ma_data_source_init(&base, &s->base);
     if (r != MA_SUCCESS) {
         ma_decoder_uninit(&s->decoder);
-        free(s->mem);
+        bl_pb_source_drop(s);
         return r;
     }
     s->in_rate = s->decoder.outputSampleRate;
@@ -262,7 +447,14 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
     /* Up-sampling keeps the input's own band; down-sampling must cut to the output's band or it aliases. */
     s->cut = 0.5 * BL_PB_PASS * (out_rate < s->in_rate ? (double)out_rate / (double)s->in_rate : 1.0);
     ma_uint64 len = 0;
-    if (ma_decoder_get_length_in_pcm_frames(&s->decoder, &len) == MA_SUCCESS) s->in_len = len;
+    const ma_dr_mp3 *mp3 = s->decoder.pBackendVTable == &g_ma_decoding_backend_vtable_mp3 ? &((ma_mp3 *)s->decoder.pBackend)->dr : NULL;
+    if (whole != 0 && mp3 != NULL && mp3->totalPCMFrameCount == MA_UINT64_MAX) {
+        /* Its length is counted by decoding all of it, which is not there. */
+        unsigned kbps = ma_dr_mp3_hdr_bitrate_kbps(mp3->decoder.header);
+        if (kbps != 0 && whole > mp3->streamStartOffset) s->guess_len = (whole - mp3->streamStartOffset) * 8 * out_rate / (kbps * 1000u);
+    } else if (ma_decoder_get_length_in_pcm_frames(&s->decoder, &len) == MA_SUCCESS) {
+        s->in_len = len;
+    }
     if (s->in_len != 0) s->out_len = (s->in_len * out_rate + s->in_rate / 2) / s->in_rate;
 
     s->table = (float *)malloc(sizeof(float) * (BL_PB_PHASES + 1) * BL_PB_KERNEL);
@@ -272,7 +464,7 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
         free(s->buf);
         ma_data_source_uninit(&s->base);
         ma_decoder_uninit(&s->decoder);
-        free(s->mem);
+        bl_pb_source_drop(s);
         return MA_OUT_OF_MEMORY;
     }
     for (int p = 0; p <= BL_PB_PHASES; p++) {
@@ -289,7 +481,7 @@ static void bl_pb_source_close(bl_pb_source *s) {
     ma_decoder_uninit(&s->decoder);
     free(s->table);
     free(s->buf);
-    free(s->mem);
+    bl_pb_source_drop(s);
 }
 
 /* ---- handles -------------------------------------------------------------- */
@@ -665,13 +857,13 @@ int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
 
 /* ---- sound: one song, resampled as it is read ------------------------------ */
 
-/* A sound of the file at `path`, or of the whole file in memory at `data` (see bl_pb_source_open). */
-static int32_t bl_pb_sound_make(uint64_t engine, const char *path, const uint8_t *data, size_t len, uint64_t *out) {
+/* A sound of the file at `path`, which may still be growing to `whole` bytes, or of the whole file in memory at `data` (see bl_pb_source_open). */
+static int32_t bl_pb_sound_make(uint64_t engine, const char *path, const uint8_t *data, size_t len, uint64_t whole, uint64_t *out) {
     ma_engine *e = &bl_pb_engine_of(engine)->engine;
     bl_pb_sound *s = (bl_pb_sound *)calloc(1, sizeof *s);
     if (s == NULL) return MA_OUT_OF_MEMORY;
     uint32_t rate = ma_engine_get_sample_rate(e);
-    ma_result r = bl_pb_source_open(&s->source, path, data, len, rate);
+    ma_result r = bl_pb_source_open(&s->source, path, data, len, whole, rate);
     if (r != MA_SUCCESS) {
         free(s);
         return r;
@@ -689,11 +881,12 @@ static int32_t bl_pb_sound_make(uint64_t engine, const char *path, const uint8_t
     return MA_SUCCESS;
 }
 
-int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, uint64_t *out) {
+/* The song at `path`; with `whole` not 0 the file is still being downloaded and will have that many bytes. */
+int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, uint64_t whole, uint64_t *out) {
     if (path_len == 0) return MA_INVALID_ARGS;
     char *p = bl_pb_cpath(path, path_len);
     if (p == NULL) return MA_OUT_OF_MEMORY;
-    int32_t r = bl_pb_sound_make(engine, p, NULL, 0, out);
+    int32_t r = bl_pb_sound_make(engine, p, NULL, 0, whole, out);
     free(p);
     return r;
 }
@@ -701,7 +894,7 @@ int32_t bl_pb_sound_open(uint64_t engine, const uint8_t *path, size_t path_len, 
 /* A song given as a whole file in memory, such as the WAV that Blood decodes an AAC song to. The bytes are copied. */
 int32_t bl_pb_sound_open_mem(uint64_t engine, const uint8_t *data, size_t len, uint64_t *out) {
     if (len == 0) return MA_INVALID_ARGS;
-    return bl_pb_sound_make(engine, NULL, data, len, out);
+    return bl_pb_sound_make(engine, NULL, data, len, 0, out);
 }
 
 void bl_pb_sound_close(uint64_t h) {
@@ -751,6 +944,9 @@ int32_t bl_pb_sound_playing(uint64_t h) {
     bl_pb_sound *s = bl_pb_sound_of(h);
     return ((atomic_load(&s->source.order) >> 32) & 1) && ma_sound_is_playing(&s->sound) ? 1 : 0;
 }
+
+/* 1 while the song plays, and stands still because its file has not come far enough. */
+int32_t bl_pb_sound_waiting(uint64_t h) { return bl_pb_sound_playing(h) && atomic_load(&bl_pb_sound_of(h)->source.waiting) ? 1 : 0; }
 
 int32_t bl_pb_sound_at_end(uint64_t h) { return ma_sound_at_end(&bl_pb_sound_of(h)->sound) ? 1 : 0; }
 
@@ -813,52 +1009,53 @@ int32_t bl_pb_dec_read(uint64_t h, float *out, size_t n, uint64_t *got) {
 
 /* ---- files: what a song needs before it plays ----------------------------- */
 
-/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_format_of. */
-int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, uint32_t *format) {
+/* Opens the file at `path` as it is now. miniaudio's own ways to open one fail on Windows while the file is still being downloaded. */
+static ma_result bl_pb_file_open(bl_pb_growing *g, const uint8_t *path, size_t path_len) {
     if (path_len == 0) return MA_INVALID_ARGS;
     char *p = bl_pb_cpath(path, path_len);
     if (p == NULL) return MA_OUT_OF_MEMORY;
-    ma_decoder d;
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_unknown, 0, 0);
-    ma_result r = ma_decoder_init_file(p, &cfg, &d);
+    memset(g, 0, sizeof *g);
+    ma_result r = bl_pb_growing_open(g, p, UINT64_MAX);
     free(p);
-    if (r != MA_SUCCESS) return r;
-    *rate = d.outputSampleRate;
-    *format = bl_pb_code_of(d.outputFormat);
-    ma_decoder_uninit(&d);
-    return MA_SUCCESS;
+    if (r == MA_SUCCESS) bl_pb_growing_has(g, UINT64_MAX);
+    return r;
 }
 
-/* The size in bytes of the file at `path`. ma_fopen takes UTF-8 paths on Windows too. */
-int32_t bl_pb_file_size(const uint8_t *path, size_t path_len, uint64_t *size) {
-    if (path_len == 0) return MA_INVALID_ARGS;
-    char *p = bl_pb_cpath(path, path_len);
-    if (p == NULL) return MA_OUT_OF_MEMORY;
-    FILE *f = NULL;
-    ma_result r = ma_fopen(&f, p, "rb");
-    free(p);
+/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_format_of. */
+int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, uint32_t *format) {
+    bl_pb_growing g;
+    ma_result r = bl_pb_file_open(&g, path, path_len);
     if (r != MA_SUCCESS) return r;
-    long n = -1;
-    if (fseek(f, 0, SEEK_END) == 0) n = ftell(f);
-    fclose(f);
-    if (n < 0) return MA_IO_ERROR;
-    *size = (uint64_t)n;
+    ma_decoder d;
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_unknown, 0, 0);
+    r = ma_decoder_init(bl_pb_growing_read, bl_pb_growing_seek, &g, &cfg, &d);
+    if (r == MA_SUCCESS) {
+        *rate = d.outputSampleRate;
+        *format = bl_pb_code_of(d.outputFormat);
+        ma_decoder_uninit(&d);
+    }
+    bl_pb_growing_close(&g);
+    return r;
+}
+
+/* The size in bytes of the file at `path`. */
+int32_t bl_pb_file_size(const uint8_t *path, size_t path_len, uint64_t *size) {
+    bl_pb_growing g;
+    ma_result r = bl_pb_file_open(&g, path, path_len);
+    if (r != MA_SUCCESS) return r;
+    bl_pb_growing_close(&g);
+    *size = g.here;
     return MA_SUCCESS;
 }
 
 /* Reads the start of the file at `path` into `out`, up to its `cap` bytes; `got` is how many were read. */
 int32_t bl_pb_file_read(const uint8_t *path, size_t path_len, uint8_t *out, size_t cap, uint64_t *got) {
-    if (path_len == 0) return MA_INVALID_ARGS;
-    char *p = bl_pb_cpath(path, path_len);
-    if (p == NULL) return MA_OUT_OF_MEMORY;
-    FILE *f = NULL;
-    ma_result r = ma_fopen(&f, p, "rb");
-    free(p);
+    bl_pb_growing g;
+    ma_result r = bl_pb_file_open(&g, path, path_len);
     if (r != MA_SUCCESS) return r;
-    size_t n = fread(out, 1, cap, f);
-    int bad = ferror(f);
-    fclose(f);
-    if (bad) return MA_IO_ERROR;
+    size_t n = bl_pb_growing_get(&g, out, cap);
+    bl_pb_growing_close(&g);
+    if (n < cap && n < g.here) return MA_IO_ERROR;
     *got = (uint64_t)n;
     return MA_SUCCESS;
 }

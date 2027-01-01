@@ -1,0 +1,212 @@
+namespace bloodlx
+
+priv fn platform_song(name: str) -> lxsdk.Song { lxsdk.Song { platform: "kw", songmid: name.clone(), ..dav_song(name) } }
+
+/// tone.wav six times over: 1 MB, more than has to be there for a start.
+priv fn six_seconds() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let one = std.sys.Fs.read("app/playback/testdata/tone.wav")?
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(one[0..44])
+    for _ in 0..6 { out.push_bytes(one[44..one.len()]) }
+    for i in 0u64..4 {
+        out[4 + i] = ((out.len() - 8) >> (i * 8) & 255).to_u8()
+        out[40 + i] = ((out.len() - 44) >> (i * 8) & 255).to_u8()
+    }
+    out
+}
+
+/// A player with two online songs and one of this computer in the queue, whose first is on its way from `url`.
+priv fn streaming(dir: str, url: str) -> State needs { std.sys.Fs, lxsdk.Native, playback.Native } fails { playback.Error } {
+    let tone = Track { id: "y", name: "Y", path: "app/playback/testdata/tone.wav" }
+    let s = State { songs_dir: open_songs(dir), queue: Queue { tracks: [track_of_song(platform_song("a")), track_of_song(platform_song("b")), tone], at: .Some(0) } }
+    s.out = .Some(playback.Engine.offline(44100)?)
+    come_from(mut s, url)
+    s
+}
+
+/// The link of the song at the queue's place was `url`.
+priv fn come_from(mut s: State, url: str) needs { lxsdk.Native } {
+    s.replay = .Some(0)
+    s.replay_wait = .None
+    s.play_hit = .Some(platform_song("a"))
+    s.job = 9
+    assert !fetch_link(mut s, url) && s.job == 10 && s.stream is .Some(_)
+}
+
+/// Does what the window's loop does until `done`, for 10 seconds at most, while the song plays on.
+priv fn runs(mut s: State, done: |State| -> bool) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
+    for _ in 0..1000 {
+        if s.out.take() is .Some(e) {
+            let buf: Vec<f32> = Vec.filled(8192, 0.0)
+            let _ = try e.read(mut buf)
+            s.out = .Some(e)
+        }
+        tick(mut s)
+        if s.job != 0 { let _ = poll_sources(mut s) }
+        tend_stream(mut s)
+        if done(s) { return true }
+        playback.sleep_ms(10)
+    }
+    false
+}
+
+/// Answers the request of `peer`, that the song has `whole` bytes.
+priv fn answers(peer: std.os.Fd, whole: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: $whole\r\n\r\n"))?
+}
+
+/// Takes one request, answers it with `head` and `body`, and hangs up.
+priv fn serve(door: std.os.Fd, head: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move peer)
+    let _ = std.sys.Net.recv(peer, mut std.bytes.Bytes.new())?
+    std.sys.Net.send(peer, std.bytes.of_str(head))?
+    std.sys.Net.send(peer, body)?
+}
+
+test "a song is kept by what it is and the qualities asked for, and not without a folder, with no room for songs, or from the user's own server" {
+    let s = State { songs_dir: "/songs", play_qualitys: ["flac", "320k"] }
+    let (a, b) = (track_of_song(platform_song("a")), track_of_song(platform_song("b")))
+    let file = kept_file(s, a.clone())
+    assert file.starts_with("/songs") && is_kept_file(file[file.len() - 69..file.len()]) && file != kept_file(s, b)
+    assert kept_file(s, track_of_song(dav_song("a"))) == ""
+    assert kept_file(State { play_qualitys: ["320k"], ..s.clone() }, a.clone()) != file
+    assert kept_file(State { cache_mb: 0, ..s.clone() }, a.clone()) == "" && kept_file(State { songs_dir: "", ..s }, a) == ""
+}
+
+test "an online song plays from its own file or the one it is kept in, and not from a part of it or a file that is gone" {
+    provide { std.sys.Host, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "songs")
+        assert open_songs(dir) == dir
+        let (part, other) = (std.path.join(dir, "1.part"), std.path.join(t.path(), "b.mp3"))
+        let tone = std.sys.Fs.read("app/playback/testdata/tone.wav")?
+        std.sys.Fs.write(part, tone)?
+        std.sys.Fs.write(other, tone)?
+        let s = State { songs_dir: dir.clone() }
+        let a = track_of_song(platform_song("a"))
+        let kept = kept_file(s, a.clone())
+        for path in ["", part.clone(), std.path.join(dir, "gone.mp3")] { assert song_file(s, Track { path: path.clone(), ..a.clone() }) == "" }
+        std.sys.Fs.write(kept, tone)?
+        for (path, want) in [("", kept.clone()), (part.clone(), kept.clone()), (other.clone(), other.clone())] { assert song_file(s, Track { path: path.clone(), ..a.clone() }) == want }
+        s.fetched = [part.clone()]
+        assert song_file(s, Track { path: part.clone(), ..a }) == part
+        // The next start leaves only what is whole.
+        assert open_songs(dir) == dir && !std.sys.Fs.exists(part)? && std.sys.Fs.exists(kept)?
+        assert open_songs(std.path.join(other, "songs")) == ""
+    }
+}
+
+@tag("sdk-engine")
+test "a song plays before all of it is there, other requests go on beside it, and the next time it plays at once from the file it is kept in" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (at, song) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}", six_seconds()?)
+        let s = streaming(t.path(), "$at/a.wav")?
+        let peer = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move peer)
+        answers(peer, song.len())?
+        // Too little for a start.
+        std.sys.Net.send(peer, song[0..100_000])?
+        for _ in 0..20 {
+            let _ = runs(mut s, |_| true)
+            assert !s.playing
+        }
+        std.sys.Net.send(peer, song[100_000..300_000])?
+        assert runs(mut s, |s| s.playing)
+        assert s.streams && s.length_ms == 6000 && s.queue.tracks[0].path.ends_with(".part") && s.problem.is_empty()
+        assert s.job == 0 && lxsdk.begin_fetch("$at/other")
+        lxsdk.stop()
+        while lxsdk.poll_text() is .Pending { playback.sleep_ms(5) }
+        // It plays all there is, and waits for more.
+        assert runs(mut s, |s| s.starves) && s.playing && buffers(s)
+        std.sys.Net.send(peer, song[300_000..song.len()])?
+        assert runs(mut s, |s| s.stream is .None && !s.starves) && s.playing && !buffers(s)
+        let kept = kept_file(s, s.queue.tracks[0].clone())
+        assert s.queue.tracks[0].path == kept && std.sys.Fs.read(kept)? == song && s.pics.tidy == .Some(s.cache_mb)
+        assert std.sys.Fs.list(t.path())?.len() == 1
+        // At the end the next song is its turn, and back at the first nothing has to be asked for.
+        assert runs(mut s, |s| s.queue.at == .Some(1)) && !s.playing && s.replay_wait == .Some(1)
+        s.queue.tracks[0].path = ""
+        let old = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+        std.sys.Fs.set_times(kept, .At { value: old }, .At { value: old })?
+        update(mut s, .PlayAt(0))
+        assert s.playing && !s.streams && s.queue.tracks[0].path == kept && s.replay_wait is .None
+        // It is the newest again.
+        touch_song(mut s)
+        assert std.sys.Fs.stat(kept)?.modified.ns > old.ns
+        tidy_up(mut s)
+        assert std.sys.Fs.exists(kept)?
+        finish(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a song whose download breaks off plays what is there, goes on there with a new link once, and then says so" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (at, song) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}", six_seconds()?)
+        let s = streaming(t.path(), "$at/a.wav")?
+        for again in [false, true] {
+            if again { come_from(mut s, "$at/b.wav") }
+            let from = s.position_ms
+            serve(door, "HTTP/1.1 200 OK\r\nContent-Length: ${song.len()}\r\n\r\n", song[0..300_000])?
+            // The rest of it is refused.
+            serve(door, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", song[0..0])?
+            assert runs(mut s, |s| s.playing) && s.position_ms >= from
+            assert runs(mut s, |s| !s.playing) && s.stream is .None && s.queue.at == .Some(0) && s.queue.tracks[0].path == ""
+            if again { break }
+            // 300 KB are 1.7 seconds.
+            assert s.replay_wait == .Some(0) && s.position_ms > 900 && s.position_ms < 1700
+        }
+        assert s.replay_wait is .None && s.problem.starts_with("播放中断：")
+        finish(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a song that is left takes its download with it, before it plays and after, and so does the end of the app" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (at, song) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}", six_seconds()?)
+        let s = streaming(t.path(), "$at/a.wav")?
+        let first = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move first)
+        answers(first, song.len())?
+        update(mut s, .PlayAt(2))
+        assert s.playing && runs(mut s, |s| s.stream is .None) && s.job == 0 && s.queue.tracks[0].path == ""
+
+        s.queue.at = .Some(0)
+        come_from(mut s, "$at/a.wav")
+        let second = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move second)
+        answers(second, song.len())?
+        std.sys.Net.send(second, song[0..300_000])?
+        assert runs(mut s, |s| s.streams)
+        update(mut s, .PlayAt(2))
+        assert s.playing && !s.streams && runs(mut s, |s| s.stream is .None)
+
+        update(mut s, .PlayAt(0))
+        assert s.replay_wait == .Some(0) && s.queue.tracks[0].path == ""
+        come_from(mut s, "$at/a.wav")
+        let third = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move third)
+        answers(third, song.len())?
+        std.sys.Net.send(third, song[0..300_000])?
+        assert runs(mut s, |s| s.streams)
+        tidy_up(mut s)
+        assert std.sys.Fs.list(t.path())?.is_empty()
+        finish(mut s)
+    }
+}

@@ -338,6 +338,16 @@ pub struct State {
     pub replay_wait: Option<u64> = .None
     /// The files of the online songs fetched in this run, in the temporary folder: tidy_up deletes them when the window closes.
     pub fetched: Vec<str> = Vec.new()
+    /// The folder the online songs are kept in (open_songs); "" when there is none.
+    pub songs_dir: str = ""
+    /// The song that is downloaded beside the other requests (songs.blood); whether it plays already, and whether it stands still there, as no more of
+    /// it has come.
+    pub stream: Option<Stream> = .None
+    pub streams: bool = false
+    pub starves: bool = false
+    /// The id of the song whose download broke off and was asked for once more, and the file of the kept song that was made the newest last.
+    pub broke: str = ""
+    pub touched: str = ""
     /// The queue place of a saved online song whose link is being asked again; its file becomes that track's path once downloaded.
     pub replay: Option<u64> = .None
     /// The path of the source the play on its way asked for; "" when none.
@@ -355,8 +365,8 @@ pub struct State {
     pub download_note: str = ""
     /// The download folder set in Settings; "" for Music/BloodLX in the user's folder (download_folder).
     pub download_dir: str = ""
-    /// How many MB the covers from the net may take in their folder, one of CACHE_MBS.
-    pub cache_mb: u64 = 256
+    /// How many MB the songs and the covers from the net may take in their folders, one of CACHE_MBS; 0 when no song is kept.
+    pub cache_mb: u64 = 2048
     /// The music folder set in Settings; "" for none. At start, its songs are the library unless a folder is given on the command line.
     pub music_dir: str = ""
     /// The music on this computer: the music folder's songs and the files opened (set_library). Separate from the queue: a row played makes it the queue.
@@ -676,7 +686,8 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
             .Err(_) => {}
         }
     }
-    let opened = try playback.Sound.open(engine, path)
+    let whole = if s.stream is .Some(st) && st.path == path { st.whole } else { 0u64 }
+    let opened = if whole > 0 { try playback.Sound.open_growing(engine, path, whole) } else { try playback.Sound.open(engine, path) }
     s.out = .Some(engine)
     match opened {
         .Ok(snd) => {
@@ -684,7 +695,9 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
                 .Ok(_) => {
                     s.length_ms = snd.length_ms()
                     s.bits = playback.lossless_bits(path)
-                    remember_length(mut s)
+                    // The length of an MP3 that is still coming can be a guess, so the one its platform gave stays.
+                    if whole == 0 || (s.queue.current() is .Some(now) && now.interval_ms == 0) { remember_length(mut s) }
+                    s.streams = whole > 0
                     s.song = .Some(snd)
                     s.playing = true
                     s.problem = ""
@@ -695,7 +708,8 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
                 }
             }
         }
-        .Err(_) => report_format(mut s)
+        // Too little of it is there (poll_stream).
+        .Err(_) => if whole == 0 { report_format(mut s) }
     }
 }
 
@@ -731,6 +745,8 @@ priv fn unload(mut s: State) needs { playback.Native } {
     s.position_ms = 0
     s.length_ms = 0
     s.bits = 0
+    s.streams = false
+    s.starves = false
 }
 
 /// Plays the song at the queue's place from its beginning, as the user chose.
@@ -749,12 +765,12 @@ priv fn start_from_bar(mut s: State) needs { playback.Native } {
 }
 
 /// Plays the song at the queue's place, or the first one after it that plays (skip_failed). A saved online song on the way stops the search:
-/// it has no file yet, and replay_failed goes on if its link fails.
+/// it has no file yet, or too little of one, and replay_failed goes on if its link fails.
 pub fn start_or_skip(mut s: State) needs { playback.Native } {
     start_track(mut s)
     // Only a song that fails on an open output moves on: a device that will not open would fail every song.
     // shortcut: in exclusive mode a file error reads as a device error and does not move on, upgrade when playback reports which one failed.
-    while !loaded(s) && !(s.queue.current() is .Some(t) && needs_link(t)) && s.out is .Some(_) && skip_failed(mut s) {
+    while !loaded(s) && !(s.queue.current() is .Some(t) && (needs_link(t) || grows(s, t.path))) && s.out is .Some(_) && skip_failed(mut s) {
         start_track(mut s)
     }
     if loaded(s) && s.skips > 0 { s.problem = t(s.lang, "这首歌无法播放，已跳到下一首。", "This song will not play. Skipped to the next one.") }
@@ -768,8 +784,8 @@ pub fn skip_failed(mut s: State) -> bool {
     true
 }
 
-/// Plays the song at the queue's place, after closing the one before it; with none loaded, from where its bar was moved to. A saved online song with
-/// no file asks for its link instead.
+/// Plays the song at the queue's place, after closing the one before it; with none loaded, from where its bar was moved to. An online song with no
+/// file asks for its link instead.
 priv fn start_track(mut s: State) needs { playback.Native } {
     s.config_dirty = true
     let from = if loaded(s) { 0 } else { s.position_ms }
@@ -778,6 +794,10 @@ priv fn start_track(mut s: State) needs { playback.Native } {
     s.replay_wait = .None
     match s.queue.current() {
         .Some(track) => {
+            if is_fetched(track.source) && s.queue.at is .Some(at) {
+                track.path = song_file(s, track)
+                s.queue.tracks[at].path = track.path.clone()
+            }
             if needs_link(track.clone()) {
                 // A saved online song keeps no file: the frame asks for its link (begin_replay), and it plays once downloaded.
                 s.playing = false
@@ -790,7 +810,7 @@ priv fn start_track(mut s: State) needs { playback.Native } {
                 match try playback.file_info(track.path) {
                     .Ok(_) => {}
                     .Err(_) => {
-                        report_format(mut s)
+                        if !grows(s, track.path) { report_format(mut s) }
                         return
                     }
                 }
@@ -1092,6 +1112,7 @@ priv fn tick(mut s: State) needs { playback.Native } {
         .Some(snd) => {
             if s.scrub.is_none() { s.position_ms = snd.position_ms() }
             s.length_ms = snd.length_ms()
+            s.starves = snd.waiting()
             let done = snd.at_end()
             s.song = .Some(snd)
             if done { advance(mut s) }
@@ -1471,6 +1492,8 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     // What the page shows is asked for by itself, however the page was opened.
     need(mut st)
     if near_end(st) { need_more(mut st) }
+    tend_stream(mut st)
+    touch_song(mut st)
     begin_next(mut st)
     if (st.job != 0 || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
         st.polling = true
@@ -1695,7 +1718,8 @@ pub fn main() -> u8 {
             // The window sends no message when it opens, so this first one starts what waits for the loop.
             let _ = sh.post_event(ui.engine.EV_HOTKEY, 0, WAKE.to_i32(), 0)
             let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
-            let (covers, most) = (std.path.join(config_dir(), "covers"), s.cache_mb)
+            s.songs_dir = open_songs(std.path.join(config_dir(), "songs"))
+            let (covers, songs, most) = (std.path.join(config_dir(), "covers"), s.songs_dir.clone(), s.cache_mb)
             let asks: std.sync.Channel<PicAsk> = std.sync.Channel.unbounded()
             defer asks.release()
             let got: std.sync.Channel<PicGot> = std.sync.Channel.unbounded()
@@ -1707,7 +1731,7 @@ pub fn main() -> u8 {
             defer said.release()
             provide { std.tasks.PoolTasks } {
                 scope {
-                    let thread = fork { provide { std.sys.Host, tray.Native } { pics_work(covers, most, asks, got) } }
+                    let thread = fork { provide { std.sys.Host, tray.Native } { pics_work(covers, songs, most, asks, got) } }
                     defer thread.join_ok()
                     defer pics_end(asks)
                     let reader = fork { provide { std.sys.Host, tray.Native } { tags_work(files, said) } }
