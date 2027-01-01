@@ -1369,9 +1369,10 @@ void lx_pics_stop(void) {
     pics_stop = 1;
 }
 
-/* ---- the song that plays, beside both -----------------------------------------
- * It is played while it comes, so it must not wait for the words or the covers, nor they for it. Each download is an object of its own: a new
+/* ---- songs, beside both ------------------------------------------------------
+ * A song is played while it comes, so it must not wait for the words or the covers, nor they for it. Each download is an object of its own: a new
  * song starts at once, while the curl of the one before still ends. */
+static _Atomic int songs_on; /* how many of them have a thread, those that were let go of too */
 struct song {
     _Atomic int stop;   /* nobody wants it any more */
     _Atomic int result; /* -1 while it runs, then curl's exit code, 0 when the file is whole */
@@ -1434,6 +1435,7 @@ static void song_run(struct job *j) {
     }
     s->result = rc;
     song_release(s);
+    songs_on--;
 }
 
 /* Starts downloading a song; `what` is `address NUL file name NUL`, the name in ASCII, and the file goes into the folder dir, as in
@@ -1457,7 +1459,9 @@ uint64_t lx_song_start(const char *dir, const uint8_t *what, size_t len) {
     }
     memcpy(j->b, what, len);
     j->b[len] = j->b[len + 1] = 0;
+    songs_on++;
     if (job_thread(j) != 0) {
+        songs_on--;
         lx_remove(s->head);
         job_free(j);
         free(s);
@@ -1485,3 +1489,7 @@ void lx_song_end(uint64_t song) {
     s->stop = 1;
     song_release(s);
 }
+
+/* How many downloads have not ended yet. A program that closes before they have leaves their curl running, and the file it reads its address from,
+ * with the login of the user's server in it. */
+int32_t lx_songs_on(void) { return songs_on; }
