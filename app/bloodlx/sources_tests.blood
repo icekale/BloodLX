@@ -16,35 +16,15 @@ test "a script's header field is the rest of its line, and empty when it has non
     assert script_header("/* @name 甲 */\n", "name") == "甲"
 }
 
-test "a checked source joins the list only when installed, and cancel drops it" {
-    provide { std.sys.Host } {
-        let s = start_state("")
-        let cand = Candidate { source: Source { path: "/x/latest.js", name: "测试", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }, author: "甲", version: "1", homepage: "" }
-        s.importing = .Some(cand.clone())
-        cancel_import(mut s)
-        assert s.importing.is_none() && s.sources.is_empty()
-        s.importing = .Some(cand.clone())
-        assert install_import(mut s)
-        assert s.importing.is_none() && s.sources.len() == 1 && s.sources_dirty
-        s.importing = .Some(Candidate { source: Source { path: "/x/none.js", name: "无平台", offers: [] }, author: "", version: "", homepage: "" })
-        assert !install_import(mut s)
-        assert s.importing.is_none() && s.sources.len() == 1
-    }
-}
-
-test "a handshake's platforms make a candidate that waits for install" {
-    provide { std.sys.Host } {
-        let s = start_state("")
-        s.importing = .Some(Candidate { source: Source { path: "/x/latest.js", name: "测试", offers: [] }, author: "甲", version: "1", homepage: "" })
-        offers_arrived(mut s, move [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }])
-        assert s.sources.is_empty()
-        assert s.import_step == 3
-        if s.importing is .Some(cand) {
-            assert cand.source.offers.len() == 1
-        } else {
-            assert false
-        }
-    }
+test "a source joins the list as soon as its platforms are known, and one without any does not" {
+    let s = State { importing: .Some(Source { path: "/x/latest.js", name: "测试", version: "1" }) }
+    assert offers_arrived(mut s, move [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }])
+    assert s.importing is .None && s.sources.len() == 1 && s.sources_dirty && s.import_step == 3
+    assert s.sources[0].name == "测试" && s.sources[0].version == "1" && s.sources[0].enabled && s.sources[0].offers.len() == 1
+    s.importing = .Some(Source { path: "/x/none.js", name: "无平台" })
+    assert !offers_arrived(mut s, move [])
+    assert s.importing is .None && s.sources.len() == 1 && s.import_step == 5
+    assert s.source_note == "无平台 没有声明支持的平台，没有导入。"
 }
 
 test "the quality asked is the first one checked, in the settings' order, that the source offers; a source with none of them plays nothing" {
@@ -112,7 +92,7 @@ test "sources saved to a file come back as they were, with their platforms and s
         defer std.r#test.TempDir.close_quiet(move t)
         let m = t.path()
         let file = std.path.join(m, "sub/sources.json")
-        let list: Vec<Source> = [Source { path: "C:\\音源\\latest \"v2\".js", name: "星海", enabled: false, offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k", "flac"] }] }, Source { path: "/home/a/b.js", name: "未命名音源", offers: [] }]
+        let list: Vec<Source> = [Source { path: "C:\\音源\\latest \"v2\".js", name: "星海", enabled: false, offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k", "flac"] }] }, Source { path: "/home/a/b.js", name: "未命名音源", offers: [], url: "https://a.b/c.js?x=\"1\"" }]
         assert save_sources(file.clone(), State { sources: list })
         let back = sources_in(file)
         assert back.len() == 2
@@ -122,7 +102,7 @@ test "sources saved to a file come back as they were, with their platforms and s
         assert back[0].offers[0].platform == "kw"
         assert back[0].offers[0].qualitys[1] == "flac"
         assert back[1].enabled
-        assert back[1].offers.is_empty()
+        assert back[1].offers.is_empty() && back[1].url == "https://a.b/c.js?x=\"1\"" && back[0].url.is_empty()
     }
 }
 
@@ -213,40 +193,43 @@ test "a source without Kuwo has no self-test, says so, and counts as ready" {
     provide { lxsdk.Native } {
         let s = State { sources: [Source { path: "a.js", name: "甲", offers: [lxsdk.Offer { platform: "wy", qualitys: ["128k"] }] }] }
         assert !begin_check(mut s, 0)
-        assert s.source_note == "已安装，没有自检：这个音源没有酷我平台。" && s.import_step == 6
+        assert s.source_note == "已安装，没有自检：这个音源没有酷我平台。" && s.import_step == 5
         assert any_source_ready(s.sources) && s.job == 0 && !s.checking
     }
 }
 
-test "a self-test's file must decode: one that does not fails at decode, and the song's file passes" {
-    provide { playback.Native } {
+test "a self-test's file must decode and be as long as the song: one that does not fails at decode, a notice fails the check, and the song's file passes" {
+    provide { playback.Native, lxsdk.Native } {
         provide { std.sys.Host } {
             let t = std.r#test.TempDir.with_prefix("bloodlx-check")?
             defer std.r#test.TempDir.close_quiet(move t)
             let bad = std.path.join(t.path(), "bad.mp3")
             std.sys.write_text(bad.clone(), "not audio")?
+            // The song is 4:29 long, and a FLAC says its length in its head: 11,862,900 samples here.
+            let (whole, flac) = (std.path.join(t.path(), "whole.flac"), std.sys.Fs.read("app/playback/testdata/tone.flac")?)
+            for (i, b) in [(23u64, 181u8), (24, 3), (25, 116)] { flac[i] = b }
+            std.sys.Fs.write(whole, flac)?
             let s = State { sources: [Source { path: "a.js", name: "甲" }], checking: true, play_from: "a.js", job: 10 }
             assert check_decoded(mut s, bad)
             assert s.source_note == "自检失败（解码）：下载的文件不能解码（HE-AAC、Ogg 等格式暂不支持）。" && s.sources[0].last_error == s.source_note && !s.checking
             s.checking = true
             s.play_from = "a.js"
             assert check_decoded(mut s, "app/playback/testdata/tone.wav")
-            assert s.source_note == "自检通过：这个音源能取到歌曲，文件能解码。" && s.sources[0].last_error.is_empty()
+            assert s.source_note.starts_with("自检失败（核对）：取到的只有一小段") && s.sources[0].last_error == s.source_note && !s.checking
             s.checking = true
             s.play_from = "a.js"
-            assert check_decoded(mut s, "app/aac/testdata/sine441.m4a")
+            assert check_decoded(mut s, whole)
             assert s.source_note == "自检通过：这个音源能取到歌曲，文件能解码。" && s.sources[0].last_error.is_empty()
         }
     }
 }
 
 @tag("sdk-engine")
-test "an import and a self-test wait for the request before them, and an install waits for none" {
+test "an import and a self-test wait for the request before them" {
     provide { std.sys.Host, lxsdk.Native, playback.Native } {
-        let cand = Candidate { source: Source { path: "/x/latest.js", name: "测试", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }, author: "", version: "", homepage: "" }
-        let s = State { job: 4, importing: .Some(cand), play_qualitys: ["128k"] }
-        assert install_import(mut s) && s.sources.len() == 1 && !begin_check(mut s, 0)
-        assert s.job == 4 && !s.checking && s.source_note == "已导入 测试，提供 1 个平台。"
+        let source = Source { path: "/x/latest.js", name: "测试", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }
+        let s = State { job: 4, sources: [source], play_qualitys: ["128k"] }
+        assert !begin_check(mut s, 0) && s.job == 4 && !s.checking
         // As Windows' Explorer copies it.
         s.source_path = " \"http://127.0.0.1:9/none.js\" "
         assert !begin_import(mut s) && s.job == 4 && s.source_note == "等上一个请求结束后导入…"
@@ -265,6 +248,27 @@ test "an import and a self-test wait for the request before them, and an install
 }
 
 @tag("sdk-engine")
+test "files picked together are imported one after the other, and one that is no source is told and passed over" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-more")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = State { job: 4 }
+        let paths: Vec<str> = []
+        for name in ["甲", "", "乙"] {
+            paths.push(std.path.join(t.path(), "${paths.len()}.js"))
+            let head = if name.is_empty() { "" } else { "/*!\n * @name $name\n */\n" }
+            std.sys.write_text(paths[paths.len() - 1], "${head}lx.on(lx.EVENT_NAMES.request, function () {});\nlx.send(lx.EVENT_NAMES.inited, { sources: { tx: { name: 'tx', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } });\n")?
+        }
+        import_all(mut s, paths)
+        assert !begin_waiting(mut s) && s.import_more.len() == 3
+        s.job = 0
+        while begin_waiting(mut s) { settle(mut s) }
+        assert s.sources.len() == 2 && s.sources[0].name == "甲" && s.sources[1].name == "乙" && s.sources[1].path == paths[2]
+        assert toasts_said(s) == "1.js：这个文件没有 @name 头部，不是 LX 音源脚本，不能导入。" && s.import_more.is_empty() && s.job == 0
+    }
+}
+
+@tag("sdk-engine")
 test "whatever a server lets wait makes way for a song to play, and is asked for again after it" {
     provide { std.sys.Host, lxsdk.Native, playback.Native } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -273,7 +277,7 @@ test "whatever a server lets wait makes way for a song to play, and is asked for
         // The words, a cover, the handshake and the download of a source, a self-test, and the search for a download's copy.
         for job in [4u64, 6, 8, 11, 9, 28] {
             let s = State { job, queue: Queue { tracks: [track_of_song(song)] }, webdav: Webdav { url: at.clone() }, source_path: "$at/source.js" }
-            if job == 8 { s.importing = .Some(Candidate { source: Source { path: "a.js", name: "甲" }, author: "", version: "", homepage: "" }) }
+            if job == 8 { s.importing = .Some(Source { path: "a.js", name: "甲" }) }
             if job == 9 { s.checking = true; s.play_from = "a.js" }
             if job == 28 { s.saving = true; s.play_hit = .Some(song.clone()); s.downloads = [Task { track: track_of_song(song), state: .Running }] }
             assert lxsdk.begin_fetch("$at/never")
@@ -319,7 +323,7 @@ test "a downloaded URL script is copied into the sources folder and imported, an
             provide { std.sys.Host } {
                 let t = std.r#test.TempDir.with_prefix("bloodlx-url")?
                 defer std.r#test.TempDir.close_quiet(move t)
-                let script = "/*!\n * @name 本地副本\n */\nlx.on(lx.EVENT_NAMES.request, function () { return Promise.resolve('http://127.0.0.1/1'); });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });\n"
+                let script = "/*!\n * @name 本地副本\n */\nlx.on(lx.EVENT_NAMES.request, function () { return Promise.resolve('http://127.0.0.1/1'); });\nlx.send(lx.EVENT_NAMES.inited, { sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } });\n"
                 let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
                 defer std.sys.Net.close_quiet(move door)
                 provide { std.sys.Env.Test } {
@@ -337,11 +341,10 @@ test "a downloaded URL script is copied into the sources folder and imported, an
                         playback.sleep_ms(10)
                         rounds += 1
                     }
-                    assert s.job == 0
-                    match s.importing {
-                        .Some(c) => assert c.source.name == "本地副本"
-                        .None => assert false
-                    }
+                    // It joined the list, and its self-test, whose link nothing answers, is over too.
+                    assert s.job == 0 && s.importing is .None && s.import_step == 5 && s.sources_dirty
+                    assert s.sources.len() == 1 && s.sources[0].name == "本地副本" && s.sources[0].offers.len() == 1
+                    assert s.source_note.starts_with("自检失败（下载）：")
                 }
             }
         }
@@ -415,17 +418,6 @@ test "a source's version is saved and comes back" {
         assert save_sources(file.clone(), State { sources: list })
         assert sources_in(file)[0].version == "3.2.23"
     }
-}
-
-test "installing an import is step 4, and cancelling one hides the strip" {
-    let s = State {}
-    s.importing = .Some(Candidate { source: Source { path: "/x/a.js", name: "甲", offers: [lxsdk.Offer { platform: "kw", qualitys: ["128k"] }] }, author: "", version: "", homepage: "" })
-    assert install_import(mut s)
-    assert s.import_step == 4
-    s.importing = .Some(Candidate { source: Source { path: "/x/b.js", name: "乙", offers: [] }, author: "", version: "", homepage: "" })
-    s.import_step = 3
-    cancel_import(mut s)
-    assert s.import_step == 0 && !(s.importing is .Some(_))
 }
 
 test "a saved source with no version, from before versions were kept, loads with an empty one" {

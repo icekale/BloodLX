@@ -1,0 +1,165 @@
+/// The updates of the sources that came from a web address: a script is downloaded again, and takes the place of the old one once its handshake has
+/// gone through. The old one stays whenever something fails.
+/// shortcut: a new script is not self-tested, so one that gives no links shows at the next play; upgrade with begin_check when that happens.
+namespace bloodlx
+
+/// What the updates are at. Nothing of it is saved.
+pub struct Updates {
+    /// Whether the sources are being looked at, until what came of it is told (updates_over).
+    pub run: bool = false
+    /// The files of the sources still to look at, in order, and of the one being looked at.
+    pub more: Vec<str> = []
+    pub now: str = ""
+    /// Whether the user asked for it, so that it is told too when nothing is new.
+    pub asked: bool = false
+    /// Whether any script came, and what is told at the end: the sources that are new, and those that failed.
+    pub reached: bool = false
+    pub said: Vec<str> = []
+}
+
+/// How many hours lie between two looks for new scripts, in the order of the settings' list; 0 for never.
+pub const SOURCE_HOURS: [u64; 4] = [0, 6, 24, 168]
+
+/// Puts the sources that came from a web address in line, for begin_update. What runs already is not begun again.
+pub fn check_updates(mut s: State, asked: bool) {
+    if !s.updates.run { s.updates = Updates { run: true, more: [src.path.clone() for src in s.sources if !src.url.is_empty()] } }
+    if asked { tell_asked(mut s) }
+}
+
+/// Says that the sources are looked at because the user asked.
+pub fn tell_asked(mut s: State) {
+    s.updates.run = true
+    s.updates.asked = true
+    s.import_step = 0
+    s.source_note = t(s.lang, "正在检查音源更新…", "Looking for new versions of the sources…")
+}
+
+/// Looks for new scripts once the time the settings give has gone by. The window asks at every message, so with nothing going on in it, it is later.
+pub fn updates_due(mut s: State, wall_s: u64) {
+    s.wall_s = wall_s
+    if s.source_hours == 0 || s.updates.run || !s.sources.any(|src: Source| -> bool { !src.url.is_empty() }) { return }
+    // A clock that was set back would else hold it up for as long.
+    if wall_s < s.sources_checked || wall_s >= s.sources_checked + s.source_hours * 3_600 { check_updates(mut s, false) }
+}
+
+/// Starts the download of the next script in line (job 29), once no request runs; after the last, what came of it is told. True when one started.
+pub fn begin_update(mut s: State) -> bool needs { lxsdk.Native } {
+    if !s.updates.run || s.job != 0 { return false }
+    while !s.updates.more.is_empty() {
+        s.updates.now = s.updates.more.remove(0) ?? ""
+        // It may have been deleted since.
+        if source_with(s, s.updates.now) is .Some(i) {
+            if lxsdk.begin_fetch(s.sources[i].url.clone()) {
+                s.job = 29
+                return true
+            }
+        }
+    }
+    updates_over(mut s)
+    false
+}
+
+priv fn updates_over(mut s: State) {
+    let u = s.updates.clone()
+    s.updates = Updates {}
+    // When nothing came at all, as with no net, it is tried again in an hour.
+    s.sources_checked = if u.reached || u.said.is_empty() || s.source_hours == 0 { s.wall_s } else { s.wall_s - std.num.min(s.wall_s, (s.source_hours - 1) * 3_600) }
+    s.config_dirty = true
+    if u.said.is_empty() && !u.asked { return }
+    s.import_step = 0
+    s.source_note = if !u.said.is_empty() { std.text.join(u.said, " ") }
+        else if u.reached { t(s.lang, "音源都是最新的。", "The sources are up to date.") }
+        else { t(s.lang, "没有从网址导入的音源，不用更新。", "No source came from a web address, so there is nothing to update.") }
+}
+
+/// The place of the source with the file `path`.
+priv fn source_with(s: State, path: str) -> Option<u64> {
+    for i in 0..s.sources.len() { if s.sources[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// The source in the list that the script `name`, downloaded from `url`, is another copy of: one of that name that an older version downloaded,
+/// which did not keep the address.
+pub fn old_copy(s: State, name: str) -> Option<u64> {
+    for i in 0..s.sources.len() {
+        let src = s.sources[i]
+        if src.name == name && src.url.is_empty() && path_key(src.path).contains("/sources/url-") { return .Some(i) }
+    }
+    .None
+}
+
+/// The answer to an update's request: the script downloaded (job 29), or the platforms of its handshake (job 30). True when nothing is left to wait
+/// for.
+pub fn poll_update(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    if s.job == 30 {
+        match lxsdk.poll_offers() {
+            .Pending => return false
+            .Offers { list } => return new_script(mut s, move list)
+            .Failed { message } => return update_ends(mut s, message)
+        }
+    }
+    match lxsdk.poll_text() {
+        .Pending => false
+        .Failed { message } => {
+            let why = net_words(message, s.lang)
+            update_ends(mut s, why)
+        }
+        .Text { text } => {
+            let body: Option<str> = try std.sys.Fs.read_text(text)
+            let _ = lxsdk.delete_file(text)
+            take_script(mut s, body ?? "")
+        }
+    }
+}
+
+/// Lays the downloaded script `body` beside the file of the source being looked at, and starts its handshake (job 30), when it is another one than
+/// that file. True when nothing started.
+pub fn take_script(mut s: State, body: str) -> bool needs { lxsdk.Native, std.sys.Fs } {
+    s.updates.reached = true
+    let path = s.updates.now.clone()
+    let old: Option<str> = try std.sys.Fs.read_text(path)
+    if old == .Some(body.clone()) { return update_ends(mut s, "") }
+    if script_header(body, "name").is_empty() {
+        let why = t(s.lang, "网址给的不是 LX 音源脚本", "the address gives no LX source script")
+        return update_ends(mut s, why)
+    }
+    if !write_json("$path.new", body) || !lxsdk.begin_probe("$path.new") {
+        let why = t(s.lang, "新脚本没有保存下来", "the new script was not saved")
+        return update_ends(mut s, why)
+    }
+    s.job = 30
+    false
+}
+
+/// The new script's handshake went through: it takes the place of the old one. The source keeps its place in the list, and stays on or off.
+priv fn new_script(mut s: State, move offers: Vec<lxsdk.Offer>) -> bool needs { std.sys.Fs } {
+    let path = s.updates.now.clone()
+    let .Some(i) = source_with(s, path) else { return update_ends(mut s, "") }
+    let read: Option<str> = try std.sys.Fs.read_text("$path.new")
+    let body = read ?? ""
+    let name = script_header(body, "name")
+    if offers.is_empty() || name.is_empty() || !write_json(path, body) {
+        let why = if offers.is_empty() { t(s.lang, "新脚本没有声明支持的平台", "the new script declares no platforms") } else { t(s.lang, "新脚本没有保存下来", "the new script was not saved") }
+        return update_ends(mut s, why)
+    }
+    let version = script_header(body, "version")
+    s.updates.said.push(if version.is_empty() { t(s.lang, "$name 已更新。", "$name was updated.") } else { t(s.lang, "$name 已更新到 $version。", "$name was updated to $version.") })
+    s.sources[i] = Source { name, version, offers, last_error: "", ..s.sources[i].clone() }
+    s.sources_dirty = true
+    update_ends(mut s, "")
+}
+
+/// Ends the look at one source; `why` it has no new script, "" when there is nothing to tell.
+priv fn update_ends(mut s: State, why: str) -> bool needs { std.sys.Fs } {
+    let path = s.updates.now.clone()
+    let _ = (try std.sys.Fs.remove("$path.new")).is_ok()
+    if !why.is_empty() && source_with(s, path) is .Some(i) {
+        let name = s.sources[i].name.clone()
+        // The engine's words end with a full stop already.
+        let words = if why.ends_with("。") { why[0..why.len() - "。".len()].clone() } else { why.clone() }
+        s.updates.said.push(t(s.lang, "$name 没有更新：$words。", "$name was not updated: $words."))
+    }
+    s.updates.now = ""
+    s.job = 0
+    true
+}

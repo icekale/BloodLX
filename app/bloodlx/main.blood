@@ -131,8 +131,6 @@ pub enum Msg {
     ToggleSource(u64)
     SourceUp(u64)
     SourceDown(u64)
-    InstallImport
-    CancelImport
     /// A playlist of the user's opened from the sidebar.
     OpenList(u64)
     /// The download folder typed in Settings.
@@ -144,6 +142,8 @@ pub enum Msg {
     PickMusicDir
     /// Music files picked in the system's dialog, opened and played; and the wake-up for paths that came from outside (State.given).
     PickFiles
+    /// Opens the system's dialog for source scripts and LX backups, which are imported.
+    PickSources
     OpenGiven
     /// The rows `from` and `to`, beside each other in the open playlist, swap; the page then shows row `to`.
     MoveRow(u64, u64)
@@ -233,8 +233,8 @@ pub struct State {
     pub position_ms: u64 = 0
     /// How long the loaded song is, 0 without one (song_length).
     pub length_ms: u64 = 0
-    /// The bits of a sample in the loaded song's file when that keeps all of the sound, 0 for any other (playback.lossless_bits).
-    pub bits: u32 = 0
+    /// The quality of the loaded song's file, read from it.
+    pub quality: playback.Quality = playback.Quality {}
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
     /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
@@ -332,8 +332,8 @@ pub struct State {
     pub sources_off: bool = false
     pub source_path: str = ""
     pub source_note: str = ""
-    /// The source read and checked: its handshake is on its way (job 8), then it waits to be installed; None when none is.
-    pub importing: Option<Candidate> = .None
+    /// The source whose handshake is on its way (job 8); None when none is.
+    pub importing: Option<Source> = .None
     /// The song whose link is on its way (jobs 9 and 10); None when none is.
     pub play_hit: Option<lxsdk.Song> = .None
     /// The song asked for, once its own platform gave nothing and play_hit is its copy on another one (copies.blood); None before that.
@@ -384,10 +384,20 @@ pub struct State {
     pub local: Local = Local {}
     /// The place in asked_qualitys of the quality Kuwo's own link is asked at (job 18).
     pub kuwo_try: u64 = 0
-    /// The step the import on the sources page is at, 1 to 6 as the strip lists them: 选择, 读取, 确认, 安装, 自检, 结果. 0 hides the strip.
+    /// The step the import on the sources page is at, 1 to 5 as the strip lists them: 选择, 读取, 安装, 自检, 结果. 0 hides the strip.
     pub import_step: u64 = 0
     /// What waits for another request to end: the import of what stands in source_path, and the self-test of the source with this path, "" for none.
     pub import_waits: bool = false
+    /// The web address the source being imported came from; "" for a file.
+    pub import_url: str = ""
+    /// The updates of the sources: where they are at, how many hours lie between two of them (one of SOURCE_HOURS), when the last one was, and the time
+    /// now, both in seconds since 1970 (tell_time).
+    pub updates: Updates = Updates {}
+    pub source_hours: u64 = 24
+    pub sources_checked: u64 = 0
+    pub wall_s: u64 = 0
+    /// The files picked or dropped that are imported after it, in this order.
+    pub import_more: Vec<str> = []
     pub check_waits: str = ""
     /// Whether a message changed the settings, and when the window loop saves them, a moment later (config_due).
     pub config_dirty: bool = false
@@ -577,11 +587,9 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
         .ToggleSource(i) => toggle_source(mut s, i)
         .SourceUp(i) => move_source(mut s, i, true)
         .SourceDown(i) => move_source(mut s, i, false)
-        .InstallImport => {}
-        .CancelImport => cancel_import(mut s)
         .DownloadDir(d) => s.download_dir = d.clone()
         .MusicDir(d) => s.music_dir = d.clone()
-        .PickMusicDir | .ReadMusicDir | .PickFiles | .OpenGiven => {}
+        .PickMusicDir | .ReadMusicDir | .PickFiles | .PickSources | .OpenGiven => {}
         .SeekLine(ms) => {
             s.now.browse = .None
             seek_to_ms(mut s, ms)
@@ -710,7 +718,7 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
             match try play_from(snd, s.position_ms, s.fades) {
                 .Ok(_) => {
                     s.length_ms = snd.length_ms()
-                    s.bits = playback.lossless_bits(path)
+                    s.quality = playback.quality_of(path, whole, s.length_ms)
                     // The length of an MP3 that is still coming can be a guess, and a clip has one of its own, so the one a platform gave stays.
                     if s.queue.current() is .Some(now) && (now.interval_ms == 0 || whole == 0 && !is_platform(now.source)) { remember_length(mut s) }
                     s.streams = whole > 0
@@ -760,7 +768,7 @@ priv fn unload(mut s: State) needs { playback.Native } {
     }
     s.position_ms = 0
     s.length_ms = 0
-    s.bits = 0
+    s.quality = playback.Quality {}
     s.streams = false
     s.starves = false
     s.came = 0.0
@@ -1352,10 +1360,13 @@ priv fn given_paths() -> Vec<str> needs { std.sys.Env, std.sys.FsSys } {
 }
 
 /// Plays `paths`, music files or folders of them: the songs the library does not have join its end, and the first one plays, as its row on the
-/// local page does. When there is no music in them, a toast says so.
+/// local page does. When there is no music in them, a toast says so. Source scripts and LX backups among them are imported, on the sources page.
 pub fn open_paths(mut s: State, paths: Vec<str>) needs { playback.Native, std.sys.Fs } {
-    if paths.is_empty() { return }
-    let (found, _n) = add_files(mut s, paths)
+    let music: Vec<str> = []
+    for path in paths { if is_import(path) { s.import_more.push(path.clone()) } else { music.push(path.clone()) } }
+    if music.len() < paths.len() { update(mut s, .Prefs(.Tab(.Sources))) }
+    if music.is_empty() { return }
+    let (found, _n) = add_files(mut s, music)
     if found.is_empty() {
         say_failed(mut s, t(s.lang, "没有找到可以播放的音乐文件。", "No music files to play were found."))
         return
@@ -1430,12 +1441,14 @@ pub fn app_name() -> str {
     "BloodLX"
 }
 
-/// The hour and the day, for the greeting and the songs of the day; read at most once a minute.
+/// The hour and the day, for the greeting and the songs of the day, and whether the sources are due for an update; read at most once a minute.
 priv fn tell_time(mut s: State) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if s.told_ns != 0 && now < s.told_ns + 60_000_000_000 { return }
     s.told_ns = now
-    let told = try std.time.local(std.sys.Clock.wall())
+    let wall = std.sys.Clock.wall()
+    updates_due(mut s, (wall.ns / 1_000_000_000).to_u64())
+    let told = try std.time.local(wall)
     if told is .Ok(at) {
         s.hour = at.time.hour.to_u64()
         let day = std.time.days_from_civil(at.date).to_u64()
@@ -1445,9 +1458,9 @@ priv fn tell_time(mut s: State) needs { std.sys.Clock } {
 }
 
 /// Starts the next request once none runs: a song to play first, then what an import and the page wait for, then the words and the cover of the song
-/// that plays, then the downloads.
+/// that plays, then the downloads, then the updates of the sources.
 priv fn begin_next(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_want(mut s) || begin_online(mut s) || begin_online_cover(mut s) || next_download(mut s)
+    let _ = begin_replay(mut s) || end_file(mut s) || begin_waiting(mut s) || begin_want(mut s) || begin_online(mut s) || begin_online_cover(mut s) || next_download(mut s) || begin_update(mut s)
 }
 
 /// What the window does with a message: `update`, and what needs the window, the network or the clock.
@@ -1482,6 +1495,11 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             let picked = folderpick.choose("", audio_pattern())
             let paths = dialog_paths(mut st, picked)
             import_files(mut st, paths)
+        }
+        .PickSources => {
+            let picked = folderpick.choose("", IMPORT_PATTERN)
+            let paths = dialog_paths(mut st, picked)
+            import_all(mut st, paths)
         }
         .Prefs(.PickDownloadDir) => {
             let picked = folderpick.choose(st.download_dir, "")
@@ -1522,12 +1540,6 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
             let _ = begin_import(mut st)
         }
         .Prefs(.Letter(ch)) => st.prefs.list.type_in(ch, std.sys.Clock.now())
-        .InstallImport => {
-            if install_import(mut st) {
-                let last = st.sources.len() - 1
-                let _ = begin_check(mut st, last)
-            }
-        }
         .Poll => {
             st.polling = false
             let _ = poll_reply(mut st)

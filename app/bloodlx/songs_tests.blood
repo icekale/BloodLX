@@ -150,7 +150,7 @@ test "a song plays before all of it is there, other requests go on beside it, an
 }
 
 @tag("sdk-engine")
-test "a clip, and a copy of a song whose length is not known, play once and are not kept, and a song that was kept at other qualities is asked for again" {
+test "a copy of a song whose length is not known plays once and is not kept, and a song that was kept at other qualities is asked for again" {
     provide { std.sys.Host, playback.Native, lxsdk.Native } {
         let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -158,7 +158,7 @@ test "a clip, and a copy of a song whose length is not known, play once and are 
         defer std.sys.Net.close_quiet(move door)
         let (url, bytes) = ("http://127.0.0.1:${std.sys.Net.local_port(door)?}/a.wav", six_seconds()?)
         // The file has six seconds.
-        for (length, copy, stays) in [("0:10", false, false), ("", true, false), ("0:07", true, true), ("0:07", false, true)] {
+        for (length, copy, stays) in [("", true, false), ("0:07", true, true), ("0:07", false, true)] {
             let song = lxsdk.Song { interval: length.clone(), ..platform_song("a") }
             let s = State { songs_dir: open_songs(t.path()), queue: Queue { tracks: [track_of_song(song)], at: .Some(0) } }
             s.out = .Some(playback.Engine.offline(44100)?)
@@ -168,7 +168,7 @@ test "a clip, and a copy of a song whose length is not known, play once and are 
             assert runs(mut s, |s| s.playing && s.stream is .None) && s.length_ms == 6000
             let (path, kept) = (s.queue.tracks[0].path.clone(), kept_file(s, track_of_song(song)))
             assert std.sys.Fs.exists(kept)? == stays && s.fetched.contains(path) != stays
-            // Its platform's word for the length stays, so the next clip is known too.
+            // Its platform's word for the length stays, so a clip is known the next time.
             assert s.queue.tracks[0].interval_ms == if length.is_empty() { 6000 } else { interval_ms_of(length) }
             update(mut s, .PlayAt(0))
             assert s.playing && s.queue.tracks[0].path == path
@@ -178,6 +178,59 @@ test "a clip, and a copy of a song whose length is not known, play once and are 
             finish(mut s)
             if stays { std.sys.Fs.remove(kept)? }
         }
+    }
+}
+
+@tag("sdk-engine")
+test "a clip or a notice in place of the song is not played or kept, however it comes, and why is said" {
+    provide { std.sys.Host, playback.Native, lxsdk.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/a"
+        let tone = std.sys.Fs.read("app/playback/testdata/tone.mp3")?
+        let loud: Vec<u8> = Vec.new()
+        for _ in 0..20 { loud.push_bytes(tone) }
+        // A WAV of 6 seconds says its length at the start, an MP3 of 20 when it is whole, and a short AAC file by its size.
+        let files = [("0:10", six_seconds()?, true), ("1:30", loud, false), ("4:29", std.sys.Fs.read("app/aac/testdata/sine441.m4a")?, false)]
+        for (length, bytes, early) in files {
+            let song = lxsdk.Song { interval: length.clone(), ..platform_song("a") }
+            let s = State { songs_dir: open_songs(t.path()), queue: Queue { tracks: [track_of_song(song)], at: .Some(0) } }
+            s.out = .Some(playback.Engine.offline(44100)?)
+            song_comes(mut s, song, url)
+            let peer = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move peer)
+            answers(peer, bytes.len())?
+            let first = std.num.min(bytes.len(), 300_000)
+            std.sys.Net.send(peer, bytes[0..first])?
+            if !early && first < bytes.len() {
+                for _ in 0..20 {
+                    let _ = runs(mut s, |_| true)
+                    assert !s.playing && s.job == 10
+                }
+                std.sys.Net.send(peer, bytes[first..bytes.len()])?
+            }
+            assert runs(mut s, |s| s.job == 0) && !s.playing && s.queue.tracks[0].path.is_empty()
+            assert s.problem.starts_with("播放失败（核对）：取到的只有一小段") && !std.sys.Fs.exists(kept_file(s, track_of_song(song)))?
+            finish(mut s)
+        }
+    }
+}
+
+test "a file is a piece of its song when it is under three quarters of the length its platform says, and 5sing and the user's own server say none" {
+    provide { std.sys.Host, playback.Native } {
+        // One second, and half a second of AAC in 5 KB.
+        for (path, ms, piece) in [("playback/testdata/tone.wav", 1000u64, false), ("playback/testdata/tone.mp3", 4000, true), ("playback/testdata/tone.flac", 4000, true), ("playback/testdata/tone.mp3", 0, false), ("aac/testdata/sine441.m4a", 500, false), ("aac/testdata/sine441.m4a", 10_000, true), ("aac/testdata/sine441.m4a", 0, false)] { assert cut_short("app/$path", ms) == piece }
+        for (platform, ms) in [("kw", 90_000u64), ("qs", 90_000), ("fs", 0), ("webdav", 0)] { assert said_ms(lxsdk.Song { platform: platform.clone(), interval: "1:30", ..dav_song("a") }) == ms }
+        // One that was kept before is asked for again.
+        let t = std.r#test.TempDir.with_prefix("bloodlx songs 歌")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = State { songs_dir: open_songs(t.path()) }
+        let a = Track { interval_ms: 269_000, ..track_of_song(platform_song("a")) }
+        let kept = kept_file(s, a)
+        std.sys.Fs.write(kept, std.sys.Fs.read("app/aac/testdata/sine441.m4a")?)?
+        assert song_file(s, a) == "" && song_file(s, Track { interval_ms: 500, ..a }) == kept
     }
 }
 

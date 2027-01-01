@@ -49,18 +49,34 @@ pub fn song_file(s: State, tr: Track) -> str needs { playback.Native } {
     // were asked for before.
     let past = tr.path.ends_with(".part") && !s.fetched.contains(tr.path) || tr.path.ends_with(".song") && tr.path != kept
     if !tr.path.is_empty() && !past && (try playback.file_info(tr.path)).is_ok() { return tr.path.clone() }
-    if !kept.is_empty() && (try playback.file_info(kept)).is_ok() { kept } else { "" }
+    // A notice may have been kept by a version that did not know it for one.
+    if !kept.is_empty() && (try playback.file_info(kept)).is_ok() && !cut_short(kept, if guessed(tr.source) { 0 } else { tr.interval_ms }) { kept } else { "" }
 }
 
 /// Whether the file at `path` holds clearly less than a song of `ms`: a clip to try it, the notice of a source, or one that broke off. False when one
-/// of the two lengths is not known.
-/// shortcut: an AAC file, whose length takes decoding it, and a FLAC that broke off, which still says its whole length, count as the whole song;
-/// upgrade when one is seen kept.
+/// of the two lengths is not known. The length of an AAC file takes decoding it, so that one holds less when it has under 48 kbit for each second.
+/// shortcut: a FLAC that broke off still says its whole length and counts as the whole song, upgrade when one is seen kept.
 pub fn cut_short(path: str, ms: u64) -> bool needs { playback.Native } {
-    let .Ok(d) = try playback.Decoder.open(path) else { return false }
-    let (frames, rate) = (d.length(), d.rate().to_u64())
-    d.close()
-    frames != 0 && rate != 0 && frames / rate < ms * 3 / 4000
+    let (frames, rate) = (0u64, 0u64)
+    if (try playback.Decoder.open(path)) is .Ok(d) {
+        frames = d.length()
+        rate = d.rate().to_u64()
+        d.close()
+    }
+    if frames == 0 || rate == 0 { playback.file_len(path) < ms * 6 } else { frames / rate < ms * 3 / 4000 }
+}
+
+/// Whether the length of a song of `platform` is only worked out from the size of a file: 5sing does not say it.
+priv fn guessed(platform: str) -> bool { platform == "fs" }
+
+/// How long the platform of `song` says it is, in ms; 0 when it does not, and for a file of the user's own server.
+pub fn said_ms(song: lxsdk.Song) -> u64 {
+    if is_platform(song.platform) && !guessed(song.platform) { interval_ms_of(song.interval) } else { 0 }
+}
+
+/// A play got only a piece of its song: the next source is asked, as for any other step that failed.
+pub fn piece_came(mut s: State) -> bool needs { lxsdk.Native } {
+    attempt_failed(mut s, t(s.lang, "核对", "Check"), t(s.lang, "取到的只有一小段，不是整首歌（试听片段，或“登录已过期”之类的提示音）。", "Only a short piece came, not the whole song (a preview, or a notice such as an expired login)."))
 }
 
 /// Starts the download of the play on its way beside the other requests, to play it before it is whole (poll_stream). False when it has to come as
@@ -72,7 +88,7 @@ pub fn begin_stream(mut s: State, url: str) -> bool needs { lxsdk.Native } {
     // No other download has this name, not even one that was left and still ends.
     let name = "${std.perf.now_ns()}.part"
     let .Some(get) = lxsdk.begin_song(s.songs_dir, url, name) else { return false }
-    let ms = interval_ms_of(song.interval)
+    let ms = said_ms(song)
     // Without a length it is not sure that a copy from another platform is the same recording, so it plays this once.
     let keep = if s.play_for is .Some(_) && ms == 0 { "" } else { kept_file(s, track_of_song(song)) }
     s.stream = .Some(Stream { get, path: std.path.join(s.songs_dir, name), keep, ms })
@@ -102,6 +118,14 @@ pub fn poll_stream(mut s: State) -> bool needs { lxsdk.Native, playback.Native, 
             // It may be for another place of the queue than the one that plays now.
             let its_turn = s.queue.at == .Some(at) && s.queue.current() is .Some(now) && coming(s) == .Some(now.id.clone())
             if here < st.enough || whole == 0 || !its_turn { return false }
+            // Under 96 kbit for each second it may be a clip or a notice, which its length says once it is whole (add_and_play). A file that keeps all
+            // of the sound says its length at the start.
+            // shortcut: a longer clip at a high bit rate starts, and ends too soon; upgrade when one is seen.
+            if whole < st.ms * 12 { return false }
+            if playback.quality_of(st.path, whole, 0).bits > 0 && cut_short(st.path, st.ms) {
+                drop_stream(mut s)
+                return piece_came(mut s)
+            }
             s.stream = .Some(Stream { whole, ..st.clone() })
             s.queue.tracks[at].path = st.path.clone()
             start_or_skip(mut s)

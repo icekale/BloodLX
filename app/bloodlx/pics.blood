@@ -79,10 +79,12 @@ pub struct PicAsk {
 }
 
 /// Its answer: the picture as large as it is shown, or none when there is no whole picture in that file; its colours, for `.Tones`; and its few pixels
-/// for the frosted edges. For a question about the folders, the bytes they take now.
+/// for the frosted edges. For a question about the folders, the bytes they take now. A file that is 5sing's answer about a song names the picture
+/// to take instead.
 pub struct PicGot {
     key: Wanted
     pic: Option<image.Image>
+    instead: str = ""
     tones: Vec<Tones> = Vec.new()
     few: Option<image.Image> = .None
     used: Option<u64> = .None
@@ -139,6 +141,11 @@ pub fn pic_address(img: str, size: PicSize) -> str {
         let last = img[0..query].rfind("/") ?? 0
         return "${img[0..last]}/$n${img[query..]}"
     }
+    // 5sing's singers.
+    if img.contains("//wsingbssdl.kugou.com/") {
+        let px = ["120", "400", "1000"][at]
+        return "${img}_${px}x$px.jpg"
+    }
     for s in [
         // QQ Music: singers, albums, songs and leaderboards. A leaderboard has no larger one.
         SizedServer { mark: "/photo_new/T001R", end: "M", row: "120x120", card: "500x500", large: "800x800" }
@@ -150,6 +157,8 @@ pub fn pic_address(img: str, size: PicSize) -> str {
         SizedServer { mark: ".kuwo.cn/star/starheads/", end: "/", row: "120", card: "500", large: "500" }
         // Kugou, whose answers say {size} there.
         SizedServer { mark: ".kugou.com/stdmusic/", end: "/", row: "120", card: "400", large: "1000" }
+        // Soda.
+        SizedServer { mark: "~c5_", end: ".jpg", row: "120x120", card: "400x400", large: "1000x1000" }
     ] {
         match try img.find(s.mark) {
             .Ok(mark) => {
@@ -322,7 +331,7 @@ priv fn pic_missing(mut p: Pics, key: Wanted, now: u64) {
         } else if e.step == .Look {
             e.step = .Fetch
         } else if e.step == .Came {
-            if e.url == key.img {
+            if e.url == key.img || key.img.starts_with(FIVESING_ABOUT) {
                 e.step = .Failed(now + PIC_AGAIN_NS)
             } else {
                 e.url = key.img.clone()
@@ -330,6 +339,16 @@ priv fn pic_missing(mut p: Pics, key: Wanted, now: u64) {
                 e.step = .Look
             }
         }
+    })
+}
+
+/// Takes the thread's answer that the picture for `key` is the one at `url`.
+priv fn pic_instead(mut p: Pics, key: Wanted, url: str) {
+    let _ = p.held.modify(key, |mut e| {
+        e.asked = false
+        e.url = pic_address(url, key.size)
+        e.file = pic_file(e.url)
+        e.step = .Look
     })
 }
 
@@ -390,7 +409,7 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
             .Ok(a) => a
             .Err(_) => return came
         }
-        let PicGot { key, pic: got_pic, tones, few, used } = answer
+        let PicGot { key, pic: got_pic, instead, tones, few, used } = answer
         if used is .Some(_) {
             p.used = used
             came = true
@@ -401,7 +420,7 @@ priv fn pics_take(mut p: Pics, got: std.sync.Channel<PicGot>, now: u64, host: u6
             .None => PicStep.Look
         }
         match got_pic {
-            .None => pic_missing(mut p, key, now)
+            .None => if instead.is_empty() { pic_missing(mut p, key, now) } else { pic_instead(mut p, key, instead) }
             .Some(pic) => {
                 let pass = p.pass
                 let bytes = pic.pixels.len()
@@ -546,7 +565,8 @@ priv fn read_ask(path: str, move key: Wanted) -> PicGot needs { std.sys.Fs, tray
     let tones: Vec<Tones> = Vec.new()
     if key.size == .Tones && pic is .Some(small) && tones_of(small) is .Some(of) { tones.push(of) }
     let few = few_of(pic, key.size)
-    PicGot { key: key, pic: pic, tones: tones, few: few }
+    let instead = if pic is .None && key.img.starts_with(FIVESING_ABOUT) { fivesing_picture(std.sys.Fs.read_text(path) ?? "") } else { "" }
+    PicGot { key: key, pic: pic, instead: instead, tones: tones, few: few }
 }
 
 /// A cover with so few pixels that each stands for about one cell of the frosted edges' map (frost.blood) or one pixel of the blurred wall (now_wall.blood),
