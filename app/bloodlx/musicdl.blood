@@ -773,17 +773,23 @@ priv fn has_at(bytes: [u8], at: u64, tag: str) -> bool {
     true
 }
 
+/// The first bytes of the file at `path`, which tell its kind, and none when it has fewer. None when it cannot be read.
+priv fn head_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    .Some(std.sys.Fs.read_exact_at(fd, 0, 8) ?? [])
+}
+
 /// Saves the song just downloaded to `path`, a temporary file deleted here, into the download folder under download_name, then asks its
 /// lyric and picture (begin_extras). A file of that name already there is kept, the song is not written again, and nothing more is asked.
 /// A web page or another file that is no song is not saved, and the next source is asked for the song.
-/// shortcut: the whole file is read into memory to be written out (the download caps it at 200 MB), upgrade to a copy when std has a move across folders.
+/// shortcut: into a folder on another disk the song is read whole (200 MB at most) and written on the window's thread, upgrade when that is seen.
 priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
-    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
-    let ext = audio_ext(read ?? [])
+    defer remove_song(path)
+    let .Some(head) = head_bytes(path) else { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "读不到下载的文件。", "The downloaded file cannot be read.")) }
+    let ext = audio_ext(head)
     // "mp3" is also what audio_ext gives for bytes it does not know, so the decoder says whether the file is one.
     let is_song = ext != "mp3" || (try playback.file_info(path)).is_ok()
-    remove_song(path)
-    let .Some(bytes) = read else { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "读不到下载的文件。", "The downloaded file cannot be read.")) }
     if !is_song { return attempt_failed(mut s, t(s.lang, "保存", "Save"), t(s.lang, "下载到的不是音乐文件，没有保存。", "The download is not a music file and was not saved.")) }
     let .Some(song) = asked_song(s) else { return play_done(mut s, "") }
     let dir = download_folder(s.download_dir)
@@ -796,7 +802,8 @@ priv fn save_download(mut s: State, path: str) -> bool needs { lxsdk.Native, pla
         .Err(_) => {}
     }
     let saved = match try std.sys.Fs.make_dir_all(dir) {
-        .Ok(_) => (try std.sys.Fs.write_atomic(dest, bytes)).is_ok()
+        // On the same disk it only moves there.
+        .Ok(_) => (try std.sys.Fs.rename(path, dest)).is_ok() || (try std.sys.Fs.read(path)) is .Ok(bytes) && (try std.sys.Fs.write_atomic(dest, bytes)).is_ok()
         .Err(_) => false
     }
     if !saved { return failed_at(mut s, t(s.lang, "保存", "Save"), t(s.lang, "写不进 ${dest}。", "Could not write ${dest}.")) }
