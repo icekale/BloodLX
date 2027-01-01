@@ -3,8 +3,8 @@
 LX Music's platform search and lyrics, for BloodLX. Two parts:
 
 - `native/`: a C host (QuickJS-ng 0.19.0) that runs the SDK bundle. It provides the `lx` global object, timers, HTTP through
-  the system curl (`lx.request`), crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and one background request
-  at a time (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`; `lx_fetched` says how far a download is). Beside that request, one
+  the system curl (`lx.request`), crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and background requests
+  on two lines, one at a time on each (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`; `lx_fetched` says how far a download on the first line is). Beside them, one
   curl can download a batch of pictures into a folder (`lx_pics_start`, `lx_pics_poll`, `lx_pics_stop`), and one each the song that plays
   and the one that is saved (`lx_song_start`, `lx_song_poll`, `lx_song_whole`, `lx_song_end`; `lx_songs_on` says how many still run).
 - `sdk/`: the build of the SDK bundle from LX Music's `musicSdk` modules (Apache-2.0), with shims for the Node and desktop

@@ -520,11 +520,28 @@ priv fn begin_own(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native }
     }
 }
 
-/// Asks for the link of `song`: the first source that gives songs of its platform (ask_source), else the platform itself. False when neither can be
-/// asked, and set_note said why.
+/// Whether Kuwo itself is asked for `song` before the source that offers it: it answers in a fifth of a second, where sources take one to five. Not
+/// where the source may have more of the sound, as Kuwo itself gives 48 kHz at most, nor for a download to the folder.
+priv fn own_first(s: State, song: lxsdk.Song) -> bool {
+    if song.platform != "kw" || s.saving { return false }
+    let (asked, over) = (asked_qualitys(s), passed_over(s, "kw"))
+    let .Some(k) = source_offering_after(s.sources, "kw", asked, over) else { return false }
+    let more = song.tiers.split(" ").contains("flac24bit") && quality_on(s.sources[k].offers, "kw", asked) == "flac24bit"
+    !more && !over.contains("")
+}
+
+/// Asks for the link of `song`: the first source that gives songs of its platform (ask_source), else the platform itself, or Kuwo first (own_first).
+/// False when neither can be asked, and set_note said why.
 priv fn begin_link(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
     s.play_tries = Vec.new()
     s.play_fails = Vec.new()
+    s.waits.own = own_first(s, song)
+    if s.waits.own && begin_own(mut s, song) {
+        s.play_tries.push("")
+        wait_from_now(mut s)
+        return true
+    }
+    s.waits.own = false
     if !ask_source(mut s, song) { return begin_own(mut s, song) }
     s.play_hit = .Some(song.clone())
     set_note(mut s, t(s.lang, "正在取播放地址…", "Getting the play address…"))
@@ -536,7 +553,7 @@ priv fn begin_link(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native 
 pub fn poll_sources(mut s: State) -> bool needs { lxsdk.Native, playback.Native, std.sys.Fs, std.sys.Env } {
     if s.job == 10 && !s.streams && s.stream is .Some(_) { return poll_stream(mut s) }
     if play_left(s) { return drop_answer(mut s, lxsdk.poll_text()) }
-    if s.job == 9 {
+    if s.job == 9 || s.job == 18 {
         if waited_enough(s) && !s.waits.left.contains(s.play_from) {
             s.waits.left.push(s.play_from.clone())
             if lxsdk.loading() { s.waits.loads.push(s.play_from.clone()) }
@@ -719,8 +736,8 @@ pub fn begin_replay(mut s: State) -> bool needs { lxsdk.Native, playback.Native 
     false
 }
 
-/// Stops the request on its way, for a song to play. What it was for is asked again after that: a question of a page (poll_want), the words and the
-/// cover by themselves, as nothing of them is kept (drop_stopped), a download by its place in the line, an import and a self-test by begin_waiting.
+/// Stops the request on its way, for a song to play. What it was for is asked again after that: a question of a page (poll_want), a download
+/// by its place in the line, an import and a self-test by begin_waiting.
 /// shortcut: the words and the cover of a song that was downloaded would be lost, so the play waits for them; upgrade when one takes long.
 priv fn make_way(mut s: State) needs { lxsdk.Native } {
     if s.saving {
@@ -745,7 +762,7 @@ pub fn drop_stopped(mut s: State) -> bool needs { lxsdk.Native } {
     match lxsdk.poll_text() {
         .Pending => return false
         // It came just before the stop.
-        .Text { text } => if s.job == 7 || s.job == 11 || s.job == 29 { let _ = lxsdk.delete_file(text) }
+        .Text { text } => if s.job == 11 || s.job == 29 { let _ = lxsdk.delete_file(text) }
         .Failed { message } => {}
     }
     s.job = 0
@@ -843,6 +860,12 @@ pub fn tidy_up(mut s: State) needs { playback.Native, lxsdk.Native, std.sys.Fs }
             }
         }
     }
+    for _ in 0..100 {
+        if s.extras_job == 0 { break }
+        leave_extras(mut s)
+        playback.sleep_ms(10)
+        poll_online(mut s)
+    }
     for _ in 0..100 { if lxsdk.end_loading() { playback.sleep_ms(10) } else { break } }
     for path in s.fetched { remove_song(path) }
 }
@@ -899,18 +922,21 @@ priv fn failed_at(mut s: State, step: str, why: str) -> bool {
 
 /// A step of a play failed. The source that was asked keeps why as its own last error, and the next enabled source that offers the platform is
 /// asked (ask_source), then the platform itself (begin_own), then the other platforms and the sources that were passed over (give_up); the play fails
-/// only when none is left, and then says why each one of the song's own platform failed. A self-test never asks another one.
+/// only when none is left, and then says why each one of the song's own platform failed. Kuwo asked before the sources (own_first) is asked again in
+/// its turn, so nothing is said of the first time. A self-test never asks another one.
 priv fn attempt_failed(mut s: State, step: str, why: str) -> bool needs { lxsdk.Native } {
     let why = net_words(why, s.lang)
     if s.checking { return failed_at(mut s, step, why) }
     let kind = if s.saving { t(s.lang, "下载", "Download") } else { t(s.lang, "播放", "Play") }
     let .Some(song) = s.play_hit.clone() else { return failed_at(mut s, step, why) }
+    let first = s.waits.own
+    s.waits.own = false
     let own = s.play_from.is_empty()
     let name = if own { t(s.lang, "内置${platform_label(song.platform, s.lang)}", "Built-in ${platform_label(song.platform, s.lang)}") } else { source_name(s.sources.clone(), s.play_from.clone()) }
     let note = t(s.lang, "${kind}失败（$step）：$why", "${kind} failed (${step}): ${why}")
     set_source_error(mut s, note.clone())
-    s.play_fails.push(t(s.lang, "${name}（${step}：${why}）", "${name} (${step}: ${why})"))
-    if !own {
+    if !first { s.play_fails.push(t(s.lang, "${name}（${step}：${why}）", "${name} (${step}: ${why})")) }
+    if !own || first {
         s.waits.slow.retain(|p| p != s.play_from)
         if ask_source(mut s, song) {
             set_note(mut s, t(s.lang, "正在换下一个音源…", "Trying the next source…"))
@@ -925,7 +951,7 @@ priv fn attempt_failed(mut s: State, step: str, why: str) -> bool needs { lxsdk.
 /// The source asked now has said nothing for so long that the play goes on without it.
 pub fn silent(mut s: State) -> bool needs { lxsdk.Native } {
     if !s.waits.left.contains(s.play_from) { s.waits.left.push(s.play_from.clone()) }
-    attempt_failed(mut s, if s.job == 9 { t(s.lang, "取地址", "Get address") } else { t(s.lang, "下载", "Download") }, t(s.lang, "5 秒没有回答", "no answer for 5 seconds"))
+    attempt_failed(mut s, if s.job == 10 { t(s.lang, "下载", "Download") } else { t(s.lang, "取地址", "Get address") }, t(s.lang, "5 秒没有回答", "no answer for 5 seconds"))
 }
 
 /// Whether the request running now is for a song to play, now or next (ahead.blood), not for a self-test or a download to the folder.

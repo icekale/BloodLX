@@ -160,6 +160,80 @@ test "a source whose script still loads is left too, but the next song asks it a
     }
 }
 
+@tag("sdk-engine")
+test "Kuwo itself is asked for its songs before a source is, which has them when Kuwo fails or says nothing" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-waits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(door)?}"
+        let s = waiting(std.path.join(t.path(), "songs"), "kw", [answering(t.path(), "gives", "kw", "'$at/a'")?])?
+        s.play_qualitys = ["flac", "320k"]
+        s.queue.tracks = [Track { id: "kw:$k", name: "$k", source: "kw" } for k in 1..4]
+        // Nobody takes the call at this door.
+        let mute = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mute)
+        // The first time it says that it has no FLAC, which a source may have, so its 320k is not taken; the second time it says nothing.
+        for silent in [false, true] {
+            let k = if silent { 1u64 } else { 0u64 }
+            s.queue.at = .Some(k)
+            s.replay_wait = .Some(k)
+            assert begin_replay(mut s) && s.job == 18 && s.waits.until > std.perf.now_ns()
+            lxsdk.stop()
+            while lxsdk.poll_text() is .Pending { playback.sleep_ms(10) }
+            assert lxsdk.begin_fetch(if silent { "http://127.0.0.1:${std.sys.Net.local_port(mute)?}/a" } else { "$at/kuwo" })
+            if silent { s.waits.until = 0 } else {
+                serve(door, "HTTP/1.0 200 OK\r\n\r\n", std.bytes.of_str("{}"))?
+                assert plays_on(mut s, [], |x| x.job != 18 || x.kuwo_try != 0) && s.job == 9
+            }
+            assert plays_on(mut s, [], |x| x.job == 10) && s.play_from.ends_with("gives.js")
+            let (head, wav) = wav_body()?
+            serve(door, head, wav)?
+            assert plays_on(mut s, [], |x| x.job == 0) && s.playing
+        }
+        // As it said nothing, it rests.
+        s.queue.at = .Some(2)
+        s.replay_wait = .Some(2)
+        assert begin_replay(mut s) && s.job == 9
+        finish(mut s)
+        tidy_up(mut s)
+    }
+}
+
+@tag("sdk-engine")
+test "a song that neither Kuwo nor a source gives is asked of Kuwo once more at every quality, and the message names each once" {
+    provide { std.sys.Host, lxsdk.Native, playback.Native } {
+        let t = std.r#test.TempDir.with_prefix("bloodlx-waits")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = waiting("", "kw", [answering(t.path(), "no", "kw", "Promise.reject(new Error('没有'))")?])?
+        s.queue.tracks = [Track { id: "kw:1", name: "1", source: "kw", tiers: "128k 320k" }]
+        s.play_qualitys = ["flac", "320k"]
+        // Before the source only the best that the song has is asked for.
+        assert begin_replay(mut s) && s.job == 18 && s.kuwo_try == 1
+        lxsdk.stop()
+        assert plays_on(mut s, [], |x| x.job == 9) && plays_on(mut s, [], |x| x.job == 18) && s.kuwo_try == 0
+        s.waits.until = 0
+        assert !waited_enough(s)
+        lxsdk.stop()
+        assert plays_on(mut s, [], |x| x.job == 0)
+        assert s.problem.starts_with("播放失败：no（取地址：") && s.problem.split("内置酷我").len() == 2
+        tidy_up(mut s)
+    }
+}
+
+test "a source goes before Kuwo itself where it may have more of the sound, and for what is saved" {
+    let song = lxsdk.Song { platform: "kw", tiers: "128k 320k flac flac24bit", ..dav_song("1") }
+    let best = Source { path: "a.js", name: "", offers: [lxsdk.Offer { platform: "kw", qualitys: ["320k", "flac", "flac24bit"] }] }
+    let s = State { sources: [best], play_qualitys: ["flac24bit", "flac", "320k"] }
+    assert !own_first(s, song) && own_first(s, lxsdk.Song { tiers: "128k 320k flac", ..song.clone() })
+    assert own_first(State { play_qualitys: ["flac", "320k"], ..s.clone() }, song)
+    s.sources[0].offers[0].qualitys = ["320k", "flac"]
+    assert own_first(s, song) && !own_first(State { saving: true, ..s.clone() }, song) && !own_first(s, lxsdk.Song { platform: "wy", ..song.clone() })
+    // Without a source there is nothing to go before.
+    assert !own_first(State { sources: [], ..s.clone() }, song)
+}
+
 test "the sources loaded at the start are the ones the songs of each platform ask first" {
     let s = State { play_qualitys: ["320k"] }
     for (path, platforms) in [("off", "kw"), ("a", "kw wy"), ("b", "wy mg"), ("c", "wy")] {

@@ -516,6 +516,7 @@ typedef struct {
 } bl_pb_sound;
 
 typedef struct {
+    ma_default_vfs files;
     ma_decoder decoder;
 } bl_pb_decoder;
 
@@ -996,6 +997,19 @@ int32_t bl_pb_sound_volume(uint64_t h, float v) {
 
 /* ---- decoder: a file as float32, a block at a time ------------------------ */
 
+#ifdef _WIN32
+/* miniaudio's own way to open a file fails on Windows while the file is still being downloaded. */
+static ma_result bl_pb_shared_open(ma_vfs *files, const char *path, ma_uint32 mode, ma_vfs_file *file) {
+    (void)files;
+    (void)mode;
+    bl_pb_growing g;
+    ma_win32_fileio_init();
+    ma_result r = bl_pb_growing_open(&g, path, 0);
+    *file = r == MA_SUCCESS ? (ma_vfs_file)g.file : NULL;
+    return r;
+}
+#endif
+
 int32_t bl_pb_dec_open(const uint8_t *path, size_t path_len, uint64_t *out) {
     if (path_len == 0) return MA_INVALID_ARGS;
     char *p = bl_pb_cpath(path, path_len);
@@ -1007,7 +1021,11 @@ int32_t bl_pb_dec_open(const uint8_t *path, size_t path_len, uint64_t *out) {
     }
     /* Float output, stereo, and the file's own rate. */
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, BL_PB_CHANNELS, 0);
-    ma_result r = ma_decoder_init_file(p, &cfg, &d->decoder);
+    ma_result r = ma_default_vfs_init(&d->files, NULL);
+#ifdef _WIN32
+    d->files.cb.onOpen = bl_pb_shared_open;
+#endif
+    if (r == MA_SUCCESS) r = ma_decoder_init_vfs(&d->files, p, &cfg, &d->decoder);
     free(p);
     if (r != MA_SUCCESS) {
         free(d);

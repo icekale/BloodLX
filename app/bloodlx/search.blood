@@ -10,11 +10,15 @@ pub fn platform_id_at(i: u64) -> str {
 priv fn lookup_platform(s: State) -> str { if has_extras(s.platform_id) { s.platform_id.clone() } else { "kw" } }
 
 /// Asks for the words of the song on screen, when it has none of its own (refresh_lyric) and no online lyric is known for it yet: by its id where its
-/// platform has words, else by a search for its names, whose matching song words_came then asks for its words. False when nothing started, and the
-/// next message tries again.
+/// platform has words, else by a search for its names, whose matching song words_came then asks for its words. Nothing else waits for that, nor does it
+/// wait for anything but the words of a song that was left. False when nothing started, and the next message tries again.
 pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     let key = s.lrc_key.clone()
-    if key.is_empty() || s.lrc_local || s.job != 0 || s.online.contains(key.clone()) { return false }
+    if s.extras_job != 0 {
+        if song_key(s.extras_for) != key { leave_extras(mut s) }
+        return false
+    }
+    if key.is_empty() || s.lrc_local || s.online.contains(key.clone()) { return false }
     let track = match s.queue.current() {
         .Some(t) => t
         .None => return false
@@ -29,17 +33,17 @@ pub fn begin_online(mut s: State) -> bool needs { lxsdk.Native } {
     if track.source == "qs" {
         let id = song_of_track(track).songmid
         if !is_digits(id) { return false }
-        if !lxsdk.begin_fetch(soda_seo_request(id)) { return false }
-        s.job = 7
+        if !lxsdk.begin_fetch(soda_seo_request(id), lxsdk.EXTRAS) { return false }
+        s.extras_job = 7
         s.job_platform = "kw"
         s.extras_for = track
         return true
     }
     let own = has_extras(track.source)
     let platform = if own { track.source.clone() } else { lookup_platform(s) }
-    let began = if own { lxsdk.begin_lyric(song_of_track(track)) } else { lxsdk.begin_search(platform, song_query(track)) }
+    let began = if own { lxsdk.begin_lyric(song_of_track(track), lxsdk.EXTRAS) } else { lxsdk.begin_search(platform, song_query(track), lxsdk.EXTRAS) }
     if !began { return false }
-    s.job = if own { 4 } else { 3 }
+    s.extras_job = if own { 4 } else { 3 }
     s.job_platform = platform
     s.extras_for = track
     true
@@ -68,13 +72,13 @@ pub fn cover_comes(s: State) -> bool { coverless(s) is .Some(_) }
 /// Asks for the address of that cover: by the song's id where its platform has pictures, else by a search, whose first matching song has it or is
 /// asked for it in turn (poll_cover). False when nothing started, and the next message tries again.
 pub fn begin_online_cover(mut s: State) -> bool needs { lxsdk.Native } {
-    if s.job != 0 { return false }
+    if s.extras_job != 0 { return false }
     let .Some(tr) = coverless(s) else { return false }
     let own = has_extras(tr.source)
     let platform = if own { tr.source.clone() } else { lookup_platform(s) }
-    let began = if own { lxsdk.begin_picture(song_of_track(tr)) } else { lxsdk.begin_search(platform, song_query(tr)) }
+    let began = if own { lxsdk.begin_picture(song_of_track(tr), lxsdk.EXTRAS) } else { lxsdk.begin_search(platform, song_query(tr), lxsdk.EXTRAS) }
     if !began { return false }
-    s.job = if own { 6 } else { 5 }
+    s.extras_job = if own { 6 } else { 5 }
     s.job_platform = platform
     s.extras_for = tr
     true
@@ -86,18 +90,40 @@ pub fn poll_reply(mut s: State) -> bool needs { lxsdk.Native, playback.Native, s
     if s.net.grown > 0 { s.net.grown -= 1 }
     if s.job == 0 { return true }
     if s.job == 12 { return poll_want(mut s) }
-    if s.net.halted { return drop_stopped(mut s) }
-    if s.job == 7 { return poll_soda_words(mut s) }
-    if s.job >= 8 { return poll_sources(mut s) }
-    if s.job == 6 { return poll_cover(mut s) }
-    let reply = lxsdk.poll(s.job_platform)
-    if s.job == 5 { covers_came(mut s, reply) } else { words_came(mut s, reply) }
+    if s.net.halted { drop_stopped(mut s) } else { poll_sources(mut s) }
+}
+
+/// Stops the request for the words or the cover of a song that was left. They are asked for again when it plays the next time, as nothing is kept.
+pub fn leave_extras(mut s: State) needs { lxsdk.Native } {
+    s.extras_left = true
+    lxsdk.stop(lxsdk.EXTRAS)
+}
+
+/// Takes the reply of the request for the words or the cover (begin_online, begin_online_cover), once it has come.
+pub fn poll_online(mut s: State) needs { lxsdk.Native, std.sys.Fs } {
+    if s.extras_left {
+        match lxsdk.poll_text(lxsdk.EXTRAS) {
+            .Pending => return
+            // It came just before the stop.
+            .Text { text } => if s.extras_job == 7 { let _ = lxsdk.delete_file(text) }
+            .Failed { message } => {}
+        }
+        s.extras_job = 0
+        s.extras_left = false
+    }
+    let _ = match s.extras_job {
+        0 => true
+        7 => poll_soda_words(mut s)
+        6 => poll_cover(mut s)
+        5 => covers_came(mut s, lxsdk.poll(s.job_platform, lxsdk.EXTRAS))
+        _ => words_came(mut s, lxsdk.poll(s.job_platform, lxsdk.EXTRAS))
+    }
 }
 
 /// The answer to a Soda song's own lyric (job 7). False while it is on its way, and also when it falls back to Kuwo's search (job 3).
 priv fn poll_soda_words(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     let failed = ""
-    match lxsdk.poll_text() {
+    match lxsdk.poll_text(lxsdk.EXTRAS) {
         .Pending => return false
         .Text { text } => {
             let body: Option<str> = try std.sys.Fs.read_text(text)
@@ -106,15 +132,15 @@ priv fn poll_soda_words(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs }
                 let lines = online_lines(lyric.text, lyric.translated, lyric.words)
                 if !lines.is_empty() {
                     show_online_lyric(mut s, song_key(s.extras_for), OnlineLyric { lines: lines, note: "" })
-                    s.job = 0
+                    s.extras_job = 0
                     return true
                 }
             }
         }
         .Failed { message } => { failed = message }
     }
-    if lxsdk.begin_search("kw", song_query(s.extras_for)) {
-        s.job = 3
+    if lxsdk.begin_search("kw", song_query(s.extras_for), lxsdk.EXTRAS) {
+        s.extras_job = 3
         s.job_platform = "kw"
         return false
     }
@@ -132,8 +158,8 @@ priv fn words_came(mut s: State, reply: lxsdk.Reply) -> bool needs { lxsdk.Nativ
         .Songs { list } => {
             match first_match(s.extras_for, list) {
                 .Some(i) => {
-                    if lxsdk.begin_lyric(list[i].clone()) {
-                        s.job = 4
+                    if lxsdk.begin_lyric(list[i].clone(), lxsdk.EXTRAS) {
+                        s.extras_job = 4
                         return false
                     }
                     let _ = s.extras_failed.insert(key.clone())
@@ -150,11 +176,11 @@ priv fn words_came(mut s: State, reply: lxsdk.Reply) -> bool needs { lxsdk.Nativ
         .Failed { message } => {
             let _ = s.extras_failed.insert(key.clone())
             let why = net_words(message, s.lang)
-            let note = if s.job == 3 { t(s.lang, "在线搜索失败：$why", "Online search failed: $why") } else { t(s.lang, "在线歌词失败：$why", "Online lyric failed: $why") }
+            let note = if s.extras_job == 3 { t(s.lang, "在线搜索失败：$why", "Online search failed: $why") } else { t(s.lang, "在线歌词失败：$why", "Online lyric failed: $why") }
             show_online_lyric(mut s, key.clone(), OnlineLyric { lines: Vec.new(), note: note })
         }
     }
-    s.job = 0
+    s.extras_job = 0
     true
 }
 
@@ -167,15 +193,15 @@ priv fn covers_came(mut s: State, reply: lxsdk.Reply) -> bool needs { lxsdk.Nati
         .Songs { list } => if first_match(s.extras_for, list) is .Some(i) {
             img = list[i].img.clone()
             // Not every platform's hits bring it.
-            if img.is_empty() && lxsdk.begin_picture(list[i].clone()) {
-                s.job = 6
+            if img.is_empty() && lxsdk.begin_picture(list[i].clone(), lxsdk.EXTRAS) {
+                s.extras_job = 6
                 return false
             }
         }
         .Lyrics { lyric } => {}
         .Failed { message } => { let _ = s.extras_failed.insert(song_key(s.extras_for)) }
     }
-    s.job = 0
+    s.extras_job = 0
     keep_cover(mut s, song_key(s.extras_for), img)
     true
 }
@@ -183,12 +209,12 @@ priv fn covers_came(mut s: State, reply: lxsdk.Reply) -> bool needs { lxsdk.Nati
 /// The reply to the request for the address of a cover (job 6). True when there is nothing left to wait for.
 priv fn poll_cover(mut s: State) -> bool needs { lxsdk.Native } {
     let img = ""
-    match lxsdk.poll_text() {
+    match lxsdk.poll_text(lxsdk.EXTRAS) {
         .Pending => return false
         .Text { text } => img = text
         .Failed { message } => { let _ = s.extras_failed.insert(song_key(s.extras_for)) }
     }
-    s.job = 0
+    s.extras_job = 0
     keep_cover(mut s, song_key(s.extras_for), img)
     true
 }

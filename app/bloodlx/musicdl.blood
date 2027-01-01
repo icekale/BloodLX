@@ -56,20 +56,23 @@ pub fn kuwo_link_of(body: str, rid: str, quality: str) -> str {
     lxsdk.text_of(data, "url")
 }
 
-/// Starts Kuwo's own link for `song`, for a play with no source that offers Kuwo. The qualities of asked_qualitys are asked in their
-/// order (job 18, poll_kuwo) until Kuwo has one. False when nothing started; the page's line says why.
+/// Starts Kuwo's own link for `song`. The qualities of asked_qualitys are asked in their order (job 18, poll_kuwo) until Kuwo has one; before the
+/// sources (own_first) only the best that the song has, as a source may give it where Kuwo itself does not. False when nothing started; the page's
+/// line says why.
 pub fn begin_kuwo(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native } {
     if !is_digits(song.songmid) {
         set_note(mut s, t(s.lang, "这首歌没有酷我的歌曲 ID。", "This song has no Kuwo song id."))
         return false
     }
-    let first = asked_qualitys(s).get_cloned(0) ?? "320k"
-    if !lxsdk.begin_fetch(kuwo_link_request(song.songmid, first)) {
+    let (asked, has) = (asked_qualitys(s), song.tiers.split(" "))
+    let at: u64 = 0
+    if s.waits.own { for i in 1..asked.len() + 1 { if has.contains(asked[asked.len() - i]) { at = asked.len() - i } } }
+    if !lxsdk.begin_fetch(kuwo_link_request(song.songmid, asked.get_cloned(at) ?? "320k")) {
         set_note(mut s, t(s.lang, "上一个请求还没有结束，请稍候。", "Another request is still running. Try again shortly."))
         return false
     }
     s.job = 18
-    s.kuwo_try = 0
+    s.kuwo_try = at
     s.play_hit = .Some(song.clone())
     s.play_from = ""
     set_note(mut s, t(s.lang, "正在取播放地址（内置酷我）…", "Getting the play address (built-in Kuwo)…"))
@@ -81,7 +84,7 @@ pub fn begin_kuwo(mut s: State, song: lxsdk.Song) -> bool needs { lxsdk.Native }
 priv fn poll_kuwo(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
     match lxsdk.poll_text() {
         .Pending => false
-        .Failed { message } => attempt_failed(mut s, t(s.lang, "取地址", "Get address"), message)
+        .Failed { message } => if waited_enough(s) { silent(mut s) } else { attempt_failed(mut s, t(s.lang, "取地址", "Get address"), message) }
         .Text { text } => {
             let body: Option<str> = try std.sys.Fs.read_text(text)
             let _ = lxsdk.delete_file(text)
@@ -92,7 +95,7 @@ priv fn poll_kuwo(mut s: State) -> bool needs { lxsdk.Native, std.sys.Fs } {
             let asked = asked_qualitys(s)
             let link = kuwo_link_of(body ?? "", rid.clone(), asked.get_cloned(s.kuwo_try) ?? "")
             if !link.is_empty() { return fetch_link(mut s, link) }
-            s.kuwo_try += 1
+            s.kuwo_try = if s.waits.own { asked.len() } else { s.kuwo_try + 1 }
             match asked.get_cloned(s.kuwo_try) {
                 .Some(next) => {
                     if lxsdk.begin_fetch(kuwo_link_request(rid, next)) { return false }
