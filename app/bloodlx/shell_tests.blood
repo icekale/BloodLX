@@ -95,14 +95,101 @@ test "the queue over the bar goes along with the song that plays, as far as it m
         let view = s.panes[Area.Queue.ix()].view
         s.queue.at = .Some(20)
         settle_page(mut w, mut sh, mut s)
-        assert near(s.panes[Area.Queue.ix()].y, 4.0 + 21.0 * QUEUE_PITCH - 2.0 - view, 0.01)
+        assert near(s.panes[Area.Queue.ix()].y, 4.0 + 21.0 * QUEUE_PITCH - 2.0 + 8.0 - view, 0.01)
         // The person scrolls on; the list stays there until another song plays, or the order is mixed.
         s.panes[Area.Queue.ix()].take(.To(300.0))
         settle_page(mut w, mut sh, mut s)
         assert s.panes[Area.Queue.ix()].y == 300.0
         update(mut s, .SetShuffle(true))
         settle_page(mut w, mut sh, mut s)
-        assert s.queue.at == .Some(0) && s.panes[Area.Queue.ix()].y <= 4.0
+        assert s.queue.at == .Some(0) && s.panes[Area.Queue.ix()].y == 0.0
+    }
+}
+
+test "a press beside a popover closes it and counts for what lies there, one on it goes no further, and its button closes it again" {
+    provide { playback.Native, ui.WindowHost } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { page: .Love, loved: many_songs(40), queue: Queue { tracks: many_songs(40), at: .Some(7) } }
+        let (none, left, right) = (ui.Mods {}, 0u32, 1u32)
+        for p in [Pop.Volume, Pop.Queue] {
+            settle_page(mut w, mut sh, mut s)
+            let (x, y) = middle(w, p.button())
+            press_with(mut w, mut sh, mut s, x, y, left, none)
+            assert s.pop == p
+            // The song playing is the first one in sight.
+            if p is .Queue { assert s.panes[Area.Queue.ix()].y == 7.0 * QUEUE_PITCH }
+            settle_page(mut w, mut sh, mut s)
+            let .Some(r) = w.rect_of(p.id()) else { assert false; return }
+            press_with(mut w, mut sh, mut s, r.x + 4.0, r.y + 5.0, left, none)
+            press_with(mut w, mut sh, mut s, r.x + 4.0, r.y + 5.0, right, none)
+            assert s.pop == p && s.layers.menu is .None
+            press_with(mut w, mut sh, mut s, x, y, left, none)
+            assert s.pop is .None
+            press_with(mut w, mut sh, mut s, x, y, left, none)
+            settle_page(mut w, mut sh, mut s)
+            let (x2, y2) = middle(w, row_id(2))
+            press_with(mut w, mut sh, mut s, x2, y2, right, none)
+            assert s.pop is .None && s.layers.menu is .Some(_) && s.layers.from == .Love && s.layers.songs[0].id == s.loved[2].id
+            update(mut s, .Layer(.Shut))
+        }
+        // The same press closes a song's menu, the queue the menu was opened in, and opens another menu.
+        update(mut s, .Pop(.Queue))
+        settle_page(mut w, mut sh, mut s)
+        let (x, y) = middle(w, Area.Queue.id())
+        press_with(mut w, mut sh, mut s, x, y, right, none)
+        assert s.layers.from is .Queue(_) && s.pop is .Queue
+        settle_page(mut w, mut sh, mut s)
+        let (x2, y2) = middle(w, row_id(1))
+        press_with(mut w, mut sh, mut s, x2, y2, right, none)
+        assert s.pop is .None && s.layers.from == .Love && s.layers.songs[0].id == s.loved[1].id
+    }
+}
+
+test "with a popover open the window's keys go on, Escape closes it before anything else, and the keyboard goes back to its button" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { page: .Love, loved: many_songs(40), queue: Queue { tracks: many_songs(40), at: .Some(0) }, volume: 0.5 }
+        assert key_sends_from(State { pop: .Queue, ..s.clone() }, false, .Space) == "toggle"
+        s.marks.on = true
+        lay_out(mut w, mut sh, s)
+        let back = ui.Mods { shift: true }
+        tab_to(mut w, mut sh, mut s, Pop.Volume.button(), back)
+        live_key(mut w, mut sh, mut s, .Enter)
+        // Its slider has the keyboard, and shows no ring.
+        assert s.pop is .Volume && s.layers.focused == Pop.Volume.id().child("panel").child("volume-slider") && s.ring_at is .None
+        live_key(mut w, mut sh, mut s, .Up)
+        assert near(s.volume, 0.51, 0.001)
+        live_key(mut w, mut sh, mut s, .PageDown)
+        assert near(s.volume, 0.41, 0.001)
+        live_key(mut w, mut sh, mut s, .Escape)
+        assert s.pop is .None && s.marks.on && s.ring == Pop.Volume.button()
+        // The queue leaves the keyboard on its button, which closes it as well. Its list scrolls, and not the page.
+        tab_to(mut w, mut sh, mut s, Pop.Queue.button(), back)
+        live_key(mut w, mut sh, mut s, .Enter)
+        live_key(mut w, mut sh, mut s, .PageDown)
+        assert s.pop is .Queue && s.panes[Area.Queue.ix()].y > 300.0 && s.panes[Area.Page.ix()].y == 0.0
+        live_key(mut w, mut sh, mut s, .Space)
+        assert s.pop is .None && s.ring == Pop.Queue.button() && s.marks.on
+        live_key(mut w, mut sh, mut s, .Escape)
+        assert !s.marks.on
+    }
+}
+
+test "without a song in it the queue does not open, and Tab goes past its button" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = State { page: .Love, lang: .En }
+        lay_out(mut w, mut sh, s)
+        let (x, y) = middle(w, Pop.Queue.button())
+        live_click(mut w, mut sh, mut s, x, y)
+        assert s.pop is .None && s.hint.words == "Queue"
+        let back = ui.Mods { shift: true }
+        tab_to(mut w, mut sh, mut s, Pop.Volume.button(), back)
+        live_key(mut w, mut sh, mut s, .Tab, back)
+        assert s.ring == bar_id().child("center").child("seek").child("progress-track")
     }
 }
 
@@ -112,7 +199,7 @@ test "the queue over the bar is as high as its songs, up to 460 points" {
     s.queue.tracks = many_songs(3)
     assert queue_span(s, WINDOW_H) == (192.0f32, 0.0f32)
     s.queue.tracks = many_songs(100)
-    assert queue_span(s, WINDOW_H) == (404.0f32, 5608.0f32)
+    assert queue_span(s, WINDOW_H) == (404.0f32, 5606.0f32)
     // In the lowest window it stays under the strip.
     assert queue_span(s, WIN_MIN_H).0 == WIN_MIN_H - STRIP_H - BAR_H - 24.0 - 56.0
     assert queue_row_at(3, 3.0) == .None && queue_row_at(3, 4.0) == .Some(0)
