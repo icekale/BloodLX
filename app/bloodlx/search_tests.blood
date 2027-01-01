@@ -37,6 +37,37 @@ test "the cover of the song that plays is looked for online when it has none tha
     }
 }
 
+@tag("sdk-engine")
+test "words and a cover belong to the song they were looked for, whatever plays by then, and what the net did not give is asked for when the song starts again" {
+    provide { lxsdk.Native, playback.Native } {
+        let song = Track { id: "fs:1", name: "晴天", singer: "周杰伦", source: "fs" }
+        let key = song_key(song)
+        // Nobody can be asked for the words of this one, so nothing goes out to the net.
+        let hit = lxsdk.Song { img: "https://h/1.jpg", singer: "周杰伦", ..dav_song("晴天") }
+        // Another list was played before the answers came.
+        let s = State { queue: Queue { tracks: [Track { id: "local:b", name: "b", path: "music/b.mp3" }], at: .Some(0) }, recent: [song.clone()], extras_for: song.clone(), job: 3, job_platform: "kw" }
+        assert words_came(mut s, .Songs { list: [hit.clone()] }) && s.online.lookup(key) is .Some(o) && o.note == "在线歌词没有开始取。"
+        s.job = 5
+        assert covers_came(mut s, .Songs { list: [hit] }) && s.recent[0].img == "https://h/1.jpg" && s.job == 0
+
+        s = State { queue: Queue { tracks: [song.clone()], at: .Some(0) }, extras_for: song, job: 4, job_platform: "kw" }
+        let away: lxsdk.Reply = .Failed { message: "curl exit 7" }
+        assert words_came(mut s, away.clone()) && s.online.lookup(key) is .Some(o) && o.note == "在线歌词失败：连不上服务器，请检查网络"
+        s.job = 5
+        // Not while it plays on: that would be one request after the other.
+        assert cover_comes(s) && covers_came(mut s, away.clone()) && !cover_comes(s)
+        update(mut s, .PlayAt(0))
+        assert cover_comes(s) && s.online.is_empty()
+        // Words that did come stay, and a search that found nothing is an answer.
+        assert words_came(mut s, .Lyrics { lyric: lxsdk.Lyric { text: "[00:01.00]a", translated: "", words: "" } }) && covers_came(mut s, away)
+        update(mut s, .PlayAt(0))
+        assert cover_comes(s) && s.online.contains(key)
+        assert words_came(mut s, .Songs { list: [] }) && covers_came(mut s, .Songs { list: [] })
+        update(mut s, .PlayAt(0))
+        assert !cover_comes(s) && s.online.contains(key)
+    }
+}
+
 test "the cover found online stays with its song, in every list that has it" {
     let tr = Track { id: "kw:1", name: "a", source: "kw" }
     let other = Track { id: "kw:2", name: "b", source: "kw" }
