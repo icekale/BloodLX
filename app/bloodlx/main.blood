@@ -250,6 +250,8 @@ pub struct State {
     pub origins: Origins = Origins {}
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
+    /// Where the sound goes: to the system's own output, or to the one that was chosen, and then to no other. Its name is for when it is not there.
+    pub output: playback.Output = playback.Output {}
     /// The look the settings choose, and whether the window is drawn dark: the system's own look is read at start and when a look is chosen.
     pub theme: ThemeMode = .System
     pub is_dark: bool = true
@@ -673,9 +675,17 @@ pub fn update(mut s: State, msg: Msg) needs { playback.Native } {
 priv fn loaded(s: State) -> bool { s.song is .Some(_) }
 
 /// Shows a playback failure on the status line; the song stops.
-priv fn report(mut s: State, err: playback.Error) {
+priv fn report(mut s: State, err: playback.Error) needs { playback.Native } {
     s.playing = false
-    s.problem = t(s.lang, "输出设备打不开，这首歌无法播放。", "The output device could not be opened, so this song cannot play.")
+    s.problem = if !s.output.id.is_empty() && !playback.outputs().any(|o| o.id == s.output.id) {
+        no_output(s)
+    } else {
+        t(s.lang, "输出设备打不开，这首歌无法播放。", "The output device could not be opened, so this song cannot play.")
+    }
+}
+
+priv fn no_output(s: State) -> str {
+    t(s.lang, "找不到输出设备“${s.output.name}”，请接上它，或在设置里改选。", "No output device “${s.output.name}”. Connect it, or choose another in the settings.")
 }
 
 /// Shows that the song's file could not be opened as audio: its format is not supported, or the file cannot be read.
@@ -712,16 +722,16 @@ priv fn forget_remote(mut s: State) {
     if s.net.asking is .Some(w) && w is .Folder(_) { s.net.halted = true }
 }
 
-/// The output for a song: the open one, moved to the song's rate when exclusive; or a new one.
-priv fn output_for(move out: Option<playback.Engine>, exclusive: bool, path: str) -> playback.Engine needs { playback.Native } fails { playback.Error } {
+/// The output for a song: the open one, moved to the song's rate when exclusive; or a new one on `output`.
+priv fn output_for(move out: Option<playback.Engine>, exclusive: bool, output: str, path: str) -> playback.Engine needs { playback.Native } fails { playback.Error } {
     match out {
         .Some(e) => if exclusive { e.for_song(path)? } else { e }
         .None => {
             if exclusive {
                 let info = playback.file_info(path)?
-                playback.Engine.open(true, info.rate, info.format)?
+                playback.Engine.open(true, info.rate, info.format, output)?
             } else {
-                playback.Engine.open(false, 0, 0)?
+                playback.Engine.open(false, 0, 0, output)?
             }
         }
     }
@@ -899,7 +909,7 @@ priv fn start_track(mut s: State) needs { playback.Native } {
                 }
             }
             let out = s.out.take()
-            match try output_for(out, s.exclusive, track.path) {
+            match try output_for(out, s.exclusive, s.output.id, track.path) {
                 .Ok(engine) => {
                     load_and_play(mut s, move engine, track.path)
                     // Recorded once it plays, with the length it has now.
@@ -1230,11 +1240,30 @@ priv fn look_output(mut s: State) needs { playback.Native } {
     s.still = if s.playing && s.song is .Some(_) && s.out is .Some(e) && e.stopped() { s.still + 1 } else { 0 }
     if s.still < 5 { return }
     s.still = 0
-    let stood = s.position_ms
+    leave_output(mut s)
+    start_or_skip(mut s)
+}
+
+/// Closes the output. The song that was on it starts from where it stood.
+priv fn leave_output(mut s: State) needs { playback.Native } {
+    let stood = if s.song is .Some(snd) { snd.position_ms() } else { s.position_ms }
     unload(mut s)
     s.position_ms = stood
     if s.out.take() is .Some(e) { e.close() }
-    start_or_skip(mut s)
+}
+
+/// Sends the sound to another output. A song that played goes on there, and so does one that stopped because its output was not there.
+pub fn set_output(mut s: State, to: playback.Output) needs { playback.Native } {
+    let goes_on = s.playing || s.problem == no_output(s)
+    let same = to.id == s.output.id
+    s.output = to.clone()
+    if same { return }
+    leave_output(mut s)
+    s.playing = false
+    if goes_on {
+        s.skips = 0
+        start_or_skip(mut s)
+    }
 }
 
 /// After a song ends: the next one by the play mode, or stop when there is none. A song the user clicked that is still on its way is not left.
@@ -1904,6 +1933,7 @@ pub fn main() -> u8 {
                     let wanted: Vec<Wanted> = Vec.new()
                     let moving = false
                     let lettered = ""
+                    let listed: u64 = 0
                     let dark = s.is_dark
                     loop {
                         // What moves goes on with a message once the window is back (answer).
@@ -1928,6 +1958,15 @@ pub fn main() -> u8 {
                         if s.page is .Settings && s.prefs.fonts is .None {
                             s.prefs.fonts = .Some(tray.fonts())
                             scene.invalidate()
+                        }
+                        // An output that is plugged in or pulled out meanwhile comes to the list, or goes. Windows tells them in about 1 ms.
+                        if s.page is .Settings && s.prefs.tab is .Playback && !s.unseen && ui.WindowHost.now_ns() - listed > 2_000_000_000 {
+                            listed = ui.WindowHost.now_ns()
+                            let there = playback.outputs()
+                            if there != s.prefs.outputs {
+                                s.prefs.outputs = there
+                                scene.invalidate()
+                            }
                         }
                         // What falls due while nobody sees the window is done without a picture.
                         let kind = if s.unseen { scene.step_host_with_deferred(s, mut sh, draw) } else { scene.step_host_with(s, mut sh, draw) }

@@ -88,7 +88,9 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 
 ## 输出模式（独占和共享）
 
-`Engine.open(exclusive, rate, format)` 打开声音输出。
+`Engine.open(exclusive, rate, format, output)` 打开声音输出。`output` 是 `outputs()` 列出的一个设备的 id，空的是系统默认设备。
+选了设备时只走列出它的那个系统接口（WASAPI、CoreAudio，Linux 上是 PulseAudio），不落到别的接口；设备不在就失败，不换设备。
+选中的设备被拔掉时，miniaudio 在 Windows 上 5 秒后才说停了，在 macOS 上一直不说，所以 `Engine.stopped` 也看设备多久没来要声音（0.5 秒）。
 
 - **共享**：设备按它自己的采样率运行，歌曲重采样到设备采样率（同之前）。
 - **独占（仅 Windows）**：按歌曲自己的采样率和位深打开 WASAPI 独占设备，歌曲不经过重采样，位对位输出。

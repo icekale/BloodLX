@@ -621,6 +621,8 @@ typedef struct {
     int exclusive;      /* 1 when the device runs in exclusive mode */
     ma_format format;   /* the device's sample format */
     float *scratch;     /* BL_PB_SCRATCH stereo frames, for the device callback */
+    ma_timer clock;
+    _Atomic uint32_t asked_ms; /* when the device last asked for sound, by `clock` */
     /* The equalizer. The UI thread sets a band's gain in hundredths of a dB and bumps `eq_gen`; the render thread rebuilds
      * the coefficients when the generation moves. A band at 0 is skipped, so a flat equalizer is bit for bit the engine. */
     _Atomic int32_t eq_cdb[BL_PB_BANDS];
@@ -680,10 +682,13 @@ static void bl_pb_eq_apply(bl_pb_engine *e, float *buf, size_t frames) {
 
 static bl_pb_engine *bl_pb_engine_of(uint64_t h) { return (bl_pb_engine *)(uintptr_t)h; }
 
+static uint32_t bl_pb_engine_ms(bl_pb_engine *e) { return (uint32_t)(ma_timer_get_time_in_seconds(&e->clock) * 1000.0); }
+
 /* The device calls this on its own thread. It renders the engine's float output, then writes it in the device format. */
 static void bl_pb_device_cb(ma_device *dev, void *out, const void *in, ma_uint32 frames) {
     (void)in;
     bl_pb_engine *e = (bl_pb_engine *)dev->pUserData;
+    atomic_store(&e->asked_ms, bl_pb_engine_ms(e));
     size_t fb = bl_pb_frame_bytes(dev->playback.format);
     uint8_t *o = (uint8_t *)out;
     ma_uint32 done = 0;
@@ -708,19 +713,34 @@ static int bl_pb_runs_as_asked(const ma_device *d, uint32_t rate, ma_format fmt)
     return d->playback.internalFormat == fmt && d->playback.internalChannels == BL_PB_CHANNELS && d->playback.internalSampleRate == rate;
 }
 
-/* Opens the device in `fmt` at `rate` (0 = the device's own rate). An exclusive device is refused unless it runs exactly so; a shared one
- * may convert. */
-static ma_result bl_pb_device_open(bl_pb_engine *e, uint32_t rate, ma_format fmt, int exclusive) {
+/* The system that knows each output by an id that lasts, and the only one a chosen output is listed and opened with: to any other its id means
+ * nothing. Only WASAPI has a real exclusive mode, too. Left to choose, miniaudio goes on to DirectSound, whose "exclusive" Windows still mixes
+ * and converts. */
+#if defined(_WIN32)
+static const ma_backend bl_pb_system = ma_backend_wasapi;
+#define BL_PB_ID wasapi
+#elif defined(__APPLE__)
+static const ma_backend bl_pb_system = ma_backend_coreaudio;
+#define BL_PB_ID coreaudio
+#else
+/* shortcut: where only ALSA runs no output can be chosen, upgrade when there is a Linux version. */
+static const ma_backend bl_pb_system = ma_backend_pulseaudio;
+#define BL_PB_ID pulse
+#endif
+#define BL_PB_ID_LEN (sizeof ((ma_device_id *)0)->BL_PB_ID / sizeof ((ma_device_id *)0)->BL_PB_ID[0])
+
+/* Opens the device in `fmt` at `rate` (0 = the device's own rate): the output `id`, or the one the system uses for NULL. An exclusive device is
+ * refused unless it runs exactly so; a shared one may convert. */
+static ma_result bl_pb_device_open(bl_pb_engine *e, const ma_device_id *id, uint32_t rate, ma_format fmt, int exclusive) {
     ma_device_config dc = ma_device_config_init(ma_device_type_playback);
+    dc.playback.pDeviceID = id;
     dc.playback.format = fmt;
     dc.playback.channels = BL_PB_CHANNELS;
     dc.playback.shareMode = exclusive ? ma_share_mode_exclusive : ma_share_mode_shared;
     dc.sampleRate = rate;
     dc.dataCallback = bl_pb_device_cb;
     dc.pUserData = e;
-    /* Only WASAPI has a real exclusive mode. Left to choose, miniaudio goes on to DirectSound, whose "exclusive" Windows still mixes and converts. */
-    static const ma_backend wasapi = ma_backend_wasapi;
-    ma_result r = exclusive ? ma_device_init_ex(&wasapi, 1, NULL, &dc, &e->device) : ma_device_init(NULL, &dc, &e->device);
+    ma_result r = exclusive || id != NULL ? ma_device_init_ex(&bl_pb_system, 1, NULL, &dc, &e->device) : ma_device_init(NULL, &dc, &e->device);
     if (r != MA_SUCCESS) return r;
     if (e->device.playback.format != fmt || e->device.playback.channels != BL_PB_CHANNELS ||
         (rate != 0 && e->device.sampleRate != rate) || (exclusive && !bl_pb_runs_as_asked(&e->device, rate, fmt))) {
@@ -735,16 +755,21 @@ static int32_t bl_pb_exclusive_last = 0;
 
 int32_t bl_pb_exclusive_error(void) { return bl_pb_exclusive_last; }
 
-/* device = 1 opens the computer's sound output. exclusive = 1 asks for exclusive mode at `rate` in `format`; the
- * device may refuse, and then the output is shared at the device's own rate and flags bit 1 is set.
+/* device = 1 opens the computer's sound output: the one with the id `output` (bl_pb_outputs), or the system's own when that is empty.
+ * exclusive = 1 asks for exclusive mode at `rate` in `format`; the device may refuse, and then the output is shared at the device's own rate
+ * and flags bit 1 is set.
  * flags bit 0 = exclusive in use. device = 0 renders only when asked (`engine_read`), at `rate`. */
 /* Test only: while on, every open of a sound output fails and every engine has stopped, so a caller's failure path can be checked on any machine. */
 static int bl_pb_fail_device = 0;
 void bl_pb_test_fail_device(uint32_t on) { bl_pb_fail_device = on != 0; }
 
-int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, uint32_t format, uint64_t *out, uint32_t *flags) {
+int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, uint32_t format, const uint8_t *output, size_t output_len, uint64_t *out,
+                          uint32_t *flags) {
     *flags = 0;
-    if (device && bl_pb_fail_device) return MA_NO_DEVICE;
+    if (device && (bl_pb_fail_device || output_len >= BL_PB_ID_LEN)) return MA_NO_DEVICE;
+    ma_device_id chosen = {0};
+    for (size_t i = 0; i < output_len; i++) chosen.BL_PB_ID[i] = output[i];
+    const ma_device_id *id = output_len > 0 ? &chosen : NULL;
     bl_pb_engine *e = (bl_pb_engine *)calloc(1, sizeof *e);
     if (e == NULL) return MA_OUT_OF_MEMORY;
     if (!device) {
@@ -770,6 +795,7 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
         free(e);
         return MA_OUT_OF_MEMORY;
     }
+    ma_timer_init(&e->clock);
     ma_result r = MA_ERROR;
     if (exclusive) {
 #if defined(_WIN32)
@@ -785,7 +811,7 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
                 if (!dup) cands[n++] = rest[i];
             }
             for (int i = 0; i < n && !e->exclusive; i++) {
-                ma_result tried = bl_pb_device_open(e, rate, cands[i], 1);
+                ma_result tried = bl_pb_device_open(e, id, rate, cands[i], 1);
                 bl_pb_exclusive_last = (int32_t)tried;
                 if (tried == MA_SUCCESS) {
                     e->exclusive = 1;
@@ -798,7 +824,7 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
         if (!e->exclusive) *flags |= 2; /* asked for exclusive, not given it */
     }
     if (!e->exclusive) {
-        r = bl_pb_device_open(e, 0, ma_format_f32, 0);
+        r = bl_pb_device_open(e, id, 0, ma_format_f32, 0);
         if (r != MA_SUCCESS) {
             free(e->scratch);
             free(e);
@@ -828,6 +854,7 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
         return r;
     }
     e->has_device = 1;
+    atomic_store(&e->asked_ms, bl_pb_engine_ms(e));
     *out = (uint64_t)(uintptr_t)e;
     return MA_SUCCESS;
 }
@@ -856,11 +883,18 @@ uint32_t bl_pb_engine_format(uint64_t h) {
     return e->has_device ? bl_pb_code_of(e->format) : 0;
 }
 
+/* How long a device may take to ask for more sound, in ms; they do so every few ms. */
+#define BL_PB_STILL_MS 500
+
 /* Whether the device no longer asks for sound. One whose output was pulled out or got another format stays so for good; while miniaudio takes a shared
- * one to another output, it lasts a moment. */
+ * one to another output, it lasts a moment. Of a chosen output that was pulled out miniaudio says so after 5 seconds on Windows and never on macOS, so
+ * the time since it last asked tells. */
 uint32_t bl_pb_engine_stopped(uint64_t h) {
     bl_pb_engine *e = bl_pb_engine_of(h);
-    return bl_pb_fail_device || (e->has_device && !ma_device_is_started(&e->device)) ? 1 : 0;
+    if (bl_pb_fail_device) return 1;
+    if (!e->has_device) return 0;
+    uint32_t asked = atomic_load(&e->asked_ms); /* before the clock, or it could be the later one */
+    return !ma_device_is_started(&e->device) || bl_pb_engine_ms(e) - asked > BL_PB_STILL_MS ? 1 : 0;
 }
 
 int32_t bl_pb_engine_volume(uint64_t h, float v) { return ma_engine_set_volume(&bl_pb_engine_of(h)->engine, v); }
@@ -1160,6 +1194,30 @@ int32_t bl_pb_output_info(uint8_t *out, size_t cap, uint32_t *len) {
         memcpy(out, text, n);
         *len = (uint32_t)n;
     }
+    ma_context_uninit(&ctx);
+    return r;
+}
+
+/* Lists the outputs there are now: the id of each, which stays the same when it comes back, and its name, each with a 0 byte after it. */
+int32_t bl_pb_outputs(uint8_t *out, size_t cap, uint32_t *len) {
+    *len = 0;
+    ma_context ctx;
+    ma_result r = ma_context_init(&bl_pb_system, 1, NULL, &ctx);
+    if (r != MA_SUCCESS) return r;
+    ma_device_info *play = NULL;
+    ma_uint32 nplay = 0;
+    r = ma_context_get_devices(&ctx, &play, &nplay, NULL, NULL);
+    size_t n = 0;
+    for (ma_uint32 i = 0; r == MA_SUCCESS && i < nplay; i++) {
+        size_t name = strlen(play[i].name) + 1;
+        if (n + BL_PB_ID_LEN + name > cap) break;
+        /* Windows' wide letters are plain ones here: braces, dots and hex digits. */
+        for (size_t k = 0; k < BL_PB_ID_LEN - 1 && play[i].id.BL_PB_ID[k] != 0; k++) out[n++] = (uint8_t)play[i].id.BL_PB_ID[k];
+        out[n++] = 0;
+        memcpy(out + n, play[i].name, name);
+        n += name;
+    }
+    *len = (uint32_t)n;
     ma_context_uninit(&ctx);
     return r;
 }
