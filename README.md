@@ -49,7 +49,7 @@ tools/lx-probe/          落雪（LX）自定义源兼容探针（独立包，�
 
 ## 开发
 
-需要 Blood 0.0.25（在 `workspace.blood` 中固定）：
+需要 Blood 0.0.30（在 `workspace.blood` 中固定）：
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -64,7 +64,7 @@ Linux 上窗口依赖 Clang 16+、Vulkan 驱动和 wgpu-native v29；没有渲�
 
 ## 构建
 
-| 平台 | 产物 | 本地构建（需装有 Blood 0.0.25） |
+| 平台 | 产物 | 本地构建（需装有 Blood 0.0.30） |
 | --- | --- | --- |
 | Windows x64 | `BloodLX.exe` | `pwsh app/bloodlx/build-windows.ps1`，需要 LLVM（clang、lld-link）和带 Windows SDK 的 Visual Studio Build Tools |
 | macOS arm64 | `BloodLX.app` | `app/bloodlx/build-macos.sh`，需要 Xcode Command Line Tools 16.3+ |

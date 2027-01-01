@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds out/BloodLX.app on macOS (Apple silicon). Needs Blood 0.0.25 and Xcode Command Line Tools 16.3+.
+# Builds out/BloodLX.app on macOS (Apple silicon). Needs Blood 0.0.30 and Xcode Command Line Tools 16.3+.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.blood/bin:$PATH"
