@@ -4,6 +4,8 @@ Set-Location (Join-Path $PSScriptRoot '..\..')
 New-Item -ItemType Directory -Force out | Out-Null
 blood build --release bloodlx.main -o out\BloodLX.exe
 if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+# A fresh Windows has no VCRUNTIME140.dll, and the app would not open there (see `libvcruntime` in package.blood).
+if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path out\BloodLX.exe).Path)) -match 'VCRUNTIME\d') { throw 'BloodLX.exe needs the VC++ runtime' }
 
 # The icon goes in after the link: a Blood package cannot pass a .res file to the linker. An .ico file is a table of contents and its
 # images; each image becomes a resource of type 3 (RT_ICON), and the table one of type 14 (RT_GROUP_ICON), id 1, which names them by id.
