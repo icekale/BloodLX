@@ -12,6 +12,9 @@
 #define _DEFAULT_SOURCE /* pread, which plain C17 hides */
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_ENCODING
+/* Nor are its tone generators and its resource manager used here; the program is smaller without them. */
+#define MA_NO_GENERATION
+#define MA_NO_RESOURCE_MANAGER
 /* On a computer without a sound output miniaudio would take its Null device, and the songs would play into nothing without a word. */
 #define MA_NO_NULL
 #include "miniaudio.h"
