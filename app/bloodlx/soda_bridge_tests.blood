@@ -197,8 +197,14 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
         assert s.job == SODA_PLAY_JOB && !s.playing
         assert s.soda_reports.is_empty() && poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
-        // Its play is told once, and only once it plays: a song fetched ahead may never do.
-        assert s.soda_reports == ["12345"] && s.soda_gave.is_empty()
+        // Its play is told once it plays, as a song fetched ahead may never do, and Soda counts a play only for a file it gave.
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert misc.try_recv() is .Ok(told) && told.op == "play_report" && told.body.contains("12345")
+        s.queue.tracks[0].path = std.path.join(t.path(), "again.wav")
+        std.sys.Fs.write_atomic(s.queue.tracks[0].path, std.sys.Fs.read("app/playback/testdata/tone.wav")?)?
+        start_track(mut s)
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.playing && misc.try_recv() is .Ok(again) && again.op == "play_recent" && again.body.contains("12345") && misc.try_recv() is .Err(_)
         finish(mut s)
 
         // A file that is not encrypted is fetched as the other platforms' are, which plays it while it comes. Nothing listens on port 9.
@@ -207,6 +213,10 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         let _ = p_got.try_send(SodaReply { kind: "link", id: s.soda_play_id, ok: true, text: "http://127.0.0.1:9/a.m4a" })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
         assert !poll_reply(mut s) && s.job == 10 && s.soda_play_id == 0 && s.soda_reports.is_empty() && s.soda_gave.contains("12345")
+        // Its file is not wanted after all, so what plays next is not Soda's.
+        s.copy_next = 99
+        let _ = lossy_came(mut s)
+        assert s.soda_gave.is_empty()
         tidy_up(mut s)
     }
 }
@@ -218,11 +228,12 @@ test "a play is told to Soda only from a login, never from someone who has none"
         let t = std.r#test.TempDir.with_prefix("bloodlx-soda-told")?
         defer std.r#test.TempDir.close_quiet(move t)
         let (cfg, mark) = (std.path.join(t.path(), "soda.json"), std.path.join(t.path(), "asked"))
-        for cookie in ["", "sessionid=1"] {
+        for (cookie, op) in [("", "play_report"), ("", "play_recent"), ("sessionid=1", "play_report"), ("sessionid=1", "play_recent")] {
+            let _ = try std.sys.Fs.remove(mark)
             assert soda.client_save(cfg, soda.Client { command: "/bin/sh", command_args: "-c\ntouch $mark; exit 1", cookie: cookie.clone() })
             let asks: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
             defer asks.release()
-            let _ = asks.try_send(SodaMiscReq { op: "play_report", body: "{\"track_id\":\"12345\"}", cfg: cfg.clone() })
+            let _ = asks.try_send(SodaMiscReq { op: op.clone(), body: "{\"track_id\":\"12345\"}", cfg: cfg.clone() })
             let _ = asks.try_send(SodaMiscReq { stop: true })
             let got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
             defer got.release()
