@@ -603,3 +603,62 @@ test "soda passport parses nested data.error_code/description and JS-SDK version
     let url = passport_url("/passport/web/get_qrcode/", st, [("is_new_login", "1"), ("next", "https://api.qishui.com")])
     assert url.split("is_new_login=").len() == 2u64
 }
+
+test "soda signer platform profile aligns pc params and explains account state" {
+    provide { std.sys.Host } {
+        let c: Client = Client {}
+        let plat = pc_device_platform(c.app)
+        let params = pc_app_params(c, 1700000000000)
+        let pval = ""
+        let tval = ""
+        let vcode = ""
+        for (k, v) in params {
+            if k == "device_platform" { pval = v.clone() } else if k == "device_type" { tval = v.clone() } else if k == "version_code" { vcode = v.clone() }
+        }
+        assert pval == plat
+        if plat == "mac" { assert tval == "MacOS" } else { assert tval == "Windows" }
+        assert vcode == "30030000"
+
+        let override_c = client_of_json("{\"app\":{\"device_platform\":\"windows\",\"version_name\":\"2.1.0\"}}", Client {})?
+        assert pc_device_platform(override_c.app) == "windows"
+        assert pc_version_code(override_c.app, "2.1.0", "0") == "20010000"
+        assert creds_ua(override_c.app) == "LunaPC/2.1.0"
+        let p2 = pc_app_params(override_c, 1700000000000)
+        let dp2 = ""
+        for (k, v) in p2 { if k == "device_platform" { dp2 = v.clone() } }
+        assert dp2 == "windows"
+
+        let parsed_rt = client_of_json(client_json(override_c), Client {})?
+        assert parsed_rt.app.device_platform == "windows" && parsed_rt.app.version_name == "2.1.0"
+
+        assert preview_note(Client {}, "").contains("未登录")
+        let logged_in = preview_note(Client { cookie: "sessionid=abc" }, "")
+        assert !logged_in.contains("未登录") && logged_in.contains("签名器")
+        let with_signer = preview_note(Client { cookie: "sessionid=abc", signer_url: "http://127.0.0.1:1/sign" }, "")
+        assert !with_signer.contains("未登录") && with_signer.contains("权益")
+    }
+}
+
+test "soda extracts FLAC stream from MP4 samples without reencoding" {
+    let stream_info = [0u8; 34].to_vec()
+    let meta_block = cat_vecs([[0x80u8, 0u8, 0u8, 34u8].to_vec(), stream_info.clone()])
+    let dfla = box_named("dfLa", cat_vecs([[0u8, 0u8, 0u8, 0u8].to_vec(), meta_block]))
+    let stsd_flac = box_named("stsd", cat_vecs([u32s([0, 1]), box_named("fLaC", cat_vecs([[0u8; 28].to_vec(), dfla.clone()]))]))
+    let stsz = box_named("stsz", u32s([0, 0, 3, 3, 4, 2]))
+    let stsc = box_named("stsc", u32s([0, 2, 1, 2, 1, 2, 1, 1]))
+    let mdat_payload: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x99u8, 0x99u8, 0x99u8, 0x55u8, 0x66u8].to_vec()
+    let mdat = box_named("mdat", mdat_payload)
+    let mk_stbl = cat_vecs([stsd_flac, stsc, stsz])
+    let moov0 = box_named("moov", box_named("trak", box_named("mdia", box_named("minf", box_named("stbl", cat_vecs([mk_stbl.clone(), box_named("stco", u32s([0, 2, 0, 0]))]))))))
+    let c1 = moov0.len() + 8
+    let c2 = c1 + 7 + 3
+    let moov = box_named("moov", box_named("trak", box_named("mdia", box_named("minf", box_named("stbl", cat_vecs([mk_stbl, box_named("stco", u32s([0, 2, c1.to_u32(), c2.to_u32()]))]))))))
+    let file = cat_vecs([moov.clone(), mdat.clone()])
+    let got = match flac_stream_from_mp4(file) { .Ok(v) => v, .Err(_) => Vec.new() }
+    let expected = cat_vecs([[102u8, 76u8, 97u8, 67u8].to_vec(), [0x80u8, 0u8, 0u8, 34u8].to_vec(), stream_info, [0xAAu8, 0xBBu8, 0xCCu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8].to_vec()])
+    assert got == expected
+
+    let stsd_aac = box_named("stsd", cat_vecs([u32s([0, 1]), box_named("mp4a", cat_vecs([[0u8; 28].to_vec(), dfla]))]))
+    let moov_aac = box_named("moov", box_named("trak", box_named("mdia", box_named("minf", box_named("stbl", cat_vecs([stsd_aac, box_named("stsz", u32s([0, 0, 3, 3, 4, 2])), box_named("stco", u32s([0, 2, c1.to_u32(), c2.to_u32()]))]))))))
+    assert flac_stream_from_mp4(cat_vecs([moov_aac, mdat])) is .Err(_)
+}

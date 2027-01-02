@@ -92,7 +92,7 @@ fn ipc(req_text: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std
         }
         let info = soda.get_full_stream(c, tid)?
         let report = soda.download_stream(c, info, soda.text(req, "dest"))?
-        return "{\"ok\":true,\"path\":${soda.q(report.path)},\"bytes\":${report.bytes},\"stream\":${stream_json(info)}}"
+        return "{\"ok\":true,\"path\":${soda.q(report.path)},\"bytes\":${report.bytes},\"stream\":${stream_json(report.stream)}}"
     }
     if op == "password_login" {
         let r = soda.password_login(c, soda.text(req, "account"), soda.text(req, "password"))?
@@ -199,6 +199,8 @@ fn run_human(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
             else if key == "quality" { c.quality = val } else if key == "device_id" { c.app.device_id = val } else if key == "iid" { c.app.iid = val }
             else if key == "fp" { c.app.fp = val } else if key == "x_helios" { c.app.x_helios = val } else if key == "x_medusa" { c.app.x_medusa = val }
             else if key == "user_agent" { c.app.user_agent = val }
+            else if key == "device_platform" { c.app.device_platform = val } else if key == "device_type" { c.app.device_type = val }
+            else if key == "version_name" { c.app.version_name = val } else if key == "version_code" { c.app.version_code = val }
             else { return fail_json("unknown config key: $key") }
             if !soda.client_save(config_path(), c) { return fail_json("写配置失败：${config_path()}") }
         }
@@ -209,6 +211,44 @@ fn run_human(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
         c.app = soda.app_credentials_of(raw)?
         if !soda.client_save(config_path(), c) { return fail_json("写配置失败") }
         return "{\"ok\":true,\"config\":${soda.client_json(c)}}"
+    }
+    if cmd == "import-signer" {
+        let bridge_raw = if args.len() >= 2 { args[1].trim() } else { "tools/qishui-signer/mssdk-bridge.mjs" }
+        let bridge = if bridge_raw.starts_with("/") || bridge_raw.contains(":\\") { bridge_raw } else { std.path.join(std.sys.Env.var("PWD") ?? ".", bridge_raw) }
+        let node_name = if std.os.target() is .Windows { "node.exe" } else { "node" }
+        let node_bin = ""
+        for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+            if dir.is_empty() { continue }
+            let full = std.path.join(dir, node_name)
+            if (try std.sys.Fs.exists(full)) == .Ok(true) { node_bin = full; break }
+        }
+        if node_bin.is_empty() { return fail_json("找不到 node 可执行文件（加入 PATH 后再试）") }
+        let r = soda.command_call_plain(node_bin, [bridge.clone(), "--profile"], "", 15000)
+        if r.exit_code != 0 { return fail_json("读取签名器 profile 失败：${r.error} ${r.stderr} ${r.stdout}") }
+        let doc = std.json.Value.parse(r.stdout) catch { _ => return fail_json("签名器 --profile 输出不是 JSON：${r.stdout}") }
+        let p = soda.field(doc, "profile")
+        if p.is_object() == false { return fail_json("签名器 profile 缺失：${r.stdout}") }
+        let mut_c: soda.Client = soda.client_load_file(config_path())
+        let plat = soda.text(p, "device_platform")
+        if !plat.is_empty() { mut_c.app.device_platform = plat }
+        let dtype = soda.text(p, "device_type")
+        if !dtype.is_empty() { mut_c.app.device_type = dtype }
+        let vn = soda.text(p, "version_name")
+        if !vn.is_empty() { mut_c.app.version_name = vn }
+        let vc = soda.text(p, "version_code")
+        if !vc.is_empty() { mut_c.app.version_code = vc }
+        let ua = soda.text(p, "user_agent")
+        if !ua.is_empty() { mut_c.app.user_agent = ua }
+        let did = soda.text(p, "device_id")
+        if !did.is_empty() { mut_c.app.device_id = did }
+        let iid = soda.text(p, "iid")
+        if !iid.is_empty() { mut_c.app.iid = iid }
+        mut_c.app.x_helios = ""
+        mut_c.app.x_medusa = ""
+        mut_c.command = node_bin
+        mut_c.command_args = bridge
+        if !soda.client_save(config_path(), mut_c) { return fail_json("写配置失败：${config_path()}") }
+        return "{\"ok\":true,\"path\":${soda.q(config_path())},\"command\":${soda.q(mut_c.command)},\"command_args\":${soda.q(mut_c.command_args)},\"device_platform\":${soda.q(mut_c.app.device_platform)},\"version_name\":${soda.q(mut_c.app.version_name)},\"device_id\":${soda.q(mut_c.app.device_id)},\"has_login_cookie\":${soda.has_login_cookie(mut_c.cookie)}}"
     }
     if cmd == "password-login" && args.len() >= 2 {
         let pw_bytes = std.sys.Stdio.read_all_bytes(1024 * 1024)?.into_vec()

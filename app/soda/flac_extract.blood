@@ -1,0 +1,117 @@
+namespace soda
+
+// Soda lossless streams are FLAC frames inside MP4 (`fLaC`/`dfLa`). BloodLX routes every MP4 `ftyp`
+// file to its AAC-only parser, so pull the untouched FLAC metadata and frames into a native `.flac` file.
+
+fn stbl_of_flac_trak(d: [u8], trak: Box) -> Option<Box> {
+    let .Some(mdia) = child_box(d, trak.payload, trak.end, 109, 100, 105, 97) else { return .None }
+    let .Some(minf) = child_box(d, mdia.payload, mdia.end, 109, 105, 110, 102) else { return .None }
+    let .Some(stbl) = child_box(d, minf.payload, minf.end, 115, 116, 98, 108) else { return .None }
+    let .Some(stsd) = child_box(d, stbl.payload, stbl.end, 115, 116, 115, 100) else { return .None }
+    if !fits(stsd.payload, 8, stsd.end) { return .None }
+    let .Some(ent) = box_at(d, stsd.payload + 8, stsd.end) else { return .None }
+    if !tag_eq(d, ent.off + 4, 102, 76, 97, 67) { return .None } // fLaC
+    .Some(stbl)
+}
+
+fn find_flac_stbl(d: [u8]) -> Option<Box> {
+    let .Some(moov) = child_box(d, 0, d.len(), 109, 111, 111, 118) else { return .None }
+    let pos = moov.payload
+    while pos + 8 <= moov.end {
+        let .Some(b) = box_at(d, pos, moov.end) else { break }
+        if tag_eq(d, b.off + 4, 116, 114, 97, 107) { // trak
+            if (stbl_of_flac_trak(d, b)) is .Some(st) { return .Some(st) }
+        }
+        pos = b.end
+    }
+    .None
+}
+
+pub fn flac_stream_from_mp4(d: [u8]) -> Result<Vec<u8>, str> {
+    let .Some(stbl) = find_flac_stbl(d) else { return .Err("no FLAC audio track in MP4") }
+    let .Some(stsd) = child_box(d, stbl.payload, stbl.end, 115, 116, 115, 100) else { return .Err("stsd missing") }
+    if !fits(stsd.payload, 8, stsd.end) { return .Err("stsd truncated") }
+    let .Some(ent) = box_at(d, stsd.payload + 8, stsd.end) else { return .Err("sample entry missing") }
+    // Audio sample entry: 8-byte box header + 28 bytes of audio fields before child boxes.
+    let .Some(dfla) = child_box(d, ent.payload + 28, ent.end, 100, 102, 76, 97) else { return .Err("dfLa missing") }
+    if dfla.payload + 4 >= dfla.end { return .Err("dfLa too small") }
+
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(std.bytes.of_str("fLaC"))
+    let mstart = dfla.payload + 4 // dfLa FullBox version/flags precede FLAC metadata blocks
+    if d[mstart] & 0x7F != 0 { return .Err("first FLAC metadata block is not STREAMINFO") }
+    let pos = mstart
+    while pos + 4 <= dfla.end {
+        let blen = (d[pos + 1].to_u64() << 16) | (d[pos + 2].to_u64() << 8) | d[pos + 3].to_u64()
+        let next = pos + 4 + blen
+        if next > dfla.end { return .Err("FLAC metadata block exceeds dfLa") }
+        let last = next == dfla.end
+        out.push((d[pos] & 0x7F) | (if last { 0x80u8 } else { 0u8 }))
+        out.push(d[pos + 1]); out.push(d[pos + 2]); out.push(d[pos + 3])
+        out.push_bytes(d[pos + 4..next])
+        pos = next
+    }
+
+    let .Some(sz) = child_box(d, stbl.payload, stbl.end, 115, 116, 115, 122) else { return .Err("stsz missing") }
+    if sz.payload + 12 > sz.end { return .Err("stsz truncated") }
+    let fixed_sz = be32(d, sz.payload + 4).to_u64()
+    let count = be32(d, sz.payload + 8).to_u64()
+    if fixed_sz == 0 && sz.payload + 12 + count * 4 > sz.end { return .Err("stsz entries truncated") }
+
+    let cob0 = child_box(d, stbl.payload, stbl.end, 115, 116, 99, 111) // stco
+    let co64 = cob0 is .None
+    if co64 { cob0 = child_box(d, stbl.payload, stbl.end, 99, 111, 54, 52) } // co64
+    let .Some(cob) = cob0 else { return .Err("stco missing") }
+    if cob.payload + 8 > cob.end { return .Err("stco truncated") }
+    let chunk_count = be32(d, cob.payload + 4).to_u64()
+    let entry_w = if co64 { 8u64 } else { 4u64 }
+    if cob.payload + 8 + chunk_count * entry_w > cob.end { return .Err("stco entries truncated") }
+
+    let .Some(scb) = child_box(d, stbl.payload, stbl.end, 115, 116, 115, 99) else { return .Err("stsc missing") }
+    if scb.payload + 8 > scb.end { return .Err("stsc truncated") }
+    let sc_count = be32(d, scb.payload + 4).to_u64()
+    if sc_count == 0 || scb.payload + 8 + sc_count * 12 > scb.end { return .Err("stsc entries truncated") }
+
+    let sidx = 0u64
+    for ci in 0..chunk_count {
+        let cnum = ci + 1
+        let spc = 0u64
+        for ei in 0..sc_count {
+            let ep = scb.payload + 8 + ei * 12
+            let first_c = be32(d, ep).to_u64()
+            if first_c > cnum { break }
+            spc = be32(d, ep + 4).to_u64()
+        }
+        if spc == 0 { return .Err("invalid stsc samples_per_chunk") }
+        let ep0 = cob.payload + 8 + ci * entry_w
+        let chunk_off = if co64 { be64(d, ep0) } else { be32(d, ep0).to_u64() }
+        let off_in_chunk = 0u64
+        for _ in 0..spc {
+            if sidx >= count { break }
+            let n = if fixed_sz > 0 { fixed_sz } else { be32(d, sz.payload + 12 + sidx * 4).to_u64() }
+            let abs_off = chunk_off + off_in_chunk
+            if !fits(abs_off, n, d.len()) { return .Err("MP4 sample outside file") }
+            out.push_bytes(d[abs_off..abs_off + n])
+            off_in_chunk += n
+            sidx += 1
+        }
+    }
+    if sidx != count { return .Err("stsc/stco sample count does not match stsz") }
+    .Ok(out)
+}
+
+/// True when `input` is FLAC-in-MP4; writes native FLAC bytes to `output` and returns true, else leaves both untouched.
+pub fn remux_mp4_flac_file(input: str, output: str) -> bool needs { std.sys.Fs } {
+    let read = match try std.sys.Fs.read_regular_bounded(input, 512u64 * 1024u64 * 1024u64) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    let flac = match flac_stream_from_mp4(read.into_vec()) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    match try std.sys.Fs.write_atomic(output, flac) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
