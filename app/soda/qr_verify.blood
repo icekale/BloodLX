@@ -1,0 +1,151 @@
+/// The second check of a QR sign-in. Soda answers a confirmed scan from a device it does not know with `error_code=2046` and asks for a text message:
+/// it sends a code to the account's phone (`*mobile_sms_verify`), or the phone sends a word to a number of Soda's (`*mobile_up_sms_verify`).
+/// After that the same QR code is asked about once more (`QrLoginState.verified`), and that answer brings the login.
+/// shortcut: a password, a face or another device as the second check is not done; add a way here when an account is offered nothing else.
+namespace soda
+
+/// The code may take its time, so a login that waits for one lives longer than its QR code.
+pub const QR_VERIFY_TTL_MS: i64 = 600_000
+
+priv const AUTHN_SDK: str = "1.0.0.404-web"
+
+pub struct QrWay {
+    pub name: str = ""
+    pub act: str = ""
+    pub mobile: str = ""
+    pub number: str = ""
+    pub words: str = ""
+}
+
+/// What a 2046 answer asks for.
+pub struct QrCheck {
+    pub uid: str = ""
+    pub biz: Vec<(str, str)> = Vec.new()
+    pub ways: Vec<QrWay> = Vec.new()
+    /// The whole answer, when its ways have to be fetched with it.
+    pub pack: Vec<(str, str)> = Vec.new()
+}
+
+/// What the person does: types the code that went to `mobile`, or, with `by_text`, sends `words` from `mobile` to `number`.
+pub struct QrVerify {
+    pub by_text: bool = false
+    pub mobile: str = ""
+    pub number: str = ""
+    pub words: str = ""
+}
+
+pub fn qr_check_of(data: std.json.Value) -> QrCheck {
+    let biz = field(data, "biz_params")
+    if biz.as_str() is .Some(s) { biz = std.json.Value.parse(s) catch { _ => std.json.Value.Null } }
+    let ways: Vec<QrWay> = []
+    for w in array(data, "verify_ways") {
+        ways.push(QrWay { name: text(w, "verify_way"), act: text(w, "act_type"), mobile: text(w, "mobile"), number: text(w, "channel_mobile"), words: text(w, "sms_content") })
+    }
+    let pack: Vec<(str, str)> = if text(data, "verify_from") == "verify_center" { object_pairs(data) } else { [] }
+    QrCheck { uid: text(data, "encrypt_uid"), biz: object_pairs(biz), ways, pack }
+}
+
+fn pair_or(pairs: [(str, str)], key: str, otherwise: str) -> str {
+    for (k, v) in pairs { if k == key && !v.is_empty() { return v.clone() } }
+    otherwise.clone()
+}
+
+fn qr_verify_form(check: QrCheck, way: QrWay) -> Vec<(str, str)> {
+    let biz = check.biz
+    [
+        ("encrypt_uid", check.uid.clone()), ("verify_ticket", ""), ("copywriting_key", "qr_connect"), ("ies_safety_diversion_tag", "mfa"), ("new_verify_flow", ""),
+        ("std_verify_flow_id", pair_or(biz, "std_verify_flow_id", "")), ("std_verify_scene", pair_or(biz, "std_verify_scene", "account_login")),
+        ("std_verify_template", pair_or(biz, "std_verify_template", "ato")), ("std_verify_token", pair_or(biz, "std_verify_token", "")),
+        ("std_verify_type", pair_or(biz, "std_verify_type", "MFA")), ("std_verify_way", way.name.clone()), ("aid", "386088"), ("new_authn_sdk_version", AUTHN_SDK),
+    ].to_vec()
+}
+
+// The requests about a code say which kind it is, encoded as the code itself is.
+fn qr_code_form(check: QrCheck, way: QrWay) -> Vec<(str, str)> {
+    let act = if !way.act.is_empty() { way.act } else if way.name.starts_with("assist") { "39" } else { "22" }
+    let form = qr_verify_form(check, way)
+    form.push(("mix_mode", "1"))
+    form.push(("type", xor5_hex(act)))
+    form
+}
+
+/// The query of the requests above: the page that does the check carries a smaller SDK than the one that shows the QR code.
+pub fn passport_lite_params(state: PassportState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("passport_jssdk_version", "5.1.2"), ("passport_jssdk_type", "lite"), ("account_app_language", "zh-CN"), ("new_authn_sdk_version", AUTHN_SDK)].to_vec()
+    for (k, v) in passport_common_params(state) {
+        if !k.starts_with("passport_jssdk") && !k.starts_with("account_sdk") && !k.starts_with("p_") && k != "request_host" { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+fn qr_verify_send(c: Client, mut st: QrLoginState, path: str, form: [(str, str)]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let trace = uuid4_of("${st.token}:$path:${now_ms()}")[0..8].clone()
+    let (reply, next) = passport_roundtrip(c, st.passport, "POST", path, [], form_encode(form), trace, [])?
+    st.passport = next
+    if reply.status < 200 || reply.status >= 300 { fail Error.Http { message: "二次验证接口 HTTP ${reply.status}" } }
+    parse_json(reply.body)?
+}
+
+fn passed(v: std.json.Value) -> bool { passport_code(v) == 0 && (text(v, "message") == "success" || !text(field(v, "data"), "ticket").is_empty()) }
+
+// Why Soda said no, in its own words where it has some.
+fn refusal(v: std.json.Value, otherwise: str) -> Error {
+    let said = passport_message(v)
+    let message = if said.is_empty() { otherwise.clone() } else { said }
+    if passport_code(v) == 0 { return Error.Invalid { message } }
+    Error.Api { code: passport_code(v), message }
+}
+
+/// Begins the check that `st` was asked for: has the code sent, or says what to send when Soda offers only that or sends none.
+pub fn qr_verify_start(c: Client, mut st: QrLoginState) -> QrVerify needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if st.check.ways.is_empty() && !st.check.pack.is_empty() {
+        let form: Vec<(str, str)> = [(k.clone(), v.clone()) for (k, v) in st.check.pack if k != "is_login"]
+        for (k, v) in [("aid", "386088"), ("device_id", st.passport.device_id.clone()), ("install_id", st.passport.install_id.clone()), ("device_platform", "PC"), ("version_code", "3.5.2")] { form.push((k.clone(), v.clone())) }
+        let v = qr_verify_send(c, mut st, "/passport/safe/pack_verify_ways_data/", form)?
+        if passport_code(v) != 0 { fail refusal(v, "汽水没有给出二次验证的方式") }
+        let more = qr_check_of(field(v, "data"))
+        st.check.ways = more.ways
+        if !more.biz.is_empty() { st.check.biz = more.biz }
+        if !more.uid.is_empty() { st.check.uid = more.uid }
+    }
+    // An answer that names no way gets the usual one: Soda says itself when it is not to be had.
+    let ways = if st.check.ways.is_empty() { [QrWay { name: "mobile_sms_verify" }].to_vec() } else { st.check.ways.clone() }
+    let no: Error = Error.Invalid { message: "汽水要的二次验证这里做不了：${std.text.join([w.name.clone() for w in ways], "、")}" }
+    for w in ways {
+        if !w.name.ends_with("mobile_sms_verify") { continue }
+        let form = qr_code_form(st.check, w)
+        form.push(("is6Digits", "1"))
+        let v = qr_verify_send(c, mut st, "/passport/web/send_code/", form)?
+        if passed(v) {
+            st.way = w.clone()
+            let to = text(field(v, "data"), "mobile")
+            return QrVerify { mobile: if to.is_empty() { w.mobile.clone() } else { to } }
+        }
+        no = refusal(v, "汽水没有发出验证码")
+    }
+    for w in ways {
+        if w.name.ends_with("mobile_up_sms_verify") && !w.number.is_empty() {
+            st.way = w.clone()
+            return QrVerify { by_text: true, mobile: w.mobile.clone(), number: w.number.clone(), words: if w.words.is_empty() { "YZ" } else { w.words.clone() } }
+        }
+    }
+    fail no
+}
+
+/// Ends the check with the `code` the person typed, or after they sent the text. A failure leaves it open, to be tried again.
+pub fn qr_verify_done(c: Client, mut st: QrLoginState, code: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if st.way.name.ends_with("mobile_up_sms_verify") {
+        let v = qr_verify_send(c, mut st, "/passport/upsms/verify/", qr_verify_form(st.check, st.way))?
+        let data = field(v, "data")
+        if !passed(v) || (!boolean(data, "registered", false) && text(data, "ticket").is_empty()) { fail refusal(v, "汽水还没收到短信，请等几秒再点一次") }
+    } else {
+        let form = qr_code_form(st.check, st.way)
+        form.push(("code", xor5_hex(code.trim())))
+        let v = qr_verify_send(c, mut st, "/passport/web/validate_code/", form)?
+        if !passed(v) { fail refusal(v, "验证码不对") }
+    }
+    st.verified = true
+    st.last_check_ms = 0
+    st.expires_at_ms = now_ms() + 60_000
+    st.last_reply = LoginReply { status: .Scanned, message: "短信验证通过，正在登录" }
+}

@@ -13,9 +13,10 @@ BloodLX 的汽水支持分三层：
    - `crypto.blood`（纯 Blood，无 C/FFI）：`play_auth`（spade）→ AES-128 密钥，纯 Blood AES-128 表、CTR 与 ISO BMFF `moov/trak/stbl`
      (`stsz`/`stsc`/`stco`/`co64`/`senc`/`tenc`/`stsd`) 样本解密（AES-128-CTR，支持 substSample clear/encrypted 与 8/16 字节 IV），
      还原 `enca`→`frma` 原格式；文件大小、表项、样本偏移均做边界检查，失败不留半个输出。
-   - `qr_login.blood` / `http_login.blood` / `browser.blood`：持久 QR 设备 ID（19 位数字）、独立会话、3 分钟有效期、
+   - `qr_login.blood` / `qr_verify.blood` / `http_login.blood` / `browser.blood`：持久 QR 设备 ID（19 位数字）、独立会话、3 分钟有效期、
      2.5s 最小轮询、`error_code=7` 5 秒冷却、`scanned`/`confirmed`/过期状态、重定向收割 HttpOnly 会话 Cookie、
-     `2046` 二次验证显式上报；密码登录走 Web Passport `/passport/web/user/login/`（`mix_mode=1`：UTF-8 字节 XOR `0x05`
+     `2046` 二次验证（新设备的短信验证：`/passport/web/send_code/` 发码、`/passport/web/validate_code/` 验码，不发码时改为用户自己发短信、
+     `/passport/upsms/verify/` 确认，通过后带 `biz_params` 和 `isResend=true` 再问一次同一个二维码）；密码登录走 Web Passport `/passport/web/user/login/`（`mix_mode=1`：UTF-8 字节 XOR `0x05`
      后小写 hex）。本地 Chromium 签名器通过 `browser_url` 驱动扫码/密码请求，并把隔离 BrowserContext 的完整 cookie jar 合并回来。
    - `collection.blood` / `playlist_edit.blood` / `playback.blood` / `report.blood`：收藏（歌曲/歌单/专辑/艺人/精选混合）、
      歌单创建（≤30 Unicode 字符）/改名/描述/隐私/封面/删除、增删/排序媒体与旧 track_ids 接口、敏感词检查、导入任务；最近播放、
@@ -92,7 +93,7 @@ node tools/qishui-signer/check-no-vendored-security.mjs
   401 不重试）、请求体/搜索去重/音质/歌单/收藏/登录状态机/JS 工具鉴权与路径策略。
 - 纯 Blood 版本已实测：soda 包与 BloodLX worker 桥测试全部通过（NIST AES-128-CTR、spade 向量、CENC subsample、CommandSignature 真管道/超时/BrokenPipe、HttpSignature 本机重试/401、编解码/登录状态/歌单等）；`soda-cli` 纯 Blood 构建并跑通匿名搜索/免费整曲下载。
 - 实测（匿名）：修正 Passport JS-SDK 公共参数（`version_code=3.5.2`、`device_platform=PC` 等）与 `data.error_code` 解析后，纯 Blood 直连 `get_qrcode` 出真实二维码 PNG 并可 `check_qrconnect` 轮询。
-- 未实测（需用户账号/凭据）：会员无损整曲（真实 `play_auth` 流解密后播放/下载）、真人扫码确认后的完整 Cookie 落盘与密码登录二次验证、
+- 未实测（需用户账号/凭据）：会员无损整曲（真实 `play_auth` 流解密后播放/下载）、真人扫码确认后的短信验证与完整 Cookie 落盘（2027-01-02 真人扫码走到了 `2046`，短信验证是之后补的，只对本机假服务器测过）、密码登录二次验证、
   收藏/歌单写操作真实账号回包。密码登录仅适用于 Web Passport；汽水 Android/PC App aid=8478 密码登录被官方拒绝（`error_code=16`）。
 - 2027-01-01 起的扫码 URL 有版本差异：优先使用 `get_qrcode` 返回的 `qrcode_index_url` 与 `qrcode` PNG，
   同时给出 `fallback_scan_url`（`bff-pc.qishui.com/light/invoke/scan_login?token=…`）。浏览器模式需本机 Chrome/Chromium + Node 22+。

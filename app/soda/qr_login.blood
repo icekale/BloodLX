@@ -1,6 +1,6 @@
 /// Official Passport QR login: persistent QR device identity, isolated browser/HTTP session,
 /// 3-minute lifetime, >=2.5s poll interval, error_code=7 cooldown, scanned/confirmed states,
-/// redirect harvest with login-cookie confirmation, and 2046 second-verify signal.
+/// redirect harvest with login-cookie confirmation, and the 2046 second check (qr_verify.blood).
 namespace soda
 
 pub const QR_TTL_MS: i64 = 180_000
@@ -72,6 +72,11 @@ pub struct QrLoginState {
     pub last_check_ms: i64 = 0
     pub cooldown_until_ms: i64 = 0
     pub last_reply: LoginReply = LoginReply { status: .Waiting, message: "等待扫码" }
+    /// The second check Soda asked for, the way it is done and whether it is (qr_verify.blood).
+    /// shortcut: not in qr_state_json, so soda-cli ends at need_verify; add it there when the CLI should do the check too.
+    pub check: QrCheck = QrCheck {}
+    pub way: QrWay = QrWay {}
+    pub verified: bool = false
 }
 
 fn scalar_str(v: std.json.Value, key: str) -> str {
@@ -160,8 +165,13 @@ pub fn qr_poll_at(c: Client, state: QrLoginState, t: i64) -> (LoginReply, QrLogi
         ("need_short_url", "false"), ("is_new_login", "1"),
         ("is_frontier", if state.is_frontier { "true" } else { "false" }),
     ].to_vec()
+    let again: Vec<(str, str)> = []
+    if state.verified {
+        for (k, v) in state.check.biz { form.push((k.clone(), v.clone())) }
+        again.push(("isResend", "true"))
+    }
     let trace = uuid4_of("${state.token}:${t}")[0..8].clone()
-    let (reply, next_pass) = passport_roundtrip(c, mut_st.passport.clone(), "POST", "/passport/web/check_qrconnect/", [], form_encode(form), trace, [])?
+    let (reply, next_pass) = passport_roundtrip(c, mut_st.passport.clone(), "POST", "/passport/web/check_qrconnect/", again, form_encode(form), trace, [])?
     mut_st.passport = next_pass
     if reply.status < 200 || reply.status >= 300 {
         let failed = qr_reply(mut_st, .Failed, "check_qrconnect HTTP ${reply.status}", "", [])
@@ -212,7 +222,15 @@ pub fn qr_poll_at(c: Client, state: QrLoginState, t: i64) -> (LoginReply, QrLogi
     }
 
     let verify_code = integer(data, "error_code")
-    if code == 2046 || verify_code == 2046 || raw_status == "verify" || !scalar_str(data, "verify_params").is_empty() {
+    if code == 2046 || verify_code == 2046 || raw_status == "verify" || text(data, "account_flow") == "verify" || !scalar_str(data, "verify_params").is_empty() {
+        if state.verified {
+            let failed = qr_reply(mut_st, .Failed, "短信验证通过了，但汽水仍要求二次验证，请重新扫码", "", [("error_code", "2046")])
+            mut_st.last_reply = failed.clone()
+            return (failed, mut_st)
+        }
+        mut_st.check = qr_check_of(data)
+        mut_st.expires_at_ms = t + QR_VERIFY_TTL_MS
+        for (k, v) in mut_st.check.biz { if k == "std_verify_flow_id" && !v.is_empty() { mut_st.passport.verify_portrait_id = v.clone() } }
         let verify = qr_reply(mut_st, .NeedVerify, if desc.is_empty() { "需要二次验证" } else { desc }, "", [
             ("error_code", "2046"), ("encrypt_uid", scalar_str(data, "encrypt_uid")),
             ("mobile", scalar_str(data, "mobile")), ("verify_params", scalar_str(data, "verify_params")),

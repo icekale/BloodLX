@@ -21,6 +21,10 @@ pub struct SodaQrPanel {
     /// Sign out with the next turn of the window loop, which can reach the file.
     pub forget: bool = false
     pub checked: bool = false
+    /// The second check Soda asks for, the code typed for it, and whether it goes out with the next turn of the window loop.
+    pub ask: soda.QrVerify = soda.QrVerify {}
+    pub code: str = ""
+    pub send: bool = false
 }
 
 /// What the settings page and the controls of fields.blood remember while the window is open. Nothing of it is saved.
@@ -104,6 +108,9 @@ pub enum PrefsMsg {
     /// Start (or restart) Soda QR sign-in, or cancel the running one.
     SodaLoginStart
     SodaLoginCancel
+    /// The code from Soda's text message as it is typed, and that it is whole, or that the text was sent.
+    SodaCode(str)
+    SodaVerify
     /// Forget the saved Soda login.
     SodaLogout
 }
@@ -188,8 +195,7 @@ pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
             say(mut s, t(s.lang, "缓存已清除", "The cache is cleared"))
         }
         .SodaLoginStart => {
-            let cur = s.prefs.soda_qr.phase
-            if s.prefs.soda_qr.cancel || cur == "creating" || cur == "waiting" || cur == "scanned" { s.prefs.soda_qr.cancel_id = s.prefs.soda_qr.id }
+            if s.prefs.soda_qr.cancel || soda_qr_running(s.prefs.soda_qr.phase) { s.prefs.soda_qr.cancel_id = s.prefs.soda_qr.id }
             s.prefs.soda_qr.cancel = false
             s.prefs.soda_qr.seq += 1u64
             s.prefs.soda_qr.id = s.prefs.soda_qr.seq
@@ -201,8 +207,7 @@ pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
             s.prefs.soda_qr.png_rev += 1u64
         }
         .SodaLoginCancel => {
-            let cur = s.prefs.soda_qr.phase
-            if cur == "creating" || cur == "waiting" || cur == "scanned" {
+            if soda_qr_running(s.prefs.soda_qr.phase) {
                 s.prefs.soda_qr.cancel = true
                 s.prefs.soda_qr.start = false
                 s.prefs.soda_qr.phase = "cancelled"
@@ -211,6 +216,12 @@ pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
                 s.prefs.soda_qr.png = Vec.new()
                 s.prefs.soda_qr.png_rev += 1u64
             }
+        }
+        .SodaCode(code) => s.prefs.soda_qr.code = code.clone()
+        .SodaVerify => if s.prefs.soda_qr.phase == "verify" && (s.prefs.soda_qr.ask.by_text || !s.prefs.soda_qr.code.trim().is_empty()) {
+            s.prefs.soda_qr.send = true
+            s.prefs.soda_qr.phase = "checking"
+            s.prefs.soda_qr.status = t(s.lang, "正在验证…", "Checking…")
         }
         .SodaLogout => {
             s.prefs.soda_qr.forget = true
@@ -350,12 +361,11 @@ priv fn group(mut v: ui.View<Msg>, c: Palette, key: str, title: str, body: |mut 
 priv fn soda_account_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
     let l = s.lang
     let q = s.prefs.soda_qr
-    let active = q.phase == "creating" || q.phase == "waiting" || q.phase == "scanned"
     group(mut v, c, "soda-account", t(l, "汽水音乐账号", "Soda Music account")) { mut v =>
         let about = t(l, "用汽水音乐 App 扫码；普通账户即可，成功后自动保存 Cookie。登录后，播放汽水的歌会向这个账号上报播放记录", "Scan with the Soda Music app; any free account works and the cookie is saved automatically. Once signed in, the Soda songs you play are reported to this account")
         setting(mut v, c, "login", t(l, "扫码登录", "QR sign-in"), about) { mut v =>
             v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                if active {
+                if soda_qr_running(q.phase) {
                     button(s, mut v, c, "cancel", t(l, "取消", "Cancel"), false, .Prefs(.SodaLoginCancel))
                 } else {
                     if q.has_cookie { button(s, mut v, c, "out", t(l, "退出登录", "Sign out"), false, .Prefs(.SodaLogout)) }
@@ -367,6 +377,24 @@ priv fn soda_account_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
             else if q.has_cookie { t(l, "已保存汽水 Cookie（可重新扫码更新）", "Soda cookie saved (scan again to refresh)") }
             else { t(l, "尚未登录。登录普通账户即可使用账号接口；会员整曲仍取决于账号权益与 App 签名器。", "Not signed in. Any free account can sign in; member tracks still depend on your entitlement and the app signer.") }
         v.col("status", ui.Box { w: .Fill, h: .Hug, pad: sides(0.0, 0.0, 0.0, 14.0) }) { mut v => small_print(mut v, "words", status, c.muted) }
+        if q.phase == "verify" || q.phase == "checking" {
+            rule(mut v, c, "rule-verify")
+            let a = q.ask
+            let what = if a.by_text { t(l, "用 ${a.mobile} 这个手机号发短信「${a.words}」到 ${a.number}，发好后点右边的按钮", "From the phone ${a.mobile}, text \"${a.words}\" to ${a.number}, then press the button") }
+                else { t(l, "验证码已发到 ${a.mobile}，10 分钟内填好", "The code went to ${a.mobile}; enter it within 10 minutes") }
+            setting(mut v, c, "verify", t(l, "短信验证", "Text message check"), what) { mut v =>
+                v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    if a.by_text {
+                        button(s, mut v, c, "sent", t(l, "我发好了", "I sent it"), false, .Prefs(.SodaVerify))
+                    } else {
+                        v.row("room", ui.Box { w: .Fixed { pt: 120.0 }, h: .Hug }) { mut v =>
+                            text_field(s, mut v, c, "field", t(l, "验证码", "Code"), q.code, false, .Some(.Prefs(.SodaVerify)), |move code: str| -> Msg { .Prefs(.SodaCode(code)) })
+                        }
+                        button(s, mut v, c, "go", t(l, "提交", "Submit"), false, .Prefs(.SodaVerify))
+                    }
+                }
+            }
+        }
         let show_qr = !q.png.is_empty() && (q.phase == "waiting" || q.phase == "scanned")
         if show_qr {
             rule(mut v, c, "rule-qr")

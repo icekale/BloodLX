@@ -357,10 +357,22 @@ pub struct SodaQrReq {
 pub struct SodaQrEvent {
     pub id: u64 = 0
     pub kind: str = "" // "qr" (png + scan_url ready) or "status"
-    pub phase: str = "" // waiting|scanned|success|expired|need_verify|failed
+    pub phase: str = "" // waiting|scanned|verify|success|expired|failed
     pub message: str = ""
     pub png: Vec<u8> = Vec.new()
     pub scan_url: str = ""
+    pub ask: soda.QrVerify = soda.QrVerify {}
+}
+
+/// What the person did for the second check of login `id`: the code they typed, or "" for the text they sent.
+pub struct SodaQrCode {
+    pub id: u64 = 0
+    pub code: str = ""
+}
+
+/// Whether a login in `phase` is under way: creating|waiting|scanned, then verify (the person's turn) and checking (Soda's) for a second check.
+pub fn soda_qr_running(phase: str) -> bool {
+    phase == "creating" || phase == "waiting" || phase == "scanned" || phase == "verify" || phase == "checking"
 }
 
 pub fn sb_qr_base64_png(qr_image: str) -> Vec<u8> {
@@ -393,7 +405,33 @@ fn sb_qr_msg(png_phase: bool, reply: soda.LoginReply) -> str {
     if reply.status is .Scanned { "已扫码，请在手机上确认" } else { "用汽水音乐 App 扫码" }
 }
 
-pub fn soda_qr_worker(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>, got: std.sync.Channel<SodaQrEvent>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+/// Walks the person through the second check, as often as they try it. False when the login ends here; why is said, unless they cancelled it.
+priv fn sb_qr_verify(c: soda.Client, mut st: soda.QrLoginState, id: u64, cancel: std.sync.Channel<u64>, codes: std.sync.Channel<SodaQrCode>, got: std.sync.Channel<SodaQrEvent>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let ask = match try soda.qr_verify_start(c, mut st) {
+        .Ok(a) => a
+        .Err(e) => {
+            let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "failed", message: soda.err_text(e) })
+            return false
+        }
+    }
+    let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "verify", ask: ask.clone() })
+    while soda.now_ms() < st.expires_at_ms {
+        if soda.cancel_wanted(cancel, id) { return false }
+        let .Ok(did) = codes.try_recv() else {
+            std.time.sleep(std.time.millis(100))
+            continue
+        }
+        if did.id != id { continue }
+        match try soda.qr_verify_done(c, mut st, did.code) {
+            .Ok(_) => return true
+            .Err(e) => { let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "verify", message: soda.err_text(e), ask: ask.clone() }) }
+        }
+    }
+    let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "expired" })
+    false
+}
+
+pub fn soda_qr_worker(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>, codes: std.sync.Channel<SodaQrCode>, got: std.sync.Channel<SodaQrEvent>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     loop {
         if asks.is_closed() { return }
         let req = asks.recv() catch { _ => return }
@@ -439,7 +477,11 @@ pub fn soda_qr_worker(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channe
                     state = p.1
                     // Cancelled while the answer was on its way: a login that came with it is not kept.
                     if soda.cancel_wanted(cancel, id) { break }
-                    if reply.status is .Waiting {
+                    if reply.status is .NeedVerify {
+                        done = !sb_qr_verify(c, mut state, id, cancel, codes, got)
+                    } else if state.verified && (reply.status is .Waiting || reply.status is .Scanned) {
+                        // The page goes on saying that the check is being looked at.
+                    } else if reply.status is .Waiting {
                         let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "waiting", message: sb_qr_msg(false, reply.clone()) })
                     } else if reply.status is .Scanned {
                         let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "scanned", message: sb_qr_msg(false, reply.clone()) })
@@ -451,9 +493,6 @@ pub fn soda_qr_worker(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channe
                         done = true
                     } else if reply.status is .Expired {
                         let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "expired", message: if reply.message.is_empty() { "二维码已过期，请重新扫码" } else { reply.message.clone() } })
-                        done = true
-                    } else if reply.status is .NeedVerify {
-                        let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "need_verify", message: if reply.message.is_empty() { "需要二次验证" } else { reply.message.clone() } })
                         done = true
                     } else {
                         let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "failed", message: if reply.message.is_empty() { "扫码失败" } else { reply.message.clone() } })
@@ -474,9 +513,7 @@ pub fn soda_qr_stop(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<
 pub fn soda_qr_absorb(mut s: State, ev: SodaQrEvent) -> bool {
     let id = ev.id
     if id == 0u64 || id != s.prefs.soda_qr.id { return false }
-    let cur = s.prefs.soda_qr.phase
-    let active = cur == "creating" || cur == "waiting" || cur == "scanned"
-    if !active { return false }
+    if !soda_qr_running(s.prefs.soda_qr.phase) { return false }
     if ev.kind == "qr" {
         let msg = if ev.message.is_empty() { t(s.lang, "用汽水音乐 App 扫码", "Scan with the Soda Music app") } else { ev.message.clone() }
         s.prefs.soda_qr.png = ev.png.clone()
@@ -491,12 +528,21 @@ pub fn soda_qr_absorb(mut s: State, ev: SodaQrEvent) -> bool {
         let msg = if ph == "waiting" { t(s.lang, "用汽水音乐 App 扫码", "Scan with the Soda Music app") }
             else if ph == "scanned" { t(s.lang, "已扫码，请在手机上确认", "Scanned — confirm on your phone") }
             else if ph == "success" { t(s.lang, "登录成功，Cookie 已保存", "Signed in — cookie saved") }
-            else if ph == "need_verify" { t(s.lang, "需要二次验证：请先在汽水音乐 App 内完成验证后重试", "Second verification required — complete it in the Soda Music app and retry") }
+            else if ph == "verify" && ev.message.is_empty() { t(s.lang, "汽水要求这台新设备再做一次短信验证", "Soda wants a text message check for this new device") }
             else if ph == "expired" { t(s.lang, "二维码已过期，请重新扫码", "QR code expired — scan a fresh one") }
             else if ev.message.is_empty() { ev.phase.clone() } else { ev.message.clone() }
         s.prefs.soda_qr.phase = ph.clone()
-        s.prefs.soda_qr.status = msg
+        s.prefs.soda_qr.status = msg.clone()
         if ph == "success" { s.prefs.soda_qr.has_cookie = true }
+        if ph == "verify" {
+            s.prefs.soda_qr.ask = ev.ask.clone()
+            s.prefs.soda_qr.code = ""
+        }
+        if ph != "waiting" && ph != "scanned" {
+            // The log leaves out what follows an equals sign, and Soda's number for what went wrong is wanted there.
+            let words = msg.replace("code=", "")
+            log_line(mut s, t(s.lang, "汽水登录：$words", "Soda sign-in: $words"))
+        }
         if ph != "waiting" && ph != "scanned" {
             s.prefs.soda_qr.png = Vec.new()
             s.prefs.soda_qr.png_rev += 1u64
@@ -518,7 +564,7 @@ pub fn soda_forget(mut s: State, cfg: str) needs { std.sys.Fs } {
 }
 
 /// Called from main's UI loop (non-blocking). Owns GPU image upload/release.
-pub fn soda_qr_tick(mut s: State, asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>, got: std.sync.Channel<SodaQrEvent>, host: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+pub fn soda_qr_tick(mut s: State, asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>, codes: std.sync.Channel<SodaQrCode>, got: std.sync.Channel<SodaQrEvent>, host: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
     let changed = false
     if !s.prefs.soda_qr.checked {
         s.prefs.soda_qr.checked = true
@@ -544,6 +590,10 @@ pub fn soda_qr_tick(mut s: State, asks: std.sync.Channel<SodaQrReq>, cancel: std
         let id = s.prefs.soda_qr.id
         let dev_path = std.path.join(config_dir(), "soda-qr-device.json")
         let _ = asks.try_send(SodaQrReq { id, cfg: sb_cfg_file(), device_path: dev_path })
+    }
+    if s.prefs.soda_qr.send {
+        s.prefs.soda_qr.send = false
+        let _ = codes.try_send(SodaQrCode { id: s.prefs.soda_qr.id, code: s.prefs.soda_qr.code.trim().clone() })
     }
     loop {
         let ev = match got.try_recv() {
