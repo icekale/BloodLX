@@ -3,6 +3,26 @@
 /// WebDAV server and the keys are BloodLX's own, built from the same parts (fields.blood).
 namespace bloodlx
 
+/// Settings QR sign-in scratch state (not persisted). Cookie stays in soda.json.
+pub struct SodaQrPanel {
+    pub phase: str = ""
+    pub status: str = ""
+    pub scan_url: str = ""
+    pub png: Vec<u8> = Vec.new()
+    pub png_rev: u64 = 0
+    pub pic: ui.ImageId = ui.ImageId.none()
+    pub pic_rev: u64 = 0
+    pub id: u64 = 0
+    pub seq: u64 = 0
+    pub start: bool = false
+    pub cancel: bool = false
+    pub cancel_id: u64 = 0
+    pub has_cookie: bool = false
+    /// Sign out with the next turn of the window loop, which can reach the file.
+    pub forget: bool = false
+    pub checked: bool = false
+}
+
 /// What the settings page and the controls of fields.blood remember while the window is open. Nothing of it is saved.
 pub struct Prefs {
     /// The control whose part the pointer is on, which part, and whether it is held down.
@@ -19,12 +39,15 @@ pub struct Prefs {
     pub fonts: Option<Vec<str>> = Option.None
     /// The computer's sound outputs, asked for while the page shows them to choose from.
     pub outputs: Vec<playback.Output> = []
+    /// Soda Music QR sign-in state for the account tab.
+    pub soda_qr: SodaQrPanel = SodaQrPanel {}
 }
 
 /// What the settings page shows, in the order of its tabs.
 @derive(Copy, Eq)
 pub enum SettingsTab {
     General
+    SodaAccount
     Playback
     Equalizer
     Sources
@@ -78,6 +101,11 @@ pub enum PrefsMsg {
     OpenSite(str)
     /// The folder with the logs, the one of this start picked in it.
     OpenLogs
+    /// Start (or restart) Soda QR sign-in, or cancel the running one.
+    SodaLoginStart
+    SodaLoginCancel
+    /// Forget the saved Soda login.
+    SodaLogout
 }
 
 /// A change to a text field, as a message carries it.
@@ -91,7 +119,7 @@ impl std.Eq for Typed {
 pub const SITE: str = "https://github.com/icekale/BloodLX"
 
 /// The version in package.blood, which the code cannot read.
-pub const VERSION: str = "0.1.12"
+pub const VERSION: str = "0.1.13"
 
 pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
     match msg {
@@ -158,6 +186,35 @@ pub fn update_prefs(mut s: State, msg: PrefsMsg) needs { playback.Native } {
             s.pics.wipe = true
             s.pics.used = .Some(0)
             say(mut s, t(s.lang, "缓存已清除", "The cache is cleared"))
+        }
+        .SodaLoginStart => {
+            let cur = s.prefs.soda_qr.phase
+            if s.prefs.soda_qr.cancel || cur == "creating" || cur == "waiting" || cur == "scanned" { s.prefs.soda_qr.cancel_id = s.prefs.soda_qr.id }
+            s.prefs.soda_qr.cancel = false
+            s.prefs.soda_qr.seq += 1u64
+            s.prefs.soda_qr.id = s.prefs.soda_qr.seq
+            s.prefs.soda_qr.start = true
+            s.prefs.soda_qr.phase = "creating"
+            s.prefs.soda_qr.status = t(s.lang, "正在获取二维码…", "Getting the QR code…")
+            s.prefs.soda_qr.scan_url = ""
+            s.prefs.soda_qr.png = Vec.new()
+            s.prefs.soda_qr.png_rev += 1u64
+        }
+        .SodaLoginCancel => {
+            let cur = s.prefs.soda_qr.phase
+            if cur == "creating" || cur == "waiting" || cur == "scanned" {
+                s.prefs.soda_qr.cancel = true
+                s.prefs.soda_qr.start = false
+                s.prefs.soda_qr.phase = "cancelled"
+                s.prefs.soda_qr.status = t(s.lang, "已取消登录", "Login cancelled")
+                s.prefs.soda_qr.scan_url = ""
+                s.prefs.soda_qr.png = Vec.new()
+                s.prefs.soda_qr.png_rev += 1u64
+            }
+        }
+        .SodaLogout => {
+            s.prefs.soda_qr.forget = true
+            s.prefs.soda_qr.phase = ""
         }
         // The clock, the dialog and the browser are the window loop's (answer).
         .OpenLogs => if s.log.file.is_empty() { say_failed(mut s, t(s.lang, "日志写不进设置的文件夹", "The log could not be written to the settings folder")) } else { s.layers.errands.push(.Show(s.log.file.clone())) }
@@ -247,10 +304,10 @@ pub fn settings_page(s: State, mut v: ui.View<Msg>, c: Palette) {
             v.col("column", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 8.0 }) { mut v =>
                 v.text_box("title", Page.title(.Settings, s.lang), .Fill, .Fixed { pt: 40.0 }, v.style(inked(30.0, ui.FACE_BOLD, c.title)))
                 v.describe_heading()
-                let tabs: [SettingsTab] = [.General, .Playback, .Equalizer, .Sources, .Storage, .Remote, .Keys]
+                let tabs: [SettingsTab] = [.General, .SodaAccount, .Playback, .Equalizer, .Sources, .Storage, .Remote, .Keys]
                 let l = s.lang
                 let labels: Vec<str> = [
-                    t(l, "常规", "General"), t(l, "播放", "Playback"), t(l, "均衡器", "Equalizer"), t(l, "音源", "Sources")
+                    t(l, "常规", "General"), t(l, "账号", "Account"), t(l, "播放", "Playback"), t(l, "均衡器", "Equalizer"), t(l, "音源", "Sources")
                     t(l, "存储", "Storage"), t(l, "网盘", "WebDAV"), t(l, "快捷键", "Shortcuts")
                 ]
                 let on = 0u64
@@ -262,6 +319,7 @@ pub fn settings_page(s: State, mut v: ui.View<Msg>, c: Palette) {
                         look_settings(s, mut v, c)
                         about_settings(s, mut v, c)
                     }
+                    .SodaAccount => soda_account_settings(s, mut v, c)
                     .Playback => {
                         play_settings(s, mut v, c)
                         lyric_settings(s, mut v, c)
@@ -285,6 +343,46 @@ priv fn group(mut v: ui.View<Msg>, c: Palette, key: str, title: str, body: |mut 
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         if !title.is_empty() { group_title(mut v, c, "title", title) }
         card(mut v, c, "card") { mut v => body(mut v) }
+    }
+}
+
+/// Soda Music account tab: QR sign-in only, any free account works.
+priv fn soda_account_settings(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let l = s.lang
+    let q = s.prefs.soda_qr
+    let active = q.phase == "creating" || q.phase == "waiting" || q.phase == "scanned"
+    group(mut v, c, "soda-account", t(l, "汽水音乐账号", "Soda Music account")) { mut v =>
+        let about = t(l, "用汽水音乐 App 扫码；普通账户即可，成功后自动保存 Cookie。登录后，播放汽水的歌会向这个账号上报播放记录", "Scan with the Soda Music app; any free account works and the cookie is saved automatically. Once signed in, the Soda songs you play are reported to this account")
+        setting(mut v, c, "login", t(l, "扫码登录", "QR sign-in"), about) { mut v =>
+            v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                if active {
+                    button(s, mut v, c, "cancel", t(l, "取消", "Cancel"), false, .Prefs(.SodaLoginCancel))
+                } else {
+                    if q.has_cookie { button(s, mut v, c, "out", t(l, "退出登录", "Sign out"), false, .Prefs(.SodaLogout)) }
+                    button(s, mut v, c, "start", if q.has_cookie { t(l, "重新扫码", "Scan again") } else { t(l, "登录", "Sign in") }, false, .Prefs(.SodaLoginStart))
+                }
+            }
+        }
+        let status = if !q.status.is_empty() { q.status.clone() }
+            else if q.has_cookie { t(l, "已保存汽水 Cookie（可重新扫码更新）", "Soda cookie saved (scan again to refresh)") }
+            else { t(l, "尚未登录。登录普通账户即可使用账号接口；会员整曲仍取决于账号权益与 App 签名器。", "Not signed in. Any free account can sign in; member tracks still depend on your entitlement and the app signer.") }
+        v.col("status", ui.Box { w: .Fill, h: .Hug, pad: sides(0.0, 0.0, 0.0, 14.0) }) { mut v => small_print(mut v, "words", status, c.muted) }
+        let show_qr = !q.png.is_empty() && (q.phase == "waiting" || q.phase == "scanned")
+        if show_qr {
+            rule(mut v, c, "rule-qr")
+            v.row("qr-center", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 4.0, specified: true } }) { mut v =>
+                v.col("qr-ground", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 240.0 }, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgb(0xffffffu32)), radius: 8.0 }) }) { mut v =>
+                    if !q.pic.is_none() {
+                        v.image("qr", ui.Size { w: 216.0, h: 216.0 }, q.pic)
+                    } else {
+                        v.text_box("preparing", t(l, "正在生成二维码…", "Preparing QR code…"), .Hug, .Fixed { pt: 16.0 }, v.style(inked(12.0, ui.FACE_REGULAR, rgb(0x666666u32))))
+                    }
+                }
+            }
+            v.row("qr-hint", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0, specified: true } }) { mut v =>
+                v.text_box("hint", if q.phase == "scanned" { t(l, "已扫码，请在手机上点确认", "Scanned — confirm on your phone") } else { t(l, "打开汽水音乐 App 扫一扫；二维码约 3 分钟内有效", "Open Soda Music and scan; the code lasts about 3 minutes") }, .Hug, .Fixed { pt: 16.0 }, v.style(inked(12.0, ui.FACE_REGULAR, c.muted)))
+            }
+        }
     }
 }
 
