@@ -26,6 +26,16 @@ export function bdmsUnder(dir) {
   return ''
 }
 
+function versionSubdirs(dir) {
+  try {
+    return fs.readdirSync(dir)
+      .filter(n => /^\d+\.\d+\.\d+/.test(n) && fs.statSync(path.join(dir, n)).isDirectory())
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+  } catch {
+    return []
+  }
+}
+
 export function clientDir(env = process.env, home = os.homedir()) {
   const explicit = String(env.QISHUI_CLIENT_DIR || '').trim()
   if (explicit) return explicit
@@ -39,12 +49,16 @@ export function clientDir(env = process.env, home = os.homedir()) {
   ].filter(Boolean)
   for (const root of roots) {
     if (!fs.existsSync(root)) continue
-    const names = fs.readdirSync(root).filter(n => /Soda|汽水|qishui/i.test(n))
-    for (const name of names) {
-      const full = path.join(root, name)
-      if (bdmsUnder(full)) return full
+    const dirs = [root]
+    if (/Soda|汽水|qishui/i.test(path.basename(root))) {
+      for (const v of versionSubdirs(root)) dirs.push(path.join(root, v))
     }
-    if (bdmsUnder(root)) return root
+    for (const name of fs.readdirSync(root).filter(n => /Soda|汽水|qishui/i.test(n))) {
+      const full = path.join(root, name)
+      dirs.push(full)
+      for (const v of versionSubdirs(full)) dirs.push(path.join(full, v))
+    }
+    for (const d of dirs) if (bdmsUnder(d)) return d
   }
   return ''
 }
@@ -52,7 +66,14 @@ export function clientDir(env = process.env, home = os.homedir()) {
 export function bdmsPath(env = process.env, home = os.homedir()) {
   const explicit = String(env.QISHUI_BDMS_PATH || '').trim()
   if (explicit) return explicit
-  return bdmsUnder(clientDir(env, home))
+  const dir = clientDir(env, home)
+  const direct = bdmsUnder(dir)
+  if (direct) return direct
+  for (const v of versionSubdirs(dir)) {
+    const p = bdmsUnder(path.join(dir, v))
+    if (p) return p
+  }
+  return ''
 }
 
 export function versionCodeOf(version) {
@@ -87,6 +108,9 @@ export function signerProfile(env = process.env, home = os.homedir()) {
       const m = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)
       if (m && m[1]) version_name = m[1].trim()
     } catch {}
+  } else {
+    const seg = p.split(/[\\/]/).find(x => /^\d+\.\d+\.\d+$/.test(x))
+    if (seg) version_name = seg
   }
   const devDirs = [path.join(home, 'Library', 'Application Support', 'SodaMusic'), path.join(home, 'Library', 'Application Support', '汽水音乐')]
   if (env.APPDATA) devDirs.push(path.join(env.APPDATA, 'SodaMusic'), path.join(env.APPDATA, '汽水音乐'))

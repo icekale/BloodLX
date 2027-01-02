@@ -153,3 +153,27 @@ test('mssdk-bridge finds macOS .app bdms.node and exports aligned signer profile
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('mssdk-bridge finds Windows versioned install directory automatically', async () => {
+  const { bdmsPath, signerProfile } = await import('../mssdk-bridge.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mssdk-win-test-'))
+  try {
+    const localApp = path.join(tmp, 'LocalAppData')
+    const env = { LOCALAPPDATA: localApp }
+    for (const ver of ['3.3.0', '3.8.0']) {
+      const bdms = path.join(localApp, 'Programs', 'Soda Music', ver, 'resources', 'app.asar.unpacked', 'bdms.node')
+      fs.mkdirSync(path.dirname(bdms), { recursive: true })
+      fs.writeFileSync(bdms, 'fixture')
+    }
+    const expected = path.join(localApp, 'Programs', 'Soda Music', '3.8.0', 'resources', 'app.asar.unpacked', 'bdms.node')
+    assert.equal(bdmsPath(env, tmp), expected)
+    const prof = signerProfile(env, tmp)
+    assert.equal(prof.ok, true)
+    assert.equal(prof.profile.device_platform, 'windows')
+    assert.equal(prof.profile.device_type, 'Windows')
+    assert.equal(prof.profile.version_name, '3.8.0')
+    assert.equal(prof.profile.version_code, '30080000')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
