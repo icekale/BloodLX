@@ -1,0 +1,189 @@
+namespace soda
+
+// Pure Blood local App signer: runs the official Soda Electron binary with ELECTRON_RUN_AS_NODE=1
+// and an inline JS snippet embedded as a string constant. No Node install, no .mjs/.ps1 on disk, no C/FFI.
+
+pub struct LocalSignerInfo {
+    pub ok: bool = false
+    pub exe: str = ""
+    pub bdms: str = ""
+    pub version_name: str = "3.3.0"
+    pub device_platform: str = "windows"
+    pub device_type: str = "Windows"
+}
+
+const GLUE_PREFIX: str = "const fs=require('fs'),req=JSON.parse(fs.readFileSync(0,'utf8')),m=require("
+const GLUE_SUFFIX: str = ");const u=new URL(String(req.url||''));const did=u.searchParams.get('device_id')||u.searchParams.get('fp')||u.searchParams.get('did')||req.device_id||'';m.init({deviceId:String(did)});const sep=String.fromCharCode(13,10),ls=[];for(const k in req.headers){if(req.headers[k]!=null){ls.push(String(k),String(req.headers[k]));}}const raw=String(m.generateHttpSignatureHeaders(String(req.url||''),ls.join(sep))||'');const a=raw.split(sep).filter(Boolean),o={};for(let i=0;i+1<a.length;i+=2){o[a[i]]=a[i+1];}const he=o['X-Helios']||o['x-helios'],me=o['X-Medusa']||o['x-medusa'];if(he&&me){process.stdout.write(JSON.stringify({headers:{'X-Helios':he,'X-Medusa':me}}));}else{process.stderr.write('incomplete signature');process.exitCode=1;}"
+
+pub fn inline_sign_script(bdms_path: str) -> str {
+    "${GLUE_PREFIX}${q(bdms_path)}${GLUE_SUFFIX}"
+}
+
+fn local_fs_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { _ => false }
+}
+
+fn local_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind is .Dir { out.push(e.name.clone()) }
+    }
+    out
+}
+
+fn is_ver_name(s: str) -> bool {
+    if s.len() < 5 { return false }
+    for b in std.bytes.of_str(s) { if (b < 48 || b > 57) && b != 46 { return false } }
+    true
+}
+
+fn ver_from_path(p: str) -> str {
+    for seg in p.split("/") { if is_ver_name(seg) { return seg.clone() } }
+    for seg in p.split("\\") { if is_ver_name(seg) { return seg.clone() } }
+    ""
+}
+
+fn plist_val(plist: str, key_name: str) -> str {
+    let k = "<key>${key_name}</key>"
+    let at = match try plist.find(k) { .Ok(i) => i, .Err(_) => return "" }
+    let rest_start = at + k.len()
+    if rest_start >= plist.len() { return "" }
+    let rest = plist[rest_start..plist.len()]
+    let s_rel = match try rest.find("<string>") { .Ok(i) => i, .Err(_) => return "" }
+    let vs = s_rel + 8
+    if vs >= rest.len() { return "" }
+    let after_v = rest[vs..rest.len()]
+    let e_rel = match try after_v.find("</string>") { .Ok(i) => i, .Err(_) => return "" }
+    after_v[0..e_rel].clone()
+}
+
+fn mac_client_in_app(app_dir: str) -> LocalSignerInfo needs { std.sys.Fs } {
+    let info = LocalSignerInfo { device_platform: "mac", device_type: "MacOS" }
+    let bdms = "${app_dir}/Contents/Resources/app.asar.unpacked/bdms.node"
+    if !local_fs_exists(bdms) { return info }
+    let plist = std.sys.Fs.read_text("${app_dir}/Contents/Info.plist") catch { _ => "" }
+    let ver_txt = plist_val(plist, "CFBundleShortVersionString")
+    info.version_name = if ver_txt.is_empty() { "3.3.0" } else { ver_txt }
+    let exec_name = plist_val(plist, "CFBundleExecutable")
+    let exe_path = ""
+    if !exec_name.is_empty() {
+        let cand = "${app_dir}/Contents/MacOS/${exec_name}"
+        if local_fs_exists(cand) { exe_path = cand }
+    }
+    if exe_path.is_empty() {
+        for e in std.sys.Fs.list("${app_dir}/Contents/MacOS") ?? [] {
+            if e.kind is .File && !e.name.ends_with(".dylib") {
+                exe_path = "${app_dir}/Contents/MacOS/${e.name}"
+                break
+            }
+        }
+    }
+    if exe_path.is_empty() || !local_fs_exists(exe_path) { return info }
+    info.exe = exe_path
+    info.bdms = bdms
+    info.ok = true
+    info
+}
+
+fn win_client_in_dir(d: str) -> LocalSignerInfo needs { std.sys.Fs } {
+    let info = LocalSignerInfo {}
+    let bdms = std.path.join(d, "resources/app.asar.unpacked/bdms.node")
+    if !local_fs_exists(bdms) { return info }
+    let exe_path = ""
+    for name in ["汽水音乐.exe", "Soda Music.exe", "SodaMusic.exe", "Luna.exe"] {
+        let cand = std.path.join(d, name)
+        if local_fs_exists(cand) { exe_path = cand; break }
+    }
+    if exe_path.is_empty() {
+        for e in std.sys.Fs.list(d) ?? [] {
+            if e.kind is .File && e.name.ends_with(".exe") {
+                let low = std.text.lower(e.name)
+                if !low.contains("unins") && !low.contains("update") {
+                    exe_path = std.path.join(d, e.name)
+                    break
+                }
+            }
+        }
+    }
+    if exe_path.is_empty() { return info }
+    let seg = ver_from_path(d)
+    info.version_name = if seg.is_empty() { "3.3.0" } else { seg }
+    info.exe = exe_path
+    info.bdms = bdms
+    info.ok = true
+    info
+}
+
+pub fn find_official_client() -> LocalSignerInfo needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .MacOs {
+        let home = std.sys.Env.var("HOME") ?? ""
+        for root in ["/Applications", std.path.join(home, "Applications")] {
+            for name in local_dir_names(root) {
+                let low = std.text.lower(name)
+                if low.contains("soda") || low.contains("汽水") || low.contains("qishui") {
+                    let r = mac_client_in_app(std.path.join(root, name))
+                    if r.ok { return r }
+                }
+            }
+        }
+        return LocalSignerInfo {}
+    }
+    let la = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let pf = std.sys.Env.var("ProgramFiles") ?? ""
+    for base in [std.path.join(la, "Programs/Soda Music"), std.path.join(la, "Programs/汽水音乐"), std.path.join(pf, "Soda Music")] {
+        let direct = win_client_in_dir(base)
+        if direct.ok { return direct }
+        for sub in local_dir_names(base) {
+            if is_ver_name(sub) {
+                let r = win_client_in_dir(std.path.join(base, sub))
+                if r.ok { return r }
+            }
+        }
+    }
+    LocalSignerInfo {}
+}
+
+fn hex_digits(h: str, count: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str(h) {
+        if out.len() >= count { break }
+        if b >= 48 && b <= 57 {
+            out.push(b)
+        } else if b >= 97 && b <= 102 {
+            let n = ((b - 97 + 10) % 10).to_u64()
+            out.push((48u64 + n).to_u8())
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// If `c` has no explicit signer configured, wires the installed official Soda client's own Electron runtime
+/// as a local CommandSignature backend (pure Blood orchestration) and persists it to `save_path`.
+pub fn ensure_local_signer(c: Client, save_path: str) -> Client needs { std.sys.Fs, std.sys.Env } {
+    if !c.command.trim().is_empty() || !c.signer_url.trim().is_empty() || !c.command_args.trim().is_empty() || creds_complete(c.app) {
+        return c.clone()
+    }
+    let oc = find_official_client()
+    if !oc.ok { return c.clone() }
+    let out = c.clone()
+    out.command = oc.exe.clone()
+    out.command_args = "-e\n${inline_sign_script(oc.bdms.clone())}"
+    out.app.device_platform = oc.device_platform.clone()
+    out.app.device_type = oc.device_type.clone()
+    out.app.version_name = oc.version_name.clone()
+    let vc_new = pc_version_code(out.app, oc.version_name, "30030000")
+    out.app.version_code = vc_new
+    out.app.user_agent = "LunaPC/${oc.version_name}"
+    if out.command_timeout_ms <= 0 || out.command_timeout_ms == 5000 { out.command_timeout_ms = 15000 }
+    out.app.x_helios = ""
+    out.app.x_medusa = ""
+    if out.app.device_id.trim().is_empty() {
+        let seed = std.bytes.of_str("local-signer|${out.command}|${oc.version_name}")
+        let h = std.text.lower(md5_upper(seed))
+        out.app.device_id = hex_digits(h, 16)
+        out.app.iid = hex_digits(h[8..h.len()].clone(), 16)
+        out.app.fp = out.app.device_id.clone()
+    }
+    if !save_path.trim().is_empty() { let _ = client_save(save_path, out.clone()) }
+    out
+}
