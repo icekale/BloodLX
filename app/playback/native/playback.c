@@ -535,15 +535,6 @@ static char *bl_pb_cpath(const uint8_t *path, size_t len) {
 /* ---- formats: the codes Blood uses, and how samples go out ---------------- */
 
 /* 1 = 16-bit integer, 2 = 24-bit integer, 3 = 32-bit integer, 4 = 32-bit float. 0 = not known. */
-static ma_format bl_pb_format_of(uint32_t code) {
-    switch (code) {
-    case 1: return ma_format_s16;
-    case 2: return ma_format_s24;
-    case 3: return ma_format_s32;
-    default: return ma_format_f32;
-    }
-}
-
 static uint32_t bl_pb_code_of(ma_format f) {
     switch (f) {
     case ma_format_s16: return 1;
@@ -780,15 +771,14 @@ static int32_t bl_pb_exclusive_last = 0;
 int32_t bl_pb_exclusive_error(void) { return bl_pb_exclusive_last; }
 
 /* device = 1 opens the computer's sound output: the one with the id `output` (bl_pb_outputs), or the system's own when that is empty.
- * exclusive = 1 asks for exclusive mode at `rate` in `format`; the device may refuse, and then the output is shared at the device's own rate
- * and flags bit 1 is set.
+ * exclusive = 1 asks for exclusive mode at `rate`; the device may refuse, and then the output is shared at the device's own rate and flags bit 1
+ * is set.
  * flags bit 0 = exclusive in use. device = 0 renders only when asked (`engine_read`), at `rate`. */
 /* Test only: while on, every open of a sound output fails and every engine has stopped, so a caller's failure path can be checked on any machine. */
 static int bl_pb_fail_device = 0;
 void bl_pb_test_fail_device(uint32_t on) { bl_pb_fail_device = on != 0; }
 
-int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, uint32_t format, const uint8_t *output, size_t output_len, uint64_t *out,
-                          uint32_t *flags) {
+int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, const uint8_t *output, size_t output_len, uint64_t *out, uint32_t *flags) {
     *flags = 0;
     if (device && (bl_pb_fail_device || output_len >= BL_PB_ID_LEN)) return MA_NO_DEVICE;
     ma_device_id chosen = {0};
@@ -824,18 +814,11 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
     ma_result r = MA_ERROR;
     if (exclusive) {
 #if defined(_WIN32)
-        /* miniaudio implements exclusive mode for WASAPI only. Try the song's format, then the wider integers. */
+        /* miniaudio implements exclusive mode for WASAPI only. The widest format comes first: a song of fewer bits is the same in it, and what a
+         * lower volume or the equalizer makes of it is not rounded to 16 bits. */
         if (rate != 0) {
-            ma_format cands[4];
-            int n = 0;
-            cands[n++] = bl_pb_format_of(format);
-            ma_format rest[3] = {ma_format_s32, ma_format_s24, ma_format_s16};
-            for (int i = 0; i < 3; i++) {
-                int dup = 0;
-                for (int j = 0; j < n; j++) dup |= (cands[j] == rest[i]);
-                if (!dup) cands[n++] = rest[i];
-            }
-            for (int i = 0; i < n && !e->exclusive; i++) {
+            static const ma_format cands[3] = {ma_format_s32, ma_format_s24, ma_format_s16};
+            for (int i = 0; i < 3 && !e->exclusive; i++) {
                 ma_result tried = bl_pb_device_open(e, id, rate, cands[i], 1);
                 bl_pb_exclusive_last = (int32_t)tried;
                 if (tried == MA_SUCCESS) {
@@ -1137,7 +1120,7 @@ static ma_result bl_pb_file_open(bl_pb_growing *g, const uint8_t *path, size_t p
     return r;
 }
 
-/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_format_of. */
+/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_code_of. */
 int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, uint32_t *format) {
     bl_pb_growing g;
     ma_result r = bl_pb_file_open(&g, path, path_len);

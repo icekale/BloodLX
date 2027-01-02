@@ -1,7 +1,7 @@
 # playback
 
 BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.26 出声和解码，`vendor/miniaudio.h`
-是上游文件，只加了一个函数（标着“BloodLX change”，独占输出先按歌曲自己的格式询问设备），许可证为公有领域或 MIT-0，不需要署名。
+是上游文件，只加了一个函数（标着“BloodLX change”，独占输出先按要的格式询问设备），许可证为公有领域或 MIT-0，不需要署名。
 
 ## 结构
 
@@ -88,15 +88,16 @@ Blackman 窗 sinc，256 个相位的表，相邻两个相位之间线性插值�
 
 ## 输出模式（独占和共享）
 
-`Engine.open(exclusive, rate, format, output)` 打开声音输出。`output` 是 `outputs()` 列出的一个设备的 id，空的是系统默认设备。
+`Engine.open(exclusive, rate, output)` 打开声音输出。`output` 是 `outputs()` 列出的一个设备的 id，空的是系统默认设备。
 选了设备时只走列出它的那个系统接口（WASAPI、CoreAudio，Linux 上是 PulseAudio），不落到别的接口；设备不在就失败，不换设备。
 选中的设备被拔掉时，miniaudio 在 Windows 上 5 秒后才说停了，在 macOS 上一直不说，所以 `Engine.stopped` 也看设备多久没来要声音（0.5 秒）。
 
 - **共享**：设备按它自己的采样率运行，歌曲重采样到设备采样率（同之前）。
-- **独占（仅 Windows）**：按歌曲自己的采样率和位深打开 WASAPI 独占设备，歌曲不经过重采样，位对位输出。
-  `Engine.for_song(e, path)` 在采样率或位深不同时重开设备，切歌时会有一次设备重开的间隔，尚未测量。
+- **独占（仅 Windows）**：按歌曲自己的采样率打开 WASAPI 独占设备，歌曲不经过重采样。位深依次试 32、24、16 位，用设备接受的第一个：
+  位数少的歌在后面补零，值不变，音量 100%、均衡器全平时位对位输出；调了音量或均衡器时，结果不会被压回 16 位。
+  `Engine.for_song(e, path)` 只在采样率不同时重开设备，这时切歌有一次设备重开的间隔，尚未测量。
   只走 WASAPI，并核对设备真正在用的采样率和位深：DirectSound 的“独占”仍由 Windows 混音和转换，不算。
-  miniaudio 原本只用设备当前的默认格式，`vendor/miniaudio.h` 里标了“BloodLX change”的两处改为先问歌曲自己的格式；升级 miniaudio 时要带上。
+  miniaudio 原本只用设备当前的默认格式，`vendor/miniaudio.h` 里标了“BloodLX change”的两处改为先问要的格式；升级 miniaudio 时要带上。
   设备拒绝独占时（被占用、格式不支持）自动回退到共享，`Engine.fell_back` 为真，设置页会说明；下一首歌会再试一次。
   macOS 和 Linux 上 miniaudio 没有独占实现，请求独占也会回退（在这台 Linux 上已验证回退）。
 
