@@ -34,10 +34,12 @@ fn annotate_stream(info: StreamInfo, full_ms: u64, note: str) -> StreamInfo {
 }
 
 fn preview_note(c: Client, last_err: str) -> str {
-    let base = if creds_complete(c.app) {
-        "试听片段：应用签名凭证可能已过期，或账号对该曲目没有整曲权益"
+    let base = if !has_login_cookie(c.cookie) {
+        "试听片段：汽水未登录，匿名只拿到片段；请在 设置 › 账号 扫码登录（普通账户可登录，会员曲按账号权益）"
+    } else if !has_live_signer(c) {
+        "试听片段：已登录但缺 App 实时签名器（x-helios / x-medusa），请配置 signer_url 或 mssdk command"
     } else {
-        "试听片段：整曲需要应用签名（x-helios / x-medusa），请配置签名器或抓包凭证"
+        "试听片段：服务端只下发片段，当前账号对该曲无完整播放权益（或签名环境参数不符）"
     }
     if last_err.is_empty() { base } else { "$base（App 端点：$last_err）" }
 }
@@ -74,29 +76,30 @@ pub fn get_download_info(c: Client, track_id: str) -> StreamInfo needs { std.sys
     }
     let web_lossless = match web_info { .Some(i) => is_lossless_stream(i), .None => false }
     let should_pc = can_pc && (web.is_vip_track || web_short || web_info.is_none() || !web_lossless)
-    if web_info is .Some(i) {
-        if !web.is_vip_track && !web_short && quality_rank(i.quality, i.format, i.bitrate) >= 60 { should_pc = false }
-    }
     let last_err = ""
     if should_pc {
         match try fetch_pc_track(c, tid) {
             .Ok(pc) => {
                 let pms = if full_ms == 0 { pc.full_ms } else { full_ms }
-                if best_from_video_model_for(pc.video_model, c.quality, pms) is .Some(info) {
-                    let a = annotate_stream(info, pms, "")
-                    if !a.is_preview { return a }
-                    last_err = "soda pc track_v2 returned preview stream"
+                let pool: Vec<StreamInfo> = Vec.new()
+                match best_from_video_model_for(pc.video_model, c.quality, pms) {
+                    .Some(i) => pool.push(annotate_stream(i, pms, ""))
+                    .None => {}
                 }
                 if !pc.player_info_url.is_empty() {
                     match fetch_player_info_stream(c, pc.player_info_url, pms, c.quality) {
-                        .Some(info2) => {
-                            let a = annotate_stream(info2, pms, "")
-                            if !a.is_preview { return a }
-                            last_err = "soda pc track_v2 returned preview stream"
-                        }
+                        .Some(pi) => pool.push(annotate_stream(pi, pms, ""))
                         .None => {}
                     }
-                } else if last_err.is_empty() { last_err = "soda pc track_v2 missing player info url" }
+                }
+                match pick_stream(pool, c.quality, pms) {
+                    .Some(info) => {
+                        let a = annotate_stream(info, pms, "")
+                        if !a.is_preview { return a }
+                        last_err = "soda pc track_v2 returned preview stream"
+                    }
+                    .None => if last_err.is_empty() { last_err = "soda pc track_v2 missing player info url" }
+                }
             }
             .Err(e) => {
                 if is_signer_error(e) { fail e.clone() }
@@ -161,11 +164,25 @@ pub fn download_stream_watch(c: Client, info: StreamInfo, dest: str, cancel: std
     defer cleanup_download_parts(enc, tmp_dec, "${enc}.part")
     let _ = download_file_watch(info.url, enc, hs, 209715200, cancel, watch_id, on_progress)?
     let _ = decrypt_audio_file_watch(enc, tmp_dec, info.play_auth, cancel, watch_id, on_progress)?
-    let _ = try std.sys.Fs.remove(dest)
-    std.sys.Fs.rename(tmp_dec, dest) catch {
-        _ => fail Error.Http { message: "cannot publish decrypted audio file" }
+    let flac_tmp = "${tmp_dec}.flac"
+    let src_tmp = tmp_dec.clone()
+    let out_path = dest.clone()
+    let out_stream = info.clone()
+    if remux_mp4_flac_file(tmp_dec, flac_tmp) {
+        let _ = try std.sys.Fs.remove(tmp_dec)
+        src_tmp = flac_tmp.clone()
+        if out_path.ends_with(".m4a") { out_path = "${out_path[0..out_path.len() - 4].clone()}.flac" }
+        else if !out_path.ends_with(".flac") { out_path = "${out_path}.flac" }
+        out_stream.format = "flac"
     }
-    DownloadReport { path: dest.clone(), bytes: file_len_or_zero(dest), stream: info.clone() }
+    let _ = try std.sys.Fs.remove(out_path)
+    std.sys.Fs.rename(src_tmp, out_path) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(flac_tmp)
+            fail Error.Http { message: "cannot publish decrypted audio file" }
+        }
+    }
+    DownloadReport { path: out_path.clone(), bytes: file_len_or_zero(out_path), stream: out_stream.clone() }
 }
 
 pub fn download_track(c: Client, track_id: str, dest: str) -> DownloadReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {

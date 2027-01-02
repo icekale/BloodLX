@@ -119,3 +119,61 @@ test('signer-service refuses non-loopback bind without token', () => {
   })
   assert.equal(r.status, 2)
 })
+
+test('mssdk-bridge finds macOS .app bdms.node and exports aligned signer profile', async () => {
+  const { gzipSync } = await import('node:zlib')
+  const { bdmsPath, signerProfile, versionCodeOf } = await import('../mssdk-bridge.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mssdk-bridge-test-'))
+  try {
+    const appPath = path.join(tmp, 'apps', '汽水音乐.app')
+    const bdms = path.join(appPath, 'Contents', 'Resources', 'app.asar.unpacked', 'bdms.node')
+    fs.mkdirSync(path.dirname(bdms), { recursive: true })
+    fs.writeFileSync(bdms, 'fixture')
+    fs.writeFileSync(path.join(appPath, 'Contents', 'Info.plist'), '<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key>\n<string>2.1.0</string></dict></plist>')
+    const home = path.join(tmp, 'home')
+    const devDir = path.join(home, 'Library', 'Application Support', 'SodaMusic')
+    fs.mkdirSync(devDir, { recursive: true })
+    fs.writeFileSync(path.join(devDir, 'DeviceV1'), gzipSync(Buffer.from(JSON.stringify({ did: '3198906862155804', iid: '3198906862422044' }))))
+
+    assert.equal(bdmsPath({ QISHUI_CLIENT_DIR: appPath }, home), bdms)
+    const prof = signerProfile({ QISHUI_CLIENT_DIR: appPath }, home)
+    assert.equal(prof.ok, true)
+    assert.deepEqual(prof.profile, {
+      device_platform: 'mac', device_type: 'MacOS', version_name: '2.1.0', version_code: '20010000',
+      user_agent: 'LunaPC/2.1.0', device_id: '3198906862155804', iid: '3198906862422044',
+    })
+    assert.equal(versionCodeOf('3.3.0'), '30030000')
+
+    const winDir = path.join(tmp, 'win')
+    const winBdms = path.join(winDir, 'resources', 'app.asar.unpacked', 'bdms.node')
+    fs.mkdirSync(path.dirname(winBdms), { recursive: true })
+    fs.writeFileSync(winBdms, 'fixture')
+    assert.equal(bdmsPath({ QISHUI_CLIENT_DIR: winDir }, home), winBdms)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('mssdk-bridge finds Windows versioned install directory automatically', async () => {
+  const { bdmsPath, signerProfile } = await import('../mssdk-bridge.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mssdk-win-test-'))
+  try {
+    const localApp = path.join(tmp, 'LocalAppData')
+    const env = { LOCALAPPDATA: localApp }
+    for (const ver of ['3.3.0', '3.8.0']) {
+      const bdms = path.join(localApp, 'Programs', 'Soda Music', ver, 'resources', 'app.asar.unpacked', 'bdms.node')
+      fs.mkdirSync(path.dirname(bdms), { recursive: true })
+      fs.writeFileSync(bdms, 'fixture')
+    }
+    const expected = path.join(localApp, 'Programs', 'Soda Music', '3.8.0', 'resources', 'app.asar.unpacked', 'bdms.node')
+    assert.equal(bdmsPath(env, tmp), expected)
+    const prof = signerProfile(env, tmp)
+    assert.equal(prof.ok, true)
+    assert.equal(prof.profile.device_platform, 'windows')
+    assert.equal(prof.profile.device_type, 'Windows')
+    assert.equal(prof.profile.version_name, '3.8.0')
+    assert.equal(prof.profile.version_code, '30080000')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

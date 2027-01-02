@@ -73,10 +73,18 @@ pub struct AppCredentials {
     pub x_helios: str = ""
     pub x_medusa: str = ""
     pub user_agent: str = ""
+    /// Signer runtime platform ("mac"/"windows"), "" follows this machine's OS.
+    pub device_platform: str = ""
+    pub device_type: str = ""
+    pub version_name: str = ""
+    pub version_code: str = ""
 }
 
 pub fn creds_normalized(c: AppCredentials) -> AppCredentials {
-    AppCredentials { device_id: c.device_id.trim(), iid: c.iid.trim(), fp: c.fp.trim(), x_helios: c.x_helios.trim(), x_medusa: c.x_medusa.trim(), user_agent: c.user_agent.trim() }
+    AppCredentials {
+        device_id: c.device_id.trim(), iid: c.iid.trim(), fp: c.fp.trim(), x_helios: c.x_helios.trim(), x_medusa: c.x_medusa.trim(), user_agent: c.user_agent.trim(),
+        device_platform: c.device_platform.trim(), device_type: c.device_type.trim(), version_name: c.version_name.trim(), version_code: c.version_code.trim(),
+    }
 }
 
 pub fn creds_complete(c: AppCredentials) -> bool {
@@ -88,7 +96,9 @@ pub fn creds_fp(c: AppCredentials) -> str {
 }
 
 pub fn creds_ua(c: AppCredentials) -> str {
-    if c.user_agent.trim().is_empty() { PC_USER_AGENT } else { c.user_agent.trim() }
+    if !c.user_agent.trim().is_empty() { return c.user_agent.trim() }
+    if !c.version_name.trim().is_empty() { return "LunaPC/${c.version_name.trim()}" }
+    PC_USER_AGENT
 }
 
 /// Reads aliases used in captures and config files (snake_case, camelCase and HTTP header spelling).
@@ -101,11 +111,15 @@ pub fn app_credentials_of(raw: str) -> AppCredentials fails { Error } {
         x_helios: first_str(v, ["x_helios", "xHelios", "X-Helios", "helios"]),
         x_medusa: first_str(v, ["x_medusa", "xMedusa", "X-Medusa", "medusa"]),
         user_agent: first_str(v, ["user_agent", "userAgent", "ua"]),
+        device_platform: first_str(v, ["device_platform", "devicePlatform"]),
+        device_type: first_str(v, ["device_type", "deviceType"]),
+        version_name: first_str(v, ["version_name", "versionName"]),
+        version_code: first_str(v, ["version_code", "versionCode"]),
     })
 }
 
 pub fn app_credentials_json(c: AppCredentials) -> str {
-    "{\"device_id\":${q(c.device_id)},\"iid\":${q(c.iid)},\"fp\":${q(c.fp)},\"x_helios\":${q(c.x_helios)},\"x_medusa\":${q(c.x_medusa)},\"user_agent\":${q(c.user_agent)}}"
+    "{\"device_id\":${q(c.device_id)},\"iid\":${q(c.iid)},\"fp\":${q(c.fp)},\"x_helios\":${q(c.x_helios)},\"x_medusa\":${q(c.x_medusa)},\"user_agent\":${q(c.user_agent)},\"device_platform\":${q(c.device_platform)},\"device_type\":${q(c.device_type)},\"version_name\":${q(c.version_name)},\"version_code\":${q(c.version_code)}}"
 }
 
 /// One client session. `signer_url` is HttpSignature; `command` + newline-separated `command_args` is CommandSignature;
@@ -468,18 +482,54 @@ pub fn md5_upper(bytes: [u8]) -> str { std.enc.hex_str_in(std.crypto.md5(bytes),
 
 // ---------- PC App parameters and request shapes ----------
 
+/// Platform of the client that signs the request: macOS bdms.node only signs requests declaring device_platform=mac.
+pub fn pc_device_platform(c: AppCredentials) -> str {
+    let p = std.text.lower(c.device_platform.trim())
+    if p == "mac" || p == "macos" || p == "darwin" { return "mac" }
+    if p == "windows" || p == "win" || p == "win32" { return "windows" }
+    if std.os.target() is .MacOs { "mac" } else { "windows" }
+}
+
+fn pc_device_type(c: AppCredentials, platform: str) -> str {
+    if !c.device_type.trim().is_empty() { return c.device_type.trim() }
+    if platform == "mac" { "MacOS" } else { "Windows" }
+}
+
+fn version_code_of(ver: str) -> str {
+    let ps = ver.split(".")
+    if ps.len() < 2 { return "" }
+    let a = std.num.parse_u64(ps[0]) ?? 0
+    let b = std.num.parse_u64(ps[1]) ?? 0
+    let c = if ps.len() >= 3 { std.num.parse_u64(ps[2]) ?? 0 } else { 0u64 }
+    "${a * 10_000_000u64 + b * 10_000u64 + c * 100u64}"
+}
+
+pub fn pc_version_name(c: AppCredentials, default_ver: str) -> str {
+    if c.version_name.trim().is_empty() { default_ver } else { c.version_name.trim() }
+}
+
+pub fn pc_version_code(c: AppCredentials, ver: str, default_code: str) -> str {
+    if !c.version_code.trim().is_empty() { return c.version_code.trim() }
+    let v = version_code_of(ver)
+    if v.is_empty() { default_code } else { v }
+}
+
 pub fn pc_app_params(c: Client, now_ms: i64) -> Vec<(str, str)> {
     let did: str = if c.app.device_id.trim().is_empty() { "$now_ms" } else { c.app.device_id.trim() }
     let iid: str = if c.app.iid.trim().is_empty() { "${now_ms + 1}" } else { c.app.iid.trim() }
     let fp: str = creds_fp(c.app)
-    [
+    let plat = pc_device_platform(c.app)
+    let ver = pc_version_name(c.app, "3.3.0")
+    let out: Vec<(str, str)> = [
         ("aid", "386088"), ("app_name", "luna_pc"), ("region", "cn"), ("geo_region", "cn"),
         ("os_region", "cn"), ("sim_region", ""), ("device_id", did.clone()), ("cdid", ""), ("iid", iid),
-        ("version_name", "3.3.0"), ("version_code", "30030000"), ("channel", "official"),
+        ("version_name", ver.clone()), ("version_code", pc_version_code(c.app, ver, "30030000")), ("channel", "official"),
         ("build_mode", "master"), ("network_carrier", ""), ("ac", "wifi"), ("tz_name", "Asia/Shanghai"),
-        ("resolution", ""), ("device_platform", "windows"), ("device_type", "Windows"),
-        ("os_version", "Windows 11"), ("fp", if fp.is_empty() { did } else { fp }),
+        ("resolution", ""), ("device_platform", plat.clone()), ("device_type", pc_device_type(c.app, plat)),
+        ("fp", if fp.is_empty() { did } else { fp }),
     ].to_vec()
+    if plat == "windows" { out.push(("os_version", "Windows 11")) }
+    out
 }
 
 pub fn pc_url(c: Client, path: str, extra: [(str, str)], now_ms: i64) -> str {

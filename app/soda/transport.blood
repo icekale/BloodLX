@@ -239,10 +239,27 @@ pub fn download_file_watch(url: str, dest: str, headers: [Header], max_bytes: i6
 /// Runs an external command with `IoChild`: writes all stdin (BrokenPipe-safe), closes stdin,
 /// drains/waits with timeout and cancellation, aborting the whole process group on failure.
 pub fn command_call(program: str, args: [str], input: str, timeout_ms: i64, cancel: std.sync.Channel<u64>, watch_id: u64) -> CommandReply needs { std.sys.Process } {
+    command_call_inner(program, args, input, timeout_ms, cancel, watch_id, [])
+}
+
+/// CommandSignature spawn with a fixed minimal environment including ELECTRON_RUN_AS_NODE=1:
+/// lets an official Soda Electron binary run our inline signer JS without reading Env inside a worker.
+pub fn command_call_node_env(program: str, args: [str], input: str, timeout_ms: i64) -> CommandReply needs { std.sys.Process } {
+    let cancel: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer cancel.release()
+    command_call_inner(program, args, input, timeout_ms, cancel, 0, ["ELECTRON_RUN_AS_NODE=1", "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "SystemRoot=C:\\Windows"])
+}
+
+fn command_call_inner(program: str, args: [str], input: str, timeout_ms: i64, cancel: std.sync.Channel<u64>, watch_id: u64, child_env: [str]) -> CommandReply needs { std.sys.Process } {
     let timeout = if timeout_ms > 0 { timeout_ms } else { 5000 }
     if program.trim().is_empty() { return CommandReply { error: "command program is empty", timeout_ms: timeout } }
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a.clone()) }
+    if !child_env.is_empty() {
+        let envs: Vec<str> = Vec.new()
+        for e in child_env { envs.push(e.clone()) }
+        cmd.env = .Some(envs)
+    }
     let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
     match spawned {
         .Err(e) => CommandReply { error: "cannot start command: $e", timeout_ms: timeout }

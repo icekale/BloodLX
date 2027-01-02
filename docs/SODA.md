@@ -42,6 +42,7 @@ BloodLX 的汽水支持分三层：
 ./out/soda-cli config set quality lossless            # best|hires|lossless|dolby|highest|medium|low
 ./out/soda-cli config set signer_url https://…/sign   # HttpSignature（HTTPS；仅回环允许 http://）
 ./out/soda-cli config set signer_token TOKEN
+./out/soda-cli import-signer                          # 自动探测官方客户端 bdms.node/DeviceV1/版本并写入对齐的 command+profile
 ./out/soda-cli config set command node
 ./out/soda-cli config set command_args /abs/path/tools/qishui-signer/mssdk-bridge.mjs
 ./out/soda-cli config set browser_url http://127.0.0.1:8799/request
@@ -72,6 +73,11 @@ BloodLX 的汽水支持分三层：
 - `mssdk-bridge.mjs` 从用户本机汽水客户端安装加载官方 `bdms.node`，实现 CommandSignature；`signer-service.mjs`
   提供带 Bearer 鉴权的 HTTP `/sign`（默认只监听 `127.0.0.1:8899`；本机端口冲突时用 `PORT=18999` 改端口）。
 - 有登录 Cookie **或**实时签名器（mssdk/HttpSignature）即可尝试 App 级 PC `track_v2`；服务端对非会员曲目若只下发试听片段则仍拿不到整曲，服务端另有权益要求时以 Cookie 账号权益为准。过期凭证/试听片段会被标记为试听并拒绝整曲缓存。实测（2027-01-02，伪造 Cookie、无签名）：`track_v2` 回 200 空包体，而 `/luna/pc/me`、最近播放、收藏不需要签名、会直接判断登录是否有效。所以只扫码登录、不配签名器，多半仍拿不到会员整曲。
+  自动探测兼容 Windows `resources/...` 与 macOS `.app/Contents/Resources/...` 布局，并支持 `--profile` 导出本机客户端平台/版本/`DeviceV1` 里的 `did`/`iid`。
+- **内置纯 Blood 本地签名（默认自动接入，零外部依赖）**：BloodLX 主线程在首次 `soda_live_tick` 会自动探测本机安装的官方汽水客户端（macOS 的 `.app`、Windows 的 `%LOCALAPPDATA%\\Programs\\Soda Music` 及其版本子目录），读取其版本号并在 `soda.json` 写入指向官方客户端 Electron 二进制的 `command` 与内嵌 `-e` 胶水脚本（字符串常量内嵌在 `app/soda/local_signer.blood` 源码里）。调用时用纯 Blood 子进程接口传 `ELECTRON_RUN_AS_NODE=1` 启动官方客户端自带的 Node 模式加载 `bdms.node`，**不需要用户安装 Node.js、不需要外置 `.mjs` 或 `.ps1` 脚本**。worker 线程只读配置文件不碰环境变量。若 `soda.json` 已显式配置了 `command` / `command_args` / `signer_url` 或抓包签名凭证，则尊重用户配置不覆盖。
+- **签名运行环境与请求参数必须对齐**：`bdms.node` 是 macOS 原生库时，`pc_app_params` / `pc_search_url` 必须声明 `device_platform=mac`（`device_type=MacOS`）；若写死 `windows`，服务端会返回 `HTTP 200 + 0 字节` 空 body（与 `device_id` 是否预先注册无关，实测矩阵验证）。默认跟随本机 OS，`config set device_platform windows` 可显式指定远端 Windows 签名器平台；`import-signer` 会把 node 绝对路径（Finder 启动 app 时 PATH 不含 Homebrew）和匹配 profile 写进 `soda.json`（不改动已保存的 Cookie）。
+- **无损流容器**：汽水无损档是 MP4 封装的 FLAC（`fLaC`/`dfLa`），而 BloodLX 对 `ftyp` MP4 头走自研 AAC 解码路径；`download_stream_watch` 在 CENC 解密后用纯 Blood 把原始 FLAC 元数据和帧原样拆封装为 `.flac`（不重编码），供 BloodLX 原生 FLAC 解码器直接播放。未登录只拿到试听片段时，报错会明确提示「汽水未登录」并指向 设置 › 账号 扫码登录，而不是笼统要求配置签名器。
+- 有登录 Cookie **或**实时签名器（mssdk/HttpSignature）即可尝试 App 级 PC `track_v2`；服务端对非会员曲目若只下发试听片段则仍拿不到整曲，服务端另有权益要求时以 Cookie 账号权益为准。过期凭证/试听片段会被标记为试听并拒绝整曲缓存。
 
 ## 构建
 
