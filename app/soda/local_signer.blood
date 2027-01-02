@@ -12,7 +12,7 @@ pub struct LocalSignerInfo {
     pub device_type: str = "Windows"
 }
 
-const GLUE_PREFIX: str = "const fs=require('fs'),req=JSON.parse(fs.readFileSync(0,'utf8')),m=require("
+const GLUE_PREFIX: str = "const __bloodlx_soda_local=1,fs=require('fs'),req=JSON.parse(fs.readFileSync(0,'utf8')),m=require("
 const GLUE_SUFFIX: str = ");const u=new URL(String(req.url||''));const did=u.searchParams.get('device_id')||u.searchParams.get('fp')||u.searchParams.get('did')||req.device_id||'';m.init({deviceId:String(did)});const sep=String.fromCharCode(13,10),ls=[];for(const k in req.headers){if(req.headers[k]!=null){ls.push(String(k),String(req.headers[k]));}}const raw=String(m.generateHttpSignatureHeaders(String(req.url||''),ls.join(sep))||'');const a=raw.split(sep).filter(Boolean),o={};for(let i=0;i+1<a.length;i+=2){o[a[i]]=a[i+1];}const he=o['X-Helios']||o['x-helios'],me=o['X-Medusa']||o['x-medusa'];if(he&&me){process.stdout.write(JSON.stringify({headers:{'X-Helios':he,'X-Medusa':me}}));}else{process.stderr.write('incomplete signature');process.exitCode=1;}"
 
 pub fn inline_sign_script(bdms_path: str) -> str {
@@ -130,17 +130,18 @@ pub fn find_official_client() -> LocalSignerInfo needs { std.sys.Fs, std.sys.Env
     }
     let la = std.sys.Env.var("LOCALAPPDATA") ?? ""
     let pf = std.sys.Env.var("ProgramFiles") ?? ""
+    let best = LocalSignerInfo {}
     for base in [std.path.join(la, "Programs/Soda Music"), std.path.join(la, "Programs/汽水音乐"), std.path.join(pf, "Soda Music")] {
         let direct = win_client_in_dir(base)
-        if direct.ok { return direct }
+        if direct.ok && (!best.ok || ver_gt(direct.version_name, best.version_name)) { best = direct }
         for sub in local_dir_names(base) {
             if is_ver_name(sub) {
                 let r = win_client_in_dir(std.path.join(base, sub))
-                if r.ok { return r }
+                if r.ok && (!best.ok || ver_gt(r.version_name, best.version_name)) { best = r }
             }
         }
     }
-    LocalSignerInfo {}
+    best
 }
 
 fn hex_digits(h: str, count: u64) -> str {
@@ -157,12 +158,34 @@ fn hex_digits(h: str, count: u64) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// If `c` has no explicit signer configured, wires the installed official Soda client's own Electron runtime
-/// as a local CommandSignature backend (pure Blood orchestration) and persists it to `save_path`.
-pub fn ensure_local_signer(c: Client, save_path: str) -> Client needs { std.sys.Fs, std.sys.Env } {
-    if !c.command.trim().is_empty() || !c.signer_url.trim().is_empty() || !c.command_args.trim().is_empty() || creds_complete(c.app) {
-        return c.clone()
+fn ver_part(v: str, idx: u64) -> u64 {
+    let ps = v.split(".")
+    if idx >= ps.len() { return 0 }
+    std.num.parse_u64(ps[idx]) ?? 0
+}
+
+pub fn ver_gt(a: str, b: str) -> bool {
+    for i in 0..3u64 {
+        let pa = ver_part(a, i)
+        let pb = ver_part(b, i)
+        if pa != pb { return pa > pb }
     }
+    false
+}
+
+/// True for configs written by this built-in local signer (including the pre-marker format from PR #99 builds).
+pub fn is_managed_signer(c: Client) -> bool {
+    let ca = c.command_args
+    if ca.contains("__bloodlx_soda_local") { return true }
+    ca.starts_with("-e\nconst fs=require('fs')") && ca.contains("generateHttpSignatureHeaders") && ca.contains("incomplete signature")
+}
+
+/// Keeps explicit user signer configs untouched; for built-in local signer configs (or empty configs), re-resolves
+/// the highest installed official client on every call so client self-updates that replace versioned dirs don't break paths.
+pub fn ensure_local_signer(c: Client, save_path: str) -> Client needs { std.sys.Fs, std.sys.Env } {
+    let managed = is_managed_signer(c)
+    if !c.signer_url.trim().is_empty() || creds_complete(c.app) { return c.clone() }
+    if (!c.command.trim().is_empty() || !c.command_args.trim().is_empty()) && !managed { return c.clone() }
     let oc = find_official_client()
     if !oc.ok { return c.clone() }
     let out = c.clone()
@@ -178,12 +201,13 @@ pub fn ensure_local_signer(c: Client, save_path: str) -> Client needs { std.sys.
     out.app.x_helios = ""
     out.app.x_medusa = ""
     if out.app.device_id.trim().is_empty() {
-        let seed = std.bytes.of_str("local-signer|${out.command}|${oc.version_name}")
+        let seed = std.bytes.of_str("local-signer|${out.app.device_platform}|${out.command}")
         let h = std.text.lower(md5_upper(seed))
         out.app.device_id = hex_digits(h, 16)
         out.app.iid = hex_digits(h[8..h.len()].clone(), 16)
         out.app.fp = out.app.device_id.clone()
     }
-    if !save_path.trim().is_empty() { let _ = client_save(save_path, out.clone()) }
+    let changed = out.command != c.command || out.command_args != c.command_args || out.app.version_name != c.app.version_name
+    if !save_path.trim().is_empty() && changed { let _ = client_save(save_path, out.clone()) }
     out
 }
