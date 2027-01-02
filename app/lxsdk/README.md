@@ -2,8 +2,9 @@
 
 LX Music's platform search and lyrics, for BloodLX. Two parts:
 
-- `native/`: a C host (QuickJS-ng 0.19.0) that runs the SDK bundle. It provides the `lx` global object, timers, HTTP through
-  the system curl (`lx.request`), crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and background requests
+- `native/`: a C host (QuickJS-ng 0.19.0) that runs the SDK bundle. It provides the `lx` global object, timers, HTTP
+  (`lx.request`) over connections that stay open for the next request (`lx_http.c`: the system's libcurl, or WinHTTP on Windows) and through the
+  system curl for what they leave to it, crypto (MD5, SHA-1, AES ECB and CBC, random bytes), inflate, and background requests
   on three lines, one at a time on each (`lx_sdk_start`, `lx_sdk_poll`, `lx_sdk_take`; `lx_fetched` says how far a download on the first line is). Beside them, one
   curl can download a batch of pictures into a folder (`lx_pics_start`, `lx_pics_poll`, `lx_pics_stop`), and one each the song that plays
   and the one that is saved (`lx_song_start`, `lx_song_poll`, `lx_song_whole`, `lx_song_end`; `lx_songs_on` says how many still run).
@@ -40,6 +41,7 @@ The first page is 1, and a page past the last one is an empty list.
 app/lxsdk/build-quickjs.sh                          # QuickJS into vendor/ (cmake and a C compiler)
 LX_SRC=/path/to/lx-music-desktop app/lxsdk/sdk/build.sh   # regenerates resources/ and native/lx_sdk_bundle.c
 blood test app/lxsdk
+(cd app/lxsdk && python3 -I test/http_check.py /tmp/http_tool)   # requests beside those of curl; the first lines of the file say how to build the tool
 node app/lxsdk/test/pages_check.mjs                 # our QQ pages, hot words, suggestions and Kuwo's lyric on cut answers, without a network
 ```
 
