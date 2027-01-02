@@ -158,11 +158,19 @@ pub fn soda_play_worker(asks: std.sync.Channel<SodaPlayReq>, cancel: std.sync.Ch
     }
 }
 
-pub fn soda_misc_worker(asks: std.sync.Channel<SodaMiscReq>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+pub fn soda_misc_worker(asks: std.sync.Channel<SodaMiscReq>, got: std.sync.Channel<SodaReply>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     loop {
         let req = asks.recv() catch { _ => return }
         if req.stop { return }
         let c = soda.client_load_file(req.cfg)
+        if req.op == "account" {
+            let who: Result<str, soda.Error> = try soda.account_name(c)
+            let _ = got.try_send(match who {
+                .Ok(name) => SodaReply { kind: "account", ok: true, text: name }
+                .Err(e) => SodaReply { kind: "account", message: soda.err_text(e) }
+            })
+            continue
+        }
         let doc: Option<std.json.Value> = try std.json.Value.parse(req.body)
         let media_id = match doc {
             .Some(v) => sb_str(v, "track_id")
@@ -173,14 +181,14 @@ pub fn soda_misc_worker(asks: std.sync.Channel<SodaMiscReq>) needs { std.sys.Pro
         // Without a login Soda is told of no play: nobody's list would show it, and it would come from a made-up device.
         if c.cookie.trim().is_empty() { continue }
         if req.op == "play_report" {
-            match try soda.append_recently_played_media(c, media) {
-                .Ok(_) => {}
-                .Err(_) => {}
+            let told: Result<(), soda.Error> = try {
+                let _ = soda.check_api(soda.append_recently_played_media(c, media)?, "soda recently played")?
+                let _ = soda.check_api(soda.report_play_action(c, soda.PlayAction.track(media_id))?, "soda play action")?
             }
-            match try soda.report_play_action(c, soda.PlayAction.track(media_id)) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
+            let _ = got.try_send(match told {
+                .Ok(_) => SodaReply { kind: "report", ok: true, text: media_id }
+                .Err(e) => SodaReply { kind: "report", text: media_id, message: soda.err_text(e) }
+            })
         } else if req.op == "collect" {
             match try soda.collect_media(c, media) {
                 .Ok(_) => {}
@@ -261,7 +269,7 @@ pub fn soda_bridge_poll_play(mut s: State) -> bool needs { lxsdk.Native, playbac
         done = if msg.cancelled {
             play_done(mut s, "")
         } else if msg.ok {
-            if s.play_hit is .Some(song) && !s.saving && !s.ahead.runs && !s.checking { s.soda_reports.push(song.songmid.clone()) }
+            if s.play_hit is .Some(song) && !s.saving && !s.checking { let _ = s.soda_gave.insert(song.songmid.clone()) }
             if msg.kind == "link" { fetch_link(mut s, msg.text) } else { add_and_play(mut s, msg.path.clone()) }
         } else {
             let why = if msg.message.is_empty() { "没有拿到汽水整曲（检查 Cookie 和签名器配置）" } else { msg.message.clone() }
@@ -273,6 +281,23 @@ pub fn soda_bridge_poll_play(mut s: State) -> bool needs { lxsdk.Native, playbac
 
 fn sb_send_misc(misc: std.sync.Channel<SodaMiscReq>, op: str, body: str) needs { std.sys.Env } {
     let _ = misc.try_send(SodaMiscReq { op: op.clone(), body: body.clone(), cfg: sb_cfg_file(), stop: false })
+}
+
+/// What Soda said of the login: whose it is, or whether it took a play. The page shows a login that Soda does not take, and the log has every answer, without the name.
+priv fn soda_account_said(mut s: State, msg: SodaReply) {
+    // The log leaves out what follows an equals sign, and Soda's number for what went wrong is wanted there.
+    let why = msg.message.replace("code=", "")
+    let shows = s.prefs.soda_qr.has_cookie && !soda_qr_running(s.prefs.soda_qr.phase)
+    if msg.kind == "report" {
+        log_line(mut s, if msg.ok { t(s.lang, "qs:${msg.text} 已记到汽水账号的最近播放", "qs:${msg.text} is in the Soda account's recent plays") } else { t(s.lang, "qs:${msg.text} 没能记到汽水账号：$why", "qs:${msg.text} did not get into the Soda account: $why") })
+        if msg.ok || !shows || !why.contains("1000016") { return }
+    } else {
+        log_line(mut s, if msg.ok { t(s.lang, "汽水认得保存的登录", "Soda takes the saved login") } else { t(s.lang, "汽水登录没有确认：$why", "Soda did not confirm the sign-in: $why") })
+        if !shows { return }
+    }
+    s.prefs.soda_qr.status = if msg.ok { t(s.lang, "已登录：${msg.text}", "Signed in as ${msg.text}") }
+        else if why.contains("1000016") { t(s.lang, "汽水不认保存的登录了，请重新扫码", "Soda no longer takes the saved login. Scan again") }
+        else { t(s.lang, "登录没有确认：$why", "The sign-in is not confirmed: $why") }
 }
 
 /// UI-loop pump, called inside main's lexical `provide` scopes. Channels are borrowed handles.
@@ -323,11 +348,19 @@ pub fn soda_live_tick(mut s: State, p_asks: std.sync.Channel<SodaPlayReq>, p_can
     // So do the replies for the song on its way: poll_reply takes them, as what starts a song has to run with a message (answer), which sets its clock.
     loop {
         match p_got.try_recv() {
-            .Ok(msg) => if msg.id == s.soda_play_id && s.job == SODA_PLAY_JOB { s.soda_came.push(msg) } else { drop_reply(msg) }
+            .Ok(msg) => if msg.kind == "account" || msg.kind == "report" {
+                soda_account_said(mut s, msg)
+                changed = true
+            } else if msg.id == s.soda_play_id && s.job == SODA_PLAY_JOB { s.soda_came.push(msg) } else { drop_reply(msg) }
             .Err(_) => break
         }
     }
 
+    // Whose the saved login is, asked once the account's page shows.
+    if s.prefs.tab == .SodaAccount && s.prefs.soda_qr.has_cookie && !s.prefs.soda_qr.asked && !soda_qr_running(s.prefs.soda_qr.phase) {
+        s.prefs.soda_qr.asked = true
+        sb_send_misc(misc, "account", "")
+    }
     if !s.soda_reports.is_empty() {
         let ids = s.soda_reports.clone()
         s.soda_reports = Vec.new()
@@ -533,7 +566,10 @@ pub fn soda_qr_absorb(mut s: State, ev: SodaQrEvent) -> bool {
             else if ev.message.is_empty() { ev.phase.clone() } else { ev.message.clone() }
         s.prefs.soda_qr.phase = ph.clone()
         s.prefs.soda_qr.status = msg.clone()
-        if ph == "success" { s.prefs.soda_qr.has_cookie = true }
+        if ph == "success" {
+            s.prefs.soda_qr.has_cookie = true
+            s.prefs.soda_qr.asked = false
+        }
         if ph == "verify" {
             s.prefs.soda_qr.ask = ev.ask.clone()
             s.prefs.soda_qr.code = ""

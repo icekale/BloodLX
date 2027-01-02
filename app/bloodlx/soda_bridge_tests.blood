@@ -121,7 +121,7 @@ test "soda_stop_workers lets all three idle workers join cleanly inside a tasks 
             defer misc.release()
             let pw = fork { provide { std.sys.Host } { soda_play_worker(p_asks, p_cancel, p_got) } }
             let sw = fork { provide { std.sys.Host } { soda_search_worker(s_asks, s_cancel, s_got) } }
-            let mw = fork { provide { std.sys.Host } { soda_misc_worker(misc) } }
+            let mw = fork { provide { std.sys.Host } { soda_misc_worker(misc, p_got) } }
             let t0 = std.perf.now_ns()
             soda_stop_workers(p_asks, p_cancel, s_asks, s_cancel, misc)
             pw.join_ok()
@@ -196,7 +196,9 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         let _ = p_got.try_send(SodaReply { kind: "play", id: s.soda_play_id, ok: true, path: file })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
         assert s.job == SODA_PLAY_JOB && !s.playing
-        assert poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
+        assert s.soda_reports.is_empty() && poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
+        // Its play is told once, and only once it plays: a song fetched ahead may never do.
+        assert s.soda_reports == ["12345"] && s.soda_gave.is_empty()
         finish(mut s)
 
         // A file that is not encrypted is fetched as the other platforms' are, which plays it while it comes. Nothing listens on port 9.
@@ -204,7 +206,7 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         assert begin_soda(mut s, song_of_track(heard))
         let _ = p_got.try_send(SodaReply { kind: "link", id: s.soda_play_id, ok: true, text: "http://127.0.0.1:9/a.m4a" })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
-        assert !poll_reply(mut s) && s.job == 10 && s.soda_play_id == 0 && s.soda_reports == ["12345"]
+        assert !poll_reply(mut s) && s.job == 10 && s.soda_play_id == 0 && s.soda_reports.is_empty() && s.soda_gave.contains("12345")
         tidy_up(mut s)
     }
 }
@@ -222,9 +224,56 @@ test "a play is told to Soda only from a login, never from someone who has none"
             defer asks.release()
             let _ = asks.try_send(SodaMiscReq { op: "play_report", body: "{\"track_id\":\"12345\"}", cfg: cfg.clone() })
             let _ = asks.try_send(SodaMiscReq { stop: true })
-            soda_misc_worker(asks)
+            let got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+            defer got.release()
+            soda_misc_worker(asks, got)
             assert (std.sys.Fs.exists(mark) ?? false) == !cookie.is_empty()
+            // What became of it is told, as the log has to say it.
+            assert (got.try_recv() is .Ok(r) && r.kind == "report" && r.text == "12345" && !r.ok && !r.message.is_empty()) == !cookie.is_empty()
         }
+    }
+}
+
+test "the account page says whose the saved login is, and when Soda no longer takes it" {
+    provide { lxsdk.Native, playback.Native, std.sys.Host } {
+        let p_asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
+        defer p_asks.release()
+        let (p_cancel, s_cancel): (std.sync.Channel<u64>, std.sync.Channel<u64>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
+        defer p_cancel.release()
+        defer s_cancel.release()
+        let (p_got, s_got): (std.sync.Channel<SodaReply>, std.sync.Channel<SodaReply>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
+        defer p_got.release()
+        defer s_got.release()
+        let s_asks: std.sync.Channel<SodaSearchReq> = std.sync.Channel.unbounded()
+        defer s_asks.release()
+        let misc: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+        defer misc.release()
+        let s = State {}
+        s.prefs.soda_qr.has_cookie = true
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert misc.try_recv() is .Err(_)
+        // It is asked once, when the page shows.
+        s.prefs.tab = .SodaAccount
+        for _ in 0..2 { let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc) }
+        assert misc.try_recv() is .Ok(r) && r.op == "account" && misc.try_recv() is .Err(_)
+        let gone = soda.err_text(soda.Error.Api { code: 1000016, message: "登录状态已失效，请重新登录" })
+        for (said, shows, logs) in [
+            (SodaReply { kind: "account", ok: true, text: "小明" }, "已登录：小明", "汽水认得保存的登录"),
+            (SodaReply { kind: "report", ok: true, text: "42" }, "已登录：小明", "qs:42 已记到"),
+            (SodaReply { kind: "report", text: "42", message: "no net" }, "已登录：小明", "qs:42 没能记到汽水账号：no net"),
+            (SodaReply { kind: "report", text: "42", message: gone.clone() }, "汽水不认保存的登录了，请重新扫码", "1000016"),
+        ] {
+            s.log.lines = Vec.new()
+            let _ = p_got.try_send(said.clone())
+            assert soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+            assert s.prefs.soda_qr.status == shows && s.log.lines.len() == 1 && s.log.lines[0].contains(logs) && !s.log.lines[0].contains("小明")
+        }
+        // An answer that comes after the user signed out changes nothing on the page.
+        s.prefs.soda_qr.has_cookie = false
+        s.prefs.soda_qr.status = "已退出登录"
+        let _ = p_got.try_send(SodaReply { kind: "account", ok: true, text: "小明" })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.prefs.soda_qr.status == "已退出登录"
     }
 }
 
