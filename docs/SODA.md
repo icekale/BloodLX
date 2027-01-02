@@ -27,7 +27,7 @@ BloodLX 的汽水支持分三层：
    - 汽水播放/下载（`begin_soda`）：投递 `SodaPlayReq`，播放 worker 取整曲/无损流。没有 `play_auth` 的地址交给 `fetch_link`，和其他平台一样边下边播；有 `play_auth` 的先整首下完再播：`download_stream_watch` 下载（curl `-o`，`IoChild.wait_within` 检查取消并周期性回传已下字节），`play_auth` 流再由纯 Blood CENC 解密（每 64 个样本回传进度/检查取消），完成后交 `add_and_play`；失败照原逻辑切换下一个音源（含 `find_copy`）。
    - 播放成功把 track id 放入 `soda_reports`，主循环投递给杂项 worker 做最近播放/播放计数上报（没有登录 Cookie 时不上报）；杂项 worker 也支持 collect/uncollect 请求。
    - UI 取消/切歌：`play_runs` 把 job 31 视为播放任务，`leave_play` 清空 `play_hit` 后主循环立即发取消消息、清掉 job 并回收；worker 在 curl/解密轮询中 20–50ms 内 aborted 进程组/停止解密并清理 `.part`/临时文件。
-   - **设置 › 账号（汽水音乐）**：设置页「账号」标签内可直接扫码登录（纯 Blood Passport `get_qrcode`/`check_qrconnect` worker 轮询、二维码显示、取消/重扫/过期提示），确认后自动把 Cookie 保存到 `<配置目录>/soda.json`（0600）；Cookie 不进 UI State，后台任务每次重读该文件立即生效。密码登录与歌单双向管理面板尚未接 UI。
+   - **设置 › 账号（汽水音乐）**：设置页「账号」标签内可直接扫码登录（纯 Blood Passport `get_qrcode`/`check_qrconnect` worker 轮询、二维码显示、取消/重扫/过期提示），确认后自动把 Cookie 保存到 `<配置目录>/soda.json`（0600）；Cookie 不进 UI State，后台任务每次重读该文件立即生效。「退出登录」只清掉该文件里的 Cookie（签名器等设置保留），不通知汽水的服务器；页面上写明登录后会上报播放。密码登录与歌单双向管理面板尚未接 UI。
    - 纯 Blood CLI `tools/soda-cli` 是独立的可选命令行工具（`blood build soda_cli.main -o out/soda-cli`），BloodLX 运行不再需要它。
 
 ## 配置

@@ -437,6 +437,8 @@ pub fn soda_qr_worker(asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channe
                 .Ok(p) => {
                     let reply = p.0
                     state = p.1
+                    // Cancelled while the answer was on its way: a login that came with it is not kept.
+                    if soda.cancel_wanted(cancel, id) { break }
                     if reply.status is .Waiting {
                         let _ = got.try_send(SodaQrEvent { id, kind: "status", phase: "waiting", message: sb_qr_msg(false, reply.clone()) })
                     } else if reply.status is .Scanned {
@@ -504,6 +506,17 @@ pub fn soda_qr_absorb(mut s: State, ev: SodaQrEvent) -> bool {
     false
 }
 
+/// Signs out: takes the saved login out of `cfg` and leaves what else stands there.
+pub fn soda_forget(mut s: State, cfg: str) needs { std.sys.Fs } {
+    s.prefs.soda_qr.forget = false
+    if soda.update_cookie(cfg, "") {
+        s.prefs.soda_qr.has_cookie = false
+        s.prefs.soda_qr.status = t(s.lang, "已退出登录", "Signed out")
+    } else {
+        s.prefs.soda_qr.status = t(s.lang, "没能退出登录：soda.json 写不进去", "Could not sign out: soda.json cannot be written")
+    }
+}
+
 /// Called from main's UI loop (non-blocking). Owns GPU image upload/release.
 pub fn soda_qr_tick(mut s: State, asks: std.sync.Channel<SodaQrReq>, cancel: std.sync.Channel<u64>, got: std.sync.Channel<SodaQrEvent>, host: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
     let changed = false
@@ -521,6 +534,10 @@ pub fn soda_qr_tick(mut s: State, asks: std.sync.Channel<SodaQrReq>, cancel: std
         let cid = s.prefs.soda_qr.id
         s.prefs.soda_qr.cancel = false
         if cid != 0u64 { let _ = cancel.try_send(cid) }
+    }
+    if s.prefs.soda_qr.forget {
+        soda_forget(mut s, sb_cfg_file())
+        changed = true
     }
     if s.prefs.soda_qr.start {
         s.prefs.soda_qr.start = false
