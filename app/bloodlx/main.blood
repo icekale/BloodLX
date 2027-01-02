@@ -796,18 +796,7 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
     match opened {
         .Ok(snd) => {
             match try play_from(snd, s.position_ms, s.fades) {
-                .Ok(_) => {
-                    s.length_ms = snd.length_ms()
-                    s.quality = playback.quality_of(path, whole, s.length_ms)
-                    learn_tier(mut s)
-                    // The length of an MP3 that is still coming can be a guess, and a clip has one of its own, so the one a platform gave stays.
-                    if s.queue.current() is .Some(now) && (now.interval_ms == 0 || whole == 0 && !is_platform(now.source)) { remember_length(mut s) }
-                    s.streams = whole > 0
-                    s.song = .Some(snd)
-                    s.playing = true
-                    s.problem = ""
-                    if s.queue.current() is .Some(now) { log_line(mut s, t(s.lang, "开始播放 ${log_name(s, now)}，${quality_words(s.quality, s.lang)}", "Playing ${log_name(s, now)}, ${quality_words(s.quality, s.lang)}")) }
-                }
+                .Ok(_) => now_plays(mut s, move snd, path, whole)
                 .Err(err) => {
                     snd.close()
                     report(mut s, err)
@@ -816,6 +805,24 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
         }
         // Too little of it is there (poll_stream).
         .Err(_) => if whole == 0 { report_format(mut s) }
+    }
+}
+
+/// The song at the queue's place plays, from the file at `path`. Of one that still comes, `whole` is how long it will be.
+priv fn now_plays(mut s: State, move snd: playback.Sound, path: str, whole: u64) needs { playback.Native } {
+    s.length_ms = snd.length_ms()
+    s.quality = playback.quality_of(path, whole, s.length_ms)
+    learn_tier(mut s)
+    // The length of an MP3 that is still coming can be a guess, and a clip has one of its own, so the one a platform gave stays.
+    if s.queue.current() is .Some(now) && (now.interval_ms == 0 || whole == 0 && !is_platform(now.source)) { remember_length(mut s) }
+    s.streams = whole > 0
+    s.song = .Some(snd)
+    s.playing = true
+    s.problem = ""
+    // Recorded with the length it has now.
+    if s.queue.current() is .Some(now) {
+        log_line(mut s, t(s.lang, "开始播放 ${log_name(s, now)}，${quality_words(s.quality, s.lang)}", "Playing ${log_name(s, now)}, ${quality_words(s.quality, s.lang)}"))
+        s.recent = recent_add(s.recent.clone(), now)
     }
 }
 
@@ -853,8 +860,9 @@ priv fn remember_length(mut s: State) {
     }
 }
 
-/// Closes the loaded song, if any.
+/// Closes the loaded song, if any, and the one that was to follow it.
 priv fn unload(mut s: State) needs { playback.Native } {
+    close_next(mut s)
     match s.song.take() {
         .Some(snd) => snd.close()
         .None => {}
@@ -955,10 +963,6 @@ priv fn start_track(mut s: State) needs { playback.Native } {
                     if output != s.log_output { log_line(mut s, output) }
                     s.log_output = output
                     load_and_play(mut s, move engine, track.path)
-                    // Recorded once it plays, with the length it has now.
-                    if loaded(s) {
-                        if s.queue.current() is .Some(now) { s.recent = recent_add(s.recent.clone(), now) }
-                    }
                 }
                 .Err(err) => report(mut s, err)
             }
@@ -1275,6 +1279,10 @@ priv fn decode_on(mut s: State) needs { playback.Native } {
     let .Some(snd) = s.song.take() else { return }
     snd.decode_on(if snd.waiting() { 12 } else { 4 })
     s.song = .Some(snd)
+    if s.ahead.next.take() is .Some(next) {
+        next.decode_on(4)
+        s.ahead.next = .Some(next)
+    }
 }
 
 /// An output that was pulled out, or got another format in the system's settings, stays silent from then on, for the songs after this one too. So when
@@ -1313,9 +1321,22 @@ pub fn set_output(mut s: State, to: playback.Output) needs { playback.Native } {
 /// After a song ends: the next one by the play mode, or stop when there is none. A song the user clicked that is still on its way is not left.
 priv fn advance(mut s: State) needs { playback.Native } {
     s.skips = 0
-    if s.queue.next(true) is .Some(_) {
+    let next = take_next(mut s)
+    if s.queue.next(true) is .Some(at) {
         end_wait(mut s)
-        start_or_skip(mut s)
+        if next is .Some(snd) {
+            // It plays already, from the frame after the last one's end (tend_next).
+            unload(mut s)
+            s.config_dirty = true
+            ask_again(mut s, song_key(s.queue.tracks[at]))
+            s.queue.tracks[at].path = s.ahead.next_path.clone()
+            // Or it is paused, when that was pressed in the moment since.
+            let plays = s.playing
+            now_plays(mut s, move snd, s.ahead.next_path.clone(), 0)
+            s.playing = plays
+        } else {
+            start_or_skip(mut s)
+        }
     } else {
         unload(mut s)
         s.playing = false
@@ -1693,6 +1714,7 @@ needs { ui.WindowHost, playback.Native, lxsdk.Native, folderpick.Native, tray.Na
     tend_stream(mut st)
     touch_song(mut st)
     begin_next(mut st)
+    tend_next(mut st)
     if (st.job != 0 || st.net.asking is .Some(_) || st.extras_job != 0 || st.fetch is .Some(_) || st.net.rest > 0 || st.net.grown > 0) && !st.polling {
         st.polling = true
         c.after(std.time.millis(50), .Poll)
