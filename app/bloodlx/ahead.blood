@@ -2,6 +2,7 @@
 /// way of any play, with its five seconds for each source (waits.blood), but says nothing, and everything else the user does goes first. When its turn
 /// comes before it is whole, what runs for it goes on as the play. One song is fetched ahead, so leaving the one that plays may cost one song of data.
 /// A song of the user's own server is not, nor any when no songs are kept.
+/// Near the end of the one that plays the next one is opened as well, when its file is there, and follows it without a gap (tend_next).
 namespace bloodlx
 
 pub struct Ahead {
@@ -12,6 +13,10 @@ pub struct Ahead {
     note: str = ""
     /// Its download, which comes beside the other requests.
     file: Option<Aside> = .None
+    /// The song opened to follow the one that plays, the file it plays from, and which song that is (next_key), which stays when it does not open.
+    next: Option<playback.Sound> = .None
+    next_path: str = ""
+    next_key: str = ""
 }
 
 priv struct Aside { stream: Stream, asked: Asked }
@@ -86,4 +91,43 @@ priv fn next_up(s: State) -> (str, Option<Track>) {
     let .Some(i) = s.queue.after(true) else { return ("", .None) }
     let tr = s.queue.tracks[i].clone()
     (kept_file(s, tr), .Some(tr))
+}
+
+/// How long before the end of a song the next one is opened.
+priv const NEXT_MS: u64 = 10_000
+
+/// Opens the song that comes by itself after the one that plays, near the end of that one, so that it begins in the frame after its last; and closes it
+/// when another one comes next by now, as the queue, the play mode or the quality was changed. Where the output has to be opened again for it, which is in
+/// exclusive mode at another rate, and where it has no file yet, it starts once its turn has come (advance).
+pub fn tend_next(mut s: State) needs { playback.Native } {
+    if s.ahead.next is .None && !(s.playing && s.length_ms > 0 && s.position_ms + NEXT_MS >= s.length_ms) { return }
+    let key = next_key(s)
+    if key == s.ahead.next_key { return }
+    close_next(mut s)
+    let .Some(i) = s.queue.after(true) else { return }
+    let path = if is_fetched(s.queue.tracks[i].source) { song_file(s, s.queue.tracks[i]) } else { s.queue.tracks[i].path.clone() }
+    if path.is_empty() || grows(s, path) { return }
+    s.ahead.next_key = key
+    let .Ok(info) = try playback.file_info(path) else { return }
+    if s.out is .Some(e) && s.song is .Some(now) && e.suits(info) && (try playback.Sound.open(e, path)) is .Ok(next) {
+        if (try now.follow_with(next)).is_err() { return next.close() }
+        s.ahead.next = .Some(next)
+        s.ahead.next_path = path
+    }
+}
+
+/// Closes the song that was to follow.
+pub fn close_next(mut s: State) needs { playback.Native } {
+    s.ahead.next_key = ""
+    if s.ahead.next.take() is .Some(next) { next.close() }
+}
+
+/// The song opened to follow, when it is still the one that comes.
+pub fn take_next(mut s: State) -> Option<playback.Sound> { if next_key(s) == s.ahead.next_key { s.ahead.next.take() } else { .None } }
+
+/// Which song comes by itself after this one, and from which file; "" for none.
+priv fn next_key(s: State) -> str {
+    let .Some(i) = s.queue.after(true) else { return "" }
+    let tr = s.queue.tracks[i].clone()
+    "$i ${tr.id} ${tr.path} ${kept_file(s, tr)}"
 }

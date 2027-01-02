@@ -144,6 +144,8 @@ test "a click on a row plays its song, one on the song playing pauses it, and in
         click_id(mut w, mut s, row_id(1))
         assert s.queue.at == .Some(1) && s.queue.tracks.len() == 2 && s.playing
         settle_page(mut w, mut sh, mut s)
+        // Half a second later, as sooner it is a double click.
+        send(mut w, mut s, ui.Input.Tick { now_ns: w.now_ns + 500_000_000 })
         click_id(mut w, mut s, row_id(1))
         assert !s.playing && s.queue.at == .Some(1)
         update(mut s, .Mark(.Begin))
@@ -151,6 +153,62 @@ test "a click on a row plays its song, one on the song playing pauses it, and in
         click_id(mut w, mut s, row_id(0))
         assert s.marks.ids.contains(s.library[0].id) && s.queue.at == .Some(1)
         finish(mut s)
+    }
+}
+
+test "a double click plays the song of a row, and does not pause it again; on its heart and in batch selection both presses count" {
+    provide { playback.Native } {
+        let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let s = with_two()?
+        s.page = .Local
+        settle_page(mut w, mut sh, mut s)
+        // The song plays on at the second one too, whose first press pauses it.
+        for _ in 0u64..2 {
+            click_twice(mut w, mut sh, mut s, row_id(1), 150)
+            assert s.playing && s.queue.at == .Some(1)
+        }
+        // The heart is there as the pointer rests on the row.
+        s.panes[0].rested = true
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, row_heart(1))
+        assert s.loved.len() == 1
+        settle_page(mut w, mut sh, mut s)
+        click_id(mut w, mut s, row_heart(1))
+        assert s.loved.is_empty() && s.playing
+        update(mut s, .Mark(.Begin))
+        settle_page(mut w, mut sh, mut s)
+        click_twice(mut w, mut sh, mut s, row_id(1), 150)
+        assert s.marks.ids.len() == 0 && s.playing
+        finish(mut s)
+    }
+}
+
+test "a double click plays a song of the queue as well, in its popover and on the play page, and a slower second press pauses it" {
+    provide { playback.Native, ui.WindowHost } {
+        for page in [false, true] {
+            let s = with_two()?
+            if page { s.now_open = true; s.now.pane = .Queue } else { update(mut s, .Pop(.Queue)) }
+            let (w, sh) = fresh_page(mut s)
+            settle_page(mut w, mut sh, mut s)
+            let body = if page { Area.Now.id().child("list").child("body").child("songs-in").child("songs-list").child("song") } else { Area.Queue.id().child("list").child("body").child("queue-rows").child("queue-list").child("queue-row") }
+            click_twice(mut w, mut sh, mut s, body.index(1), 150)
+            assert s.playing && s.queue.at == .Some(1)
+            click_twice(mut w, mut sh, mut s, body.index(0), 500)
+            assert !s.playing && s.queue.at == .Some(0)
+            // The part the row lies in still learns where the pointer is, and scrolls, and a right press opens the row's menu.
+            let a: Area = if page { .Now } else { .Queue }
+            let (x, y) = middle(w, body.index(1))
+            send(mut w, mut s, ui.Input.Move { x, y })
+            assert s.panes[a.ix()].hot && s.panes[a.ix()].row == 1
+            s.panes[a.ix()].most = 500.0
+            send(mut w, mut s, ui.Input.Wheel { x, y, dy: 100.0 })
+            assert near(s.panes[a.ix()].y, 99.0, 0.01)
+            press_with(mut w, mut sh, mut s, x, y, 1u32, ui.Mods {})
+            assert s.layers.menu is .Some(_) && s.layers.from is .Queue(1)
+            finish(mut s)
+        }
     }
 }
 
@@ -437,11 +495,11 @@ test "the ring round a control that is scrolled half out of sight ends at the ed
     }
 }
 
-test "a song says its quality behind its singers, and nothing of plain lossless, on every page that lists songs" {
-    for (tiers, says) in [("", ""), ("128k", "128k"), ("128k 320k", "320k"), ("68k 128k 256k", "256k"), ("128k 320k flac", ""), ("24bit", "24bit"), ("128k 320k flac flac24bit", "Hi-Res")] { assert best_quality(tiers) == says }
+test "a song says its quality behind its singers on every page that lists songs, lossless too" {
+    for (tiers, says) in [("", ""), ("128k", "128k"), ("128k 320k", "HQ"), ("68k 128k 256k", "256k"), ("128k 320k flac", "SQ"), ("24bit", "24bit"), ("128k 320k flac flac24bit", "24bit")] { assert best_quality(tiers) == says }
     let by = row_id(0).child("words").child("by")
     for page in [Page.Search, .Shelf, .Local, .Remote, .Love, .Recent, .Mine] {
-        for (tiers, singer, shows) in [("128k 320k", "A、B", true), ("128k", "${"一位名字很长的歌手".repeat(20)}、B", true), ("320k", "", true), ("128k flac", "A、B", false), ("", "A、B", false)] {
+        for (tiers, singer, shows) in [("128k 320k", "A、B", true), ("128k", "${"一位名字很长的歌手".repeat(20)}、B", true), ("320k", "", true), ("128k flac", "A、B", true), ("", "A、B", false)] {
             let list: Vec<Track> = [Track { tiers: tiers.clone(), singer: singer.clone(), ..qq_song(1) }]
             let s = State { page, find_tab: .Songs, net: found(1), recent: list.clone(), loved: list.clone(), library: list.clone(), mine: [UserList { name: "m", tracks: list.clone() }] }
             s.net.find.songs.list = list.clone()
@@ -457,8 +515,29 @@ test "a song says its quality behind its singers, and nothing of plain lossless,
             let best = w.rect_of(by.child("best"))
             assert (best is .Some(_)) == shows
             // The singers give way, and never the quality.
-            if best is .Some(r) { assert near(r.x, if singer.is_empty() { line.x } else { who.x + who.w + 8.0 }, 0.5) && r.w > 15.0 && r.x + r.w <= line.x + line.w + 0.01 }
+            if best is .Some(r) { assert near(r.x, if singer.is_empty() { line.x } else { who.x + who.w + BADGE_GAP }, 0.5) && r.w > 15.0 && r.x + r.w <= line.x + line.w + 0.01 }
         }
+    }
+}
+
+test "a song whose platform says no quality has none in its list until it has been played" {
+    let s = State { loved: [qq_song(0)], queue: Queue { tracks: [qq_song(0)], at: .Some(0) } }
+    assert s.loved[0].tiers.is_empty() && best_quality(known_tiers(s, s.loved[0])).is_empty()
+    s.quality = playback.Quality { kind: "FLAC", bits: 16, rate: 44_100 }
+    learn_tier(mut s)
+    assert best_quality(known_tiers(s, s.loved[0])) == "SQ"
+}
+
+test "the player bar says the quality of the song playing, and leaves it out where hardly a letter of the singers would stay" {
+    let best = bar_id().child("now").child("now-open").child("now-text").child("by").child("best")
+    for (singer, width, shows) in [("蔡琴", WINDOW_W, true), ("蔡琴、潘越云、齐豫", WIN_MIN_W, false), ("一位名字很长的歌手".repeat(5), WINDOW_W, true)] {
+        let s = State { page: .Love, queue: Queue { tracks: [Track { tiers: "128k 320k flac", singer: singer.clone(), ..qq_song(0) }], at: .Some(0) } }
+        let w: ui.Scene<Msg> = ui.Scene.new(width, WINDOW_H)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        settle_page(mut w, mut sh, mut s)
+        let (at, heart) = (w.rect_of(best), w.rect_of(bar_id().child("now").child("now-heart")))
+        assert (at is .Some(_)) == shows
+        if at is .Some(r) && heart is .Some(h) { assert r.x + r.w <= h.x }
     }
 }
 
@@ -470,24 +549,20 @@ test "the queue, in its popover and on the play page, says the quality of its so
         let w: ui.Scene<Msg> = ui.Scene.new(WINDOW_W, WINDOW_H)
         let sh = ui.Window.headless(ui.tokens.Theme.Dark)
         settle_page(mut w, mut sh, mut s)
-        assert drawn(w).contains("320k")
+        assert drawn(w).contains("HQ")
     }
 }
 
-test "a server's song goes by its file's ending, and a platform's by the best the platform has, until it has been played" {
-    for (file, tiers, says) in [("a.FLAC", "", ""), ("a.mp3", "", "MP3"), ("a.flac", "flac24bit", "Hi-Res"), ("a.mp3", "320k", "320k")] {
-        assert best_quality(known_tiers(State {}, Track { id: "webdav:/m/$file", name: "a", source: "webdav", tiers: tiers.clone() })) == says
-    }
+test "a platform's song goes by the best the platform has, played or not, and a server's by its file's ending until it has been played" {
+    for (file, says) in [("a.FLAC", "SQ"), ("a.mp3", "MP3")] { assert best_quality(known_tiers(State {}, Track { id: "webdav:/m/$file", name: "a", source: "webdav" })) == says }
     assert known_tiers(State {}, Track { id: "local:/m/a.flac", name: "a" }).is_empty()
     for (q, says) in [(playback.Quality { bits: 24, rate: 96_000 }, "flac24bit"), (playback.Quality { bits: 24, rate: 48_000 }, "24bit"), (playback.Quality { bits: 16, rate: 44_100 }, "flac"), (playback.Quality { kbps: 320 }, "320k"), (playback.Quality {}, "")] { assert tier_of(q) == says }
-    // What plays is often not the best there is: the file says what it was. An AAC file may not tell its rate.
-    for (q, says) in [(playback.Quality { kind: "MP3", kbps: 320 }, "320k"), (playback.Quality { kind: "FLAC", bits: 16, rate: 44_100 }, ""), (playback.Quality { kind: "AAC" }, "AAC"), (playback.Quality {}, "Hi-Res")] {
-        for song in [Track { id: "webdav:/m/a b.flac", name: "a", source: "webdav", tiers: "flac24bit" }, Track { tiers: "320k flac flac24bit", ..qq_song(0) }] {
-            let s = State { loved: [song.clone(), Track { tiers: "flac24bit", ..qq_song(1) }], queue: Queue { tracks: [song.clone()], at: .Some(0) }, quality: q.clone() }
+    // What a source hands out is often not the best the platform has, and the list goes on saying the best. An AAC file may not tell its rate.
+    for (q, says) in [(playback.Quality { kind: "MP3", kbps: 320 }, "HQ"), (playback.Quality { kind: "FLAC", bits: 24, rate: 96_000 }, "24bit"), (playback.Quality { kind: "AAC" }, "AAC"), (playback.Quality {}, "SQ")] {
+        for (song, shown) in [(Track { id: "webdav:/m/a b.flac", name: "a", source: "webdav" }, says.clone()), (Track { tiers: "320k flac", ..qq_song(0) }, "SQ")] {
+            let s = State { loved: [song.clone()], queue: Queue { tracks: [song.clone()], at: .Some(0) }, quality: q.clone() }
             learn_tier(mut s)
-            assert best_quality(known_tiers(s, s.loved[0])) == says && best_quality(known_tiers(s, s.loved[1])) == "Hi-Res"
-            // The song is still asked for at the best its platform has.
-            assert s.loved[0].tiers == song.tiers
+            assert best_quality(known_tiers(s, s.loved[0])) == shown
         }
     }
     let own = State { queue: Queue { tracks: [Track { id: "local:/m/a.mp3", name: "a", path: "/m/a.mp3" }], at: .Some(0) }, quality: playback.Quality { kind: "MP3", kbps: 320 } }

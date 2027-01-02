@@ -187,3 +187,52 @@ test "the request for the next song makes way for another song to play" {
         assert !ask_last(mut s) && !s.waits.last && s.job == 28
     }
 }
+
+test "near the end of a song the next one is opened, and begins in the very block the last one ends in; where another comes next by then, that one plays" {
+    provide { playback.Native, std.sys.Host } {
+        let s = with_two()?
+        s.queue.tracks[1].path = "app/playback/testdata/tone.flac"
+        s.queue.tracks.push(Track { id: "c", name: "C", path: "app/playback/testdata/sine62.wav" })
+        update(mut s, .PlayAt(0))
+        // As if the song were longer, it is too early.
+        s.length_ms = 60_000
+        tend_next(mut s)
+        assert s.ahead.next is .None
+        update(mut s, .Tick(s.timer))
+        tend_next(mut s)
+        assert s.ahead.next is .Some(_) && s.ahead.next_path == s.queue.tracks[1].path
+        drain(mut s)?
+        update(mut s, .Tick(s.timer))
+        // The block of 4096 frames that the song ended in has some of the next one.
+        assert s.queue.at == .Some(1) && s.playing && s.ahead.next is .None && s.song is .Some(now) && now.position_ms() == 24
+        assert s.recent[0].path == s.queue.tracks[1].path && s.length_ms > 0
+        // One song over and over follows itself.
+        s.queue.repeat = .One
+        tend_next(mut s)
+        assert s.ahead.next_path == s.queue.tracks[1].path
+        s.queue.repeat = .Off
+        tend_next(mut s)
+        assert s.ahead.next is .Some(_) && s.ahead.next_path == s.queue.tracks[2].path
+        // A pause pressed after the change, and before the window shows it, holds the new song.
+        drain(mut s)?
+        update(mut s, .Toggle)
+        update(mut s, .Tick(s.timer))
+        assert s.queue.at == .Some(2) && !s.playing && s.song is .Some(held) && !held.playing() && held.position_ms() == 48
+        update(mut s, .Toggle)
+        update(mut s, .PlayAt(1))
+        tend_next(mut s)
+        // It is no longer the next one, and there was no time to close it.
+        s.queue.tracks.truncate(2)
+        s.queue.tracks.push(Track { id: "d", name: "D", path: "app/playback/testdata/tone.mp3" })
+        drain(mut s)?
+        update(mut s, .Tick(s.timer))
+        assert s.queue.at == .Some(2) && s.playing && s.ahead.next is .None && s.song is .Some(other) && other.position_ms() == 0
+        // Nothing comes after the last one.
+        tend_next(mut s)
+        assert s.ahead.next is .None
+        drain(mut s)?
+        update(mut s, .Tick(s.timer))
+        assert !s.playing && s.song is .None
+        finish(mut s)
+    }
+}

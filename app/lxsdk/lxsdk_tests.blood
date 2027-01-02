@@ -387,6 +387,29 @@ test "a source's server that never answers, or answers without end, holds the qu
     }
 }
 
+// Each request would take a few trips to the server more with a connection of its own. Here the second one could not come: the door is not opened again.
+test "two requests to a server come over one connection, which the first of them leaves open" {
+    provide { std.sys.Host, Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let song = counter_song()
+        song.name = "http://127.0.0.1:${std.sys.Net.local_port(door)?}/"
+        assert begin_resolve("app/lxsdk/testdata/ask.js", song, "128k")
+        let peer = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move peer)
+        for want in ["first", "other"] {
+            if want == "other" { assert begin_resolve("app/lxsdk/testdata/ask.js", song, "128k") }
+            let asked = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(peer, mut asked)? > 0
+            std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n${want}"))?
+            match wait_text() {
+                .Text { text } => std.test.assert_eq_str("link answer", text, want)
+                _ => assert false
+            }
+        }
+    }
+}
+
 // Raw RSA with a 1024-bit test key and no padding gives the bytes OpenSSL's `pkeyutl -pkeyopt rsa_padding_mode:none` gives.
 @tag("sdk-engine")
 test "the host's RSA with no padding gives the same bytes as OpenSSL" {
@@ -650,6 +673,9 @@ test "QQ Music's charts, song lists, artists and albums answer" {
         assert !boards.is_empty() && boards[0].songs.len() == 3 && !boards[0].img.is_empty() && !boards[0].group.is_empty()
         assert begin_board(boards[0].bangid)
         assert board_songs_of(wait_answer()) is .Songs(songs) && songs.len() > 3
+        // The 300 songs heard most: a few of them there are in 24 bits, which QQ tells LX's client only.
+        assert begin_board("26")
+        assert board_songs_of(wait_answer()) is .Songs(hot) && hot.any(|x| x.tiers.contains("flac24bit"))
 
         assert begin_list_tags()
         let tags = ready(list_tags_of(wait_answer()))?

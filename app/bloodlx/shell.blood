@@ -166,11 +166,18 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, c: Palette) {
     grab_window(mut v)
 }
 
-/// What lies under a row of the sidebar while the pointer is on it, or while it is lit. Over the window's material it lets that through, as the
-/// system lays it on in sRGB and not in linear light.
+/// `ink` at `alpha` over the window's material, which the system lays it on in sRGB. pkg/ui hands colours over that way on Windows only: on macOS
+/// it encodes the share of their light, which shows white of 0.12 as white of 0.38. So there the colour is the darker one that comes out right.
+pub fn over_material(ink: ui.Color, alpha: f32, mac: bool) -> ui.Color {
+    if !mac { return ink.with_alpha(alpha) }
+    let share = rgb(0x000000u32).over_srgb(ink, alpha)
+    ui.Color { r: share.r / alpha, g: share.g / alpha, b: share.b / alpha, a: alpha }
+}
+
+/// What lies under a row of the sidebar while the pointer is on it, or while it is lit. Over the window's material it lets that through.
 priv fn side_fill(s: State, c: Palette, lit: bool) -> ui.Color {
     let k: f32 = if lit { if c.is_dark { 0.115 } else { 0.095 } } else { if c.is_dark { 0.065 } else { 0.05 } }
-    if see_through(s) { c.ink(c.side, 1.0).with_alpha(k + 0.005) } else { c.ink(side_ground(s, c), k) }
+    if see_through(s) { over_material(c.ink(c.side, 1.0), k + 0.005, std.os.target() is .MacOs) } else { c.ink(side_ground(s, c), k) }
 }
 
 /// The rows, `view` points of them from `y` on. Only the playlists in sight are drawn, as there may be thousands.
@@ -212,7 +219,7 @@ priv fn nav(s: State, mut v: ui.View<Msg>, c: Palette, p: Page, lit: bool, hot: 
         words(mut v, "nav-label-$key", name, 13.5, ui.FACE_MEDIUM, ink)
         if n > 0 {
             let ground = if lit || hot { side_fill(s, c, lit) } else { side_ground(s, c) }
-            nav_badge(mut v, c, "$n", if see_through(s) { c.accent.with_alpha(0.14) } else { ground.over_srgb(c.accent, 0.14) })
+            nav_badge(mut v, c, "$n", if see_through(s) { over_material(c.accent, 0.14, std.os.target() is .MacOs) } else { ground.over_srgb(c.accent, 0.14) })
         }
     }
 }
@@ -326,7 +333,7 @@ priv fn player_bar(s: State, mut v: ui.View<Msg>, c: Palette, flying: bool, unde
                 let label = t(s.lang, "音量", "Volume")
                 let icon = if s.volume <= 0.0 { Icon.Mute } else if s.volume < 0.4 { Icon.VolumeLow } else { Icon.Volume }
                 round_button(s, mut v, c, "volume", label, 32.0, .Pop(if s.pop is .Volume { .None } else { .Volume })) { mut v, k =>
-                    draw_icon(mut v, c, "icon", icon, 18.0, quiet.mix_srgb(c.text, k))
+                    draw_icon(mut v, c, "icon", icon, 18.0, c.muted.mix_srgb(c.text, k))
                 }
                 v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
                     match e.kind {
@@ -360,7 +367,7 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
     // What is said in place of the singers: that the song is on its way, or what went wrong with it.
     let waits = buffers(s)
     let say = if waits { t(s.lang, "正在缓冲…", "Buffering…") } else { trouble(s) }
-    let under = if say.is_empty() { by_width(s, mut v, tr, 12.0) } else { v.measure_text(say, small) }
+    let under = if say.is_empty() { by_width(s, mut v, tr, 12.0) + quality_width(s, mut v, tr) } else { v.measure_text(say, small) }
     // The words take what they need, up to what the cover and the heart leave them.
     let w = std.num.min(std.f32.ceil(std.num.max(v.measure_text(tr.name, title), under)), side - 60.0 - 36.0)
     let k = warmth(mut v, "now-open", s.ring == v.scope_id().child("now-open"), over(0.16))
@@ -370,7 +377,7 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
         v.col("now-cover-at", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: 0.0, top: 1.0 - k, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
             let look = v.style(ui.Style { bg: .Some(c.hover), radius: BAR_COVER_R, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: black(if c.is_dark { 0.5 } else { 0.15 }).a, opacity: if flying { 0.0 } else { 1.0 }, transition: .Snap })
             v.stack("now-cover", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, style: look }) { mut v =>
-                art(mut v, c, "now-art", song_pic(s, tr, true), 48.0, BAR_COVER_R)
+                art(mut v, c, "now-art", song_pic(s, tr, true), 48.0, BAR_COVER_R, k < 0.5)
                 if k > 0.01 && !flying {
                     let veil = v.style(ui.Style { bg: .Some(black(0.3)), radius: BAR_COVER_R, opacity: k, transition: .Snap })
                     v.col("now-veil", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 15.0 + 3.0 * (1.0 - k), right: 0.0, bottom: 0.0, specified: true }, style: veil }) { mut v =>
@@ -381,7 +388,7 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
         }
         v.col("now-text", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 3.0 }) { mut v =>
             words(mut v, "now-name", tr.name.clone(), 13.5, ui.FACE_SEMIBOLD, c.text)
-            if say.is_empty() { return singer_links(mut v, tr, 12.0, w, c.muted, c.text, s.lang) }
+            if say.is_empty() { return quality_line(s, mut v, tr, 12.0, w, c.muted, c.text) }
             words(mut v, "now-say", say, 12.0, ui.FACE_REGULAR, if waits { c.muted } else { c.accent })
         }
     }
@@ -391,8 +398,8 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
     let loved = s.loves(tr)
     let label = if loved { t(s.lang, "取消喜欢", "Unlike") } else { t(s.lang, "喜欢", "Like") }
     round_button(s, mut v, c, "now-heart", label, 32.0, .Love(i)) { mut v, _k =>
-        sparks(s, mut v, 16.0, over(0.14), c.red(9))
-        draw_icon(mut v, c, "icon", if loved { .HeartFilled } else { .Heart }, 16.0, if loved { c.red(9) } else { c.muted })
+        sparks(s, mut v, 18.0, over(0.14), c.red(9))
+        draw_icon(mut v, c, "icon", if loved { .HeartFilled } else { .Heart }, 18.0, if loved { c.red(9) } else { c.muted })
     }
     v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { hint_reply(s, e, label) })
 }
@@ -401,12 +408,12 @@ priv fn bar_song(s: State, mut v: ui.View<Msg>, c: Palette, side: f32, flying: b
 priv fn transport(s: State, mut v: ui.View<Msg>, c: Palette) {
     v.row("controls", ui.Box { w: .Hug, h: .Fixed { pt: 38.5 }, gap: 9.0, align: .Center, justify: .Center }) { mut v =>
         let mixed = s.queue.shuffle
-        bar_button(s, mut v, c, "shuffle", t(s.lang, "随机播放", "Shuffle"), .BarShuffle, 11.0, 32.0, if mixed { c.accent } else { c.muted }, false, .SetShuffle(!mixed))
+        bar_button(s, mut v, c, "shuffle", t(s.lang, "随机播放", "Shuffle"), .BarShuffle, 14.0, 32.0, if mixed { c.accent } else { c.muted }, false, .SetShuffle(!mixed))
         bar_button(s, mut v, c, "prev", t(s.lang, "上一首", "Previous"), .Prev, 15.3, 32.0, c.text, false, .Prev)
         play_button(s, mut v, c)
         bar_button(s, mut v, c, "next", t(s.lang, "下一首", "Next"), .Next, 15.3, 32.0, c.text, false, .Next)
         let (icon, on, then, label) = repeat_look(s)
-        bar_button(s, mut v, c, "repeat", label, icon, 11.0, 32.0, if on { c.accent } else { c.muted }, false, .SetRepeat(then))
+        bar_button(s, mut v, c, "repeat", label, icon, 14.0, 32.0, if on { c.accent } else { c.muted }, false, .SetRepeat(then))
     }
 }
 
@@ -578,7 +585,7 @@ priv fn queue_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, room: f32) 
         // What a click does shows on the cover once the pointer rests on the row.
         let k = v.spring("sign", if plays && (hot && p.rested || ring) { 1.0 } else { 0.0 }, over(0.12))
         v.stack("cover", ui.Box { w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 42.0 } }) { mut v =>
-            art(mut v, c, "art", song_pic(s, tr, on), 42.0, 7.0)
+            art(mut v, c, "art", song_pic(s, tr, on), 42.0, 7.0, k < 0.5)
             if k > 0.01 {
                 v.row("veil", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(black(0.3)), radius: 7.0, opacity: k, transition: .Snap }) }) { mut v =>
                     draw_icon(mut v, c, "icon", if on && sounds(s) { .Pause } else { .Play }, 14.0, ui.Color.srgb(255u8, 255u8, 255u8, k))
@@ -589,9 +596,9 @@ priv fn queue_row(s: State, mut v: ui.View<Msg>, c: Palette, i: u64, room: f32) 
         let left = room - 56.0 - if time.is_empty() { 0.0 } else { 14.0 + std.f32.ceil(v.measure_text(time, small)) }
         v.col("text", ui.Box { w: .Fixed { pt: left }, h: .Hug, gap: 3.0 }) { mut v =>
             words(mut v, "name", tr.name.clone(), 14.0, ui.FACE_SEMIBOLD, if on { c.green(11) } else { c.text })
-            quality_line(s, mut v, tr, 12.5, left, c.muted, c.text, c.sage(10))
+            quality_line(s, mut v, tr, 12.5, left, c.muted, c.text)
         }
         if !time.is_empty() { v.text("length", time, v.style(ui.Style { font: small, color: .Some(c.faint) })) }
     }
-    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { row_reply(.Queue, i, e) })
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { if twice(e, on && sounds(s)) { .Take } else { row_reply(.Queue, i, e) } })
 }

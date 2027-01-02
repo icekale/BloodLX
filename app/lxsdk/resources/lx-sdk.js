@@ -2740,11 +2740,11 @@ ${lrclist ? lrclist.map((l) => `[${l.time}]${l.text}
     if (answer?.code !== 0) throw new Error(`QQ\u97F3\u4E50\u6CA1\u6709\u7ED9\u51FA\u7ED3\u679C\uFF08${answer?.code ?? status}\uFF09\u3002`);
     return answer.data || {};
   };
-  var ask = async (module, method, param, { timeout, ct = 24 } = {}) => {
+  var ask = async (module, method, param, { timeout, ct = 20 } = {}) => {
     const { statusCode, body } = await httpFetch("https://u.y.qq.com/cgi-bin/musicu.fcg", {
       method: "POST",
       timeout,
-      body: { comm: { ct, cv: 0, format: "json", uin: 0 }, req: { module, method, param } }
+      body: { comm: { ct, cv: 1859, format: "json", uin: 0 }, req: { module, method, param } }
     }).promise;
     return checked(body?.req, statusCode);
   };

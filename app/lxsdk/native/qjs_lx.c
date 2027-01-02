@@ -3,6 +3,7 @@
 #include "lx_crypto.h"
 #include "lx_inflate.h"
 #include "lx_curl_config.h"
+#include "lx_http.h"
 
 #include <stdint.h>
 
@@ -29,8 +30,8 @@
 extern char **environ;
 #endif
 
-/* shortcut: lx.request runs curl on the job thread with the script's timeout (20 s by default, 60 s at most) as --max-time; the host keeps
- * no cookie jar and sets no proxy of its own. upgrade to libcurl or WinHTTP before a platform needs cookies or a proxy setting. */
+/* shortcut: lx.request holds the job thread for the script's timeout (20 s by default, 60 s at most); the host keeps no cookie jar and sets no
+ * proxy of its own, upgrade lx_http.c when a platform needs cookies or the app gets a proxy setting. */
 /* shortcut: utils.crypto has MD5, AES, random bytes and RSA with no padding only; PKCS1 padding throws, upgrade when a source needs it.
  * lx.utils.zlib.deflate writes stored blocks: a valid zlib stream that inflate reads, but not compressed, so its bytes differ
  * from zlib's; upgrade when a script needs zlib's own output. */
@@ -546,23 +547,21 @@ static int run_curl(char **argv, char *out, size_t cap, const char *dir, _Atomic
 
 #endif
 
-/* Reads the header lines curl dumped (all redirect hops; the last value of a name wins) into a JS object, names in lower case. */
-static void add_headers(JSContext *ctx, JSValue obj, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return;
-    char line[8192];
-    while (fgets(line, sizeof line, f)) {
+/* Reads the header lines of an answer (all redirect hops; the last value of a name wins) into a JS object, names in lower case. */
+static void add_headers(JSContext *ctx, JSValue obj, char *line) {
+    for (char *next; line && *line; line = next) {
+        next = line + strcspn(line, "\n");
+        if (*next) *next++ = 0;
         char *colon = strchr(line, ':');
         if (!colon) continue;
         *colon = 0;
         char *val = colon + 1;
         while (*val == ' ' || *val == '\t') val++;
         size_t vl = strlen(val);
-        while (vl && (val[vl - 1] == '\n' || val[vl - 1] == '\r')) val[--vl] = 0;
+        if (vl && val[vl - 1] == '\r') val[vl - 1] = 0;
         for (char *k = line; *k; k++) *k = (char)tolower((unsigned char)*k);
         JS_SetPropertyStr(ctx, obj, line, JS_NewString(ctx, val));
     }
-    fclose(f);
 }
 
 /* The bytes of a JS string (UTF-8), an ArrayBuffer or a typed array, as a malloc'd copy; NULL when it is none of these. */
@@ -799,27 +798,17 @@ static void trace_url(const char *url, char *out, size_t n) {
     else snprintf(out, n, "%.*s***%s", (int)(scheme + 3 - url), url, at);
 }
 
-static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    (void)argc;
-    JSValue res = JS_NewObject(ctx);
-    const char *url = JS_ToCString(ctx, argv[0]);
-    const char *method = JS_ToCString(ctx, argv[1]);
-    const char *headers = JS_ToCString(ctx, argv[2]);
-    const char *body = JS_ToCString(ctx, argv[3]);
-    /* Nothing else is asked while this runs, so a script gets a minute at most, as in LX. To curl a time of 0 would be no limit at all. */
-    double ms = 0;
-    JS_ToFloat64(ctx, &ms, argv[4]);
+/* Asks by running curl, as lx_http asks inside this program, and takes and gives the same. */
+static int curl_http(const char *url, const char *method, const char *headers, const char *body, int max_secs, _Atomic int *stop, struct lx_answer *to) {
     char secs[32];
-    snprintf(secs, sizeof secs, "%d", !(ms > 0) ? 20 : ms > 60000 ? 60 : (int)ceil(ms / 1000));
-
+    snprintf(secs, sizeof secs, "%d", max_secs);
     char tmpl[512], hdr[512];
     int made_body = make_temp(tmpl, sizeof tmpl) == 0;
     int made_hdr = made_body && make_temp(hdr, sizeof hdr) == 0;
     int made = made_body && made_hdr;
     char cfg[512] = "";
-    int made_cfg = made && url_config(cfg, sizeof cfg, url ? url : "", url ? strlen(url) + 1 : 1) == 0;
-    char *hcopy = strdup(headers ? headers : "");
+    int made_cfg = made && url_config(cfg, sizeof cfg, url, strlen(url) + 1) == 0;
+    char *hcopy = strdup(headers);
     char *argvc[64];
     int n = 0;
     argvc[n++] = "curl";
@@ -830,14 +819,15 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     argvc[n++] = secs;
     argvc[n++] = "--connect-timeout"; /* on a network that lets nothing through, the song is given up in time */
     argvc[n++] = "10";
-    argvc[n++] = "--max-filesize"; /* 64 MB: the whole answer is read into memory */
+    argvc[n++] = "--max-filesize"; /* LX_BODY_MAX: the whole answer is read into memory */
     argvc[n++] = "67108864";
     /* HEAD must be sent with -I: with -X HEAD curl keeps waiting for a body that never comes. */
-    if (method && strcmp(method, "HEAD") == 0) {
+    int is_head = strcmp(method, "HEAD") == 0;
+    if (is_head) {
         argvc[n++] = "-I";
     } else {
         argvc[n++] = "-X";
-        argvc[n++] = (char *)(method ? method : "GET");
+        argvc[n++] = (char *)method;
     }
     for (char *p = hcopy; p && *p && n < 52;) {
         char *nl = strchr(p, '\n');
@@ -849,7 +839,7 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
         }
         p = nl ? nl + 1 : NULL;
     }
-    if (body && *body) {
+    if (*body) {
         argvc[n++] = "--data-raw";
         argvc[n++] = (char *)body;
     }
@@ -864,62 +854,72 @@ static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     argvc[n] = NULL;
 
     char code[64] = "";
-    char *data_for_trace = NULL;
-    size_t body_len_trace = 0;
-    int rc = !made_cfg ? -1 : run_curl(argvc, code, sizeof code, NULL, stop_flag());
+    int rc = !made_cfg ? -1 : run_curl(argvc, code, sizeof code, NULL, stop);
     if (rc == 0) {
-        size_t len = 0;
+        to->status = atoi(code);
+        to->head.p = read_file(hdr, &to->head.n);
         /* With -I, curl writes the headers into the output file too; a HEAD has no body, so it is not read. */
-        int is_head = method && strcmp(method, "HEAD") == 0;
-        char *data = is_head ? NULL : read_file(tmpl, &len);
-        data_for_trace = data;
-        body_len_trace = len;
-        JSValue headers = JS_NewObject(ctx);
-        add_headers(ctx, headers, hdr);
-        JS_SetPropertyStr(ctx, res, "status", JS_NewInt32(ctx, atoi(code)));
-        JS_SetPropertyStr(ctx, res, "headers", headers);
-        JS_SetPropertyStr(ctx, res, "bytes", JS_NewInt32(ctx, (int)(data ? len : 0)));
-        JS_SetPropertyStr(ctx, res, "body", JS_NewStringLen(ctx, data ? data : "", data ? len : 0));
-        JS_SetPropertyStr(ctx, res, "raw", JS_NewUint8ArrayCopy(ctx, (const uint8_t *)(data ? data : ""), data ? len : 0));
-        /* Kept until the trace has read it; freeing here made the trace read freed memory. */
-    } else {
-        char msg[96];
-        snprintf(msg, sizeof msg, "curl exit %d", rc);
-        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, msg));
+        if (!is_head) to->body.p = read_file(tmpl, &to->body.n);
+    }
+    if (made_body) lx_remove(tmpl);
+    if (made_hdr) lx_remove(hdr);
+    if (made_cfg) lx_remove(cfg);
+    free(hcopy);
+    return rc;
+}
+
+static JSValue js_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    (void)argc;
+    const char *text[4];
+    for (int i = 0; i < 4; i++) text[i] = JS_ToCString(ctx, argv[i]);
+    const char *url = text[0] ? text[0] : "", *method = text[1] ? text[1] : "GET", *headers = text[2] ? text[2] : "", *body = text[3] ? text[3] : "";
+    /* Nothing else is asked while this runs, so a script gets a minute at most, as in LX. To curl a time of 0 would be no limit at all. */
+    double ms = 0;
+    JS_ToFloat64(ctx, &ms, argv[4]);
+    int secs = !(ms > 0) ? 20 : ms > 60000 ? 60 : (int)ceil(ms / 1000);
+
+    struct lx_answer a = {0};
+    long long start = mono_ms();
+    int rc = lx_http(url, method, headers, body, secs, stop_flag(), &a);
+    if (rc == LX_HTTP_CURL) {
+        int left = secs - (int)((mono_ms() - start) / 1000);
+        rc = curl_http(url, method, headers, body, left > 1 ? left : 1, stop_flag(), &a);
     }
     if (getenv("LX_TRACE")) {
         char shown[1024];
         trace_url(url, shown, sizeof shown);
         if (rc == 0) {
-            fprintf(stderr, "[http] %s %s -> %s\n", method ? method : "GET", shown, code);
-            FILE *hf = fopen(hdr, "rb");
-            char hl[512];
-            while (hf && fgets(hl, sizeof hl, hf)) fprintf(stderr, "[http]   %s", hl);
-            if (hf) fclose(hf);
-            if (data_for_trace && getenv("LX_TRACE_BODY")) {
-                FILE *bf = fopen(getenv("LX_TRACE_BODY"), "wb");
-                if (bf) {
-                    fwrite(data_for_trace, 1, body_len_trace, bf);
-                    fclose(bf);
-                }
+            fprintf(stderr, "[http] %s %s -> %d\n%s", method, shown, a.status, a.head.p ? a.head.p : "");
+            FILE *bf = a.body.p && getenv("LX_TRACE_BODY") ? fopen(getenv("LX_TRACE_BODY"), "wb") : NULL;
+            if (bf) {
+                fwrite(a.body.p, 1, a.body.n, bf);
+                fclose(bf);
             }
-            if (data_for_trace) {
-                fprintf(stderr, "[http]   body: %zu bytes, first:", body_len_trace);
-                for (size_t i = 0; i < 8 && i < body_len_trace; i++) fprintf(stderr, " %02x", (unsigned char)data_for_trace[i]);
-                fprintf(stderr, "\n");
-            }
+            fprintf(stderr, "[http]   body: %zu bytes, first:", a.body.n);
+            for (size_t i = 0; i < 8 && i < a.body.n; i++) fprintf(stderr, " %02x", (unsigned char)a.body.p[i]);
+            fprintf(stderr, "\n");
+        } else {
+            fprintf(stderr, "[http] %s %s -> curl exit %d\n", method, shown, rc);
         }
-        else fprintf(stderr, "[http] %s %s -> curl exit %d\n", method ? method : "GET", shown, rc);
     }
-    free(data_for_trace);
-    if (made_body) lx_remove(tmpl);
-    if (made_hdr) lx_remove(hdr);
-    if (made_cfg) lx_remove(cfg);
-    free(hcopy);
-    if (url) JS_FreeCString(ctx, url);
-    if (method) JS_FreeCString(ctx, method);
-    if (headers) JS_FreeCString(ctx, headers);
-    if (body) JS_FreeCString(ctx, body);
+    JSValue res = JS_NewObject(ctx);
+    if (rc == 0) {
+        JSValue said = JS_NewObject(ctx);
+        add_headers(ctx, said, a.head.p);
+        JS_SetPropertyStr(ctx, res, "status", JS_NewInt32(ctx, a.status));
+        JS_SetPropertyStr(ctx, res, "headers", said);
+        JS_SetPropertyStr(ctx, res, "bytes", JS_NewInt32(ctx, (int)a.body.n));
+        JS_SetPropertyStr(ctx, res, "body", JS_NewStringLen(ctx, a.body.p ? a.body.p : "", a.body.n));
+        JS_SetPropertyStr(ctx, res, "raw", JS_NewUint8ArrayCopy(ctx, (const uint8_t *)(a.body.p ? a.body.p : ""), a.body.n));
+    } else {
+        char msg[96];
+        snprintf(msg, sizeof msg, "curl exit %d", rc);
+        JS_SetPropertyStr(ctx, res, "error", JS_NewString(ctx, msg));
+    }
+    lx_answer_free(&a);
+    for (int i = 0; i < 4; i++)
+        if (text[i]) JS_FreeCString(ctx, text[i]);
     js_deadline = mono_ms() + DEADLINE_MS;
     return res;
 }
