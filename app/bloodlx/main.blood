@@ -254,6 +254,8 @@ pub struct State {
     pub heard: Map<str, str> = Map.new()
     /// What was asked and found about where the songs' files came from.
     pub origins: Origins = Origins {}
+    /// Whether the songs play about equally loud, and what is known of each for that.
+    pub loudness: Loudness = Loudness {}
     /// Windows only: the output is exclusive, and each song plays at its own rate and format.
     pub exclusive: bool = false
     /// Where the sound goes: to the system's own output, or to the one that was chosen, and then to no other. Its name is for when it is not there.
@@ -795,6 +797,7 @@ priv fn load_and_play(mut s: State, move engine: playback.Engine, path: str) nee
     s.out = .Some(engine)
     match opened {
         .Ok(snd) => {
+            if s.queue.current() is .Some(now) { snd.set_volume(own_volume(s, now, path)) }
             match try play_from(snd, s.position_ms, s.fades) {
                 .Ok(_) => now_plays(mut s, move snd, path, whole)
                 .Err(err) => {
@@ -824,6 +827,7 @@ priv fn now_plays(mut s: State, move snd: playback.Sound, path: str, whole: u64)
         log_line(mut s, t(s.lang, "开始播放 ${log_name(s, now)}，${quality_words(s.quality, s.lang)}", "Playing ${log_name(s, now)}, ${quality_words(s.quality, s.lang)}"))
         s.recent = recent_add(s.recent.clone(), now)
     }
+    tend_loudness(mut s)
 }
 
 /// Starts a song just opened. One that starts on its way fades in there.
@@ -1984,6 +1988,10 @@ pub fn main() -> u8 {
             defer suspects.release()
             let found: std.sync.Channel<(str, str, Option<playback.Origin>)> = std.sync.Channel.unbounded()
             defer found.release()
+            let quiet: std.sync.Channel<str> = std.sync.Channel.unbounded()
+            defer quiet.release()
+            let gains: std.sync.Channel<Option<f32>> = std.sync.Channel.unbounded()
+            defer gains.release()
             let p_asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
             defer p_asks.release()
             let p_cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
@@ -2025,6 +2033,9 @@ pub fn main() -> u8 {
                     let judge = fork { origin_work(suspects, found) }
                     defer judge.join_ok()
                     defer suspects.close()
+                    let meter = fork { loudness_work(quiet, gains) }
+                    defer meter.join_ok()
+                    defer quiet.close()
                     // `ui.Window.run_with` written out, because between two pictures the app reads what is held down and how long the parts are
                     // (learn), gets the covers the window shows, and leaves some events out. Without anything to do it comes round 60 times a second.
                     let wanted: Vec<Wanted> = Vec.new()
@@ -2126,6 +2137,7 @@ pub fn main() -> u8 {
                         if sync_tick(mut s, config_dir(), ui.WindowHost.now_ns()) { scene.invalidate() }
                         let named = tags_tick(mut s, files, said)
                         let judged = origin_tick(mut s, suspects, found)
+                        loudness_tick(mut s, quiet, gains)
                         let came = pics_tick(mut s.pics, covers, wanted, asks, got, host) || named || judged
                         let read = read_on(mut s, scene, std.sys.Clock.now() / 1_000_000)
                         if soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc_asks) { scene.invalidate() }

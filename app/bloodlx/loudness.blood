@@ -1,0 +1,95 @@
+/// Plays the songs about equally loud (响度均衡), each at a volume of its own, by how loud all of its file is (playback.gain_of), unless the
+/// user turns it off. One whose file is still coming, or was never measured, starts at a guess and glides to its own volume. The song that comes next
+/// is measured ahead, and what was measured is kept with the settings.
+namespace bloodlx
+
+pub struct Loudness {
+    pub on: bool = true
+    /// How many dB louder each song plays, by the size of its file and its id (sized); kept across runs.
+    /// shortcut: none is ever dropped, as in State.heard.
+    pub gains: Map<str, f32> = Map.new()
+    /// The files to be measured, with the ids of their songs, and the one the thread has, by its path and its name in `gains`.
+    asked: Vec<(str, str)> = Vec.new()
+    out: Option<(str, str)> = .None
+}
+
+/// What a song plays at before it is measured, in dB: about what a loud one of today needs.
+priv const GUESS: f32 = -5.0
+/// How long it takes from there to its own volume.
+priv const GLIDE_MS: u32 = 1500
+
+pub fn set_loudness(mut s: State, on: bool) needs { playback.Native } {
+    s.loudness.on = on
+    glide(mut s)
+}
+
+/// What `tr`, which plays from the file at `path`, was measured to need, in dB.
+priv fn gain_known(s: State, tr: Track, path: str) -> Option<f32> needs { playback.Native } {
+    // A file that still comes is known by the size it will have.
+    let size = if s.stream is .Some(st) && st.path == path && st.whole > 0 { st.whole } else { playback.file_len(path) }
+    (try s.loudness.gains.get(sized(size, tr.id))).ok()
+}
+
+/// The volume `tr` plays at from the file at `path`, 1 when each song plays as its file is.
+pub fn own_volume(s: State, tr: Track, path: str) -> f32 needs { playback.Native } {
+    if s.loudness.on { std.f32.pow(10.0, (gain_known(s, tr, path) ?? GUESS) / 20.0) } else { 1.0 }
+}
+
+/// The queue's song plays: notes down how loud, and has what is not known yet measured.
+pub fn tend_loudness(mut s: State) needs { playback.Native } {
+    ask_loudness(mut s)
+    let .Some(now) = s.queue.current() else { return }
+    if !s.loudness.on { return }
+    let known = gain_known(s, now, now.path)
+    let db = known ?? GUESS
+    let how = if known is .Some(_) { "" } else { t(s.lang, "（先估计）", " (a guess)") }
+    log_line(mut s, t(s.lang, "响度均衡 ${eq_db_label(db)} dB$how", "Loudness normalization ${eq_db_label(db)} dB$how"))
+}
+
+/// Has the song that plays and the one after it measured, as far as their files are there. What was still to be measured before is left.
+pub fn ask_loudness(mut s: State) {
+    s.loudness.asked = []
+    if !s.loudness.on { return }
+    if s.queue.current() is .Some(now) && !grows(s, now.path) { s.loudness.asked.push((now.path, now.id)) }
+    let (kept, next) = next_up(s)
+    if next is .Some(tr) { s.loudness.asked.push((if kept.is_empty() { tr.path } else { kept }, tr.id)) }
+}
+
+priv fn sized(size: u64, id: str) -> str { "$size $id" }
+
+/// Takes the loaded song to its own volume, and gives the one that waits to follow it its own.
+priv fn glide(mut s: State) needs { playback.Native } {
+    tend_loudness(mut s)
+    if s.song is .Some(snd) && s.queue.current() is .Some(now) { snd.set_volume(own_volume(s, now, now.path), GLIDE_MS) }
+    level_next(s)
+}
+
+priv fn level_next(s: State) needs { playback.Native } {
+    if s.ahead.next is .Some(snd) && next_up(s).1 is .Some(tr) { snd.set_volume(own_volume(s, tr, s.ahead.next_path)) }
+}
+
+/// The thread that measures the files, until `asks` is closed. A song takes it a fifth of a second. None for a file that can't be read.
+pub fn loudness_work(asks: std.sync.Channel<str>, got: std.sync.Channel<Option<f32>>) needs { playback.Native } {
+    while (try asks.recv()) is .Ok(path) { let _ = got.try_send((try playback.gain_of(path)).ok()) }
+}
+
+/// One pass of the window's loop: gives the thread one file after another, and the song that plays what came of its own.
+pub fn loudness_tick(mut s: State, asks: std.sync.Channel<str>, got: std.sync.Channel<Option<f32>>) needs { playback.Native } {
+    if s.loudness.out.clone() is .Some(one) {
+        let .Ok(gain) = got.try_recv() else { return }
+        s.loudness.out = .None
+        if gain is .Some(db) {
+            let _ = s.loudness.gains.insert(one.1.clone(), db)
+            s.config_dirty = true
+            if s.loudness.on { if s.queue.current() is .Some(now) && now.path == one.0 { glide(mut s) } else { level_next(s) } }
+        }
+    }
+    while !s.loudness.asked.is_empty() {
+        let .Ok(next) = try s.loudness.asked.remove(0) else { return }
+        let size = playback.file_len(next.0)
+        let name = sized(size, next.1)
+        if size == 0 || s.loudness.gains.contains(name) { continue }
+        if asks.try_send(next.0.clone()).is_ok() { s.loudness.out = .Some((next.0.clone(), name)) }
+        return
+    }
+}

@@ -223,6 +223,13 @@ typedef struct {
     uint32_t met;       /* the count the audio thread has gone on at */
     uint64_t skip;
     uint64_t skip_at;
+    /* The song's own volume, which goes with it and not with the deck, so that one song can follow another at a volume of its own. What is asked for
+     * is left for the audio thread: a float in the high 32 bits, and below them the frames the way there takes. */
+    _Atomic uint64_t volume;
+    uint64_t volume_met;    /* the one followed now; this and the rest belong to the audio thread */
+    double gain;
+    double gain_to;
+    uint32_t gain_left;     /* frames of the way still to go */
     int threaded;
     ma_thread thread;
     ma_event wake;
@@ -502,6 +509,34 @@ static uint64_t bl_pb_src_take(bl_pb_source *s, float *o, uint64_t count) {
     return count;
 }
 
+static void bl_pb_src_ask(bl_pb_source *s, float v, uint32_t frames) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    atomic_store(&s->volume, (uint64_t)bits << 32 | frames);
+}
+
+/* Brings the next `count` frames of the song to its own volume. */
+static void bl_pb_src_level(bl_pb_source *s, float *o, uint64_t count) {
+    uint64_t asked = atomic_load(&s->volume);
+    if (asked != s->volume_met) {
+        uint32_t bits = (uint32_t)(asked >> 32);
+        float to;
+        memcpy(&to, &bits, sizeof to);
+        s->volume_met = asked;
+        s->gain_to = to;
+        s->gain_left = (uint32_t)asked;
+    }
+    for (uint64_t k = 0; k < count; k++) {
+        if (s->gain_left == 0) {
+            s->gain = s->gain_to;
+            if (s->gain == 1.0) return;
+        }
+        o[2 * k] *= (float)s->gain;
+        o[2 * k + 1] *= (float)s->gain;
+        if (s->gain_left > 0) s->gain += (s->gain_to - s->gain) / s->gain_left--;
+    }
+}
+
 /* ---- the deck --------------------------------------------------------------- */
 
 /* Takes the next frames of the song, and with `on` those of the next one from the frame after its last. Fewer than `count` when there is none. */
@@ -509,7 +544,9 @@ static uint64_t bl_pb_deck_take(bl_pb_deck *d, float *o, uint64_t count, int on)
     uint64_t done = 0;
     for (;;) {
         bl_pb_source *s = atomic_load(&d->song);
-        done += bl_pb_src_take(s, o + done * BL_PB_CHANNELS, count - done);
+        uint64_t n = bl_pb_src_take(s, o + done * BL_PB_CHANNELS, count - done);
+        bl_pb_src_level(s, o + done * BL_PB_CHANNELS, n);
+        done += n;
         if (done == count || !on) return done;
         if (atomic_load(&d->next) != NULL) atomic_store(&s->over, 0); /* it may have ended before the next one came (bl_pb_sound_at_end) */
         bl_pb_source *next = atomic_exchange(&d->next, NULL);
@@ -612,6 +649,9 @@ static ma_result bl_pb_deck_make(ma_engine *e, bl_pb_source *s) {
 static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint8_t *data, size_t size, uint64_t whole, uint32_t out_rate) {
     memset(s, 0, sizeof *s);
     atomic_store(&s->seek_to, BL_PB_NOWHERE);
+    bl_pb_src_ask(s, 1.0f, 0);
+    s->volume_met = atomic_load(&s->volume);
+    s->gain = s->gain_to = 1.0;
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, BL_PB_CHANNELS, 0);
     ma_result r;
     if (whole != 0) {
@@ -1236,9 +1276,10 @@ int32_t bl_pb_sound_playing(uint64_t h) {
 /* 1 while the song plays, and stands still because its file has not come far enough. */
 int32_t bl_pb_sound_waiting(uint64_t h) { return bl_pb_sound_playing(h) && atomic_load(&bl_pb_sound_of(h)->need) == BL_PB_STILL ? 1 : 0; }
 
-int32_t bl_pb_sound_volume(uint64_t h, float v) {
-    ma_sound_set_volume(&bl_pb_sound_of(h)->deck->sound, v);
-    return MA_SUCCESS;
+/* The song's own volume, on top of the engine's: at once, or evenly from where it is in `fade_ms`. At 1 its frames are not touched. */
+void bl_pb_sound_volume(uint64_t h, float v, uint32_t fade_ms) {
+    bl_pb_source *s = bl_pb_sound_of(h);
+    bl_pb_src_ask(s, v, (uint32_t)((uint64_t)fade_ms * s->out_rate / 1000));
 }
 
 /* ---- decoder: a file as float32, a block at a time ------------------------ */

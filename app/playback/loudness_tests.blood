@@ -1,0 +1,73 @@
+namespace playback
+
+/// A WAV file of 16 bits with a tone of 1 kHz on both sides, for each of `parts` so many tenths of a second at so many dB of full scale, whose sample
+/// `click` is at full scale.
+priv fn tones(rate: u64, parts: [(u64, f64)], click: u64 = std.u64.MAX) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let n = 0u64
+    for (tenths, _) in parts { n += tenths * rate / 10 }
+    b.push_str("RIFF")
+    b.push_u32_le((36 + n * 4).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * 4).to_u32())
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le((n * 4).to_u32())
+    let at = 0u64
+    for (tenths, db) in parts {
+        let top = 32768.0 * std.f64.pow(10.0, db / 20.0)
+        for _ in 0..tenths * rate / 10 {
+            let x = if at == click { 32767.0 } else { std.f64.round(top * std.f64.sin(6.283185307179586 * 1000.0 * (at % rate).to_f64() / rate.to_f64())) }
+            let v = x.clamp(-32768.0, 32767.0).to_i16().to_u16()
+            b.push_u16_le(v)
+            b.push_u16_le(v)
+            at += 1
+        }
+    }
+    b.into_vec()
+}
+
+test "how much louder a song has to play follows the test signals of EBU Tech 3341, and nothing is made to clip" {
+    provide { Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("loudness")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "a.wav")
+        // The signals 1 to 5 in a third of their time or less, where -23 LUFS needs 9 dB more, and the same at other rates.
+        let cases: [(u64, Vec<(u64, f64)>, u64, f32)] = [
+            (48_000, [(50, -23.0)], std.u64.MAX, 9.0)
+            (44_100, [(50, -23.0)], std.u64.MAX, 9.0)
+            (96_000, [(20, -23.0)], std.u64.MAX, 9.0)
+            (48_000, [(50, -33.0)], std.u64.MAX, 12.0)
+            (48_000, [(30, -36.0), (180, -23.0), (30, -36.0)], std.u64.MAX, 9.0)
+            (48_000, [(30, -72.0), (30, -36.0), (180, -23.0), (30, -36.0), (30, -72.0)], std.u64.MAX, 9.0)
+            (48_000, [(67, -26.0), (67, -20.0), (67, -26.0)], std.u64.MAX, 9.0)
+            // A loud song is turned down.
+            (48_000, [(50, -6.0)], std.u64.MAX, -8.0)
+            // One sample at full scale leaves a quiet one no room, and it is not turned down for that either.
+            (48_000, [(50, -23.0)], 100_000, 0.0)
+            // Silence, and a song of a moment.
+            (48_000, [(20, -200.0)], std.u64.MAX, 0.0)
+            (48_000, [(2, -6.0)], std.u64.MAX, 0.0)
+        ]
+        for (rate, parts, click, want) in cases {
+            std.sys.Fs.write(path, tones(rate, parts, click))?
+            let gain = gain_of(path)?
+            assert std.f32.abs(gain - want) < 0.1
+        }
+        // Each kind of file is heard, and an AAC song, here of 48 kHz, as the sound it is decoded to. An MP3 starts with a moment of silence, which
+        // counts in a song of one second.
+        for name in ["tone.flac", "tone.mp3"] { assert std.f32.abs(gain_of(fixture(name))? - gain_of(fixture("tone.wav"))?) < 0.3 }
+        let wav = tones(48_000, [])
+        wav.append_cloned(std.sys.Fs.read("app/aac/testdata/sine_frag_48k.s16")?)
+        for (at, size) in [(4u64, wav.len() - 8), (40u64, wav.len() - 44)] { for k in 0..4u64 { wav[at + k] = (size >> (8 * k) & 255).to_u8() } }
+        std.sys.Fs.write(path, wav)?
+        let (aac, plain) = (gain_of("app/aac/testdata/sine_frag.m4a")?, gain_of(path)?)
+        assert plain != 0.0 && std.f32.abs(aac - plain) < 0.1
+        assert (try gain_of("no such file")).is_err()
+    }
+}

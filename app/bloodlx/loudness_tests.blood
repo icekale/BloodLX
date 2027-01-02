@@ -1,0 +1,91 @@
+namespace bloodlx
+
+/// Does the window's part with the thread's answers, until no file is left to measure.
+priv fn measured(mut s: State) needs { playback.Native } {
+    let asks: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer asks.release()
+    let got: std.sync.Channel<Option<f32>> = std.sync.Channel.unbounded()
+    defer got.release()
+    loudness_tick(mut s, asks, got)
+    while s.loudness.out is .Some(one) {
+        let _ = got.try_send((try playback.gain_of(one.0)).ok())
+        loudness_tick(mut s, asks, got)
+    }
+}
+
+/// How loud the next block of 512 frames is at its loudest.
+priv fn loudest(mut s: State) -> f32 needs { playback.Native } fails { playback.Error } { loud(mut s, 1)?[0] }
+
+test "a song starts at a guess and glides to its own volume once it is measured, and one that is known starts right, the next one too" {
+    provide { playback.Native } {
+        let s = with_two()?
+        update(mut s, .Prefs(.Loudness(false)))
+        update(mut s, .PlayAt(0))
+        let full = loudest(mut s)?
+        assert s.loudness.asked.is_empty()
+        update(mut s, .Prefs(.Loudness(true)))
+        // From the file's own level, by steps nobody hears, to the guess: 0.56 of it.
+        assert loudest(mut s)? > 0.98 * full
+        let way = loud(mut s, 40)?
+        assert way[39] < 0.9 * full && way[39] > 0.6 * full
+        update(mut s, .PlayAt(0))
+        let first = loudest(mut s)?
+        assert first > 0.55 * full && first < 0.57 * full
+        measured(mut s)
+        // Both songs, each once, by size and id.
+        assert s.loudness.gains.len() == 2 && s.config_dirty
+        let down = loud(mut s, 60)?
+        assert down[0] > 0.98 * first && down[59] < 0.9 * first
+        for i in [0u64, 1] {
+            update(mut s, .PlayAt(i))
+            measured(mut s)
+            let own = std.f32.pow(10.0, playback.gain_of(s.queue.tracks[i].path)? / 20.0)
+            // The tone is at half of full scale.
+            assert std.f32.abs(loudest(mut s)? - own * full) < 0.01 * full && own < 0.5
+        }
+        assert s.loudness.gains.len() == 2
+        update(mut s, .Prefs(.Loudness(false)))
+        update(mut s, .PlayAt(0))
+        assert loudest(mut s)? == full && s.loudness.asked.is_empty()
+        finish(mut s)
+    }
+}
+
+test "a song that follows without a gap plays at a volume of its own from its first frame, also when it is measured only once it waits" {
+    provide { playback.Native, std.sys.Host } {
+        let s = with_two()?
+        s.queue.tracks[1].path = "app/playback/testdata/tone.flac"
+        update(mut s, .Prefs(.Loudness(false)))
+        update(mut s, .PlayAt(0))
+        let full = loudest(mut s)?
+        update(mut s, .Prefs(.Loudness(true)))
+        let _ = s.loudness.gains.insert("${playback.file_len(s.queue.tracks[0].path)} ${s.queue.tracks[0].id}", -20.0)
+        update(mut s, .PlayAt(0))
+        update(mut s, .Tick(s.timer))
+        tend_next(mut s)
+        assert s.ahead.next is .Some(_) && s.loudness.gains.len() == 1
+        measured(mut s)
+        assert s.loudness.gains.len() == 2
+        let own = std.f32.pow(10.0, playback.gain_of(s.queue.tracks[1].path)? / 20.0)
+        // The first one is a second long: 93 blocks and a bit.
+        let all = loud(mut s, 97)?
+        assert all[92] < 0.11 * full && std.f32.abs(all[95] - own * full) < 0.01 * full && own > 0.2
+        update(mut s, .Tick(s.timer))
+        assert s.queue.at == .Some(1) && s.playing
+        finish(mut s)
+    }
+}
+
+test "a file that still comes is not measured, but known by the size it will have, and so are the files that are to come" {
+    provide { playback.Native } {
+        let (a, b) = (Track { id: "tx:1", name: "A", source: "tx", path: "app/playback/testdata/tone.wav" }, Track { id: "webdav:/b", name: "B", source: "webdav" })
+        let s = State { loudness: Loudness { on: true }, queue: Queue { tracks: [a, b], at: .Some(0) } }
+        let _ = s.loudness.gains.insert("${playback.file_len("app/playback/testdata/tone.wav")} tx:1", -20.0)
+        assert std.f32.abs(own_volume(s, s.queue.tracks[0], s.queue.tracks[0].path) - 0.1) < 0.001
+        // No thread is asked for a file that is known, or that is not there.
+        tend_loudness(mut s)
+        assert s.loudness.asked.len() == 2
+        measured(mut s)
+        assert s.loudness.asked.is_empty() && s.loudness.gains.len() == 1
+    }
+}
