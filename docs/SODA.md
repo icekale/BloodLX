@@ -93,7 +93,7 @@ node tools/qishui-signer/check-no-vendored-security.mjs
   401 不重试）、请求体/搜索去重/音质/歌单/收藏/登录状态机/JS 工具鉴权与路径策略。
 - 纯 Blood 版本已实测：soda 包与 BloodLX worker 桥测试全部通过（NIST AES-128-CTR、spade 向量、CENC subsample、CommandSignature 真管道/超时/BrokenPipe、HttpSignature 本机重试/401、编解码/登录状态/歌单等）；`soda-cli` 纯 Blood 构建并跑通匿名搜索/免费整曲下载。
 - 实测（匿名）：修正 Passport JS-SDK 公共参数（`version_code=3.5.2`、`device_platform=PC` 等）与 `data.error_code` 解析后，纯 Blood 直连 `get_qrcode` 出真实二维码 PNG 并可 `check_qrconnect` 轮询。
-- 实测（真实账号，2027-01-02）：扫码走到 `2046` 后发短信、填验证码、登录成功并保存 Cookie。
+- 实测（真实账号，2027-01-02）：扫码走到 `2046` 后发短信、填验证码、登录成功并保存 Cookie；账号页用 `/luna/pc/me` 显示出昵称。
 - 未实测（需用户账号/凭据）：会员无损整曲（真实 `play_auth` 流解密后播放/下载）、登录后播放上报的真实账号回包、密码登录二次验证、
   收藏/歌单写操作真实账号回包。密码登录仅适用于 Web Passport；汽水 Android/PC App aid=8478 密码登录被官方拒绝（`error_code=16`）。
 - 2027-01-01 起的扫码 URL 有版本差异：优先使用 `get_qrcode` 返回的 `qrcode_index_url` 与 `qrcode` PNG，
