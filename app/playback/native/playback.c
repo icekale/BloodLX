@@ -6,7 +6,8 @@
  *
  * A song is not streamed through miniaudio's own resampler. `bl_pb_source` decodes the file at its own rate and
  * resamples it to the engine's rate with a windowed sinc, so the engine never converts a rate, whatever the device
- * runs at. Nothing runs on a background thread: the audio thread asks for the next frames, and they are decoded then.
+ * runs at. On a sound output a thread of each song does that about a second ahead, and the audio thread only takes what is
+ * ready: a slow disk, or a long way to seek in an MP3, never holds it up. An engine without a device decodes as it is read.
  */
 #define _DEFAULT_SOURCE /* pread, which plain C17 hides */
 #define MINIAUDIO_IMPLEMENTATION
@@ -38,6 +39,9 @@
 #define BL_PB_RING 4096
 /* The cutoff sits a little below Nyquist, so the transition band fits in what is left. */
 #define BL_PB_PASS 0.97
+/* Frames decoded ahead at a time, at most: between two times a seek or the end is looked for. */
+#define BL_PB_STEP 4096
+#define BL_PB_NOWHERE UINT64_MAX
 
 /* A song that is still being downloaded plays on while this many bytes past the place the decoder reads at have come: more than one pass of any
  * decoder takes, as MP3 reads 64 KB at a time. */
@@ -155,6 +159,9 @@ static ma_result bl_pb_growing_seek(ma_decoder *d, ma_int64 offset, ma_seek_orig
     return MA_SUCCESS;
 }
 
+/* Whether such a song goes on: yes; its decoder needs bytes that have not come, while there is sound ahead of them; that has run out as well. */
+enum { BL_PB_GOES, BL_PB_SHORT, BL_PB_STILL };
+
 /* ---- the resampler --------------------------------------------------------- */
 
 static double bl_pb_sinc(double x) {
@@ -172,11 +179,14 @@ static double bl_pb_weight(double d, double cut) {
     return 2.0 * cut * bl_pb_sinc(2.0 * cut * d) * w;
 }
 
+/* Whether the audio thread is through with a song: it stands at its end, and may be moved back; or the next one plays, and it is not touched again. */
+enum { BL_PB_ENDED = 1, BL_PB_LEFT };
+
+/* A song, as the handles of sounds point to it. */
 typedef struct {
-    ma_data_source_base base; /* must stay first: miniaudio hands this struct back to us */
     ma_decoder decoder;
-    bl_pb_growing grow; /* the file, when it is still being downloaded or decoded; what follows belongs to such a song, and but for `waiting` to the audio thread */
-    _Atomic int waiting;    /* 1 while the song stands still because bytes are missing */
+    bl_pb_growing grow; /* the file, when it is still being downloaded or decoded; the next four belong to such a song */
+    _Atomic int need;       /* BL_PB_GOES and so on: the decoding half says SHORT and GOES, the audio thread STILL */
     int moved;          /* the song was moved to out_pos and the decoder is not there yet: it goes once `moved_at` bytes are there */
     uint64_t moved_at;
     uint64_t guess_len; /* output frames the song has going by its first frame, for an MP3 that does not say; 0 when out_len is known */
@@ -186,13 +196,49 @@ typedef struct {
     double cut;         /* cutoff, in cycles per input frame */
     uint64_t in_len;    /* input frames; 0 when unknown */
     uint64_t out_len;   /* output frames; 0 when unknown */
-    uint64_t out_pos;   /* the next output frame */
+    uint64_t out_pos;   /* the next output frame to decode */
     float *table;       /* kernel weights at BL_PB_PHASES + 1 phases, KERNEL taps each */
     float *buf;         /* decoded input, stereo interleaved; buf[0] is input frame buf_start */
     uint64_t buf_start;
     uint64_t buf_len;
     int eof;
-    /* The song's level, on top of its volume: 1 while it plays, 0 while it is paused, and on its way there for as long as play or pause asked.
+    /* The frames that are ready, `cap` of them at most, at the engine's rate. Both counts only grow: what lies between them is in the ring. The
+     * fields above belong to the half that decodes, the thread when there is one. */
+    float *ring;
+    uint64_t cap;
+    _Atomic uint64_t put;
+    _Atomic uint64_t took;  /* the audio thread's */
+    _Atomic uint64_t at;    /* the song's place as it is heard: the next frame the audio thread takes, or the one it was moved to */
+    _Atomic int ended;      /* the song's last frame is in the ring */
+    /* A seek: any thread leaves the frame in `seek_to`. The audio thread hands it on in `go_to` and counts `asked` up; the other half follows, says
+     * where the frames of the new place begin in the ring and in the song, and sets `done` to the same count; then the audio thread goes on from
+     * there. It takes nothing meanwhile. */
+    _Atomic uint64_t seek_to; /* BL_PB_NOWHERE for none */
+    _Atomic uint64_t go_to;
+    _Atomic uint32_t asked;
+    _Atomic uint32_t done;
+    uint32_t met;       /* the count the audio thread has gone on at */
+    uint64_t skip;
+    uint64_t skip_at;
+    int threaded;
+    ma_thread thread;
+    ma_event wake;
+    _Atomic int quit;
+    _Atomic int over;   /* 0 until its last frame was taken, then BL_PB_ENDED or BL_PB_LEFT */
+    struct bl_pb_deck *deck;
+} bl_pb_source;
+
+/* What miniaudio's sound plays: one song, and in the same block on into the next one when that is there. Each song has a deck of its own until it is
+ * to follow another, and then that one's. */
+typedef struct bl_pb_deck {
+    ma_data_source_base base; /* must stay first: miniaudio hands this struct back to us */
+    ma_sound sound;
+    int open;           /* miniaudio has it */
+    int users;          /* how many songs hold it */
+    uint32_t rate;
+    _Atomic(bl_pb_source *) song; /* the audio thread's to change */
+    _Atomic(bl_pb_source *) next; /* whoever exchanges it for NULL has it: the audio thread to play it, or the other to take it back */
+    /* The level, on top of the volume: 1 while it plays, 0 while it is paused, and on its way there for as long as play or pause asked.
      * They leave an order for the audio thread: bit 32 is the level to go to, the low 32 bits are the frames the way from one end to the other
      * takes, and the bits above count the orders. */
     _Atomic uint64_t order;
@@ -201,7 +247,7 @@ typedef struct {
     double from;        /* the level that order found */
     uint32_t fade_at;
     uint32_t fade_len;
-} bl_pb_source;
+} bl_pb_deck;
 
 /* Moves the decoder to the input frames that output frame `frame` is made from. */
 static ma_result bl_pb_src_go(bl_pb_source *s, uint64_t frame) {
@@ -233,10 +279,10 @@ static void bl_pb_src_later(bl_pb_source *s, uint64_t bytes) {
 /* Whether the decoder may read on, which it always may in a file that is whole. */
 static int bl_pb_src_ready(bl_pb_source *s) {
     if (s->grow.whole == 0) return 1;
-    uint64_t upto = s->moved ? s->moved_at : s->grow.pos + (atomic_load(&s->waiting) ? BL_PB_REFILL : BL_PB_AHEAD);
+    uint64_t upto = s->moved ? s->moved_at : s->grow.pos + (atomic_load(&s->need) == BL_PB_STILL ? BL_PB_REFILL : BL_PB_AHEAD);
     if (bl_pb_growing_has(&s->grow, upto)) {
         if (!s->moved) {
-            atomic_store(&s->waiting, 0);
+            atomic_store(&s->need, BL_PB_GOES);
             return 1;
         }
         s->moved = 0;
@@ -244,14 +290,15 @@ static int bl_pb_src_ready(bl_pb_source *s) {
         ma_result r = ma_decoder_seek_to_pcm_frame(&s->decoder, 0);
         if (r == MA_SUCCESS) r = bl_pb_src_go(s, s->out_pos);
         if (!s->grow.dry) {
-            atomic_store(&s->waiting, 0);
+            atomic_store(&s->need, BL_PB_GOES);
             if (r != MA_SUCCESS) s->eof = 1;
             return 1;
         }
         s->grow.dry = 0;
         bl_pb_src_later(s, s->grow.whole);
     }
-    atomic_store(&s->waiting, 1);
+    int goes = BL_PB_GOES;
+    atomic_compare_exchange_strong(&s->need, &goes, BL_PB_SHORT);
     return 0;
 }
 
@@ -285,17 +332,17 @@ static int bl_pb_fill(bl_pb_source *s, uint64_t lo, uint64_t hi) {
     return 1;
 }
 
-/* The song's next frames as the file has them, and silence while it waits for them. Fewer than `count` only at its end. */
-static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma_uint64 *read) {
+/* Decodes the song's next frames as the file has them, and returns how many. Fewer than `count` at its end, or with `there` 0 where its file ends by now. */
+static uint64_t bl_pb_src_frames(bl_pb_source *s, float *o, uint64_t count, int *there) {
     uint64_t done = 0;
-    int there = 1;
+    *there = 1;
     while (done < count) {
         if (s->out_len != 0 && s->out_pos >= s->out_len) break;
         if (s->in_rate == s->out_rate) {
             /* The same rate: a straight copy, so the song is bit for bit the file. */
             uint64_t n = s->out_pos;
-            there = bl_pb_fill(s, n, n);
-            if (!there) break;
+            *there = bl_pb_fill(s, n, n);
+            if (!*there) break;
             if (s->eof && n >= s->buf_start + s->buf_len) break;
             float l = 0.0f, r = 0.0f;
             if (n >= s->buf_start && n < s->buf_start + s->buf_len) {
@@ -310,8 +357,8 @@ static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma
             int64_t i0 = (int64_t)floor(x);
             int64_t lo = i0 - BL_PB_TAPS + 1;
             int64_t hi = i0 + BL_PB_TAPS;
-            there = bl_pb_fill(s, lo < 0 ? 0 : (uint64_t)lo, hi < 0 ? 0 : (uint64_t)hi);
-            if (!there) break;
+            *there = bl_pb_fill(s, lo < 0 ? 0 : (uint64_t)lo, hi < 0 ? 0 : (uint64_t)hi);
+            if (!*there) break;
             if (s->eof && i0 >= (int64_t)(s->buf_start + s->buf_len)) break;
             /* Pick the two nearest phases of the kernel and blend them by how far between they fall. */
             double f = x - (double)i0;
@@ -339,52 +386,11 @@ static ma_result bl_pb_src_frames(bl_pb_source *s, float *o, ma_uint64 count, ma
         done++;
         s->out_pos++;
     }
-    if (!there) {
-        memset(o + done * 2, 0, (size_t)(count - done) * BL_PB_CHANNELS * sizeof(float));
-        done = count;
-    }
-    *read = done;
-    return done == 0 ? MA_AT_END : MA_SUCCESS;
+    return done;
 }
 
-/* The next frames at the song's level. Once a pause has made it silent the file is read no further, so the song waits there. */
-static ma_result bl_pb_src_read(ma_data_source *ds, void *out, ma_uint64 count, ma_uint64 *read) {
-    bl_pb_source *s = (bl_pb_source *)ds;
-    float *o = (float *)out;
-    uint64_t order = atomic_load(&s->order);
-    double to = (double)((order >> 32) & 1);
-    if (order != s->taken) {
-        s->taken = order;
-        s->from = s->level;
-        s->fade_at = 0;
-        /* Part of the way already: the rest of the time. */
-        s->fade_len = (uint32_t)((double)(uint32_t)order * fabs(to - s->from));
-        if (s->fade_len == 0) s->level = to;
-    }
-    ma_uint64 got = 0, k = 0;
-    ma_result r = MA_SUCCESS;
-    if (to != 0.0 || s->level != 0.0) r = bl_pb_src_frames(s, o, count, &got);
-    for (; k < got && s->level != to; k++) {
-        s->fade_at++;
-        s->level = s->fade_at == s->fade_len ? to : s->from + (to - s->from) * (0.5 - 0.5 * cos(BL_PB_PI * s->fade_at / s->fade_len));
-        o[2 * k] *= (float)s->level;
-        o[2 * k + 1] *= (float)s->level;
-    }
-    if (to == 0.0) {
-        /* A song that ends on its way to a pause is paused like any other: the end shows when it plays on. */
-        if (got < count) s->level = 0.0;
-        if (s->level == 0.0) {
-            memset(o + 2 * k, 0, (size_t)(count - k) * BL_PB_CHANNELS * sizeof(float));
-            got = count;
-            r = MA_SUCCESS;
-        }
-    }
-    *read = got;
-    return r;
-}
-
-static ma_result bl_pb_src_seek(ma_data_source *ds, ma_uint64 frame) {
-    bl_pb_source *s = (bl_pb_source *)ds;
+/* Moves the decoder to output frame `frame`. */
+static ma_result bl_pb_src_move(bl_pb_source *s, uint64_t frame) {
     if (s->grow.whole == 0) return bl_pb_src_go(s, frame);
     /* About where the frame is in the file: when the decoder needs bytes further on, the song waits for the whole file. */
     uint64_t len = s->out_len != 0 ? s->out_len : s->guess_len;
@@ -393,12 +399,162 @@ static ma_result bl_pb_src_seek(ma_data_source *ds, ma_uint64 frame) {
     return MA_SUCCESS;
 }
 
-static ma_result bl_pb_src_format(ma_data_source *ds, ma_format *format, ma_uint32 *channels, ma_uint32 *rate,
-                                  ma_channel *map, size_t map_cap) {
-    bl_pb_source *s = (bl_pb_source *)ds;
+/* ---- decoding ahead --------------------------------------------------------- */
+
+/* One step of it: follows a seek, or puts the next frames into the ring. 0 when there is nothing to do by now: the ring is full, the song has
+ * ended, or its bytes have not come. */
+static int bl_pb_src_step(bl_pb_source *s) {
+    uint32_t asked = atomic_load(&s->asked);
+    uint64_t put = atomic_load(&s->put), took = atomic_load(&s->took);
+    if (asked != atomic_load(&s->done)) {
+        int went = bl_pb_src_move(s, atomic_load(&s->go_to)) == MA_SUCCESS;
+        if (went) atomic_store(&s->ended, 0);
+        /* A place the decoder refuses leaves the song where it is, with what is in the ring. */
+        s->skip = went ? put : took;
+        s->skip_at = s->out_pos - (put - s->skip);
+        atomic_store(&s->done, asked);
+        return 1;
+    }
+    uint64_t at = put % s->cap, n = s->cap - (put - took);
+    if (n > s->cap - at) n = s->cap - at;
+    if (n > BL_PB_STEP) n = BL_PB_STEP;
+    if (n == 0 || atomic_load(&s->ended)) return 0;
+    int there;
+    uint64_t got = bl_pb_src_frames(s, s->ring + at * BL_PB_CHANNELS, n, &there);
+    atomic_store(&s->put, put + got);
+    if (there && got < n) atomic_store(&s->ended, 1);
+    return there || got > 0;
+}
+
+static ma_thread_result MA_THREADCALL bl_pb_src_thread(void *p) {
+    bl_pb_source *s = (bl_pb_source *)p;
+    while (!atomic_load(&s->quit)) {
+        if (!bl_pb_src_step(s)) ma_event_wait(&s->wake);
+    }
+    return (ma_thread_result)0;
+}
+
+/* Has a thread do the decoding. Where none is to be had the audio thread does it, as in an engine without a device. */
+static void bl_pb_source_start(bl_pb_source *s) {
+    if (ma_event_init(&s->wake) != MA_SUCCESS) return;
+    s->threaded = 1;
+    if (ma_thread_create(&s->thread, ma_thread_priority_normal, 0, bl_pb_src_thread, s, NULL) != MA_SUCCESS) {
+        s->threaded = 0;
+        ma_event_uninit(&s->wake);
+    }
+}
+
+/* Hands a seek on to the decoding half, and goes on from its place once the decoder is there. 0 while it is not. */
+static int bl_pb_src_met(bl_pb_source *s) {
+    uint64_t to = atomic_load(&s->seek_to);
+    if (to != BL_PB_NOWHERE) {
+        atomic_store(&s->over, 0);
+        atomic_store(&s->at, to);
+        atomic_store(&s->go_to, to);
+        atomic_fetch_add(&s->asked, 1u);
+        if (s->threaded) ma_event_signal(&s->wake);
+        atomic_compare_exchange_strong(&s->seek_to, &to, BL_PB_NOWHERE); /* unless another has come */
+    }
+    uint32_t done = atomic_load(&s->done);
+    if (done != atomic_load(&s->asked)) return 0;
+    if (done != s->met) {
+        s->met = done;
+        atomic_store(&s->took, s->skip);
+        atomic_store(&s->at, s->skip_at);
+        if (s->threaded) ma_event_signal(&s->wake); /* the ring was full of the old place, perhaps */
+    }
+    return 1;
+}
+
+/* Takes the song's next frames, with silence for those that are not ready. Fewer than `count` only at its end. */
+static uint64_t bl_pb_src_take(bl_pb_source *s, float *o, uint64_t count) {
+    uint64_t done = 0;
+    while (done < count) {
+        int ended = 0;
+        uint64_t took = 0, n = 0;
+        if (bl_pb_src_met(s)) {
+            ended = atomic_load(&s->ended); /* before `put`, which counts no further then */
+            took = atomic_load(&s->took);
+            n = atomic_load(&s->put) - took;
+        }
+        if (n == 0) {
+            if (ended) return done;
+            if (!s->threaded && bl_pb_src_step(s)) continue;
+            break;
+        }
+        uint64_t at = took % s->cap;
+        if (n > s->cap - at) n = s->cap - at;
+        if (n > count - done) n = count - done;
+        memcpy(o + done * BL_PB_CHANNELS, s->ring + at * BL_PB_CHANNELS, (size_t)n * BL_PB_CHANNELS * sizeof(float));
+        atomic_store(&s->took, took + n);
+        atomic_fetch_add(&s->at, n);
+        done += n;
+    }
+    if (done < count) {
+        int missing = BL_PB_SHORT;
+        atomic_compare_exchange_strong(&s->need, &missing, BL_PB_STILL);
+        memset(o + done * BL_PB_CHANNELS, 0, (size_t)(count - done) * BL_PB_CHANNELS * sizeof(float));
+    }
+    if (s->threaded && atomic_load(&s->put) - atomic_load(&s->took) <= s->cap / 2) ma_event_signal(&s->wake);
+    return count;
+}
+
+/* ---- the deck --------------------------------------------------------------- */
+
+/* Takes the next frames of the song, and with `on` those of the next one from the frame after its last. Fewer than `count` when there is none. */
+static uint64_t bl_pb_deck_take(bl_pb_deck *d, float *o, uint64_t count, int on) {
+    uint64_t done = 0;
+    for (;;) {
+        bl_pb_source *s = atomic_load(&d->song);
+        done += bl_pb_src_take(s, o + done * BL_PB_CHANNELS, count - done);
+        if (done == count || !on) return done;
+        if (atomic_load(&d->next) != NULL) atomic_store(&s->over, 0); /* it may have ended before the next one came (bl_pb_sound_at_end) */
+        bl_pb_source *next = atomic_exchange(&d->next, NULL);
+        if (next != NULL) atomic_store(&d->song, next);
+        atomic_store(&s->over, next != NULL ? BL_PB_LEFT : BL_PB_ENDED); /* the last of it here: it may be closed from now on */
+        if (next == NULL) return done;
+    }
+}
+
+/* The next frames at the deck's level. Once a pause has made it silent nothing more is taken, so the song waits there. It never ends for miniaudio,
+ * which would stop a sound that has, in a block where it may have been started again. */
+static ma_result bl_pb_deck_read(ma_data_source *ds, void *out, ma_uint64 count, ma_uint64 *read) {
+    bl_pb_deck *d = (bl_pb_deck *)ds;
+    float *o = (float *)out;
+    uint64_t order = atomic_load(&d->order);
+    double to = (double)((order >> 32) & 1);
+    if (order != d->taken) {
+        d->taken = order;
+        d->from = d->level;
+        d->fade_at = 0;
+        /* Part of the way already: the rest of the time. */
+        d->fade_len = (uint32_t)((double)(uint32_t)order * fabs(to - d->from));
+        if (d->fade_len == 0) d->level = to;
+    }
+    ma_uint64 got = 0, k = 0;
+    bl_pb_src_met(atomic_load(&d->song));
+    /* A song that ends on its way to a pause is paused like any other: the end shows, and the next one begins, when it plays on. */
+    if (to != 0.0 || d->level != 0.0) got = bl_pb_deck_take(d, o, count, to != 0.0);
+    for (; k < got && d->level != to; k++) {
+        d->fade_at++;
+        d->level = d->fade_at == d->fade_len ? to : d->from + (to - d->from) * (0.5 - 0.5 * cos(BL_PB_PI * d->fade_at / d->fade_len));
+        o[2 * k] *= (float)d->level;
+        o[2 * k + 1] *= (float)d->level;
+    }
+    if (to == 0.0) {
+        if (got < count) d->level = 0.0;
+        if (d->level == 0.0) got = k;
+    }
+    memset(o + 2 * got, 0, (size_t)(count - got) * BL_PB_CHANNELS * sizeof(float));
+    *read = count;
+    return MA_SUCCESS;
+}
+
+static ma_result bl_pb_deck_format(ma_data_source *ds, ma_format *format, ma_uint32 *channels, ma_uint32 *rate,
+                                   ma_channel *map, size_t map_cap) {
     *format = ma_format_f32;
     *channels = BL_PB_CHANNELS;
-    *rate = s->out_rate;
+    *rate = ((bl_pb_deck *)ds)->rate;
     if (map != NULL && map_cap >= 2) {
         map[0] = MA_CHANNEL_FRONT_LEFT;
         map[1] = MA_CHANNEL_FRONT_RIGHT;
@@ -406,26 +562,53 @@ static ma_result bl_pb_src_format(ma_data_source *ds, ma_format *format, ma_uint
     return MA_SUCCESS;
 }
 
-static ma_result bl_pb_src_cursor(ma_data_source *ds, ma_uint64 *cursor) {
-    *cursor = ((bl_pb_source *)ds)->out_pos;
+static ma_data_source_vtable bl_pb_deck_vtable = { bl_pb_deck_read, NULL, bl_pb_deck_format, NULL, NULL, NULL, 0 };
+
+/* Has miniaudio let go of it. */
+static void bl_pb_deck_stop(bl_pb_deck *d) {
+    if (!d->open) return;
+    d->open = 0;
+    ma_sound_uninit(&d->sound);
+    ma_data_source_uninit(&d->base);
+}
+
+/* One song fewer holds it. */
+static void bl_pb_deck_drop(bl_pb_deck *d) {
+    if (--d->users > 0) return;
+    bl_pb_deck_stop(d);
+    free(d);
+}
+
+/* Gives the song a deck of its own on `e`. */
+static ma_result bl_pb_deck_make(ma_engine *e, bl_pb_source *s) {
+    bl_pb_deck *d = (bl_pb_deck *)calloc(1, sizeof *d);
+    if (d == NULL) return MA_OUT_OF_MEMORY;
+    d->users = 1;
+    d->rate = s->out_rate;
+    atomic_store(&d->song, s);
+    ma_data_source_config base = ma_data_source_config_init();
+    base.vtable = &bl_pb_deck_vtable;
+    ma_result r = ma_data_source_init(&base, &d->base);
+    /* No 3D placement for a song, and no pitch stage: at pitch 1 its linear interpolator only adds a frame of delay.
+     * The source already runs at the engine's rate, so the engine adds no conversion. */
+    if (r == MA_SUCCESS) r = ma_sound_init_from_data_source(e, d, MA_SOUND_FLAG_NO_SPATIALIZATION | MA_SOUND_FLAG_NO_PITCH, NULL, &d->sound);
+    if (r != MA_SUCCESS) {
+        free(d);
+        return r;
+    }
+    d->open = 1;
+    s->deck = d;
     return MA_SUCCESS;
 }
 
-static ma_result bl_pb_src_length(ma_data_source *ds, ma_uint64 *length) {
-    bl_pb_source *s = (bl_pb_source *)ds;
-    *length = s->out_len != 0 ? s->out_len : s->guess_len;
-    return *length == 0 ? MA_NOT_IMPLEMENTED : MA_SUCCESS;
-}
-
-static ma_data_source_vtable bl_pb_source_vtable = {
-    bl_pb_src_read, bl_pb_src_seek, bl_pb_src_format, bl_pb_src_cursor, bl_pb_src_length, NULL, 0,
-};
+/* ---- opening and closing a song --------------------------------------------- */
 
 /* Opens `path`, or the file in memory that begins with the `size` bytes at `data` (copied) when `data` is not NULL, as a source at `out_rate`. Only
- * the first frames are read now; the rest is decoded as it is asked for. With `whole` the file is still being downloaded, or decoded, and will
+ * the first bytes are read now (see bl_pb_source_start). With `whole` the file is still being downloaded, or decoded, and will
  * have that many bytes: MA_BUSY says that too few of them are there. */
 static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint8_t *data, size_t size, uint64_t whole, uint32_t out_rate) {
     memset(s, 0, sizeof *s);
+    atomic_store(&s->seek_to, BL_PB_NOWHERE);
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, BL_PB_CHANNELS, 0);
     ma_result r;
     if (whole != 0) {
@@ -456,14 +639,6 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
         bl_pb_growing_close(&s->grow);
         return r;
     }
-    ma_data_source_config base = ma_data_source_config_init();
-    base.vtable = &bl_pb_source_vtable;
-    r = ma_data_source_init(&base, &s->base);
-    if (r != MA_SUCCESS) {
-        ma_decoder_uninit(&s->decoder);
-        bl_pb_growing_close(&s->grow);
-        return r;
-    }
     s->in_rate = s->decoder.outputSampleRate;
     s->out_rate = out_rate;
     s->step = (double)s->in_rate / (double)out_rate;
@@ -482,10 +657,12 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
 
     s->table = (float *)malloc(sizeof(float) * (BL_PB_PHASES + 1) * BL_PB_KERNEL);
     s->buf = (float *)malloc(sizeof(float) * BL_PB_RING * BL_PB_CHANNELS);
-    if (s->table == NULL || s->buf == NULL) {
+    s->cap = out_rate; /* a second */
+    s->ring = (float *)malloc(sizeof(float) * s->cap * BL_PB_CHANNELS);
+    if (s->table == NULL || s->buf == NULL || s->ring == NULL) {
         free(s->table);
         free(s->buf);
-        ma_data_source_uninit(&s->base);
+        free(s->ring);
         ma_decoder_uninit(&s->decoder);
         bl_pb_growing_close(&s->grow);
         return MA_OUT_OF_MEMORY;
@@ -499,28 +676,29 @@ static ma_result bl_pb_source_open(bl_pb_source *s, const char *path, const uint
     return MA_SUCCESS;
 }
 
+/* The audio thread must have let go of it. */
 static void bl_pb_source_close(bl_pb_source *s) {
-    ma_data_source_uninit(&s->base);
+    if (s->threaded) {
+        atomic_store(&s->quit, 1);
+        ma_event_signal(&s->wake);
+        ma_thread_wait(&s->thread);
+        ma_event_uninit(&s->wake);
+    }
     ma_decoder_uninit(&s->decoder);
     free(s->table);
     free(s->buf);
+    free(s->ring);
     bl_pb_growing_close(&s->grow);
 }
 
 /* ---- handles -------------------------------------------------------------- */
 
 typedef struct {
-    ma_sound sound;
-    bl_pb_source source;
-    uint32_t rate; /* the engine's rate: every position in milliseconds is measured at it */
-} bl_pb_sound;
-
-typedef struct {
     ma_default_vfs files;
     ma_decoder decoder;
 } bl_pb_decoder;
 
-static bl_pb_sound *bl_pb_sound_of(uint64_t h) { return (bl_pb_sound *)(uintptr_t)h; }
+static bl_pb_source *bl_pb_sound_of(uint64_t h) { return (bl_pb_source *)(uintptr_t)h; }
 static bl_pb_decoder *bl_pb_decoder_of(uint64_t h) { return (bl_pb_decoder *)(uintptr_t)h; }
 
 /* A NUL-terminated copy of a path given as bytes, which miniaudio needs. */
@@ -535,15 +713,6 @@ static char *bl_pb_cpath(const uint8_t *path, size_t len) {
 /* ---- formats: the codes Blood uses, and how samples go out ---------------- */
 
 /* 1 = 16-bit integer, 2 = 24-bit integer, 3 = 32-bit integer, 4 = 32-bit float. 0 = not known. */
-static ma_format bl_pb_format_of(uint32_t code) {
-    switch (code) {
-    case 1: return ma_format_s16;
-    case 2: return ma_format_s24;
-    case 3: return ma_format_s32;
-    default: return ma_format_f32;
-    }
-}
-
 static uint32_t bl_pb_code_of(ma_format f) {
     switch (f) {
     case ma_format_s16: return 1;
@@ -780,15 +949,14 @@ static int32_t bl_pb_exclusive_last = 0;
 int32_t bl_pb_exclusive_error(void) { return bl_pb_exclusive_last; }
 
 /* device = 1 opens the computer's sound output: the one with the id `output` (bl_pb_outputs), or the system's own when that is empty.
- * exclusive = 1 asks for exclusive mode at `rate` in `format`; the device may refuse, and then the output is shared at the device's own rate
- * and flags bit 1 is set.
+ * exclusive = 1 asks for exclusive mode at `rate`; the device may refuse, and then the output is shared at the device's own rate and flags bit 1
+ * is set.
  * flags bit 0 = exclusive in use. device = 0 renders only when asked (`engine_read`), at `rate`. */
 /* Test only: while on, every open of a sound output fails and every engine has stopped, so a caller's failure path can be checked on any machine. */
 static int bl_pb_fail_device = 0;
 void bl_pb_test_fail_device(uint32_t on) { bl_pb_fail_device = on != 0; }
 
-int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, uint32_t format, const uint8_t *output, size_t output_len, uint64_t *out,
-                          uint32_t *flags) {
+int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, const uint8_t *output, size_t output_len, uint64_t *out, uint32_t *flags) {
     *flags = 0;
     if (device && (bl_pb_fail_device || output_len >= BL_PB_ID_LEN)) return MA_NO_DEVICE;
     ma_device_id chosen = {0};
@@ -824,18 +992,11 @@ int32_t bl_pb_engine_open(uint32_t device, uint32_t rate, uint32_t exclusive, ui
     ma_result r = MA_ERROR;
     if (exclusive) {
 #if defined(_WIN32)
-        /* miniaudio implements exclusive mode for WASAPI only. Try the song's format, then the wider integers. */
+        /* miniaudio implements exclusive mode for WASAPI only. The widest format comes first: a song of fewer bits is the same in it, and what a
+         * lower volume or the equalizer makes of it is not rounded to 16 bits. */
         if (rate != 0) {
-            ma_format cands[4];
-            int n = 0;
-            cands[n++] = bl_pb_format_of(format);
-            ma_format rest[3] = {ma_format_s32, ma_format_s24, ma_format_s16};
-            for (int i = 0; i < 3; i++) {
-                int dup = 0;
-                for (int j = 0; j < n; j++) dup |= (cands[j] == rest[i]);
-                if (!dup) cands[n++] = rest[i];
-            }
-            for (int i = 0; i < n && !e->exclusive; i++) {
+            static const ma_format cands[3] = {ma_format_s32, ma_format_s24, ma_format_s16};
+            for (int i = 0; i < 3 && !e->exclusive; i++) {
                 ma_result tried = bl_pb_device_open(e, id, rate, cands[i], 1);
                 bl_pb_exclusive_last = (int32_t)tried;
                 if (tried == MA_SUCCESS) {
@@ -950,23 +1111,20 @@ int32_t bl_pb_engine_read(uint64_t h, float *out, size_t n, uint64_t *got) {
 /* A sound of the file at `path`, which may still be growing to `whole` bytes, or of one in memory that does (see bl_pb_source_open). */
 static int32_t bl_pb_sound_make(uint64_t engine, const char *path, const uint8_t *data, size_t len, uint64_t whole, uint64_t *out) {
     ma_engine *e = &bl_pb_engine_of(engine)->engine;
-    bl_pb_sound *s = (bl_pb_sound *)calloc(1, sizeof *s);
+    bl_pb_source *s = (bl_pb_source *)malloc(sizeof *s);
     if (s == NULL) return MA_OUT_OF_MEMORY;
-    uint32_t rate = ma_engine_get_sample_rate(e);
-    ma_result r = bl_pb_source_open(&s->source, path, data, len, whole, rate);
+    ma_result r = bl_pb_source_open(s, path, data, len, whole, ma_engine_get_sample_rate(e));
     if (r != MA_SUCCESS) {
         free(s);
         return r;
     }
-    /* No 3D placement for a song, and no pitch stage: at pitch 1 its linear interpolator only adds a frame of delay.
-     * The source already runs at the engine's rate, so the engine adds no conversion. */
-    r = ma_sound_init_from_data_source(e, &s->source, MA_SOUND_FLAG_NO_SPATIALIZATION | MA_SOUND_FLAG_NO_PITCH, NULL, &s->sound);
+    r = bl_pb_deck_make(e, s);
     if (r != MA_SUCCESS) {
-        bl_pb_source_close(&s->source);
+        bl_pb_source_close(s);
         free(s);
         return r;
     }
-    s->rate = rate;
+    if (bl_pb_engine_of(engine)->has_device) bl_pb_source_start(s);
     *out = (uint64_t)(uintptr_t)s;
     return MA_SUCCESS;
 }
@@ -989,68 +1147,94 @@ int32_t bl_pb_sound_open_mem(uint64_t engine, const uint8_t *data, size_t len, u
 
 /* The next bytes of such a song, which may play meanwhile. */
 void bl_pb_sound_more(uint64_t h, const uint8_t *data, size_t len) {
-    bl_pb_growing *g = &bl_pb_sound_of(h)->source.grow;
-    uint64_t come = atomic_load(&g->come);
-    if (g->mem == NULL || len > g->whole - come) return;
-    memcpy(g->mem + come, data, len);
-    atomic_store(&g->come, come + len);
+    bl_pb_source *s = bl_pb_sound_of(h);
+    uint64_t come = atomic_load(&s->grow.come);
+    if (s->grow.mem == NULL || len > s->grow.whole - come) return;
+    memcpy(s->grow.mem + come, data, len);
+    atomic_store(&s->grow.come, come + len);
+    if (s->threaded) ma_event_signal(&s->wake);
+}
+
+/* Has the song `next_h` begin in the frame after the last one of `h`. Until then closing it takes it back. Not for one that has played itself, and one
+ * can follow at a time. */
+int32_t bl_pb_sound_follow(uint64_t h, uint64_t next_h) {
+    bl_pb_source *next = bl_pb_sound_of(next_h);
+    bl_pb_deck *d = bl_pb_sound_of(h)->deck, *own = next->deck;
+    if (d == own || !d->open || d->rate != own->rate || atomic_load(&own->order) != 0 || atomic_load(&d->next) != NULL) return MA_INVALID_OPERATION;
+    d->users++;
+    next->deck = d;
+    bl_pb_deck_drop(own);
+    atomic_store(&d->next, next);
+    return MA_SUCCESS;
 }
 
 void bl_pb_sound_close(uint64_t h) {
-    bl_pb_sound *s = bl_pb_sound_of(h);
+    bl_pb_source *s = bl_pb_sound_of(h);
     if (s == NULL) return;
-    ma_sound_uninit(&s->sound);
-    bl_pb_source_close(&s->source);
+    bl_pb_source *waits = s;
+    /* Unless it still waited its turn or has had it, the audio thread may be at it. */
+    if (!atomic_compare_exchange_strong(&s->deck->next, &waits, NULL) && atomic_load(&s->over) != BL_PB_LEFT) bl_pb_deck_stop(s->deck);
+    bl_pb_deck_drop(s->deck);
+    bl_pb_source_close(s);
     free(s);
 }
 
-/* Sends the song to the level `to`, 1 or 0, in `fade_ms` when that is the whole way, 0 for at once (bl_pb_src_read). */
-static void bl_pb_sound_order(bl_pb_sound *s, uint64_t to, uint32_t fade_ms) {
-    uint64_t count = (atomic_load(&s->source.order) >> 33) + 1;
-    atomic_store(&s->source.order, count << 33 | to << 32 | (uint32_t)((uint64_t)fade_ms * s->rate / 1000));
+/* Sends the deck to the level `to`, 1 or 0, in `fade_ms` when that is the whole way, 0 for at once (bl_pb_deck_read). */
+static void bl_pb_sound_order(bl_pb_deck *d, uint64_t to, uint32_t fade_ms) {
+    uint64_t count = (atomic_load(&d->order) >> 33) + 1;
+    atomic_store(&d->order, count << 33 | to << 32 | (uint32_t)((uint64_t)fade_ms * d->rate / 1000));
 }
 
+/* A song at its end plays again from the start, unless it was moved since. */
 int32_t bl_pb_sound_play(uint64_t h, uint32_t fade_ms) {
-    bl_pb_sound *s = bl_pb_sound_of(h);
-    bl_pb_sound_order(s, 1, fade_ms);
-    return ma_sound_start(&s->sound);
+    bl_pb_source *s = bl_pb_sound_of(h);
+    uint64_t none = BL_PB_NOWHERE;
+    if (!s->deck->open) return MA_INVALID_OPERATION;
+    if (atomic_load(&s->over) == BL_PB_ENDED) atomic_compare_exchange_strong(&s->seek_to, &none, 0);
+    bl_pb_sound_order(s->deck, 1, fade_ms);
+    return ma_sound_start(&s->deck->sound);
 }
 
 /* miniaudio's sound goes on and gets silence. Stopped here, it would leave out the way down. */
-void bl_pb_sound_pause(uint64_t h, uint32_t fade_ms) { bl_pb_sound_order(bl_pb_sound_of(h), 0, fade_ms); }
+void bl_pb_sound_pause(uint64_t h, uint32_t fade_ms) { bl_pb_sound_order(bl_pb_sound_of(h)->deck, 0, fade_ms); }
 
 int32_t bl_pb_sound_seek_ms(uint64_t h, uint64_t ms) {
-    bl_pb_sound *s = bl_pb_sound_of(h);
-    return ma_sound_seek_to_pcm_frame(&s->sound, ms * s->rate / 1000);
+    bl_pb_source *s = bl_pb_sound_of(h);
+    atomic_store(&s->seek_to, ms * s->out_rate / 1000);
+    return MA_SUCCESS;
 }
 
 uint64_t bl_pb_sound_pos_ms(uint64_t h) {
-    bl_pb_sound *s = bl_pb_sound_of(h);
-    ma_uint64 cursor = 0;
-    if (ma_sound_get_cursor_in_pcm_frames(&s->sound, &cursor) != MA_SUCCESS) return 0;
-    return (uint64_t)cursor * 1000 / s->rate;
+    bl_pb_source *s = bl_pb_sound_of(h);
+    uint64_t to = atomic_load(&s->seek_to);
+    return (to != BL_PB_NOWHERE ? to : atomic_load(&s->at)) * 1000 / s->out_rate;
 }
 
 /* 0 when the length is not known. */
 uint64_t bl_pb_sound_len_ms(uint64_t h) {
-    bl_pb_sound *s = bl_pb_sound_of(h);
-    ma_uint64 length = 0;
-    if (ma_sound_get_length_in_pcm_frames(&s->sound, &length) != MA_SUCCESS) return 0;
-    return (uint64_t)length * 1000 / s->rate;
+    bl_pb_source *s = bl_pb_sound_of(h);
+    return (s->out_len != 0 ? s->out_len : s->guess_len) * 1000 / s->out_rate;
+}
+
+/* One that stands at its end goes on when it was moved, and is not through while a next one waits. Both are read before `over`, which the audio thread
+ * clears before it takes the seek or the next song. So a song at its end with one after it has been left, and can be closed without stopping that. */
+int32_t bl_pb_sound_at_end(uint64_t h) {
+    bl_pb_source *s = bl_pb_sound_of(h);
+    int goes_on = atomic_load(&s->seek_to) != BL_PB_NOWHERE || atomic_load(&s->deck->next) != NULL;
+    int over = atomic_load(&s->over);
+    return over == BL_PB_LEFT || (over == BL_PB_ENDED && !goes_on) ? 1 : 0;
 }
 
 int32_t bl_pb_sound_playing(uint64_t h) {
-    bl_pb_sound *s = bl_pb_sound_of(h);
-    return ((atomic_load(&s->source.order) >> 32) & 1) && ma_sound_is_playing(&s->sound) ? 1 : 0;
+    bl_pb_source *s = bl_pb_sound_of(h);
+    return ((atomic_load(&s->deck->order) >> 32) & 1) && atomic_load(&s->deck->song) == s && !bl_pb_sound_at_end(h) ? 1 : 0;
 }
 
 /* 1 while the song plays, and stands still because its file has not come far enough. */
-int32_t bl_pb_sound_waiting(uint64_t h) { return bl_pb_sound_playing(h) && atomic_load(&bl_pb_sound_of(h)->source.waiting) ? 1 : 0; }
-
-int32_t bl_pb_sound_at_end(uint64_t h) { return ma_sound_at_end(&bl_pb_sound_of(h)->sound) ? 1 : 0; }
+int32_t bl_pb_sound_waiting(uint64_t h) { return bl_pb_sound_playing(h) && atomic_load(&bl_pb_sound_of(h)->need) == BL_PB_STILL ? 1 : 0; }
 
 int32_t bl_pb_sound_volume(uint64_t h, float v) {
-    ma_sound_set_volume(&bl_pb_sound_of(h)->sound, v);
+    ma_sound_set_volume(&bl_pb_sound_of(h)->deck->sound, v);
     return MA_SUCCESS;
 }
 
@@ -1137,7 +1321,7 @@ static ma_result bl_pb_file_open(bl_pb_growing *g, const uint8_t *path, size_t p
     return r;
 }
 
-/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_format_of. */
+/* The sample rate and sample format a file plays at, read from its header, in the codes of bl_pb_code_of. */
 int32_t bl_pb_file_info(const uint8_t *path, size_t path_len, uint32_t *rate, uint32_t *format) {
     bl_pb_growing g;
     ma_result r = bl_pb_file_open(&g, path, path_len);

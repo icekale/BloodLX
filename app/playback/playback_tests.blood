@@ -305,6 +305,83 @@ test "a song at its own rate is the file, sample for sample" {
     }
 }
 
+/// `frames` frames of an engine at `rate` that plays the songs, each following the one before; both sides. Each song is closed once it has ended.
+priv fn in_a_row(rate: u32, names: [str], frames: u64) -> Vec<f32> needs { playback.Native } fails { playback.Error } {
+    let e = Engine.offline(rate)?
+    let now = Sound.open(e, fixture(names[0]))?
+    now.play()?
+    let (out, buf): (Vec<f32>, Vec<f32>) = (Vec.new(), Vec.filled(512 * 2, 0.0))
+    for k in 1..names.len() {
+        let next = Sound.open(e, fixture(names[k]))?
+        now.follow_with(next)?
+        while !now.at_end() {
+            assert now.playing() && !next.playing() && next.position_ms() == 0 && out.len() < frames * 2
+            e.read(mut buf)?
+            out.append_copy(buf)
+        }
+        assert next.playing() && !now.playing()
+        now.close()
+        now = next
+    }
+    while out.len() < frames * 2 {
+        e.read(mut buf)?
+        out.append_copy(buf)
+    }
+    now.close()
+    e.close()
+    out.truncate(frames * 2)
+    out
+}
+
+test "a song that follows another begins in the frame right after its last one, at their own rate and at another" {
+    provide { playback.Native } {
+        for rate in [44100u32, 48000] {
+            // tone.wav is a second long.
+            let one = rate.to_u64()
+            let row = in_a_row(rate, ["tone.wav", "tone.flac", "sine62.wav"], 3 * one)?
+            for (k, name) in [(0u64, "tone.wav"), (1, "tone.flac"), (2, "sine62.wav")] {
+                let alone = in_a_row(rate, [name.clone()], one)?
+                let same = true
+                for i in 0..alone.len() { if alone[i] != row[k * 2 * one + i] { same = false } }
+                assert same
+            }
+        }
+    }
+}
+
+test "a song that is to follow can be taken back, and one alone can wait; one that is late begins when it is there" {
+    provide { playback.Native } {
+        let e = Engine.offline(44100)?
+        let (s, a, b) = (Sound.open(e, fixture("tone.wav"))?, Sound.open(e, fixture("tone.flac"))?, Sound.open(e, fixture("sine62.wav"))?)
+        s.play()?
+        s.follow_with(a)?
+        assert (try s.follow_with(b)).is_err()
+        a.close()
+        let second: Vec<f32> = Vec.filled(44100 * 2, 0.0)
+        e.read(mut second)?
+        let quiet = heard(e, 1)?
+        assert s.at_end() && !s.playing() && quiet == Vec.filled(512, 0.0f32)
+        s.follow_with(b)?
+        assert !b.playing() && !s.at_end()
+        let _ = heard(e, 1)?
+        assert s.at_end() && b.playing() && b.position_ms() == 11
+        // Its end, its pause and its place are its own, and the one before it can't be moved back.
+        s.seek_ms(0)?
+        b.pause()
+        let _ = heard(e, 1)?
+        assert s.at_end() && !b.playing() && b.position_ms() == 11
+        // The one that plays takes the sound with it, and the one that waited closes all the same.
+        let c = Sound.open(e, fixture("tone.flac"))?
+        b.play()?
+        b.follow_with(c)?
+        b.close()
+        assert (try c.play()).is_err() && !c.playing()
+        c.close()
+        s.close()
+        e.close()
+    }
+}
+
 /// Six seconds of the tone as one WAV file.
 priv fn six_seconds() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let one = std.sys.Fs.read(fixture("tone.wav"))?
@@ -547,7 +624,7 @@ test "the computer's outputs have each an id of their own and a name, and one th
             assert !all[i].id.is_empty() && !all[i].name.is_empty()
             for k in 0..i { assert all[k].id != all[i].id }
         }
-        for id in ["no-such-output", "x".repeat(300)] { assert (try Engine.open(false, 0, 0, id)) is .Err(_) }
+        for id in ["no-such-output", "x".repeat(300)] { assert (try Engine.open(false, 0, id)) is .Err(_) }
     }
 }
 
