@@ -15,7 +15,8 @@ BloodLX 的播放层（切片 2a）。用 [miniaudio](https://miniaud.io) 0.11.2
   `Sound.open_growing` 播放还在下载的文件：播到文件末尾就静音等待，数据到了接着放，逐样本一致；拖到还没下载的位置也会等。
   AAC 的文件要整个读进来，不能这样播。没有 Xing 头的 MP3 边下边播时按码率估算时长。
   `Sound.follow_with(next)` 让另一首已打开的歌紧跟这一首：要在同一个引擎上，一次只能排一首，开始之前关掉它就是撤回。
-  两首共用音量和暂停的淡变，位置和是否放完各算各的。
+  两首共用暂停的淡变，音量（`Sound.set_volume`）、位置和是否放完各算各的。
+- `loudness.blood`：`gain_of(path)` 量一个文件的响度（EBU R 128），给出调到 −14 LUFS 的增益，不会让它破音。
 - `bench.blood`：基准和真实输出测试，见下。
 - `testdata/`：1 秒的 WAV、FLAC、MP3，供测试使用。
 

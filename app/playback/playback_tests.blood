@@ -55,7 +55,7 @@ test "volume zero makes the engine silent" {
     provide { playback.Native } {
         let e = Engine.offline(44100)?
         let s = Sound.open(e, fixture("tone.wav"))?
-        s.set_volume(0.0)?
+        s.set_volume(0.0)
         s.play()?
         let buf: Vec<f32> = Vec.filled(4096 * 2, 1.0)
         let got = e.read(mut buf)?
@@ -67,6 +67,60 @@ test "volume zero makes the engine silent" {
         assert !loud
         s.close()
         e.close()
+    }
+}
+
+test "a song's own volume is there from its first frame, or comes evenly over its time from where it is, also over that of its file" {
+    provide { playback.Native } {
+        let whole = Engine.offline(44100)?
+        let all = Sound.open(whole, fixture("tone.wav"))?
+        all.play()?
+        let plain = heard(whole, 86)?
+        let e = Engine.offline(44100)?
+        let s = Sound.open(e, fixture("tone.wav"))?
+        s.set_volume(0.5)
+        s.play()?
+        assert follows(heard(e, 10)?, plain, 0, |_i| 0.5)
+        // 200 ms are 8820 frames.
+        s.set_volume(1.5, 200)
+        assert follows(heard(e, 5)?, plain, 10 * 512, |i| 0.5 + i.to_f64() / 8820.0)
+        s.set_volume(1.0, 100)
+        let from = 0.5 + 2560.0 / 8820.0
+        assert follows(heard(e, 20)?, plain, 15 * 512, |i| if i < 4410 { from + (1.0 - from) * i.to_f64() / 4410.0 } else { 1.0 })
+        // A pause fades out on top of it.
+        s.set_volume(0.5)
+        s.pause(100)
+        assert follows(heard(e, 9)?, plain, 35 * 512, |i| 0.5 * (1.0 - rise(i, 4410)))
+        s.close()
+        e.close()
+        all.close()
+        whole.close()
+    }
+}
+
+/// Two songs one after the other, each as its file is, or with `own` at volumes of their own.
+priv fn two_after(own: bool) -> Vec<f32> needs { playback.Native } fails { playback.Error } {
+    let e = Engine.offline(44100)?
+    let (now, next) = (Sound.open(e, fixture("tone.wav"))?, Sound.open(e, fixture("tone.flac"))?)
+    if own {
+        now.set_volume(0.5)
+        next.set_volume(0.25)
+    }
+    now.play()?
+    now.follow_with(next)?
+    let first = heard(e, 1)?
+    if own { now.set_volume(1.0, 2000) }
+    first.append_copy(heard(e, 119)?)
+    now.close()
+    next.close()
+    e.close()
+    first
+}
+
+test "a song that follows another has its own volume from its first frame, and the other's way to another volume ends with it" {
+    provide { playback.Native } {
+        let plain = two_after(false)?
+        assert follows(two_after(true)?, plain, 0, |i| if i < 512 { 0.5 } else if i < 44100 { 0.5 + 0.5 * (i - 512).to_f64() / 88200.0 } else { 0.25 })
     }
 }
 

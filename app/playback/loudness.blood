@@ -1,0 +1,102 @@
+/// How loud a whole song sounds (ITU-R BS.1770-4, which EBU R 128 uses too), and so how much louder or quieter it has to play to sound as loud as the
+/// others.
+/// shortcut: songs of one album are evened out one by one, so a quiet song among loud ones is no longer quiet; upgrade when albums play as one.
+namespace playback
+
+/// All songs are brought to this loudness, in LUFS. The app keeps what gain_of says under a name in its settings: another number here needs another name.
+priv const TARGET: f64 = -14.0
+/// The loudest sample of a song that is made louder stays under this, in dB of full scale, and no song is made louder by more than MOST dB.
+priv const ROOM: f64 = -1.0
+priv const MOST: f64 = 12.0
+/// What is quieter than this is left out of a song's loudness, in LUFS, and so is what lies SOFTER below the rest of it.
+priv const SILENT: f64 = -70.0
+priv const SOFTER: f64 = -10.0
+/// So many frames are listened to, 20 minutes at 48 kHz, as the app waits for it when it closes.
+priv const LONGEST: u64 = 57_600_000
+
+/// How many dB louder, or quieter when below 0, the song at `path` has to play. Its file has to be whole. It is heard the way it plays, so the time it
+/// takes is that of decoding it.
+pub fn gain_of(path: str) -> f32 needs { Native } fails { Error } {
+    let rate = file_info(path)?.rate
+    let e = Engine.offline(rate)?
+    defer e.close()
+    let s = Sound.open(e, path)?
+    defer s.close()
+    // All of an AAC song.
+    s.decode_on(3_600_000)
+    s.play()?
+    // A tenth of a second each, and the sound in them, summed over both sides and weighed by how well an ear hears it.
+    let step = (rate / 10).to_u64()
+    let sound: Vec<f32> = Vec.filled(step * 2, 0.0)
+    let sums: Vec<f64> = Vec.new()
+    let (left, right) = (Ear.new(rate.to_f64()), Ear.new(rate.to_f64()))
+    let peak: f32 = 0.0
+    while !s.at_end() {
+        // More may come after this: it has no room to be made louder.
+        if sums.len() * step >= LONGEST { peak = 1.0; break }
+        let n = e.read(mut sound)?
+        let sum = 0.0f64
+        for i in 0..n {
+            let (l, r) = (sound[i * 2], sound[i * 2 + 1])
+            peak = std.f32.max(peak, std.f32.max(std.f32.abs(l), std.f32.abs(r)))
+            let (x, y) = (left.hear(l.to_f64()), right.hear(r.to_f64()))
+            sum += x * x + y * y
+        }
+        sums.push(sum / step.to_f64())
+    }
+    let needs_db = TARGET - loudness(sums)
+    let room = std.f64.max(ROOM - 20.0 * std.f64.log10(peak.to_f64() + 0.000001), 0.0)
+    std.f64.min(std.f64.min(needs_db, room), MOST).to_f32()
+}
+
+/// The loudness in LUFS of a song with so much sound in its tenths of a second, over pieces of 0.4 s that start every tenth. TARGET when all of it is
+/// silent or it is too short.
+priv fn loudness(sums: [f64]) -> f64 {
+    let pieces: Vec<f64> = Vec.new()
+    for i in 3..sums.len() { pieces.push((sums[i - 3] + sums[i - 2] + sums[i - 1] + sums[i]) / 4.0) }
+    let all = over(pieces, SILENT)
+    if all == 0.0 { return TARGET }
+    lufs(over(pieces, std.f64.max(SILENT, lufs(all) + SOFTER)))
+}
+
+priv fn lufs(sound: f64) -> f64 { 10.0 * std.f64.log10(sound) - 0.691 }
+
+/// The mean of the pieces that are louder than `least` LUFS; 0 when none is.
+priv fn over(pieces: [f64], least: f64) -> f64 {
+    let (sum, n) = (0.0f64, 0.0f64)
+    for x in pieces {
+        if x > 0.0 && lufs(x) > least {
+            sum += x
+            n += 1.0
+        }
+    }
+    if n == 0.0 { 0.0 } else { sum / n }
+}
+
+/// The K-weighting of one side: a shelf that lifts the high tones as a head does, then a filter that takes away the lowest. The standard gives the
+/// numbers of both at 48 kHz; these are the filters they came from, for any rate.
+priv struct Ear { shelf: Filter, low: Filter }
+
+priv fn Ear.new(rate: f64) -> Ear {
+    let k = std.f64.tan(3.141592653589793 * 1681.974450955533 / rate)
+    let (q, high) = (0.7071752369554196f64, std.f64.pow(10.0, 3.999843853973347 / 20.0))
+    let mid = std.f64.pow(high, 0.4996667741545416)
+    let a = 1.0 + k / q + k * k
+    let shelf = Filter { b0: (high + mid * k / q + k * k) / a, b1: 2.0 * (k * k - high) / a, b2: (high - mid * k / q + k * k) / a, a1: 2.0 * (k * k - 1.0) / a, a2: (1.0 - k / q + k * k) / a }
+    k = std.f64.tan(3.141592653589793 * 38.13547087602444 / rate)
+    q = 0.5003270373238773
+    a = 1.0 + k / q + k * k
+    Ear { shelf, low: Filter { b0: 1.0, b1: -2.0, b2: 1.0, a1: 2.0 * (k * k - 1.0) / a, a2: (1.0 - k / q + k * k) / a } }
+}
+
+priv fn Ear.hear(mut e: Ear, x: f64) -> f64 { e.low.pass(e.shelf.pass(x)) }
+
+@derive(Copy)
+priv struct Filter { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z1: f64 = 0.0, z2: f64 = 0.0 }
+
+priv fn Filter.pass(mut f: Filter, x: f64) -> f64 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
