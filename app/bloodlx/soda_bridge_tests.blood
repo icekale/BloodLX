@@ -121,7 +121,7 @@ test "soda_stop_workers lets all three idle workers join cleanly inside a tasks 
             defer misc.release()
             let pw = fork { provide { std.sys.Host } { soda_play_worker(p_asks, p_cancel, p_got) } }
             let sw = fork { provide { std.sys.Host } { soda_search_worker(s_asks, s_cancel, s_got) } }
-            let mw = fork { provide { std.sys.Host } { soda_misc_worker(misc) } }
+            let mw = fork { provide { std.sys.Host } { soda_misc_worker(misc, p_got) } }
             let t0 = std.perf.now_ns()
             soda_stop_workers(p_asks, p_cancel, s_asks, s_cancel, misc)
             pw.join_ok()
@@ -196,7 +196,15 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         let _ = p_got.try_send(SodaReply { kind: "play", id: s.soda_play_id, ok: true, path: file })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
         assert s.job == SODA_PLAY_JOB && !s.playing
-        assert poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
+        assert s.soda_reports.is_empty() && poll_reply(mut s) && s.job == 0 && s.playing && s.problem.is_empty()
+        // Its play is told once it plays, as a song fetched ahead may never do, and Soda counts a play only for a file it gave.
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert misc.try_recv() is .Ok(told) && told.op == "play_report" && told.body.contains("12345")
+        s.queue.tracks[0].path = std.path.join(t.path(), "again.wav")
+        std.sys.Fs.write_atomic(s.queue.tracks[0].path, std.sys.Fs.read("app/playback/testdata/tone.wav")?)?
+        start_track(mut s)
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.playing && misc.try_recv() is .Ok(again) && again.op == "play_recent" && again.body.contains("12345") && misc.try_recv() is .Err(_)
         finish(mut s)
 
         // A file that is not encrypted is fetched as the other platforms' are, which plays it while it comes. Nothing listens on port 9.
@@ -204,7 +212,11 @@ test "soda worker bridge reports download progress through look_task, cleans sta
         assert begin_soda(mut s, song_of_track(heard))
         let _ = p_got.try_send(SodaReply { kind: "link", id: s.soda_play_id, ok: true, text: "http://127.0.0.1:9/a.m4a" })
         let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
-        assert !poll_reply(mut s) && s.job == 10 && s.soda_play_id == 0 && s.soda_reports == ["12345"]
+        assert !poll_reply(mut s) && s.job == 10 && s.soda_play_id == 0 && s.soda_reports.is_empty() && s.soda_gave.contains("12345")
+        // Its file is not wanted after all, so what plays next is not Soda's.
+        s.copy_next = 99
+        let _ = lossy_came(mut s)
+        assert s.soda_gave.is_empty()
         tidy_up(mut s)
     }
 }
@@ -216,15 +228,63 @@ test "a play is told to Soda only from a login, never from someone who has none"
         let t = std.r#test.TempDir.with_prefix("bloodlx-soda-told")?
         defer std.r#test.TempDir.close_quiet(move t)
         let (cfg, mark) = (std.path.join(t.path(), "soda.json"), std.path.join(t.path(), "asked"))
-        for cookie in ["", "sessionid=1"] {
+        for (cookie, op) in [("", "play_report"), ("", "play_recent"), ("sessionid=1", "play_report"), ("sessionid=1", "play_recent")] {
+            let _ = try std.sys.Fs.remove(mark)
             assert soda.client_save(cfg, soda.Client { command: "/bin/sh", command_args: "-c\ntouch $mark; exit 1", cookie: cookie.clone() })
             let asks: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
             defer asks.release()
-            let _ = asks.try_send(SodaMiscReq { op: "play_report", body: "{\"track_id\":\"12345\"}", cfg: cfg.clone() })
+            let _ = asks.try_send(SodaMiscReq { op: op.clone(), body: "{\"track_id\":\"12345\"}", cfg: cfg.clone() })
             let _ = asks.try_send(SodaMiscReq { stop: true })
-            soda_misc_worker(asks)
+            let got: std.sync.Channel<SodaReply> = std.sync.Channel.unbounded()
+            defer got.release()
+            soda_misc_worker(asks, got)
             assert (std.sys.Fs.exists(mark) ?? false) == !cookie.is_empty()
+            // What became of it is told, as the log has to say it.
+            assert (got.try_recv() is .Ok(r) && r.kind == "report" && r.text == "12345" && !r.ok && !r.message.is_empty()) == !cookie.is_empty()
         }
+    }
+}
+
+test "the account page says whose the saved login is, and when Soda no longer takes it" {
+    provide { lxsdk.Native, playback.Native, std.sys.Host } {
+        let p_asks: std.sync.Channel<SodaPlayReq> = std.sync.Channel.unbounded()
+        defer p_asks.release()
+        let (p_cancel, s_cancel): (std.sync.Channel<u64>, std.sync.Channel<u64>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
+        defer p_cancel.release()
+        defer s_cancel.release()
+        let (p_got, s_got): (std.sync.Channel<SodaReply>, std.sync.Channel<SodaReply>) = (std.sync.Channel.unbounded(), std.sync.Channel.unbounded())
+        defer p_got.release()
+        defer s_got.release()
+        let s_asks: std.sync.Channel<SodaSearchReq> = std.sync.Channel.unbounded()
+        defer s_asks.release()
+        let misc: std.sync.Channel<SodaMiscReq> = std.sync.Channel.unbounded()
+        defer misc.release()
+        let s = State {}
+        s.prefs.soda_qr.has_cookie = true
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert misc.try_recv() is .Err(_)
+        // It is asked once, when the page shows.
+        s.prefs.tab = .SodaAccount
+        for _ in 0..2 { let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc) }
+        assert misc.try_recv() is .Ok(r) && r.op == "account" && misc.try_recv() is .Err(_)
+        let gone = soda.err_text(soda.Error.Api { code: 1000016, message: "登录状态已失效，请重新登录" })
+        for (said, shows, logs) in [
+            (SodaReply { kind: "account", ok: true, text: "小明" }, "已登录：小明", "汽水认得保存的登录"),
+            (SodaReply { kind: "report", ok: true, text: "42" }, "已登录：小明", "qs:42 已记到"),
+            (SodaReply { kind: "report", text: "42", message: "no net" }, "已登录：小明", "qs:42 没能记到汽水账号：no net"),
+            (SodaReply { kind: "report", text: "42", message: gone.clone() }, "汽水不认保存的登录了，请重新扫码", "1000016"),
+        ] {
+            s.log.lines = Vec.new()
+            let _ = p_got.try_send(said.clone())
+            assert soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+            assert s.prefs.soda_qr.status == shows && s.log.lines.len() == 1 && s.log.lines[0].contains(logs) && !s.log.lines[0].contains("小明")
+        }
+        // An answer that comes after the user signed out changes nothing on the page.
+        s.prefs.soda_qr.has_cookie = false
+        s.prefs.soda_qr.status = "已退出登录"
+        let _ = p_got.try_send(SodaReply { kind: "account", ok: true, text: "小明" })
+        let _ = soda_live_tick(mut s, p_asks, p_cancel, p_got, s_asks, s_cancel, s_got, misc)
+        assert s.prefs.soda_qr.status == "已退出登录"
     }
 }
 
@@ -262,15 +322,125 @@ test "soda QR worker stops cleanly on cancel and close without touching network 
             defer asks.release()
             let cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
             defer cancel.release()
+            let codes: std.sync.Channel<SodaQrCode> = std.sync.Channel.unbounded()
+            defer codes.release()
             let got: std.sync.Channel<SodaQrEvent> = std.sync.Channel.unbounded()
             defer got.release()
             let _ = cancel.try_send(5u64)
             let _ = asks.try_send(SodaQrReq { id: 5u64, cfg: "/nonexistent/soda.json", device_path: "" })
             let t0 = std.perf.now_ns()
-            let worker = fork { provide { std.sys.Host } { soda_qr_worker(asks, cancel, got) } }
+            let worker = fork { provide { std.sys.Host } { soda_qr_worker(asks, cancel, codes, got) } }
             soda_qr_stop(asks, cancel)
             worker.join_ok()
             assert std.perf.now_ns() - t0 < 5_000_000_000u64
+            assert got.try_recv() is .Err(_)
+        }
+    }
+}
+
+// Takes one request of a login, which reach this server by `browser_url`, and answers it with `said` as Soda would and the cookie `name`=1.
+// Returns where it went and what stood in it.
+priv fn soda_says(door: std.os.Fd, said: str, name: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move peer)
+    let asked = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv(peer, mut asked)? == 0 { break }
+        let text = asked.to_str() ?? ""
+        let .Ok(head) = try text.find("\r\n\r\n") else { continue }
+        let v = soda.parse_json(text[head + 4..text.len()]) catch { _ => continue }
+        let reply = "{\"ok\":true,\"status\":200,\"body\":${soda.q(said)},\"cookies\":[{\"name\":${soda.q(name)},\"value\":\"1\"}]}"
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${reply.len()}\r\n\r\n$reply"))?
+        return "${soda.text(v, "url")} ${soda.text(v, "body")} ${soda.field(v, "cookies").encode()} ${soda.field(v, "headers").encode()}"
+    }
+    ""
+}
+
+priv fn has_all(text: str, parts: [str]) -> bool {
+    for p in parts { if !text.contains(p) { return false } }
+    true
+}
+
+test "a Soda login that is asked for a second check goes on by a typed code or a sent text, lets a wrong try be repeated, and keeps the login" {
+    let ways = "[{\"act_type\":\"22\",\"mobile\":\"159******49\",\"verify_way\":\"mobile_sms_verify\"},{\"channel_mobile\":\"9515211003\",\"mobile\":\"159******49\",\"sms_content\":\"YZ\",\"verify_way\":\"mobile_up_sms_verify\"}]"
+    let biz = "{\"passport_mfa_retry_tag\":\"1\",\"std_verify_flow_id\":\"f0.login\",\"std_verify_scene\":\"account_login\",\"std_verify_token\":\"tk0\",\"std_verify_way\":\"\"}"
+    let code = "{\"message\":\"success\",\"data\":{\"error_code\":0,\"token\":\"t0\",\"qrcode\":\"iVBORw0KGgo=\",\"web_url\":\"https://api.qishui.com/x\"}}"
+    let check = "{\"message\":\"error\",\"data\":{\"account_flow\":\"verify\",\"error_code\":2046,\"encrypt_uid\":\"u0\",\"biz_params\":$biz,\"verify_ways\":$ways}}"
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlx-soda-verify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let (cfg, device) = (std.path.join(dir.path(), "soda.json"), std.path.join(dir.path(), "device.json"))
+        assert soda.client_save(cfg, soda.Client { browser_url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}" })
+        scope {
+            let asks: std.sync.Channel<SodaQrReq> = std.sync.Channel.unbounded()
+            defer asks.release()
+            let cancel: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            defer cancel.release()
+            let codes: std.sync.Channel<SodaQrCode> = std.sync.Channel.unbounded()
+            defer codes.release()
+            let got: std.sync.Channel<SodaQrEvent> = std.sync.Channel.unbounded()
+            defer got.release()
+            let worker = fork { provide { std.sys.Host } { soda_qr_worker(asks, cancel, codes, got) } }
+            defer worker.join_ok()
+            defer soda_qr_stop(asks, cancel)
+
+            let _ = asks.try_send(SodaQrReq { id: 1, cfg: cfg.clone(), device_path: device.clone() })
+            assert soda_says(door, code, "a")?.contains("/get_qrcode/") && got.recv()?.kind == "qr"
+            let first = soda_says(door, check, "passport_mfa_token")?
+            assert first.contains("/check_qrconnect/") && !first.contains("isResend") && !first.contains("std_verify")
+            let sent = soda_says(door, "{\"message\":\"success\",\"data\":{\"mobile\":\"159******49\",\"retry_time\":60}}", "b")?
+            assert has_all(sent, ["/web/send_code/?", "passport_jssdk_type=lite", "encrypt_uid=u0", "type=3737", "is6Digits=1", "std_verify_token=tk0", "std_verify_way=mobile_sms_verify", "std_verify_template=ato", "passport_mfa_token", "f0.login"]) && !sent.contains("request_host")
+            let turn = got.recv()?
+            assert turn.phase == "verify" && !turn.ask.by_text && turn.ask.mobile == "159******49" && turn.message == ""
+            let _ = codes.try_send(SodaQrCode { id: 1, code: "000000" })
+            assert soda_says(door, "{\"message\":\"error\",\"data\":{\"error_code\":1202,\"description\":\"验证码错误\"}}", "c")?.contains("/web/validate_code/")
+            let wrong = got.recv()?
+            assert wrong.phase == "verify" && wrong.message.contains("验证码错误") && wrong.message.contains("1202") && wrong.ask.mobile == "159******49"
+            let _ = codes.try_send(SodaQrCode { id: 1, code: "123456" })
+            assert has_all(soda_says(door, "{\"message\":\"success\",\"data\":{\"ticket\":\"tt\"}}", "d")?, ["mix_mode=1", "type=3737", "code=343736313033"])
+            let again = soda_says(door, "{\"message\":\"success\",\"data\":{\"error_code\":0,\"status\":\"confirmed\"}}", "sessionid")?
+            assert has_all(again, ["/check_qrconnect/?", "isResend=true", "token=t0", "passport_mfa_retry_tag=1", "std_verify_token=tk0", "std_verify_way="])
+            assert got.recv()?.phase == "success" && soda.client_load_file(cfg).cookie.contains("sessionid=1")
+
+            // No code is sent, and the ways come only when they are asked for. Soda sees the text at the second look, and then wants the check again.
+            let _ = asks.try_send(SodaQrReq { id: 2, cfg: cfg.clone(), device_path: device.clone() })
+            let _ = soda_says(door, code, "a")?
+            assert got.recv()?.kind == "qr"
+            let _ = soda_says(door, "{\"message\":\"error\",\"data\":{\"error_code\":2046,\"is_login\":true,\"verify_from\":\"verify_center\",\"encrypt_uid\":\"u0\",\"biz_params\":${soda.q(biz)}}}", "b")?
+            let packed = soda_says(door, "{\"message\":\"success\",\"data\":{\"verify_ways\":$ways}}", "c")?
+            assert has_all(packed, ["/safe/pack_verify_ways_data/?", "verify_from=verify_center", "install_id="]) && !packed.contains("is_login")
+            let _ = soda_says(door, "{\"message\":\"error\",\"data\":{\"error_code\":1206,\"description\":\"访问太频繁\"}}", "d")?
+            let text = got.recv()?
+            assert text.phase == "verify" && text.ask.by_text && text.ask.number == "9515211003" && text.ask.words == "YZ"
+            let _ = codes.try_send(SodaQrCode { id: 1, code: "late" })
+            let _ = codes.try_send(SodaQrCode { id: 2 })
+            let early = soda_says(door, "{\"message\":\"success\",\"data\":{\"registered\":false}}", "e")?
+            assert has_all(early, ["/passport/upsms/verify/?", "std_verify_way=mobile_up_sms_verify", "std_verify_token=tk0"]) && !early.contains("mix_mode")
+            let soon = got.recv()?
+            assert soon.message.contains("还没收到短信") && !soon.message.contains("code=")
+            let _ = codes.try_send(SodaQrCode { id: 2 })
+            let _ = soda_says(door, "{\"message\":\"success\",\"data\":{\"registered\":true}}", "f")?
+            let _ = soda_says(door, check, "g")?
+            let end = got.recv()?
+            assert end.phase == "failed" && end.message.contains("重新扫码")
+
+            // A check that cannot be done here is named, and one that is cancelled ends without a word.
+            let _ = asks.try_send(SodaQrReq { id: 3, cfg: cfg.clone(), device_path: device.clone() })
+            let _ = soda_says(door, code, "a")?
+            assert got.recv()?.kind == "qr"
+            let _ = soda_says(door, "{\"message\":\"error\",\"data\":{\"error_code\":2046,\"verify_ways\":[{\"verify_way\":\"face_verify\"}]}}", "b")?
+            let no = got.recv()?
+            assert no.phase == "failed" && no.message.contains("face_verify")
+            let _ = asks.try_send(SodaQrReq { id: 4, cfg: cfg.clone(), device_path: device.clone() })
+            let _ = soda_says(door, code, "a")?
+            assert got.recv()?.kind == "qr"
+            let _ = soda_says(door, "{\"message\":\"error\",\"data\":{\"error_code\":2046,\"encrypt_uid\":\"u0\",\"biz_params\":$biz}}", "b")?
+            assert soda_says(door, "{\"message\":\"success\",\"data\":{\"mobile\":\"159******49\"}}", "c")?.contains("std_verify_way=mobile_sms_verify")
+            assert got.recv()?.ask.mobile == "159******49"
+            let _ = cancel.try_send(4u64)
+            std.time.sleep(std.time.millis(300))
             assert got.try_recv() is .Err(_)
         }
     }
