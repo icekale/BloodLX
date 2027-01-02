@@ -93,21 +93,12 @@ fn dct4(x: [f64], m: u64, tc: [f64], ts: [f64]) -> Vec<f64> {
 fn imdct(spec: [f64], n: u64, tc: [f64], ts: [f64]) -> Vec<f64> {
     let m = n / 2
     let c = dct4(spec, m, tc, ts)
-    let out: Vec<f64> = Vec.new()
-    for i in 0..n {
-        let p = i + m / 2
-        let v: f64 = 0.0
-        if p < m {
-            v = c[p]
-        } else if p < 2 * m {
-            v = -c[2 * m - 1 - p]
-        } else if p < 3 * m {
-            v = -c[p - 2 * m]
-        } else {
-            v = c[4 * m - 1 - p]
-        }
-        out.push(v / m.to_f64())
-    }
+    // Exact, as `m` is a power of two.
+    let k = 1.0 / m.to_f64()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for p in m / 2..m { out.push(c[p] * k) }
+    for p in 0..m { out.push(-c[m - 1 - p] * k) }
+    for p in 0..m / 2 { out.push(-c[p] * k) }
     out
 }
 
@@ -124,6 +115,8 @@ fn bessel_i0(x: f64) -> f64 {
     for k in 1..200 {
         let kf = k.to_f64()
         term = term * (h / kf) * (h / kf)
+        // From here on each term is smaller still, and adds nothing.
+        if kf > h && sum + term == sum { break }
         sum = sum + term
     }
     sum
@@ -166,21 +159,17 @@ fn half_of(half: u64, shape: u64) -> Vec<f64> {
 /// of the left and right shape, `sl` and `sr` their short halves (a start or stop has a 128-sample slope and flat parts).
 fn long_window(seq: u64, lh: Vec<f64>, rh: Vec<f64>, sl: Vec<f64>, sr: Vec<f64>) -> Vec<f64> {
     let w: Vec<f64> = Vec.filled(2048, 0.0)
-    for i in 0..1024 {
-        if seq == 3 {
-            if i >= 448 && i < 576 { w[i] = sl[i - 448] }
-            if i >= 576 { w[i] = 1.0 }
-        } else {
-            w[i] = lh[i]
-        }
+    if seq == 3 {
+        for i in 0..128 { w[448 + i] = sl[i] }
+        for i in 576..1024 { w[i] = 1.0 }
+    } else {
+        for i in 0..1024 { w[i] = lh[i] }
     }
-    for i in 0..1024 {
-        if seq == 1 {
-            if i < 448 { w[1024 + i] = 1.0 }
-            if i >= 448 && i < 576 { w[1024 + i] = sr[127 - (i - 448)] }
-        } else {
-            w[1024 + i] = rh[1023 - i]
-        }
+    if seq == 1 {
+        for i in 1024..1472 { w[i] = 1.0 }
+        for i in 0..128 { w[1472 + i] = sr[127 - i] }
+    } else {
+        for i in 0..1024 { w[1024 + i] = rh[1023 - i] }
     }
     w
 }
@@ -203,11 +192,9 @@ pub fn synth(mut st: Decoder, c: u64, ics: Ics, spec: Vec<f64>) -> Vec<f64> {
         let win = long_window(ics.seq, st.long_half[prev], st.long_half[ics.shape], st.short_half[prev], st.short_half[ics.shape])
         for n in 0..2048 { buf[n] = x[n] * win[n] }
     }
-    let out: Vec<f64> = Vec.new()
-    for n in 0..1024 {
-        out.push(st.overlap[c * 1024 + n] + buf[n])
-        st.overlap[c * 1024 + n] = buf[1024 + n]
-    }
+    for n in 0..1024 { buf[n] = st.overlap[c * 1024 + n] + buf[n] }
+    for n in 0..1024 { st.overlap[c * 1024 + n] = buf[1024 + n] }
+    buf.truncate(1024)
     st.prev_shape[c] = ics.shape
-    out
+    buf
 }
